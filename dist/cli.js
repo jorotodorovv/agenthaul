@@ -1,0 +1,238 @@
+#!/usr/bin/env node
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { loadConfig, makeCtx } from "./config.js";
+import { acquire } from "./core/machine.js";
+import { probe } from "./core/probe.js";
+import { log } from "./core/log.js";
+import { runCheck } from "./presets/check.js";
+import { runRemote } from "./presets/run.js";
+import { phoneAt, phoneUp } from "./presets/phone/index.js";
+import { ensureImage } from "./presets/phone/image.js";
+import { localSink } from "./sinks/index.js";
+import { commentOnPr, jobSummary, markdownTable, parseArtifactArg, upload } from "./reporters/index.js";
+const HELP = `agenthaul - haul heavy dev work off your laptop
+
+Usage: agenthaul [--config <file>] <command> [args]
+
+  check [step...]                  run the configured checks on the check machine
+  run [--artifact <glob>]... [--out <dir>] [--timeout <min>] -- <command...>
+                                   run any command in your working tree on a remote machine
+  probe <check|run|phone>          print what the job's machine offers (KVM, CPUs, memory, tools)
+
+  phone up                         boot a cloud phone; prints its id
+  phone open <id> <url>            open an exp:// or https:// URL in Expo Go (--browser: default handler)
+  phone ui <id>                    on-screen labels with tap points ("x y label")
+  phone tap <id> <label> [n]       tap the nth element with that exact label
+  phone type <id> <text>           type into the focused field
+  phone type-env <id> <VAR>        type a value from the environment or .env.local without printing it
+  phone shot <id> <file.png>       save a screenshot here
+  phone maestro <id> [flow|dir] [artifacts-dir]
+                                   run Maestro flows and copy screenshots and reports back
+  phone logcat <id> [--fail-on <text>]...
+                                   print the React Native log; exit 1 when a --fail-on text shows up
+  phone adb <id> <args...>         run adb on the phone
+  phone expo-go <id>               install the Expo Go that matches the app's Expo SDK
+  phone down <id>                  delete the phone
+  phone image [--full]             (re)build the phone image (Freestyle snapshot)
+
+  publish [--sink <name>] [--pr <n>] [--title <text>] [--prefix <path>] <file[::caption]>...
+                                   upload files to a sink; with --pr, comment them as a table
+
+Config: agenthaul.config.ts at the repository root (see README).`;
+/** `--name value` flags (repeatable), positionals, and everything after `--`. Boolean flags take no value. */
+export function parseArgs(argv, booleans = []) {
+    const positional = [];
+    const flags = new Map();
+    let rest = [];
+    for (let i = 0; i < argv.length; i++) {
+        const a = argv[i];
+        if (a === "--") {
+            rest = argv.slice(i + 1);
+            break;
+        }
+        if (a.startsWith("--") && a.length > 2) {
+            const [name, inline] = a.slice(2).split(/=(.*)/s, 2);
+            const value = inline ?? (booleans.includes(name) ? "true" : argv[++i]);
+            if (value === undefined)
+                throw new Error(`--${name} needs a value`);
+            flags.set(name, [...(flags.get(name) ?? []), value]);
+        }
+        else
+            positional.push(a);
+    }
+    return { positional, flags, rest };
+}
+const one = (p, name) => p.flags.get(name)?.at(-1);
+/**
+ * The arguments after `prefix` exactly as given, for commands that pass them on (`phone adb`,
+ * `phone type`), so `--flags` and `--` reach adb instead of being parsed as agenthaul's own.
+ */
+export function rawAfter(argv, prefix) {
+    for (let i = 0; i + prefix.length <= argv.length; i++) {
+        if (prefix.every((p, j) => argv[i + j] === p))
+            return argv.slice(i + prefix.length);
+    }
+    return [];
+}
+function need(value, what) {
+    if (value === undefined || value === "")
+        throw new Error(`Missing ${what}. Run \`agenthaul help\`.`);
+    return value;
+}
+async function phone(config, ctx, args, argv) {
+    const phoneConfig = need(config.phone, "phone config (phone: {...} in agenthaul.config.ts)");
+    const [sub, id, ...more] = args.positional;
+    if (sub === "up") {
+        const p = await phoneUp(phoneConfig, ctx);
+        await p.machine.close();
+        process.stdout.write(`${p.machine.id}\n`);
+        return 0;
+    }
+    if (sub === "image") {
+        await ensureImage(phoneConfig, ctx, { full: one(args, "full") === "true" });
+        return 0;
+    }
+    const p = await phoneAt(phoneConfig, ctx, need(id, "phone id"));
+    try {
+        switch (sub) {
+            case "down":
+                await p.machine.destroy();
+                return 0;
+            case "open":
+                await p.open(need(more[0], "url"), one(args, "browser") === "true" ? "" : undefined);
+                return 0;
+            case "ui":
+                process.stdout.write(`${await p.ui()}\n`);
+                return 0;
+            case "tap":
+                await p.tap(need(more[0], "label"), more[1] ? Number(more[1]) : 1);
+                return 0;
+            case "type":
+                await p.type(need(rawAfter(argv, ["phone", sub ?? "", id ?? ""])[0], "text"));
+                return 0;
+            case "type-env": {
+                const name = need(more[0], "variable name");
+                const value = ctx.env(name);
+                if (!value)
+                    throw new Error(`Missing ${name} (set it in your environment or .env.local).`);
+                await p.type(value);
+                return 0;
+            }
+            case "shot":
+                process.stdout.write(`${await p.shot(need(more[0], "file"))}\n`);
+                return 0;
+            case "maestro": {
+                const r = await p.maestro(more[0], more[1]);
+                for (const f of r.files)
+                    log(f);
+                return r.code ?? 1;
+            }
+            case "logcat": {
+                const r = await p.logcat(args.flags.get("fail-on") ?? []);
+                process.stdout.write(r.text);
+                if (r.hits.length) {
+                    log(`Found ${r.hits.length} line(s) matching --fail-on.`);
+                    return 1;
+                }
+                return 0;
+            }
+            case "adb": {
+                const r = await p.adbRun(rawAfter(argv, ["phone", sub ?? "", id ?? ""]));
+                process.stdout.write(r.stdout);
+                process.stderr.write(r.stderr);
+                return r.code ?? 1;
+            }
+            case "expo-go":
+                await p.ensureExpoGo();
+                return 0;
+            default:
+                throw new Error(`Unknown phone command: ${sub ?? "(none)"}. Run \`agenthaul help\`.`);
+        }
+    }
+    finally {
+        await p.machine.close();
+    }
+}
+export async function main(argv) {
+    const args = parseArgs(argv, ["full", "browser", "help", "version"]);
+    const [command, ...positional] = args.positional;
+    if (command === "version" || one(args, "version")) {
+        const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+        process.stdout.write(`${pkg.version}\n`);
+        return 0;
+    }
+    if (!command || command === "help" || one(args, "help")) {
+        process.stdout.write(`${HELP}\n`);
+        return command || one(args, "help") ? 0 : 2;
+    }
+    const { config, root } = await loadConfig(one(args, "config"));
+    const ctx = makeCtx(root);
+    const sub = { ...args, positional };
+    switch (command) {
+        case "check": {
+            const r = await runCheck(need(config.check, "check config"), ctx, positional, { sync: config.sync });
+            return r.ok ? 0 : 1;
+        }
+        case "run": {
+            const spec = config.run?.machine ?? need(config.check, "run or check config").machine;
+            const env = {};
+            for (const name of config.run?.forwardEnv ?? []) {
+                const v = ctx.env(name);
+                if (v !== undefined)
+                    env[name] = v;
+            }
+            return runRemote(spec, ctx, {
+                command: need(args.rest.length ? args.rest.join(" ") : undefined, "command after --"),
+                artifacts: args.flags.get("artifact"),
+                out: one(args, "out"),
+                timeoutMinutes: Number(one(args, "timeout") ?? config.run?.timeoutMinutes ?? 30),
+                env,
+                sync: config.sync,
+            });
+        }
+        case "probe": {
+            const job = need(positional[0], "job (check, run or phone)");
+            const spec = job === "phone" ? config.phone?.machine : job === "run" ? (config.run?.machine ?? config.check?.machine) : config.check?.machine;
+            const machine = await acquire(need(spec, `${job} machine in the config`), "probe");
+            try {
+                process.stdout.write(`${JSON.stringify({ provider: machine.provider.name, id: machine.id, ...(await probe(machine)) }, null, 2)}\n`);
+            }
+            finally {
+                await (machine.owned ? machine.destroy() : machine.close());
+            }
+            return 0;
+        }
+        case "phone":
+            return phone(config, ctx, sub, argv);
+        case "publish": {
+            const sinkName = one(args, "sink") ?? "default";
+            const sink = config.sinks?.[sinkName] ?? (sinkName === "default" ? localSink({ dir: resolve(root, "agenthaul-published") }) : undefined);
+            if (!sink)
+                throw new Error(`No sink named ${sinkName} in the config.`);
+            const items = need(positional.length ? positional : undefined, "files to publish").map(parseArtifactArg);
+            const pr = one(args, "pr");
+            const prefix = one(args, "prefix") ?? (pr ? `pr-${pr}` : "uploads");
+            const published = await upload(sink, items, prefix);
+            for (const p of published)
+                process.stdout.write(`${p.url}\n`);
+            const table = markdownTable(published, one(args, "title") ?? "Screenshots");
+            if (pr)
+                log(`Commented: ${await commentOnPr(Number(pr), table)}`);
+            if (jobSummary(table))
+                log("Added to the GitHub job summary.");
+            return 0;
+        }
+        default:
+            throw new Error(`Unknown command: ${command}. Run \`agenthaul help\`.`);
+    }
+}
+// Run when executed directly (bin or `bun src/cli.ts`), not when imported by tests.
+const invoked = process.argv[1] ? resolve(process.argv[1]) : "";
+if (invoked.endsWith("cli.js") || invoked.endsWith("cli.ts") || invoked.endsWith("agenthaul")) {
+    main(process.argv.slice(2)).then((code) => process.exit(code), (error) => {
+        log(`agenthaul: ${error instanceof Error ? error.message : String(error)}`);
+        process.exit(1);
+    });
+}
+//# sourceMappingURL=cli.js.map
