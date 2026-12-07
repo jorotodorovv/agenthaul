@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { parseArgs } from "../src/cli.js";
+import { parseArgs, rawAfter } from "../src/cli.js";
 import { expandHome, pickSteps, statusLine, tail } from "../src/presets/check.js";
 import { hostId, hostMatches } from "../src/providers/ssh.js";
 import type { CheckConfig } from "../src/config.js";
@@ -30,6 +30,15 @@ describe("check helpers", () => {
     expect(statusLine("test", false, 61_000)).toBe("test       FAILED   61s");
     expect(tail("1\n2\n3\n4\n", 2)).toEqual(["3", "4"]);
     expect(expandHome({ A: "~/x", B: "/abs", C: "a~/b" }, "/home/u")).toEqual({ A: "/home/u/x", B: "/abs", C: "a~/b" });
+  });
+});
+
+describe("raw arguments", () => {
+  test("pass through untouched after the prefix", () => {
+    const argv = ["--config", "c.ts", "phone", "adb", "vm1", "shell", "pm", "list", "--user", "0", "--", "x"];
+    expect(rawAfter(argv, ["phone", "adb", "vm1"])).toEqual(["shell", "pm", "list", "--user", "0", "--", "x"]);
+    expect(rawAfter(["phone", "type", "vm1", "--x"], ["phone", "type", "vm1"])).toEqual(["--x"]);
+    expect(rawAfter(["phone"], ["phone", "type", "vm1"])).toEqual([]);
   });
 });
 

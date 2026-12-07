@@ -86,6 +86,8 @@ describe("packing Maestro flows", () => {
     const p = packFlows(flows, flows);
     expect(p.entry).toBe(".");
     expect(p.text).toContain("APP_ID");
+    // Nested suites do not run when the root is the target, so their text does not count.
+    expect(p.text).not.toContain("PREVIEW_URL");
   });
   test("a single flow outside the root takes its sibling subflows", () => {
     const other = tempDir();

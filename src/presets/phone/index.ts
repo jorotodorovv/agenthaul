@@ -45,9 +45,9 @@ export class Phone {
   }
 
   /** Run adb on the phone with an argument vector; returns stdout. */
-  async adbRun(args: readonly string[], timeoutMs = 120_000): Promise<{ ok: boolean; stdout: string; output: string }> {
+  async adbRun(args: readonly string[], timeoutMs = 120_000): Promise<{ ok: boolean; code: number | null; stdout: string; stderr: string; output: string }> {
     const r = await this.machine.sh(`${quote(this.adb)} ${joinArgv(args)}`, { timeoutMs });
-    return { ok: r.ok, stdout: r.stdout, output: r.output };
+    return { ok: r.ok, code: r.code, stdout: r.stdout, stderr: r.stderr, output: r.output };
   }
 
   /** Start the emulator (Quick Boot snapshot first) and wait until it is booted and online. */
@@ -262,7 +262,10 @@ export function packFlows(target: string, root: string): { tar: Buffer; entry: s
   }
   const r = runLocal("tar", ["-czf", "-", "-C", base, ...entries]);
   if (r.code !== 0) throw new Error(`Could not pack Maestro flows: ${r.stderr}`);
-  const files = statSync(target).isDirectory() ? walk(target).filter((f) => /\.ya?ml$/.test(f)) : [target];
+  // The flows Maestro runs: a directory's top-level YAML files (nested suites run only when named).
+  const files = statSync(target).isDirectory()
+    ? readdirSync(target).filter((f) => /\.ya?ml$/.test(f)).map((f) => join(target, f)).filter((f) => statSync(f).isFile())
+    : [target];
   const text = files.map((f) => readFileSync(isAbsolute(f) ? f : join(base, f), "utf8")).join("\n");
   return { tar: r.stdout, entry, text };
 }

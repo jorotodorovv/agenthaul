@@ -71,12 +71,23 @@ export function parseArgs(argv: readonly string[], booleans: readonly string[] =
 
 const one = (p: Parsed, name: string) => p.flags.get(name)?.at(-1);
 
+/**
+ * The arguments after `prefix` exactly as given, for commands that pass them on (`phone adb`,
+ * `phone type`), so `--flags` and `--` reach adb instead of being parsed as agenthaul's own.
+ */
+export function rawAfter(argv: readonly string[], prefix: readonly string[]): string[] {
+  for (let i = 0; i + prefix.length <= argv.length; i++) {
+    if (prefix.every((p, j) => argv[i + j] === p)) return argv.slice(i + prefix.length);
+  }
+  return [];
+}
+
 function need<T>(value: T | undefined, what: string): T {
   if (value === undefined || value === "") throw new Error(`Missing ${what}. Run \`agenthaul help\`.`);
   return value;
 }
 
-async function phone(config: AgenthaulConfig, ctx: Ctx, args: Parsed): Promise<number> {
+async function phone(config: AgenthaulConfig, ctx: Ctx, args: Parsed, argv: readonly string[]): Promise<number> {
   const phoneConfig = need(config.phone, "phone config (phone: {...} in agenthaul.config.ts)");
   const [sub, id, ...more] = args.positional;
   if (sub === "up") {
@@ -105,7 +116,7 @@ async function phone(config: AgenthaulConfig, ctx: Ctx, args: Parsed): Promise<n
         await p.tap(need(more[0], "label"), more[1] ? Number(more[1]) : 1);
         return 0;
       case "type":
-        await p.type(need(more[0], "text"));
+        await p.type(need(rawAfter(argv, ["phone", sub ?? "", id ?? ""])[0], "text"));
         return 0;
       case "type-env": {
         const name = need(more[0], "variable name");
@@ -132,9 +143,10 @@ async function phone(config: AgenthaulConfig, ctx: Ctx, args: Parsed): Promise<n
         return 0;
       }
       case "adb": {
-        const r = await p.adbRun(more);
-        process.stdout.write(r.output);
-        return r.ok ? 0 : 1;
+        const r = await p.adbRun(rawAfter(argv, ["phone", sub ?? "", id ?? ""]));
+        process.stdout.write(r.stdout);
+        process.stderr.write(r.stderr);
+        return r.code ?? 1;
       }
       case "expo-go":
         await p.ensureExpoGo();
@@ -196,7 +208,7 @@ export async function main(argv: readonly string[]): Promise<number> {
       return 0;
     }
     case "phone":
-      return phone(config, ctx, sub);
+      return phone(config, ctx, sub, argv);
     case "publish": {
       const sinkName = one(args, "sink") ?? "default";
       const sink = config.sinks?.[sinkName] ?? (sinkName === "default" ? localSink({ dir: resolve(root, "agenthaul-published") }) : undefined);

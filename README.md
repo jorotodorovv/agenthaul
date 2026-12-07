@@ -30,7 +30,7 @@ bun add -d freestyle    # only if you use Freestyle machines
 Until it is on npm, install a release tag from git; each tag carries the built package:
 
 ```sh
-bun add -d git+ssh://git@github.com/jorotodorovv/agenthaul.git#v0.2.0
+bun add -d git+ssh://git@github.com/jorotodorovv/agenthaul.git#v0.2.1
 ```
 
 Maintainers cut a tag with `scripts/git-release.sh` (checks, build, then a tag whose commit adds `dist/` on top of `main`).
