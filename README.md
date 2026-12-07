@@ -22,18 +22,21 @@ Machines come from three built-in providers: [Freestyle](https://freestyle.sh) V
 
 ## Install
 
+Releases are published to GitHub Packages as `@jorotodorovv/agenthaul`. Point the scope at that registry with a token that has `read:packages` (for example your `gh` login after `gh auth refresh -s read:packages`), in `bunfig.toml`:
+
+```toml
+[install.scopes]
+"@jorotodorovv" = { url = "https://npm.pkg.github.com/", token = "$GITHUB_PACKAGES_TOKEN" }
+```
+
+Then install it under the name `agenthaul`, so imports read `agenthaul`, `agenthaul/ssh` and so on:
+
 ```sh
-bun add -d agenthaul
+GITHUB_PACKAGES_TOKEN=$(gh auth token) bun add -d agenthaul@npm:@jorotodorovv/agenthaul@0.2.2
 bun add -d freestyle    # only if you use Freestyle machines
 ```
 
-Until it is on npm, install a release tag from git; each tag carries the built package:
-
-```sh
-bun add -d git+ssh://git@github.com/jorotodorovv/agenthaul.git#v0.2.1
-```
-
-Maintainers cut a tag with `scripts/git-release.sh` (checks, build, then a tag whose commit adds `dist/` on top of `main`).
+To release: bump `version` in `package.json`, push it to `main`, and run `scripts/release.sh`. It runs the checks and pushes a `v<version>` tag; the Release workflow builds and publishes the package.
 
 It needs Node 22+ or Bun. A TypeScript config file needs Bun (or Node 23.6+); `agenthaul.config.mjs` works everywhere.
 
