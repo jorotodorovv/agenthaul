@@ -37,7 +37,7 @@ bun add -d freestyle    # only if you use Freestyle machines
 bun add -d modal        # only if you use Modal sandboxes
 ```
 
-To release: bump `version` in `package.json`, push it to `main`, and run `scripts/release.sh`. It runs the checks and pushes a `v<version>` tag; the Release workflow builds and publishes the package.
+To release: merging the automated Release Please PR on `main` bumps `package.json`, tags `v<version>`, and publishes `@jorotodorovv/agenthaul` to GitHub Packages (or run `scripts/release.sh` to tag manually).
 
 It needs Node 22+ or Bun. A TypeScript config file needs Bun (or Node 23.6+); `agenthaul.config.mjs` works everywhere.
 
