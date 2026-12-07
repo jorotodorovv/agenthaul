@@ -1,0 +1,36 @@
+---
+name: agenthaul
+description: Run repo checks, any heavy command, or a cloud Android phone on a remote machine with the agenthaul CLI instead of this machine. Use when you need to typecheck, test, build, take app screenshots, run Maestro flows, or post screenshots to a pull request.
+---
+
+# agenthaul
+
+The repository has an `agenthaul.config.*` at its root. Run everything with `bunx agenthaul` (or `npx agenthaul`).
+
+## Checks
+
+- `agenthaul check` runs every configured step; `agenthaul check typecheck test` runs those. One line per step; a failing step prints its log's tail and the command exits non-zero. Logs land in the directory printed at the end.
+- Parallel runs queue for a shared machine. "Waiting for machine ...: N run(s) ahead" is normal; do not retry or cancel.
+- `agenthaul run -- <command>` runs anything else remotely. Add `--artifact 'glob'` to copy outputs back.
+
+## Phone
+
+```sh
+vm=$(agenthaul phone up)                      # prints only the id
+trap 'agenthaul phone down "$vm"' EXIT        # always delete it
+agenthaul phone open "$vm" "<exp:// url>"
+agenthaul phone ui "$vm"                      # "x y label" lines
+agenthaul phone tap "$vm" "Settings"          # exact label; add a number for the nth match
+agenthaul phone shot "$vm" /tmp/settings.png  # then look at the PNG
+agenthaul phone maestro "$vm" .maestro /tmp/maestro-out
+agenthaul phone logcat "$vm" --fail-on "Font loading failed"
+```
+
+- Poll `phone ui` until the screen you expect shows before tapping.
+- `tap` taps whatever is on top at that point; scroll a control out from under a tab bar first (`phone adb "$vm" shell input swipe ...`).
+- Type secrets with `phone type-env "$vm" VAR_NAME`; never print them, and never take a screenshot while a password is revealed.
+- Always run `phone down` when finished, on every exit path. Phones also delete themselves after their configured lifetime.
+
+## Publishing
+
+`agenthaul publish --pr <number> /tmp/a.png::"Caption" /tmp/b.png::"Caption"` uploads screenshots and comments them on the PR as a table. Without `--pr` it only prints the URLs.

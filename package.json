@@ -1,0 +1,63 @@
+{
+  "name": "agenthaul",
+  "version": "0.1.0",
+  "description": "Haul heavy dev work off your laptop: repo checks, a cloud Android phone and artifact uploads on cloud machines, built for coding agents on top of provider-layer.",
+  "type": "module",
+  "license": "MIT",
+  "author": "Georgi Todorov",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jorotodorovv/agenthaul.git"
+  },
+  "keywords": [
+    "coding-agents",
+    "remote-checks",
+    "android-emulator",
+    "cloud-phone",
+    "maestro",
+    "sandbox",
+    "ssh",
+    "ci"
+  ],
+  "bin": {
+    "agenthaul": "./dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./ssh": {
+      "types": "./dist/providers/ssh.d.ts",
+      "default": "./dist/providers/ssh.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "assets",
+    "skills",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "rm -rf dist && tsc -p tsconfig.build.json && chmod +x dist/cli.js",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test test/",
+    "test:conformance": "vitest run --root conformance",
+    "dev": "bun src/cli.ts"
+  },
+  "dependencies": {
+    "agenthaul-providers": "1.5.0",
+    "aws4fetch": "1.0.20"
+  },
+  "devDependencies": {
+    "@types/node": "^22.16.5",
+    "bun-types": "^1.4.3",
+    "typescript": "^5.8.3",
+    "vitest": "^3.2.7"
+  }
+}
