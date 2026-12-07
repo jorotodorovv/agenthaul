@@ -24,4 +24,4 @@ export { localSink, githubBranchSink, s3Sink, type Sink, type S3Options } from "
 export { upload, markdownTable, commentOnPr, jobSummary, parseArtifactArg, type Artifact, type Published } from "./reporters/index.js";
 export { GitHub } from "./core/github.js";
 
-// Providers live in their own entry points: agenthaul/ssh, agenthaul/instabox, agenthaul/freestyle, agenthaul/modal.
+// Providers live in their own entry points: agenthaul/ssh, agenthaul/instabox, agenthaul/freestyle, agenthaul/codespaces, agenthaul/modal.

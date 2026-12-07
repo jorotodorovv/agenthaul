@@ -19,6 +19,7 @@
     "ci",
     "freestyle",
     "instabox",
+    "codespaces",
     "modal"
   ],
   "bin": {
@@ -40,6 +41,10 @@
     "./freestyle": {
       "types": "./dist/providers/freestyle.d.ts",
       "default": "./dist/providers/freestyle.js"
+    },
+    "./codespaces": {
+      "types": "./dist/providers/codespaces.d.ts",
+      "default": "./dist/providers/codespaces.js"
     },
     "./modal": {
       "types": "./dist/providers/modal.d.ts",
