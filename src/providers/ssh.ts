@@ -10,7 +10,8 @@ import { mkdirSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join, posix } from "node:path";
-import { ProviderError, type ExecResult, type MachineInfo, type Provider } from "../core/provider.js";
+import { ProviderError, type ExecResult, type ListedMachine, type MachineInfo, type Provider } from "../core/provider.js";
+import { log } from "../core/log.js";
 import { quote as q } from "../core/shell.js";
 
 export interface SshHost {
@@ -32,6 +33,34 @@ export interface SshOptions {
   stateDir?: string;
   /** Extra `ssh` options, e.g. ["-o", "ProxyJump=bastion"]. */
   sshArgs?: string[];
+}
+
+interface SshClaimMeta {
+  token: string;
+  labels?: Record<string, string>;
+  createdAt?: string;
+  expiresAt?: string;
+  lifetimeMinutes?: number;
+}
+
+/** Parse a host's claim metadata JSON (or legacy mtime marker) into ListedMachine fields. */
+export function parseClaimMeta(raw: string): { labels: Record<string, string>; createdAt?: string; expiresAt?: string } {
+  try {
+    const parsed = JSON.parse(raw.trim()) as SshClaimMeta & { legacy?: boolean; mtime?: number };
+    if (parsed && typeof parsed === "object" && parsed.legacy) {
+      const createdAt = typeof parsed.mtime === "number" && parsed.mtime > 0 ? new Date(parsed.mtime * 1000).toISOString() : undefined;
+      return { labels: { agenthaul: "ssh-claim" }, ...(createdAt ? { createdAt } : {}) };
+    }
+    if (parsed && typeof parsed === "object") {
+      const labels = parsed.labels && typeof parsed.labels === "object" ? { ...parsed.labels } : {};
+      const createdAt = typeof parsed.createdAt === "string" ? parsed.createdAt : undefined;
+      const expiresAt = typeof parsed.expiresAt === "string" ? parsed.expiresAt : undefined;
+      return { labels, ...(createdAt ? { createdAt } : {}), ...(expiresAt ? { expiresAt } : {}) };
+    }
+  } catch {
+    // Fall back to a bare claim marker if meta.json was truncated or malformed.
+  }
+  return { labels: { agenthaul: "ssh-claim" } };
 }
 
 const NAME = "ssh";
@@ -105,12 +134,28 @@ export function ssh(options: SshOptions): Provider {
     name: NAME,
     maxExecMs: 24 * 3600_000,
 
-    async create() {
+    async create(input) {
       const token = randomUUID();
+      const createdAt = new Date().toISOString();
+      const expiresAt =
+        input.lifetimeMinutes !== undefined && Number.isFinite(input.lifetimeMinutes) && input.lifetimeMinutes > 0
+          ? new Date(Date.now() + Math.round(input.lifetimeMinutes * 60_000)).toISOString()
+          : undefined;
+      const meta = JSON.stringify({
+        token,
+        labels: input.labels,
+        createdAt,
+        ...(expiresAt ? { expiresAt } : {}),
+        ...(input.lifetimeMinutes !== undefined ? { lifetimeMinutes: input.lifetimeMinutes } : {}),
+      });
       for (const [id, h] of hosts) {
         let r;
         try {
-          r = await run(h, `mkdir -p ${state} && mkdir ${claim} 2>/dev/null || exit 9; echo ${token} > ${claim}/token`);
+          r = await run(
+            h,
+            `mkdir -p ${state} && mkdir ${claim} 2>/dev/null || exit 9; ` +
+              `{ printf '%s\\n' ${q(token)} > ${claim}/token && printf '%s\\n' ${q(meta)} > ${claim}/meta.json; } || { rm -rf ${claim}; exit 1; }`,
+          );
         } catch (error) {
           // An unreachable host is skipped; the next one may be up.
           if ((error as ProviderError).code === "unavailable") continue;
@@ -175,10 +220,43 @@ export function ssh(options: SshOptions): Provider {
       // Kill only the processes this claim started (tagged by its token), then free the host.
       await run(
         h,
-        `t=$(cat ${claim}/token 2>/dev/null) || exit 0; ` +
+        `[ -d ${claim} ] || exit 0; ` +
+          `if t=$(cat ${claim}/token 2>/dev/null) && [ -n "$t" ]; then ` +
           `for p in /proc/[0-9]*; do grep -qz "AGENTHAUL_SANDBOX=$t" $p/environ 2>/dev/null && kill -9 \${p#/proc/} 2>/dev/null; done; ` +
-          `rm -rf ${claim}; true`,
+          `fi; rm -rf ${claim}; true`,
       );
+    },
+
+    async list(): Promise<ListedMachine[]> {
+      const entries = await Promise.all(
+        [...hosts.entries()].map(async ([id, h]): Promise<ListedMachine | undefined> => {
+          let r;
+          try {
+            r = await run(
+              h,
+              `[ -d ${claim} ] || exit 3; ` +
+                `if [ -f ${claim}/meta.json ]; then cat -- ${claim}/meta.json; ` +
+                `else printf '{"legacy":true,"mtime":%s}\\n' "$(stat -c %Y ${claim} 2>/dev/null || echo 0)"; fi`,
+            );
+          } catch (error) {
+            if (error instanceof ProviderError && error.code === "unavailable") {
+              log(`Skipping unreachable SSH host ${id}: ${error.message}`);
+              return undefined;
+            }
+            throw error;
+          }
+          if (r.code === 3) return undefined;
+          if (r.code !== 0) throw fail(`Could not inspect claim on ${id}: ${r.stderr.toString().trim()}`, "provider");
+          const parsed = parseClaimMeta(r.stdout.toString());
+          return {
+            id,
+            name: h.user ? `${h.user}@${h.host}` : h.host,
+            state: "running",
+            ...parsed,
+          };
+        }),
+      );
+      return entries.filter((m): m is ListedMachine => m !== undefined);
     },
   };
 }

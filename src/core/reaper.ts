@@ -1,0 +1,271 @@
+import type { AgenthaulConfig } from "../config.js";
+import { log } from "./log.js";
+import {
+  AGENTHAUL_LABEL,
+  CREATED_AT_LABEL,
+  EXPIRES_AT_LABEL,
+  LIFETIME_MINUTES_LABEL,
+  isPersistent,
+  type MachineSpec,
+  type PersistentSpec,
+} from "./machine.js";
+import type { ListedMachine, MachineState, Provider } from "./provider.js";
+
+export interface ReapOptions {
+  /** List matching machines without deleting them. Default false. */
+  dryRun?: boolean;
+  /** Delete all non-persistent agenthaul-labelled machines, even before their lifetime expires. Default false. */
+  all?: boolean;
+  /** Reference time for age and expiry calculations. Default: now. */
+  now?: Date;
+}
+
+export interface ReapMachine {
+  provider: string;
+  id: string;
+  name?: string;
+  purpose: string;
+  state: MachineState;
+  labels: Record<string, string>;
+  createdAt?: string;
+  expiresAt?: string;
+  ageMs?: number;
+  expired: boolean;
+  /** True when the machine matches a configured `persistent` spec; never deleted. */
+  persistent: boolean;
+  /** Whether this machine matches the reap criteria (not persistent, and expired or --all). */
+  eligible: boolean;
+}
+
+export interface ReapError {
+  provider: string;
+  id?: string;
+  message: string;
+}
+
+export interface ReapResult {
+  /** Every agenthaul-labelled machine found across configured providers. */
+  machines: ReapMachine[];
+  /** Machines actually deleted (always empty when `dryRun` is true). */
+  deleted: ReapMachine[];
+  /** Configured providers that do not implement `list()`. */
+  unsupported: string[];
+  /** Non-fatal listing or deletion failures encountered during the sweep. */
+  errors: ReapError[];
+  dryRun: boolean;
+}
+
+/** Collect every configured machine spec from `check`, `run`, and `phone`. */
+export function specsFromConfig(config: AgenthaulConfig): MachineSpec[] {
+  return [config.check?.machine, config.run?.machine, config.phone?.machine].filter((s): s is MachineSpec => s !== undefined);
+}
+
+function parseIso(value: string | undefined): number | undefined {
+  if (!value) return undefined;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : undefined;
+}
+
+/** Resolve creation time, expiry time, age and expiry status from provider fields and labels. */
+export function resolveExpiry(
+  machine: Pick<ListedMachine, "createdAt" | "expiresAt" | "labels">,
+  nowMs: number = Date.now(),
+): { createdAt?: string; expiresAt?: string; ageMs?: number; expired: boolean } {
+  const createdMs = parseIso(machine.createdAt) ?? parseIso(machine.labels[CREATED_AT_LABEL]);
+  const createdAt = createdMs !== undefined ? new Date(createdMs).toISOString() : undefined;
+
+  let expiresMs = parseIso(machine.expiresAt) ?? parseIso(machine.labels[EXPIRES_AT_LABEL]);
+  if (expiresMs === undefined && createdMs !== undefined) {
+    const minutes = Number(machine.labels[LIFETIME_MINUTES_LABEL]);
+    if (Number.isFinite(minutes) && minutes > 0) expiresMs = createdMs + Math.round(minutes * 60_000);
+  }
+  const expiresAt = expiresMs !== undefined ? new Date(expiresMs).toISOString() : undefined;
+  const ageMs = createdMs !== undefined ? Math.max(0, nowMs - createdMs) : undefined;
+  const expired = expiresMs !== undefined && expiresMs <= nowMs;
+  return {
+    ...(createdAt ? { createdAt } : {}),
+    ...(expiresAt ? { expiresAt } : {}),
+    ...(ageMs !== undefined ? { ageMs } : {}),
+    expired,
+  };
+}
+
+/**
+ * Inspect providers referenced by `specs` for agenthaul-labelled machines and delete those that
+ * outlived their lifetime (or all non-persistent ones with `all: true`). Configured persistent
+ * machines are never deleted.
+ */
+export async function reapSpecs(specs: readonly MachineSpec[], options: ReapOptions = {}): Promise<ReapResult> {
+  const dryRun = options.dryRun === true;
+  const all = options.all === true;
+  const nowMs = (options.now ?? new Date()).getTime();
+
+  // Deduplicate provider instances while preserving config order.
+  const providers: Provider[] = [];
+  const seenProviders = new Set<Provider>();
+  for (const spec of specs) {
+    if (!seenProviders.has(spec.provider)) {
+      seenProviders.add(spec.provider);
+      providers.push(spec.provider);
+    }
+  }
+
+  // Track configured persistent machines per provider name so they are never deleted.
+  const persistentByProvider = new Map<string, PersistentSpec[]>();
+  const protectedIds = new Map<string, Set<string>>();
+  const protectedNames = new Map<string, Set<string>>();
+  const addTo = (map: Map<string, Set<string>>, key: string, value: string | undefined) => {
+    if (!value) return;
+    let set = map.get(key);
+    if (!set) {
+      set = new Set();
+      map.set(key, set);
+    }
+    set.add(value);
+  };
+  for (const spec of specs) {
+    if (!isPersistent(spec)) continue;
+    const pName = spec.provider.name;
+    const list = persistentByProvider.get(pName) ?? [];
+    list.push(spec);
+    persistentByProvider.set(pName, list);
+    addTo(protectedIds, pName, spec.persistent.id);
+    addTo(protectedNames, pName, spec.persistent.name);
+  }
+
+  const unsupported: string[] = [];
+  const errors: ReapError[] = [];
+  const providerListings: { provider: Provider; listed: ListedMachine[] }[] = [];
+  const listedByProviderName = new Map<string, ListedMachine[]>();
+
+  for (const provider of providers) {
+    if (!provider.list) {
+      if (!unsupported.includes(provider.name)) unsupported.push(provider.name);
+      continue;
+    }
+    try {
+      const listed = await provider.list();
+      providerListings.push({ provider, listed });
+      const existing = listedByProviderName.get(provider.name) ?? [];
+      existing.push(...listed);
+      listedByProviderName.set(provider.name, existing);
+    } catch (error) {
+      errors.push({ provider: provider.name, message: error instanceof Error ? error.message : String(error) });
+    }
+  }
+
+  // Best-effort resolve persistent name aliases (e.g. an SSH host without user/port) to canonical ids.
+  for (const [providerName, persistentSpecs] of persistentByProvider) {
+    const listed = listedByProviderName.get(providerName);
+    if (!listed?.length) continue;
+    for (const spec of persistentSpecs) {
+      const { id, name } = spec.persistent;
+      if (id || !name) continue;
+      if (listed.some((m) => m.id === name || m.name === name)) continue;
+      try {
+        const info = await spec.provider.lookup({ name });
+        addTo(protectedIds, providerName, info.id);
+      } catch {
+        // Unreachable or missing persistent machine; name protection still applies.
+      }
+    }
+  }
+
+  const machines: ReapMachine[] = [];
+  const targets: { provider: Provider; machine: ReapMachine }[] = [];
+  const seenMachines = new Set<string>();
+
+  for (const { provider, listed } of providerListings) {
+    const ids = protectedIds.get(provider.name);
+    const names = protectedNames.get(provider.name);
+    for (const m of listed) {
+      const key = `${provider.name}:${m.id}`;
+      if (seenMachines.has(key)) continue;
+      const purpose = m.labels[AGENTHAUL_LABEL];
+      if (!purpose) continue;
+      seenMachines.add(key);
+
+      const persistent = Boolean(ids?.has(m.id) || names?.has(m.id) || (m.name !== undefined && names?.has(m.name)));
+      const timing = resolveExpiry(m, nowMs);
+      const eligible = !persistent && (all || timing.expired);
+      const entry: ReapMachine = {
+        provider: provider.name,
+        id: m.id,
+        ...(m.name ? { name: m.name } : {}),
+        purpose,
+        state: m.state,
+        labels: { ...m.labels },
+        ...timing,
+        persistent,
+        eligible,
+      };
+      machines.push(entry);
+      if (eligible) targets.push({ provider, machine: entry });
+    }
+  }
+
+  const deleted: ReapMachine[] = [];
+  if (!dryRun) {
+    for (const { provider, machine } of targets) {
+      log(`Reaping ${machine.provider} ${machine.id} (${machine.purpose})...`);
+      try {
+        await provider.destroy(machine.id);
+        deleted.push(machine);
+      } catch (error) {
+        errors.push({
+          provider: machine.provider,
+          id: machine.id,
+          message: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+  }
+
+  return { machines, deleted, unsupported, errors, dryRun };
+}
+
+/** Reap expired (or with `all: true`, all non-persistent) agenthaul machines across a config. */
+export async function reap(config: AgenthaulConfig, options: ReapOptions = {}): Promise<ReapResult> {
+  return reapSpecs(specsFromConfig(config), options);
+}
+
+export function formatDuration(ms: number): string {
+  const totalSeconds = Math.max(0, Math.round(ms / 1000));
+  if (totalSeconds < 60) return `${totalSeconds}s`;
+  const totalMinutes = Math.floor(totalSeconds / 60);
+  if (totalMinutes < 60) return `${totalMinutes}m`;
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  if (hours < 24) return minutes ? `${hours}h${minutes}m` : `${hours}h`;
+  const days = Math.floor(hours / 24);
+  const remHours = hours % 24;
+  return remHours ? `${days}d${remHours}h` : `${days}d`;
+}
+
+export function formatReapTable(machines: readonly ReapMachine[], options: { now?: Date; deleted?: boolean } = {}): string {
+  if (!machines.length) return "";
+  const nowMs = (options.now ?? new Date()).getTime();
+  const rows: string[][] = [
+    ["PROVIDER", "ID", "PURPOSE", "STATE", "AGE", "EXPIRY", "STATUS"],
+    ...machines.map((m) => {
+      const age = m.ageMs !== undefined ? formatDuration(m.ageMs) : "-";
+      let expiry = "-";
+      if (m.expiresAt) {
+        const diff = Date.parse(m.expiresAt) - nowMs;
+        if (Number.isFinite(diff)) expiry = diff <= 0 ? `-${formatDuration(-diff)}` : `+${formatDuration(diff)}`;
+      }
+      const status = options.deleted
+        ? "deleted"
+        : m.persistent
+          ? "persistent"
+          : m.expired
+            ? "expired"
+            : m.eligible
+              ? "would-delete"
+              : "active";
+      return [m.provider, m.id, m.purpose, m.state, age, expiry, status];
+    }),
+  ];
+  const widths = rows[0]!.map((_, col) => Math.max(...rows.map((r) => r[col]!.length)));
+  return rows.map((r) => r.map((cell, col) => (col === widths.length - 1 ? cell : cell.padEnd(widths[col]!))).join("  ")).join("\n");
+}

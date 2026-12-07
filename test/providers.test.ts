@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { instabox, SseParser, stateOf as instaboxState } from "../src/providers/instabox.js";
-import { freestyle, stateOf as freestyleState, type FreestyleClient, type FreestyleVm } from "../src/providers/freestyle.js";
+import { freestyle, stateOf as freestyleState, type FreestyleClient, type FreestyleVm, type FreestyleVmData } from "../src/providers/freestyle.js";
+import { parseClaimMeta } from "../src/providers/ssh.js";
 import { isNotFound, ProviderError } from "../src/core/provider.js";
 
 interface Call {
@@ -160,10 +161,51 @@ describe("instabox provider", () => {
     p.push("\n");
     expect(events).toEqual(["a=1", "b=x\ny"]);
   });
+
+  test("list paginates machines, skips deleting ones, and preserves metadata and timestamps", async () => {
+    const { provider, calls } = fakeInstabox({
+      "GET /v1/machines": (call) =>
+        call.query.cursor
+          ? json({
+              machines: [
+                {
+                  id: "m2",
+                  name: "agenthaul-2",
+                  state: "suspended",
+                  metadata: { agenthaul: "run" },
+                  createdAt: "2026-12-07T10:00:00.000Z",
+                  deleteAt: "2026-12-07T11:00:00.000Z",
+                },
+                { id: "m3", name: "going", state: "deleting", metadata: { agenthaul: "run" } },
+              ],
+              nextCursor: null,
+            })
+          : json({
+              machines: [{ id: "m1", name: "ci-box", state: "running", createdAt: "2026-12-01T00:00:00.000Z", deleteAt: null }],
+              nextCursor: "c2",
+            }),
+    });
+    const listed = await provider.list!();
+    expect(calls.map((c) => c.query.cursor)).toEqual([undefined, "c2"]);
+    expect(listed).toEqual([
+      { id: "m1", name: "ci-box", state: "running", labels: {}, createdAt: "2026-12-01T00:00:00.000Z" },
+      {
+        id: "m2",
+        name: "agenthaul-2",
+        state: "paused",
+        labels: { agenthaul: "run" },
+        createdAt: "2026-12-07T10:00:00.000Z",
+        expiresAt: "2026-12-07T11:00:00.000Z",
+      },
+    ]);
+  });
 });
 
 /** A fake Freestyle SDK client recording what the provider asks of it. */
-function fakeFreestyle(overrides: Partial<FreestyleVm> = {}) {
+function fakeFreestyle(
+  overrides: Partial<FreestyleVm> = {},
+  listImpl?: (options?: { limit?: number; offset?: number }) => Promise<{ vms: FreestyleVmData[]; totalCount?: number }>,
+) {
   const log: unknown[][] = [];
   const files = new Map<string, Uint8Array>();
   const notFound = () => Object.assign(new Error("not found"), { status: 404 });
@@ -204,6 +246,10 @@ function fakeFreestyle(overrides: Partial<FreestyleVm> = {}) {
       async get(idOrSlug) {
         if (idOrSlug === "missing") throw notFound();
         return { id: "vm1", state: "paused" };
+      },
+      async list(o) {
+        log.push(["list", o]);
+        return listImpl ? listImpl(o) : { vms: [], totalCount: 0 };
       },
       ref: vm,
       snapshots: {
@@ -298,5 +344,80 @@ describe("freestyle provider", () => {
 
   test("states", () => {
     expect(["running", "pausing", "starting", "stopped"].map(freestyleState)).toEqual(["running", "paused", "starting", "stopped"]);
+  });
+
+  test("list paginates VMs and computes expiresAt from createdAt + ttlSeconds", async () => {
+    const page1: FreestyleVmData[] = Array.from({ length: 100 }, (_, i): FreestyleVmData => ({
+      id: `vm-${i}`,
+      state: "running",
+      slug: i === 0 ? "my-slug" : null,
+      metadata: i === 0 ? { agenthaul: "phone" } : {},
+      createdAt: "2026-12-07T10:00:00.000Z",
+      ttlSeconds: i === 0 ? 3600 : null,
+    }));
+    const page2: FreestyleVmData[] = [
+      {
+        id: "vm-100",
+        state: "pausing",
+        metadata: { agenthaul: "check" },
+        createdAt: "2026-12-07T09:00:00.000Z",
+        ttlSeconds: 1800,
+      },
+    ];
+    const { provider, log } = fakeFreestyle({}, async (o) => ({
+      vms: (o?.offset ?? 0) === 0 ? page1 : page2,
+      totalCount: 101,
+    }));
+    const listed = await provider.list!();
+    expect(log).toEqual([
+      ["list", { limit: 100, offset: 0 }],
+      ["list", { limit: 100, offset: 100 }],
+    ]);
+    expect(listed.length).toBe(101);
+    expect(listed[0]).toEqual({
+      id: "vm-0",
+      name: "my-slug",
+      state: "running",
+      labels: { agenthaul: "phone" },
+      createdAt: "2026-12-07T10:00:00.000Z",
+      expiresAt: "2026-12-07T11:00:00.000Z",
+    });
+    expect(listed[1]).toEqual({
+      id: "vm-1",
+      state: "running",
+      labels: {},
+      createdAt: "2026-12-07T10:00:00.000Z",
+    });
+    expect(listed[100]).toEqual({
+      id: "vm-100",
+      state: "paused",
+      labels: { agenthaul: "check" },
+      createdAt: "2026-12-07T09:00:00.000Z",
+      expiresAt: "2026-12-07T09:30:00.000Z",
+    });
+  });
+});
+
+describe("ssh claim metadata", () => {
+  test("parses structured, legacy, and malformed claim metadata", () => {
+    expect(
+      parseClaimMeta(
+        JSON.stringify({
+          token: "t1",
+          labels: { agenthaul: "run", custom: "1" },
+          createdAt: "2026-12-07T10:00:00.000Z",
+          expiresAt: "2026-12-07T11:00:00.000Z",
+        }),
+      ),
+    ).toEqual({
+      labels: { agenthaul: "run", custom: "1" },
+      createdAt: "2026-12-07T10:00:00.000Z",
+      expiresAt: "2026-12-07T11:00:00.000Z",
+    });
+    expect(parseClaimMeta(JSON.stringify({ legacy: true, mtime: 1700000000 }))).toEqual({
+      labels: { agenthaul: "ssh-claim" },
+      createdAt: new Date(1700000000 * 1000).toISOString(),
+    });
+    expect(parseClaimMeta("corrupt")).toEqual({ labels: { agenthaul: "ssh-claim" } });
   });
 });

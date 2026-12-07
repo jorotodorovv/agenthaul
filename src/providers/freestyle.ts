@@ -2,7 +2,7 @@
 // (install it next to agenthaul). Freestyle VMs have /dev/kvm, so they can run the Android
 // emulator, and named snapshots, so the phone image boots in seconds.
 import { Freestyle } from "freestyle";
-import { ProviderError, type ExecResult, type ImageStore, type MachineInfo, type MachineState, type Provider } from "../core/provider.js";
+import { ProviderError, type ExecResult, type ImageStore, type ListedMachine, type MachineInfo, type MachineState, type Provider } from "../core/provider.js";
 import { bash, quote } from "../core/shell.js";
 
 export interface FreestyleOptions {
@@ -19,6 +19,16 @@ export interface FreestyleOptions {
   client?: FreestyleClient;
 }
 
+export interface FreestyleVmData {
+  id: string;
+  state: string;
+  slug?: string | null;
+  displayName?: string | null;
+  metadata?: Record<string, string>;
+  createdAt?: string;
+  ttlSeconds?: number | null;
+}
+
 /** The slice of the `freestyle` SDK agenthaul uses (so tests can pass a fake). */
 export interface FreestyleClient {
   vms: {
@@ -29,6 +39,7 @@ export interface FreestyleClient {
       metadata?: Record<string, string>;
       firewall: { rules: { action: "allow"; source: Record<string, never>; destination: { public: true } }[] };
     }): Promise<{ vmId: string }>;
+    list(options?: { limit?: number; offset?: number }): Promise<{ vms: FreestyleVmData[]; totalCount?: number }>;
     get(vmIdOrSlug: string): Promise<{ id: string; state: string }>;
     ref(vmIdOrSlug: string): FreestyleVm;
     snapshots: {
@@ -174,6 +185,32 @@ export function freestyle(options: FreestyleOptions = {}): Provider & { images: 
         if (error instanceof ProviderError && error.code === "not_found") return;
         throw error;
       }
+    },
+
+    async list(): Promise<ListedMachine[]> {
+      const all: ListedMachine[] = [];
+      const limit = 100;
+      for (let offset = 0; ; ) {
+        const page = await call("VM list", () => sdk().vms.list({ limit, offset }));
+        for (const item of page.vms) {
+          const createdMs = item.createdAt ? Date.parse(item.createdAt) : Number.NaN;
+          const expiresAt =
+            item.ttlSeconds && item.ttlSeconds > 0 && Number.isFinite(createdMs)
+              ? new Date(createdMs + item.ttlSeconds * 1000).toISOString()
+              : undefined;
+          all.push({
+            id: item.id,
+            ...(item.slug ? { name: item.slug } : {}),
+            state: stateOf(item.state),
+            labels: item.metadata ?? {},
+            ...(item.createdAt ? { createdAt: item.createdAt } : {}),
+            ...(expiresAt ? { expiresAt } : {}),
+          });
+        }
+        offset += page.vms.length;
+        if (page.vms.length < limit || (page.totalCount !== undefined && offset >= page.totalCount)) break;
+      }
+      return all;
     },
   };
   return provider;

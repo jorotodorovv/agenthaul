@@ -60,6 +60,20 @@ export function providerSuite(label: string, make: () => Provider, options: Suit
       await expect(provider.lookup({ name: `agenthaul-missing-${Date.now()}` })).rejects.toSatisfy(isNotFound);
     });
 
+    test("list returns the machine with its labels and expiry", async () => {
+      if (!provider.list) return;
+      const listed = await provider.list();
+      const hit = listed.find((m) => m.id === machine.id);
+      expect(hit).toBeDefined();
+      expect(hit!.state).toBe("running");
+      expect(typeof hit!.labels).toBe("object");
+      if (!options.persistent) {
+        expect(hit!.labels.agenthaul).toBe("conformance");
+        expect(hit!.createdAt && Number.isFinite(Date.parse(hit!.createdAt))).toBe(true);
+        expect(hit!.expiresAt && Date.parse(hit!.expiresAt) > Date.now()).toBe(true);
+      }
+    });
+
     test("exec runs bash and separates stdout, stderr and the exit code", async () => {
       const r = await provider.exec(machine.id, '[[ 1 == 1 ]] && echo "out $((6 * 7))"; echo err >&2; exit 3', { timeoutMs: 30_000 });
       expect(r).toEqual({ code: 3, stdout: "out 42\n", stderr: "err\n", timedOut: false });
@@ -135,8 +149,10 @@ export function providerSuite(label: string, make: () => Provider, options: Suit
     if (!options.persistent) {
       test("destroy removes the machine and is idempotent", async () => {
         const id = await provider.create({ from: options.from, lifetimeMinutes: 10, labels: { agenthaul: "conformance-destroy" } });
+        if (provider.list) expect((await provider.list()).some((m) => m.id === id)).toBe(true);
         await provider.destroy(id);
         await provider.destroy(id);
+        if (provider.list) expect((await provider.list()).some((m) => m.id === id)).toBe(false);
         if (options.destroyRemoves !== false) await expect(provider.lookup({ id })).rejects.toSatisfy(isNotFound);
       });
     }

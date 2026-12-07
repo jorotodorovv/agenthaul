@@ -1,12 +1,14 @@
 export { defineConfig, loadConfig, makeCtx } from "./config.js";
 export type { AgenthaulConfig, CheckConfig, PhoneConfig, RunConfig, Ctx } from "./config.js";
 
-export { acquire, attach, Machine } from "./core/machine.js";
+export { acquire, attach, ephemeralLabels, AGENTHAUL_LABEL, CREATED_AT_LABEL, EXPIRES_AT_LABEL, LIFETIME_MINUTES_LABEL, Machine } from "./core/machine.js";
 export type { MachineSpec, EphemeralSpec, PersistentSpec, ShOptions, ShResult, JobOptions, JobResult } from "./core/machine.js";
 export { ProviderError, isNotFound } from "./core/provider.js";
-export type { Provider, ProviderErrorCode, CreateInput, MachineInfo, MachineState, ExecResult, ImageStore } from "./core/provider.js";
+export type { Provider, ProviderErrorCode, CreateInput, ListedMachine, MachineInfo, MachineState, ExecResult, ImageStore } from "./core/provider.js";
 export { takeLease } from "./core/lease.js";
 export { probe, type Capabilities } from "./core/probe.js";
+export { reap, reapSpecs, specsFromConfig, resolveExpiry, formatReapTable, formatDuration } from "./core/reaper.js";
+export type { ReapOptions, ReapMachine, ReapError, ReapResult } from "./core/reaper.js";
 export { listFiles, tarball, DEFAULT_SECRET_PATTERNS, type SyncOptions } from "./core/sync.js";
 export { uploadTree } from "./core/workspace.js";
 export { localEnv, fromEnv } from "./core/env.js";

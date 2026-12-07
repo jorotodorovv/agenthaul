@@ -31,6 +31,11 @@ agenthaul phone logcat "$vm" --fail-on "Font loading failed"
 - Type secrets with `phone type-env "$vm" VAR_NAME`; never print them, and never take a screenshot while a password is revealed.
 - Always run `phone down` when finished, on every exit path. Phones also delete themselves after their configured lifetime.
 
+## Cleanup
+
+- `agenthaul reap --list` lists agenthaul-labelled ephemeral machines (provider, id, purpose, state, age, expiry).
+- `agenthaul reap` deletes expired agenthaul-labelled machines; `agenthaul reap --all` deletes all agenthaul-labelled ephemeral machines (never touching configured persistent or unrelated machines). Add `--json` for machine-readable output.
+
 ## Publishing
 
 `agenthaul publish --pr <number> /tmp/a.png::"Caption" /tmp/b.png::"Caption"` uploads screenshots and comments them on the PR as a table. Without `--pr` it only prints the URLs.
