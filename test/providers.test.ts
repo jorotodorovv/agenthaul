@@ -421,3 +421,24 @@ describe("ssh claim metadata", () => {
     expect(parseClaimMeta("corrupt")).toEqual({ labels: { agenthaul: "ssh-claim" } });
   });
 });
+
+describe("instabox schema & canary guards", () => {
+  test("rejects malformed JSON from Instabox API with a clear schema error", async () => {
+    const { provider } = fakeInstabox({
+      "GET /v1/machines/m1": () => json({ unexpected: true }),
+    });
+    await expect(provider.lookup({ id: "m1" })).rejects.toThrow(/Invalid Instabox/);
+  });
+
+  test("canary API key never leaks into thrown error messages", async () => {
+    const canary = "AGENTHAUL_CANARY_SECRET_987";
+    const provider = instabox({
+      apiKey: canary,
+      baseUrl: "https://api.test",
+      fetch: (async () => new Response("unauthorized", { status: 401 })) as unknown as typeof fetch,
+    });
+    const err = await provider.lookup({ id: "m1" }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).not.toContain(canary);
+  });
+});

@@ -87,7 +87,7 @@ export function parsePoll(stdout: string): Poll {
   const lines = stdout.split("\n");
   const at = lines.findIndex((l) => l.startsWith("AGENTHAUL-JOB "));
   if (at < 0) throw new Error(`Unexpected job poll answer: ${stdout.slice(0, 200)}`);
-  const header = lines[at]!.split(" ");
+  const header = (lines[at] ?? "").split(" ");
   if (header[1] === "missing") return { kind: "missing" };
   const [, exit, outSize, errSize, alive] = header;
   const code = exit === "-" ? undefined : Number(exit);

@@ -40,9 +40,9 @@ export type CommandRunner = (
 
 export interface CodespacesOptions {
   /** Repository (`owner/repo`). If omitted on `create`, detected from `git remote get-url origin`. */
-  repo?: string;
+  repo?: string | undefined;
   /** Branch to create new codespaces on. */
-  branch?: string;
+  branch?: string | undefined;
   /** Hardware machine type slug (e.g. `basicLinux32gb`, `standardLinux32gb`). */
   machine?: string;
   /** Path to `devcontainer.json` to use on `create`. */
@@ -173,8 +173,8 @@ export function parseDisplayName(displayName: string | undefined): {
 } {
   if (!displayName) return { labels: {} };
   const withLifetime = /^agenthaul-([A-Za-z0-9_.-]+)-(\d+)m-([0-9a-f]{4,8})$/.exec(displayName);
-  if (withLifetime) {
-    const purpose = withLifetime[1]!;
+  if (withLifetime?.[1]) {
+    const purpose = withLifetime[1];
     const lifetimeMinutes = Number(withLifetime[2]);
     return {
       labels: {
@@ -185,8 +185,8 @@ export function parseDisplayName(displayName: string | undefined): {
     };
   }
   const withoutLifetime = /^agenthaul-([A-Za-z0-9_.-]+)-([0-9a-f]{4,8})$/.exec(displayName);
-  if (withoutLifetime) {
-    return { labels: { agenthaul: withoutLifetime[1]! } };
+  if (withoutLifetime?.[1]) {
+    return { labels: { agenthaul: withoutLifetime[1] } };
   }
   return { labels: {} };
 }
@@ -203,9 +203,9 @@ export function parseSshConfig(configText: string, codespaceId: string): { host:
   };
   for (const line of configText.replace(/\r\n/g, "\n").split("\n")) {
     const match = /^\s*Host\s+(\S+)/i.exec(line);
-    if (match) {
+    if (match?.[1]) {
       flush();
-      currentHost = match[1]!;
+      currentHost = match[1];
       currentLines.push(line);
     } else if (currentHost) {
       currentLines.push(line);

@@ -14,7 +14,7 @@ export interface Capabilities {
   tools: Record<string, boolean>;
 }
 
-export const PROBE_TOOLS = ["bash", "tar", "git", "curl", "python3", "flock", "setsid", "bun", "node", "docker"] as const;
+const PROBE_TOOLS = ["bash", "tar", "git", "curl", "python3", "flock", "setsid", "bun", "node", "docker"] as const;
 
 export const PROBE_SCRIPT = `
 kvm=absent; [ -e /dev/kvm ] && kvm=present; [ -r /dev/kvm ] && [ -w /dev/kvm ] && kvm=rw

@@ -182,7 +182,7 @@ function fakeModal(
         log.push(["sandboxes.create", app, image, params]);
         const sb = makeSandbox({
           sandboxId: "sb-created",
-          tags: params?.tags,
+          ...(params?.tags ? { tags: params.tags } : {}),
           ...options.sandboxOverrides,
         });
         sandboxes.set(sb.sandboxId, sb);

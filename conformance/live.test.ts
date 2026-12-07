@@ -16,7 +16,9 @@ describe.skipIf(!live || !process.env.FREESTYLE_API_KEY)("freestyle live", () =>
 });
 
 describe.skipIf(!live || !process.env.INSTABOX_API_KEY || !process.env.INSTABOX_MACHINE)("instabox live", () => {
-  providerSuite("instabox provider, persistent machine", () => instabox(), { persistent: { name: process.env.INSTABOX_MACHINE } });
+  providerSuite("instabox provider, persistent machine", () => instabox(), {
+    persistent: { ...(process.env.INSTABOX_MACHINE ? { name: process.env.INSTABOX_MACHINE } : {}) },
+  });
 });
 
 describe.skipIf(!live || !process.env.MODAL_TOKEN_ID || !process.env.MODAL_TOKEN_SECRET)("modal live", () => {
@@ -31,6 +33,6 @@ describe.skipIf(!live || !process.env.CODESPACES_REPO || Boolean(process.env.COD
 
 describe.skipIf(!live || !process.env.CODESPACES_NAME)("codespaces live, persistent", () => {
   providerSuite("codespaces provider, persistent codespace", () => codespaces({ repo: process.env.CODESPACES_REPO }), {
-    persistent: { name: process.env.CODESPACES_NAME },
+    persistent: { ...(process.env.CODESPACES_NAME ? { name: process.env.CODESPACES_NAME } : {}) },
   });
 });

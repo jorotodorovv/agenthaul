@@ -10,6 +10,7 @@ The repository has an `agenthaul.config.*` at its root. Run everything with `bun
 ## Checks
 
 - `agenthaul check` runs every configured step; `agenthaul check typecheck test` runs those. One line per step; a failing step prints its log's tail and the command exits non-zero. Logs land in the directory printed at the end.
+- Batch related local edits before running `agenthaul check` rather than running after every single-file edit.
 - Parallel runs queue for a shared machine. "Waiting for machine ...: N run(s) ahead" is normal; do not retry or cancel.
 - `agenthaul run -- <command>` runs anything else remotely. Add `--artifact 'glob'` to copy outputs back.
 
@@ -26,6 +27,8 @@ agenthaul phone maestro "$vm" .maestro /tmp/maestro-out
 agenthaul phone logcat "$vm" --fail-on "Font loading failed"
 ```
 
+- Use `set -e` in shell scripts that chain `phone tap` / `phone type` calls so a missed tap fails fast instead of tapping through the wrong screen.
+- Prefer `phone maestro` for multi-step UI flows instead of chaining many `phone tap` / `phone type` commands.
 - Poll `phone ui` until the screen you expect shows before tapping.
 - `tap` taps whatever is on top at that point; scroll a control out from under a tab bar first (`phone adb "$vm" shell input swipe ...`).
 - Type secrets with `phone type-env "$vm" VAR_NAME`; never print them, and never take a screenshot while a password is revealed.

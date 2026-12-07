@@ -6,7 +6,7 @@ export interface UiNode {
 }
 
 const entities: [RegExp, string | ((...m: string[]) => string)][] = [
-  [/&#x([0-9a-f]+);/gi, (_, h) => String.fromCodePoint(parseInt(h!, 16))],
+  [/&#x([0-9a-f]+);/gi, (m, h) => (h ? String.fromCodePoint(parseInt(h, 16)) : m)],
   [/&#(\d+);/g, (_, d) => String.fromCodePoint(Number(d))],
   [/&quot;/g, '"'],
   [/&apos;/g, "'"],
@@ -34,7 +34,9 @@ export function parseUiDump(xml: string): UiNode[] {
     const label = decode(text || attr("content-desc"));
     const b = attr("bounds").match(/\d+/g)?.map(Number);
     if (!label || !b || b.length < 4) continue;
-    nodes.push({ x: Math.round((b[0]! + b[2]!) / 2), y: Math.round((b[1]! + b[3]!) / 2), label });
+    const [x1, y1, x2, y2] = b;
+    if (x1 === undefined || y1 === undefined || x2 === undefined || y2 === undefined) continue;
+    nodes.push({ x: Math.round((x1 + x2) / 2), y: Math.round((y1 + y2) / 2), label });
   }
   return nodes;
 }

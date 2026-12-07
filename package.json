@@ -65,18 +65,26 @@
   "scripts": {
     "build": "rm -rf dist && tsc -p tsconfig.build.json && chmod +x dist/cli.js",
     "typecheck": "tsc --noEmit",
+    "lint": "oxlint",
+    "knip": "knip",
+    "publint": "publint",
+    "verify": "bun run typecheck && bun run lint && bun run knip && bun test test/ && bun run build && bun run publint",
     "test": "bun test test/",
     "test:conformance": "vitest run --root conformance",
     "dev": "bun src/cli.ts"
   },
   "dependencies": {
-    "aws4fetch": "1.0.20"
+    "aws4fetch": "1.0.20",
+    "zod": "^4"
   },
   "devDependencies": {
     "@types/node": "^22.16.5",
     "bun-types": "^1.4.3",
     "freestyle": "0.2.24",
+    "knip": "^6.53.0",
     "modal": "^0.12.0",
+    "oxlint": "^1.97.0",
+    "publint": "^0.3.25",
     "typescript": "^5.8.3",
     "vitest": "^3.2.7"
   },

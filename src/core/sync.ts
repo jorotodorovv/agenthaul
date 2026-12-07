@@ -16,13 +16,14 @@ export const DEFAULT_SECRET_PATTERNS: readonly string[] = [
 ];
 
 /** Files a secret pattern would drop but that are meant to be shared. */
-export const DEFAULT_ALLOWED: readonly string[] = [".env.example", ".env.sample", ".env.template"];
+const DEFAULT_ALLOWED: readonly string[] = [".env.example", ".env.sample", ".env.template"];
 
 /** A tiny glob: `*` matches within a path segment, `**` across segments. Patterns without a slash match the basename. */
 export function globToRegExp(pattern: string): RegExp {
   let re = "";
   for (let i = 0; i < pattern.length; i++) {
-    const c = pattern[i]!;
+    const c = pattern[i];
+    if (c === undefined) continue;
     if (c === "*") {
       if (pattern[i + 1] === "*") {
         re += ".*";

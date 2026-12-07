@@ -76,7 +76,7 @@ export interface ModalImage {
 export interface ModalReadStream {
   readText(): Promise<string>;
   getReader?(): {
-    read(): Promise<{ done: boolean; value?: string }>;
+    read(): Promise<{ done: boolean; value?: string | undefined }>;
     releaseLock(): void;
   };
 }
@@ -331,6 +331,8 @@ export function modal(options: ModalOptions = {}): Provider {
     }
   };
 
+  async function getApp(createIfMissing: true): Promise<ModalApp>;
+  async function getApp(createIfMissing: boolean): Promise<ModalApp | undefined>;
   async function getApp(createIfMissing: boolean): Promise<ModalApp | undefined> {
     if (cachedApp) return cachedApp;
     try {
@@ -355,7 +357,7 @@ export function modal(options: ModalOptions = {}): Provider {
     maxExecMs: MAX_EXEC_MS,
 
     async create(input) {
-      const app = (await getApp(true))!;
+      const app = await getApp(true);
       const imageRef = input.from ?? options.image ?? DEFAULT_IMAGE;
       let image = imageRef.startsWith("im-")
         ? await call(`image lookup ${imageRef}`, () => sdk().images.fromId(imageRef))
@@ -404,9 +406,10 @@ export function modal(options: ModalOptions = {}): Provider {
         }),
       );
 
-      if (sb.waitUntilReady) {
+      const waitUntilReady = sb.waitUntilReady;
+      if (waitUntilReady) {
         try {
-          await call("sandbox ready", () => sb.waitUntilReady!());
+          await call("sandbox ready", () => waitUntilReady.call(sb));
         } catch (error) {
           await sb.terminate({ wait: true }).catch(() => undefined);
           sb.detach?.();
@@ -419,10 +422,14 @@ export function modal(options: ModalOptions = {}): Provider {
     },
 
     async lookup({ id, name }): Promise<MachineInfo> {
-      if (!id && !name) throw fail("Modal lookup requires an id or a name.", "invalid");
-      const sb = id
-        ? await call("sandbox lookup", () => sdk().sandboxes.fromId(id))
-        : await call("sandbox lookup", () => sdk().sandboxes.fromName(appName, name!));
+      let sb: ModalSandbox;
+      if (id) {
+        sb = await call("sandbox lookup", () => sdk().sandboxes.fromId(id));
+      } else if (name) {
+        sb = await call("sandbox lookup", () => sdk().sandboxes.fromName(appName, name));
+      } else {
+        throw fail("Modal lookup requires an id or a name.", "invalid");
+      }
       const exitCode = await call("sandbox poll", () => sb.poll());
       if (exitCode === null) handles.set(sb.sandboxId, sb);
       else handles.delete(sb.sandboxId);

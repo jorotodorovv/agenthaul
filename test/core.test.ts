@@ -1,12 +1,14 @@
 import { describe, expect, test } from "bun:test";
-import { writeFileSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
+import { Machine } from "../src/core/machine.js";
 import { bash, exportsFor, join as joinArgv, quote } from "../src/core/shell.js";
 import { localEnv, parseEnvFile } from "../src/core/env.js";
 import { globToRegExp, listFiles, matches, tarball } from "../src/core/sync.js";
+import { uploadTree } from "../src/core/workspace.js";
 import { PROBE_SCRIPT, parseProbe } from "../src/core/probe.js";
-import { bashAt, gitRepo, tempDir } from "./helpers.js";
+import { bashAt, gitRepo, localProvider, tempDir } from "./helpers.js";
 
 const sh = (cmd: string) => spawnSync("sh", ["-c", cmd]).stdout.toString();
 
@@ -96,5 +98,54 @@ describe("probe", () => {
     expect(caps).toMatchObject({ user: "u", cpus: 4, memMiB: 7964, diskFreeGiB: 15, kvm: "rw", sudo: true, systemd: false });
     expect(caps.tools.git).toBe(true);
     expect(caps.tools.bun).toBe(false);
+  });
+});
+
+describe("incremental workspace sync", () => {
+  test("preserves node_modules, uploads only changed files, and deletes removed files", async () => {
+    const root = gitRepo({ "a.txt": "v1", "b.txt": "keep", "gone.txt": "bye" });
+    const home = tempDir();
+    const machine = new Machine(localProvider(home), "local", false);
+
+    const first = await uploadTree(machine, root);
+    expect(first.files).toBe(3);
+    expect(first.bytes).toBeGreaterThan(0);
+
+    // Simulate installed dependencies / build cache in the remote workspace.
+    const nmFile = join(first.dir, "node_modules/pkg/index.js");
+    mkdirSync(join(first.dir, "node_modules/pkg"), { recursive: true });
+    writeFileSync(nmFile, "cached-dep");
+
+    // Third sync with no changes uploads 0 bytes.
+    const noop = await uploadTree(machine, root);
+    expect(noop.bytes).toBe(0);
+
+    // Modify a.txt, add c.txt, remove gone.txt.
+    writeFileSync(join(root, "a.txt"), "v2");
+    writeFileSync(join(root, "c.txt"), "added");
+    rmSync(join(root, "gone.txt"));
+
+    const second = await uploadTree(machine, root);
+    expect(second.files).toBe(3);
+    expect(second.bytes).toBeGreaterThan(0);
+    expect(second.bytes).toBeLessThan(first.bytes + 200);
+    expect(readFileSync(join(first.dir, "a.txt"), "utf8")).toBe("v2");
+    expect(readFileSync(join(first.dir, "b.txt"), "utf8")).toBe("keep");
+    expect(readFileSync(join(first.dir, "c.txt"), "utf8")).toBe("added");
+    expect(existsSync(join(first.dir, "gone.txt"))).toBe(false);
+    expect(readFileSync(nmFile, "utf8")).toBe("cached-dep");
+  });
+
+  test("canary secret in .env.local never enters tarball or uploaded workspace", async () => {
+    const canary = "AGENTHAUL_CANARY_SECRET_987";
+    const root = gitRepo({ "src/index.ts": "export const ok = 1;\n" }, { ".env.local": `API_KEY=${canary}\n` });
+    const files = listFiles(root);
+    const tgz = tarball(root, files);
+    expect(tgz.toString("utf8")).not.toContain(canary);
+
+    const home = tempDir();
+    const machine = new Machine(localProvider(home), "local", false);
+    const ws = await uploadTree(machine, root);
+    expect(existsSync(join(ws.dir, ".env.local"))).toBe(false);
   });
 });

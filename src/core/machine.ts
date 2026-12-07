@@ -240,13 +240,23 @@ export function ephemeralLabels(
 export async function acquire(spec: MachineSpec, purpose: string): Promise<Machine> {
   const { provider } = spec;
   if (!isPersistent(spec)) {
-    const labels = ephemeralLabels(purpose, { lifetimeMinutes: spec.lifetimeMinutes, labels: spec.labels });
-    const id = await provider.create({ from: spec.from, lifetimeMinutes: spec.lifetimeMinutes, labels });
+    const labels = ephemeralLabels(purpose, {
+      ...(spec.lifetimeMinutes !== undefined ? { lifetimeMinutes: spec.lifetimeMinutes } : {}),
+      ...(spec.labels !== undefined ? { labels: spec.labels } : {}),
+    });
+    const id = await provider.create({
+      ...(spec.from !== undefined ? { from: spec.from } : {}),
+      ...(spec.lifetimeMinutes !== undefined ? { lifetimeMinutes: spec.lifetimeMinutes } : {}),
+      labels,
+    });
     return new Machine(provider, id, true);
   }
   const { id, name } = spec.persistent;
   if (!id && !name) throw new Error(`The persistent machine for ${purpose} needs an id or a name.`);
-  const info = await provider.lookup({ id, name });
+  const info = await provider.lookup({
+    ...(id !== undefined ? { id } : {}),
+    ...(name !== undefined ? { name } : {}),
+  });
   if (info.state !== "running") {
     log(`Waking ${provider.name} machine ${name ?? info.id}...`);
     await provider.wake(info.id);
