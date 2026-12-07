@@ -18,7 +18,8 @@
     "ssh",
     "ci",
     "freestyle",
-    "instabox"
+    "instabox",
+    "codespaces"
   ],
   "bin": {
     "agenthaul": "./dist/cli.js"
@@ -39,6 +40,10 @@
     "./freestyle": {
       "types": "./dist/providers/freestyle.d.ts",
       "default": "./dist/providers/freestyle.js"
+    },
+    "./codespaces": {
+      "types": "./dist/providers/codespaces.d.ts",
+      "default": "./dist/providers/codespaces.js"
     },
     "./package.json": "./package.json"
   },
