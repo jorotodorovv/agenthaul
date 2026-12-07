@@ -1,11 +1,11 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { AwsClient } from "aws4fetch";
+import { z } from "zod";
 import { GitHub, type GitHubOptions } from "../core/github.js";
 import type { Sink } from "./types.js";
 
 export type { Sink } from "./types.js";
-export { contentTypeOf, safePath } from "./types.js";
 
 /** A folder on this machine. The URL is the absolute file path. */
 export function localSink(options: { dir: string }): Sink {
@@ -19,6 +19,8 @@ export function localSink(options: { dir: string }): Sink {
     },
   };
 }
+
+const GitShaSchema = z.object({ sha: z.string() });
 
 /**
  * A branch of a GitHub repository that shares no history with the default branch, so images never
@@ -35,15 +37,27 @@ export function githubBranchSink(options: GitHubOptions & { branch?: string } = 
     const g = client();
     const existing = await g.request("GET", `/repos/{repo}/branches/${encodeURIComponent(branch)}`, undefined, { allow404: true });
     if (!existing) {
-      const tree = await g.request<{ sha: string }>("POST", "/repos/{repo}/git/trees", {
-        tree: [{ path: "README.md", mode: "100644", type: "blob", content: "Artifacts posted to pull requests by agenthaul.\n" }],
-      });
-      const commit = await g.request<{ sha: string }>("POST", "/repos/{repo}/git/commits", {
-        message: "Start artifacts branch",
-        tree: tree!.sha,
-        parents: [],
-      });
-      await g.request("POST", "/repos/{repo}/git/refs", { ref: `refs/heads/${branch}`, sha: commit!.sha });
+      const tree = await g.request(
+        "POST",
+        "/repos/{repo}/git/trees",
+        {
+          tree: [{ path: "README.md", mode: "100644", type: "blob", content: "Artifacts posted to pull requests by agenthaul.\n" }],
+        },
+        { schema: GitShaSchema },
+      );
+      if (!tree) throw new Error("GitHub returned no tree SHA when creating artifacts branch.");
+      const commit = await g.request(
+        "POST",
+        "/repos/{repo}/git/commits",
+        {
+          message: "Start artifacts branch",
+          tree: tree.sha,
+          parents: [],
+        },
+        { schema: GitShaSchema },
+      );
+      if (!commit) throw new Error("GitHub returned no commit SHA when creating artifacts branch.");
+      await g.request("POST", "/repos/{repo}/git/refs", { ref: `refs/heads/${branch}`, sha: commit.sha });
     }
     ready = true;
   }

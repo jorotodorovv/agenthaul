@@ -10,7 +10,9 @@ import { mkdirSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join, posix } from "node:path";
+import { z } from "zod";
 import { ProviderError, type ExecResult, type ListedMachine, type MachineInfo, type Provider } from "../core/provider.js";
+import { tryParseJson } from "../core/json.js";
 import { log } from "../core/log.js";
 import { quote as q } from "../core/shell.js";
 
@@ -35,30 +37,35 @@ export interface SshOptions {
   sshArgs?: string[];
 }
 
-interface SshClaimMeta {
-  token: string;
-  labels?: Record<string, string>;
-  createdAt?: string;
-  expiresAt?: string;
-  lifetimeMinutes?: number;
-}
+const LegacyClaimMetaSchema = z.object({
+  legacy: z.literal(true),
+  mtime: z.number().optional(),
+});
+
+const StructuredClaimMetaSchema = z.object({
+  token: z.string().optional(),
+  labels: z.record(z.string(), z.string()).optional(),
+  createdAt: z.string().optional(),
+  expiresAt: z.string().optional(),
+  lifetimeMinutes: z.number().optional(),
+});
+
+const SshClaimMetaSchema = z.union([LegacyClaimMetaSchema, StructuredClaimMetaSchema]);
 
 /** Parse a host's claim metadata JSON (or legacy mtime marker) into ListedMachine fields. */
 export function parseClaimMeta(raw: string): { labels: Record<string, string>; createdAt?: string; expiresAt?: string } {
-  try {
-    const parsed = JSON.parse(raw.trim()) as SshClaimMeta & { legacy?: boolean; mtime?: number };
-    if (parsed && typeof parsed === "object" && parsed.legacy) {
-      const createdAt = typeof parsed.mtime === "number" && parsed.mtime > 0 ? new Date(parsed.mtime * 1000).toISOString() : undefined;
+  const parsed = tryParseJson(raw.trim(), SshClaimMetaSchema);
+  if (parsed) {
+    if ("legacy" in parsed) {
+      const createdAt = parsed.mtime !== undefined && parsed.mtime > 0 ? new Date(parsed.mtime * 1000).toISOString() : undefined;
       return { labels: { agenthaul: "ssh-claim" }, ...(createdAt ? { createdAt } : {}) };
     }
-    if (parsed && typeof parsed === "object") {
-      const labels = parsed.labels && typeof parsed.labels === "object" ? { ...parsed.labels } : {};
-      const createdAt = typeof parsed.createdAt === "string" ? parsed.createdAt : undefined;
-      const expiresAt = typeof parsed.expiresAt === "string" ? parsed.expiresAt : undefined;
-      return { labels, ...(createdAt ? { createdAt } : {}), ...(expiresAt ? { expiresAt } : {}) };
-    }
-  } catch {
-    // Fall back to a bare claim marker if meta.json was truncated or malformed.
+    const labels = parsed.labels ? { ...parsed.labels } : {};
+    return {
+      labels,
+      ...(parsed.createdAt ? { createdAt: parsed.createdAt } : {}),
+      ...(parsed.expiresAt ? { expiresAt: parsed.expiresAt } : {}),
+    };
   }
   return { labels: { agenthaul: "ssh-claim" } };
 }
@@ -158,7 +165,7 @@ export function ssh(options: SshOptions): Provider {
           );
         } catch (error) {
           // An unreachable host is skipped; the next one may be up.
-          if ((error as ProviderError).code === "unavailable") continue;
+          if (error instanceof ProviderError && error.code === "unavailable") continue;
           throw error;
         }
         if (r.code === 9) continue; // Someone else holds this host.

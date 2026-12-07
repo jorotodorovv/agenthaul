@@ -38,7 +38,11 @@ export function providerSuite(label: string, make: () => Provider, options: Suit
         if (info.state !== "running") await provider.wake(info.id);
         machine = new Machine(provider, info.id, false);
       } else {
-        const id = await provider.create({ from: options.from, lifetimeMinutes: 20, labels: { agenthaul: "conformance" } });
+        const id = await provider.create({
+          ...(options.from !== undefined ? { from: options.from } : {}),
+          lifetimeMinutes: 20,
+          labels: { agenthaul: "conformance" },
+        });
         machine = new Machine(provider, id, true);
       }
       scratch = `${await machine.home()}/.agenthaul/conformance-${Date.now()}`;
@@ -148,7 +152,11 @@ export function providerSuite(label: string, make: () => Provider, options: Suit
 
     if (!options.persistent) {
       test("destroy removes the machine and is idempotent", async () => {
-        const id = await provider.create({ from: options.from, lifetimeMinutes: 10, labels: { agenthaul: "conformance-destroy" } });
+        const id = await provider.create({
+          ...(options.from !== undefined ? { from: options.from } : {}),
+          lifetimeMinutes: 10,
+          labels: { agenthaul: "conformance-destroy" },
+        });
         if (provider.list) expect((await provider.list()).some((m) => m.id === id)).toBe(true);
         await provider.destroy(id);
         await provider.destroy(id);

@@ -2,9 +2,10 @@ import { describe, expect, test } from "bun:test";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
+import { Machine } from "../src/core/machine.js";
 import { anrButton, decode, findNode, formatNodes, parseUiDump, splitAt } from "../src/presets/phone/ui.js";
-import { asUser, packFlows } from "../src/presets/phone/index.js";
-import { tempDir } from "./helpers.js";
+import { asUser, packFlows, Phone } from "../src/presets/phone/index.js";
+import { localProvider, tempDir } from "./helpers.js";
 
 const node = (attrs: string) => `<node index="0" ${attrs} class="x" />`;
 
@@ -97,5 +98,32 @@ describe("packing Maestro flows", () => {
     const p = packFlows(join(other, "flow.yaml"), flows);
     expect(p.entry).toBe("flow.yaml");
     expect(list(p.tar)).toEqual(["flow.yaml", "subflows/", "subflows/s.yaml"]);
+  });
+});
+
+describe("Phone.tap", () => {
+  test("respects custom retries and delayMs", async () => {
+    const home = tempDir();
+    const machine = new Machine(localProvider(home), "local", false);
+    const phone = new Phone(machine, { machine: { provider: localProvider(home), from: "x", lifetimeMinutes: 10 } }, { root: home, env: () => undefined });
+    let dumps = 0;
+    const taps: number[][] = [];
+    phone.adbRun = async (args) => {
+      if (args[0] === "exec-out") {
+        dumps++;
+        const xml = dumps >= 2 ? `<hierarchy><node text="Continue" bounds="[10,20][30,40]" /></hierarchy>` : `<hierarchy></hierarchy>`;
+        return { ok: true, code: 0, stdout: xml, stderr: "", output: xml };
+      }
+      if (args[0] === "shell" && args[1] === "input" && args[2] === "tap") {
+        taps.push([Number(args[3]), Number(args[4])]);
+      }
+      return { ok: true, code: 0, stdout: "", stderr: "", output: "" };
+    };
+    const hit = await phone.tap("Continue", 1, { retries: 3, delayMs: 1 });
+    expect(hit).toEqual({ x: 20, y: 30, label: "Continue" });
+    expect(dumps).toBe(2);
+    expect(taps).toEqual([[20, 30]]);
+
+    await expect(phone.tap("Missing", 1, { retries: 2, delayMs: 1 })).rejects.toThrow(/No element labelled "Missing"/);
   });
 });

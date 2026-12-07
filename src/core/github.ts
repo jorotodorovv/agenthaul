@@ -1,3 +1,5 @@
+import type { z } from "zod";
+import { parseJson } from "./json.js";
 import { git, runLocal } from "./proc.js";
 
 export interface GitHubOptions {
@@ -15,7 +17,7 @@ export function repoFromRemote(url: string): string | undefined {
   return m ? `${m[1]}/${m[2]}` : undefined;
 }
 
-export function detectRepo(cwd: string = process.cwd()): string {
+function detectRepo(cwd: string = process.cwd()): string {
   const fromEnv = process.env.GITHUB_REPOSITORY;
   if (fromEnv) return fromEnv;
   const repo = repoFromRemote(git(cwd, ["remote", "get-url", "origin"], { allowFail: true }));
@@ -23,7 +25,7 @@ export function detectRepo(cwd: string = process.cwd()): string {
   return repo;
 }
 
-export function detectToken(): string {
+function detectToken(): string {
   const token = process.env.GITHUB_TOKEN || process.env.GH_TOKEN;
   if (token) return token;
   try {
@@ -54,7 +56,7 @@ export class GitHub {
     method: string,
     path: string,
     body?: unknown,
-    options: { allow404?: boolean } = {},
+    options: { allow404?: boolean; schema?: z.ZodType<T> } = {},
   ): Promise<T | undefined> {
     const res = await this.#fetch(`${this.#api}${path.replace("{repo}", this.repo)}`, {
       method,
@@ -65,13 +67,17 @@ export class GitHub {
         "User-Agent": "agenthaul",
         ...(body === undefined ? {} : { "Content-Type": "application/json" }),
       },
-      body: body === undefined ? undefined : JSON.stringify(body),
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     });
     if (res.status === 404 && options.allow404) return undefined;
     if (!res.ok) {
       const text = await res.text().catch(() => "");
       throw new Error(`GitHub ${method} ${path.replace("{repo}", this.repo)} failed (${res.status}): ${text.slice(0, 300)}`);
     }
-    return res.status === 204 ? undefined : ((await res.json()) as T);
+    if (res.status === 204) return undefined;
+    if (options.schema) {
+      return parseJson(await res.text(), options.schema, `GitHub ${method} ${path}`);
+    }
+    return (await res.json()) as T;
   }
 }

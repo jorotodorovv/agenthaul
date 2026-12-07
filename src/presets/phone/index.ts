@@ -8,7 +8,7 @@ import { log, sleep } from "../../core/log.js";
 import { anrButton, findNode, formatNodes, parseUiDump, splitAt, type UiNode } from "./ui.js";
 import { ensureImage } from "./image.js";
 
-export const EXPO_GO = "host.exp.exponent";
+const EXPO_GO = "host.exp.exponent";
 
 export function phoneDefaults(config: PhoneConfig) {
   return {
@@ -139,9 +139,11 @@ rm -f /tmp/expo-go.apk`,
     return formatNodes(nodes);
   }
 
-  /** Tap the nth element with exactly this label, waiting up to ~10 s and dismissing ANR dialogs. */
-  async tap(label: string, nth = 1): Promise<UiNode> {
-    for (let attempt = 0; attempt < 5; attempt++) {
+  /** Tap the nth element with exactly this label, waiting and dismissing ANR dialogs. */
+  async tap(label: string, nth = 1, options: { retries?: number; delayMs?: number } = {}): Promise<UiNode> {
+    const retries = options.retries ?? 5;
+    const delayMs = options.delayMs ?? 1_000;
+    for (let attempt = 0; attempt < retries; attempt++) {
       const nodes = await this.nodes();
       const hit = findNode(nodes, label, nth);
       if (hit) {
@@ -150,7 +152,7 @@ rm -f /tmp/expo-go.apk`,
       }
       const anr = anrButton(nodes);
       if (anr) await this.adbRun(["shell", "input", "tap", String(anr.x), String(anr.y)]);
-      await sleep(2_000);
+      await sleep(delayMs);
     }
     throw new Error(`No element labelled "${label}" (match ${nth}) on screen.`);
   }
@@ -274,7 +276,12 @@ export function packFlows(target: string, root: string): { tar: Buffer; entry: s
 export async function phoneUp(config: PhoneConfig, ctx: Ctx): Promise<Phone> {
   if (isPersistent(config.machine)) throw new Error("The phone needs an ephemeral machine spec (from + lifetimeMinutes).");
   if (config.image) await ensureImage(config, ctx, { onlyIfStale: true, auto: config.image.autoRebuild ?? false });
-  const spec = { ...config.machine, from: config.machine.from ?? config.image?.snapshot, lifetimeMinutes: config.machine.lifetimeMinutes ?? 60 };
+  const from = config.machine.from ?? config.image?.snapshot;
+  const spec = {
+    ...config.machine,
+    ...(from !== undefined ? { from } : {}),
+    lifetimeMinutes: config.machine.lifetimeMinutes ?? 60,
+  };
   const machine = await acquire(spec, "phone");
   try {
     const phone = new Phone(machine, config, ctx);

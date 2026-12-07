@@ -1,5 +1,6 @@
 import { appendFileSync, readFileSync } from "node:fs";
 import { basename } from "node:path";
+import { z } from "zod";
 import { GitHub, type GitHubOptions } from "../core/github.js";
 import { contentTypeOf, safePath, type Sink } from "../sinks/types.js";
 
@@ -17,7 +18,9 @@ export interface Published extends Artifact {
 /** `shot.png::Discover, dark` → file and caption. */
 export function parseArtifactArg(arg: string): Artifact {
   const i = arg.indexOf("::");
-  return i < 0 ? { file: arg } : { file: arg.slice(0, i), description: arg.slice(i + 2) || undefined };
+  if (i < 0) return { file: arg };
+  const description = arg.slice(i + 2);
+  return description ? { file: arg.slice(0, i), description } : { file: arg.slice(0, i) };
 }
 
 const cell = (text: string) => text.replace(/\|/g, "\\|").replace(/\r?\n/g, "<br>");
@@ -47,11 +50,14 @@ export async function upload(sink: Sink, items: readonly Artifact[], prefix: str
   return out;
 }
 
+const PrCommentResponseSchema = z.object({ html_url: z.string() });
+
 /** Comment the table on a pull request. */
 export async function commentOnPr(pr: number, body: string, options: GitHubOptions = {}): Promise<string> {
   const gh = new GitHub(options);
-  const r = await gh.request<{ html_url: string }>("POST", `/repos/{repo}/issues/${pr}/comments`, { body });
-  return r!.html_url;
+  const r = await gh.request("POST", `/repos/{repo}/issues/${pr}/comments`, { body }, { schema: PrCommentResponseSchema });
+  if (!r) throw new Error(`GitHub returned no comment payload for PR #${pr}.`);
+  return r.html_url;
 }
 
 /** In GitHub Actions, add the table to the job summary. */

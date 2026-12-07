@@ -9,7 +9,7 @@ import { log, sleep } from "../../core/log.js";
 import { asUser, phoneDefaults } from "./index.js";
 
 /** The phone image setup script shipped with the package. */
-export const IMAGE_SCRIPT = new URL("../../../assets/phone-image.sh", import.meta.url);
+const IMAGE_SCRIPT = new URL("../../../assets/phone-image.sh", import.meta.url);
 
 function images(config: PhoneConfig): ImageStore {
   const store = config.machine.provider.images;
@@ -17,14 +17,15 @@ function images(config: PhoneConfig): ImageStore {
   return store;
 }
 
-export interface SnapshotInfo {
+interface SnapshotInfo {
   id: string;
   label: string;
 }
 
 /** The image behind the configured name, or undefined when there is none. */
 export async function currentSnapshot(config: PhoneConfig): Promise<SnapshotInfo | undefined> {
-  return images(config).get(config.image!.snapshot);
+  if (!config.image) throw new Error("Phone image is not configured.");
+  return images(config).get(config.image.snapshot);
 }
 
 /** A lock on this machine so parallel threads never build two images (each one is billed monthly). */
@@ -90,12 +91,17 @@ export async function ensureImage(
 }
 
 async function buildImage(config: PhoneConfig, ctx: Ctx, label: string, old: SnapshotInfo | undefined, full: boolean): Promise<void> {
-  const image = config.image!;
+  const image = config.image;
+  if (!image) throw new Error("Phone image is not configured.");
   const { avd, user } = phoneDefaults(config);
   const fromCurrent = !full && old !== undefined && (image.reuse?.(old.label, label) ?? false);
   log(fromCurrent ? `Updating ${image.snapshot} from the current image.` : `Building ${image.snapshot} from plain Ubuntu (about 6 minutes).`);
   const machine = await acquire(
-    { provider: config.machine.provider, from: fromCurrent ? old!.id : undefined, lifetimeMinutes: 90 },
+    {
+      provider: config.machine.provider,
+      ...(fromCurrent && old ? { from: old.id } : {}),
+      lifetimeMinutes: 90,
+    },
     "phone-image",
   );
   const onLine = (line: string) => process.stderr.write(`  ${line}\n`);

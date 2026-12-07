@@ -14,7 +14,8 @@ export function parseEnvFile(text: string): Record<string, string> {
     let value = rest;
     if (value.startsWith('"')) {
       const end = value.match(/^"((?:[^"\\]|\\.)*)"/);
-      value = end ? end[1]!.replace(/\\(["\\])/g, "$1").replace(/\\n/g, "\n") : value.slice(1);
+      const inner = end?.[1];
+      value = inner !== undefined ? inner.replace(/\\(["\\])/g, "$1").replace(/\\n/g, "\n") : value.slice(1);
     } else if (value.startsWith("'")) {
       const end = value.indexOf("'", 1);
       value = end >= 0 ? value.slice(1, end) : value.slice(1);
@@ -30,7 +31,7 @@ export function parseEnvFile(text: string): Record<string, string> {
  * The .env.local files to read, in order: the checkout's own, then the main checkout's when this
  * is a linked git worktree, so worktrees work without copying secrets around.
  */
-export function envFiles(root: string): string[] {
+function envFiles(root: string): string[] {
   const files = [join(root, ".env.local")];
   const common = git(root, ["rev-parse", "--git-common-dir"], { allowFail: true }).trim();
   if (common) {
@@ -54,13 +55,6 @@ export function localEnv(name: string, root: string, env: NodeJS.ProcessEnv = pr
     if (value) return value;
   }
   return undefined;
-}
-
-/** Like localEnv, but throws a clear error naming where to set it. */
-export function requireEnv(name: string, root: string): string {
-  const value = localEnv(name, root);
-  if (!value) throw new Error(`Missing ${name}: set it in your environment or .env.local.`);
-  return value;
 }
 
 /**
