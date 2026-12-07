@@ -4,7 +4,7 @@ Every idea from the design discussions, where it stands, and which products else
 
 ## Where agenthaul fits
 
-agenthaul keeps the agent on the developer's machine and moves the **work** to cloud machines. Neighbouring tools move the **agent** instead (vmbridge, Sandcastle, Cursor cloud agents, Depot Managed Agents, Devin), or accelerate **CI for pushed commits** (Depot, Blacksmith, Namespace, WarpBuild). Underneath, it talks to each machine provider directly (Freestyle's own SDK, Instabox's REST API, SSH) through one small `Provider` interface, rather than through a sandbox abstraction layer: the few things agenthaul needs (bash, long detached jobs, files, named snapshots, hard lifetimes) are easier to get right per provider than to work around in a generic layer.
+agenthaul keeps the agent on the developer's machine and moves the **work** to cloud machines. Neighbouring tools move the **agent** instead (vmbridge, Sandcastle, Cursor cloud agents, Depot Managed Agents, Devin), or accelerate **CI for pushed commits** (Depot, Blacksmith, Namespace, WarpBuild). Underneath, it talks to each machine provider directly (Freestyle's own SDK, Instabox's REST API, Modal's SDK, SSH) through one small `Provider` interface, rather than through a sandbox abstraction layer: the few things agenthaul needs (bash, long detached jobs, files, named snapshots, hard lifetimes) are easier to get right per provider than to work around in a generic layer.
 
 The research found seven gaps nobody fills. agenthaul v0.1 already covers three and is set up for the rest:
 
@@ -98,7 +98,7 @@ Status: **v0.1** shipped, **next** (v0.2), **later**, **no** (non-goal). "Plugs 
 
 | Idea | Status | Plugs into / compared with |
 |---|---|---|
-| Reaper: list and delete agenthaul-labelled machines that outlived their lifetime | v0.2 | Provider labels (Freestyle metadata, Instabox metadata, SSH claims) |
+| Reaper: list and delete agenthaul-labelled machines that outlived their lifetime | v0.2 | Provider labels (Freestyle metadata, Instabox metadata, Modal tags, SSH claims) |
 | Usage ledger: phone-hours and machine minutes against each provider's free tier | next | Expo's visible free allowance, Depot's per-second pool |
 | Public capability matrix kept fresh by nightly live probes | later | Every comparison site disagrees; this is a differentiator |
 
@@ -107,6 +107,7 @@ Status: **v0.1** shipped, **next** (v0.2), **later**, **no** (non-goal). "Plugs 
 | Idea | Status | Plugs into / compared with |
 |---|---|---|
 | Freestyle through its own SDK, Instabox through its REST API (agenthaul's own `Provider` interface) | v0.2 | `freestyle` npm package, Instabox OpenAPI |
+| Modal Sandboxes through its TypeScript SDK (with persistent Modal Volumes for warm caches) | v0.2 | `modal` npm package |
 | SSH driver for static hosts | v0.1 | DevPod and Coder (`coder ssh`) as other SSH-shaped targets |
 | SSH lifecycle plugins: Codespaces (`gh codespace`), exe.dev, GCP and OCI start/stop | later | GitHub Codespaces free hours |
 | Providers for Sprites (Fly.io), Sandbox0, CreateOS, Cloudflare Sandboxes (bridge Worker), each through its own SDK or API | later | ComputeSDK's adapters as reference |

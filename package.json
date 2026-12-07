@@ -18,7 +18,8 @@
     "ssh",
     "ci",
     "freestyle",
-    "instabox"
+    "instabox",
+    "modal"
   ],
   "bin": {
     "agenthaul": "./dist/cli.js"
@@ -39,6 +40,10 @@
     "./freestyle": {
       "types": "./dist/providers/freestyle.d.ts",
       "default": "./dist/providers/freestyle.js"
+    },
+    "./modal": {
+      "types": "./dist/providers/modal.d.ts",
+      "default": "./dist/providers/modal.js"
     },
     "./package.json": "./package.json"
   },
@@ -66,14 +71,19 @@
     "@types/node": "^22.16.5",
     "bun-types": "^1.4.3",
     "freestyle": "0.2.24",
+    "modal": "^0.12.0",
     "typescript": "^5.8.3",
     "vitest": "^3.2.7"
   },
   "peerDependencies": {
-    "freestyle": ">=0.2.24 <0.3"
+    "freestyle": ">=0.2.24 <0.3",
+    "modal": ">=0.12.0 <0.13"
   },
   "peerDependenciesMeta": {
     "freestyle": {
+      "optional": true
+    },
+    "modal": {
       "optional": true
     }
   },
