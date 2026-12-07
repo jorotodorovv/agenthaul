@@ -1,16 +1,9 @@
 import { describe } from "vitest";
-import { runConformance } from "agenthaul-providers/testing";
 import { ssh } from "../src/providers/ssh.js";
 import { hosts } from "./hosts.js";
+import { providerSuite } from "./suite.js";
 
-// provider-layer's provider-independent suite, against the SSH driver.
-describe.skipIf(hosts.length === 0)("ssh driver", () => {
-  runConformance(() => ssh({ hosts, hostKeyChecking: "no" }), {
-    live: true,
-    timeoutMs: 120_000,
-    unsupported: {
-      previews: "static SSH hosts expose no preview URLs",
-      httpProbe: "no preview URLs",
-    },
-  });
+// The provider suite against local Docker sshd hosts (conformance/hosts.sh up).
+describe.skipIf(hosts.length === 0)("ssh", () => {
+  providerSuite("ssh provider, claimed host", () => ssh({ hosts, hostKeyChecking: "no" }), { destroyRemoves: false });
 });

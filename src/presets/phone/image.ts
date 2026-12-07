@@ -1,9 +1,9 @@
 import { mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createSandbox } from "agenthaul-providers";
 import type { Ctx, PhoneConfig } from "../../config.js";
-import { Machine } from "../../core/machine.js";
+import { acquire } from "../../core/machine.js";
+import type { ImageStore } from "../../core/provider.js";
 import { exportsFor, quote } from "../../core/shell.js";
 import { log, sleep } from "../../core/log.js";
 import { asUser, phoneDefaults } from "./index.js";
@@ -11,16 +11,10 @@ import { asUser, phoneDefaults } from "./index.js";
 /** The phone image setup script shipped with the package. */
 export const IMAGE_SCRIPT = new URL("../../../assets/phone-image.sh", import.meta.url);
 
-interface FreestyleApi {
-  request<T = unknown>(method: string, path: string, options?: { body?: unknown }): Promise<T>;
-}
-
-function api(config: PhoneConfig): FreestyleApi {
-  const provider = config.machine.provider as unknown as { name: string; api?: FreestyleApi };
-  if (provider.name !== "freestyle" || !provider.api) {
-    throw new Error("Phone image builds need a Freestyle provider for now (snapshots with slugs).");
-  }
-  return provider.api;
+function images(config: PhoneConfig): ImageStore {
+  const store = config.machine.provider.images;
+  if (!store) throw new Error(`Phone images need a provider with named images (Freestyle); ${config.machine.provider.name} has none.`);
+  return store;
 }
 
 export interface SnapshotInfo {
@@ -28,17 +22,9 @@ export interface SnapshotInfo {
   label: string;
 }
 
-/** The snapshot behind a slug, or undefined when there is none. */
+/** The image behind the configured name, or undefined when there is none. */
 export async function currentSnapshot(config: PhoneConfig): Promise<SnapshotInfo | undefined> {
-  const slug = config.image!.snapshot;
-  try {
-    const s = await api(config).request<Record<string, unknown>>("GET", `/v5/snapshots/${encodeURIComponent(slug)}`);
-    const id = (s.snapshotId ?? s.id) as string | undefined;
-    return id ? { id, label: String(s.displayName ?? "") } : undefined;
-  } catch (error) {
-    if ((error as { code?: string }).code === "not_found") return undefined;
-    throw error;
-  }
+  return images(config).get(config.image!.snapshot);
 }
 
 /** A lock on this machine so parallel threads never build two images (each one is billed monthly). */
@@ -108,12 +94,10 @@ async function buildImage(config: PhoneConfig, ctx: Ctx, label: string, old: Sna
   const { avd, user } = phoneDefaults(config);
   const fromCurrent = !full && old !== undefined && (image.reuse?.(old.label, label) ?? false);
   log(fromCurrent ? `Updating ${image.snapshot} from the current image.` : `Building ${image.snapshot} from plain Ubuntu (about 6 minutes).`);
-  const box = await createSandbox(config.machine.provider, {
-    from: fromCurrent ? old!.id : undefined,
-    timeoutMs: 90 * 60_000,
-    labels: { agenthaul: "phone-image" },
-  });
-  const machine = new Machine(box, config.machine.provider, true);
+  const machine = await acquire(
+    { provider: config.machine.provider, from: fromCurrent ? old!.id : undefined, lifetimeMinutes: 90 },
+    "phone-image",
+  );
   const onLine = (line: string) => process.stderr.write(`  ${line}\n`);
   try {
     if (!fromCurrent) {
@@ -134,23 +118,10 @@ async function buildImage(config: PhoneConfig, ctx: Ctx, label: string, old: Sna
       if (r.code !== 0) throw new Error(`Phone image warm step failed (exit ${r.code}).`);
     }
     await machine.must("sync");
-    const freestyle = api(config);
-    const take = () =>
-      freestyle.request<Record<string, unknown>>("POST", `/v5/vms/${encodeURIComponent(machine.id)}/snapshot`, {
-        body: { slug: image.snapshot, displayName: label },
-      });
-    try {
-      await take();
-    } catch (error) {
-      if (!old) throw error;
-      // Snapshots cannot reassign a slug: free it from the old one (which keeps its id), then retry.
-      await freestyle.request("PATCH", `/v5/snapshots/${encodeURIComponent(old.id)}`, { body: { slug: "" } });
-      await take();
-    }
+    const store = images(config);
+    await store.save(machine.id, image.snapshot, label, old);
     if (old) {
-      await freestyle.request("DELETE", `/v5/snapshots/${encodeURIComponent(old.id)}`).catch(() =>
-        log(`Could not delete the old snapshot ${old.id}; it is still billed. Delete it in Freestyle's dashboard.`),
-      );
+      await store.remove(old.id).catch(() => log(`Could not delete the old image ${old.id}; it may still be billed. Delete it in the provider's dashboard.`));
     }
     log(`Phone image ${image.snapshot} ready ("${label}").`);
   } finally {

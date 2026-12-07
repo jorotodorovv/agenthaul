@@ -2,7 +2,9 @@ export { defineConfig, loadConfig, makeCtx } from "./config.js";
 export type { AgenthaulConfig, CheckConfig, PhoneConfig, RunConfig, Ctx } from "./config.js";
 
 export { acquire, attach, Machine } from "./core/machine.js";
-export type { MachineSpec, EphemeralSpec, PersistentSpec, ShOptions, ShResult } from "./core/machine.js";
+export type { MachineSpec, EphemeralSpec, PersistentSpec, ShOptions, ShResult, JobOptions, JobResult } from "./core/machine.js";
+export { ProviderError, isNotFound } from "./core/provider.js";
+export type { Provider, ProviderErrorCode, CreateInput, MachineInfo, MachineState, ExecResult, ImageStore } from "./core/provider.js";
 export { takeLease } from "./core/lease.js";
 export { probe, type Capabilities } from "./core/probe.js";
 export { listFiles, tarball, DEFAULT_SECRET_PATTERNS, type SyncOptions } from "./core/sync.js";
@@ -20,4 +22,4 @@ export { localSink, githubBranchSink, s3Sink, type Sink, type S3Options } from "
 export { upload, markdownTable, commentOnPr, jobSummary, parseArtifactArg, type Artifact, type Published } from "./reporters/index.js";
 export { GitHub } from "./core/github.js";
 
-export { ssh, type SshHost, type SshOptions } from "./providers/ssh.js";
+// Providers live in their own entry points: agenthaul/ssh, agenthaul/instabox, agenthaul/freestyle.

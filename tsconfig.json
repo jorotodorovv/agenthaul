@@ -23,6 +23,9 @@
     "paths": {
       "agenthaul": [
         "./src/index.ts"
+      ],
+      "agenthaul/*": [
+        "./src/providers/*.ts"
       ]
     }
   },

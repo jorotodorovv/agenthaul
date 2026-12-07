@@ -1,7 +1,7 @@
 {
   "name": "agenthaul",
-  "version": "0.1.0",
-  "description": "Haul heavy dev work off your laptop: repo checks, a cloud Android phone and artifact uploads on cloud machines, built for coding agents on top of provider-layer.",
+  "version": "0.2.0",
+  "description": "Haul heavy dev work off your laptop: repo checks, a cloud Android phone and artifact uploads on cloud machines (Freestyle, Instabox or any SSH host), built for coding agents.",
   "type": "module",
   "license": "MIT",
   "author": "Georgi Todorov",
@@ -15,9 +15,10 @@
     "android-emulator",
     "cloud-phone",
     "maestro",
-    "sandbox",
     "ssh",
-    "ci"
+    "ci",
+    "freestyle",
+    "instabox"
   ],
   "bin": {
     "agenthaul": "./dist/cli.js"
@@ -30,6 +31,14 @@
     "./ssh": {
       "types": "./dist/providers/ssh.d.ts",
       "default": "./dist/providers/ssh.js"
+    },
+    "./instabox": {
+      "types": "./dist/providers/instabox.d.ts",
+      "default": "./dist/providers/instabox.js"
+    },
+    "./freestyle": {
+      "types": "./dist/providers/freestyle.d.ts",
+      "default": "./dist/providers/freestyle.js"
     },
     "./package.json": "./package.json"
   },
@@ -51,13 +60,21 @@
     "dev": "bun src/cli.ts"
   },
   "dependencies": {
-    "agenthaul-providers": "1.5.0",
     "aws4fetch": "1.0.20"
   },
   "devDependencies": {
     "@types/node": "^22.16.5",
     "bun-types": "^1.4.3",
+    "freestyle": "0.2.24",
     "typescript": "^5.8.3",
     "vitest": "^3.2.7"
+  },
+  "peerDependencies": {
+    "freestyle": ">=0.2.24 <0.3"
+  },
+  "peerDependenciesMeta": {
+    "freestyle": {
+      "optional": true
+    }
   }
 }

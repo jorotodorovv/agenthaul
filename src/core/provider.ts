@@ -1,0 +1,78 @@
+// The contract every machine provider implements. Small on purpose: create or find a machine,
+// run a bash script on it, move files, delete it. Everything else (long jobs, queues, uploads,
+// the phone) is built once on top of these calls in Machine.
+
+/** Why a provider call failed, for callers that branch on it. */
+export type ProviderErrorCode = "not_found" | "unavailable" | "timeout" | "quota" | "unsupported" | "invalid" | "provider";
+
+export class ProviderError extends Error {
+  constructor(
+    message: string,
+    readonly code: ProviderErrorCode,
+    readonly provider: string,
+    options?: { cause?: unknown },
+  ) {
+    super(message, options);
+    this.name = "ProviderError";
+  }
+}
+
+export const isNotFound = (error: unknown): boolean => error instanceof ProviderError && error.code === "not_found";
+
+export interface CreateInput {
+  /** Snapshot, template or image to boot from (provider-specific id or slug). */
+  from?: string;
+  /** Hard lifetime: the provider deletes the machine after this long, even if nobody asks. */
+  lifetimeMinutes?: number;
+  labels: Record<string, string>;
+}
+
+export type MachineState = "running" | "paused" | "stopped" | "starting";
+
+export interface MachineInfo {
+  id: string;
+  state: MachineState;
+}
+
+export interface ExecResult {
+  /** Exit code, or null when the command was killed by its timeout. */
+  code: number | null;
+  stdout: string;
+  stderr: string;
+  timedOut: boolean;
+}
+
+/** Named machine images (snapshots), for providers that have them. Used by the phone image builder. */
+export interface ImageStore {
+  /** The image saved under `name`, or undefined when there is none. */
+  get(name: string): Promise<{ id: string; label: string } | undefined>;
+  /**
+   * Save the machine's disk as the image `name`, described by `label`. When `replacing` holds the
+   * name now, it loses the name first and keeps existing (delete it with `remove`).
+   */
+  save(machineId: string, name: string, label: string, replacing?: { id: string }): Promise<void>;
+  remove(id: string): Promise<void>;
+}
+
+export interface Provider {
+  readonly name: string;
+  /**
+   * Longest script one `exec` may run. Longer work runs as a detached job on the machine that
+   * agenthaul polls, so provider caps (Freestyle's 5 minutes, Instabox's 10) never cut it off.
+   */
+  readonly maxExecMs: number;
+  /** Boot a fresh machine; resolves once commands can run on it. Returns its id. */
+  create(input: CreateInput): Promise<string>;
+  /** Find an existing machine by id, or by name where the provider names machines. */
+  lookup(ref: { id?: string; name?: string }): Promise<MachineInfo>;
+  /** Make a paused or stopped machine run again. */
+  wake(id: string): Promise<void>;
+  /** Run a bash script. A non-zero exit is a result, not an error; transport failures throw. */
+  exec(id: string, script: string, options: { timeoutMs: number }): Promise<ExecResult>;
+  write(id: string, path: string, data: Uint8Array): Promise<void>;
+  /** Read a file; throws a `not_found` ProviderError when it does not exist. */
+  read(id: string, path: string): Promise<Uint8Array>;
+  /** Delete the machine (or, for a static host, release it). Deleting a missing machine is not an error. */
+  destroy(id: string): Promise<void>;
+  readonly images?: ImageStore;
+}

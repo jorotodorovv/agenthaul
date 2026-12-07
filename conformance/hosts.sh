@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Local SSH test hosts for the integration suite: Docker containers running sshd on
-# 127.0.0.1:22221..2222N, based on provider-layer's own default image (git, python3, setsid, flock).
+# 127.0.0.1:22221..2222N, with bash, git, python3, setsid and flock.
 #
 #   conformance/hosts.sh up [count]   build the image, start the hosts, write conformance/.hosts.json
 #   conformance/hosts.sh down         remove them

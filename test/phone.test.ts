@@ -60,6 +60,8 @@ describe("asUser", () => {
     const me = spawnSync("id", ["-un"]).stdout.toString().trim();
     const r = spawnSync("bash", ["-c", asUser(me, "echo hi $((1+1))")]);
     expect(r.stdout.toString().trim()).toBe("hi 2");
+    const home = spawnSync("bash", ["-c", `cd / && ${asUser(me, "pwd")}`], { env: { ...process.env, HOME: "/tmp" } });
+    expect(home.stdout.toString().trim()).toBe("/tmp");
   });
 });
 

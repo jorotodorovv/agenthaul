@@ -4,13 +4,13 @@ Every idea from the design discussions, where it stands, and which products else
 
 ## Where agenthaul fits
 
-agenthaul keeps the agent on the developer's machine and moves the **work** to cloud machines. Neighbouring tools move the **agent** instead (vmbridge, Sandcastle, Cursor cloud agents, Depot Managed Agents, Devin), or accelerate **CI for pushed commits** (Depot, Blacksmith, Namespace, WarpBuild). Underneath, it talks to each machine provider through a small `Provider` interface.
+agenthaul keeps the agent on the developer's machine and moves the **work** to cloud machines. Neighbouring tools move the **agent** instead (vmbridge, Sandcastle, Cursor cloud agents, Depot Managed Agents, Devin), or accelerate **CI for pushed commits** (Depot, Blacksmith, Namespace, WarpBuild). Underneath, it talks to each machine provider directly (Freestyle's own SDK, Instabox's REST API, SSH) through one small `Provider` interface, rather than through a sandbox abstraction layer: the few things agenthaul needs (bash, long detached jobs, files, named snapshots, hard lifetimes) are easier to get right per provider than to work around in a generic layer.
 
 The research found seven gaps nobody fills. agenthaul v0.1 already covers three and is set up for the rest:
 
 | Gap | Status |
 |---|---|
-| An SSH provider in any sandbox abstraction layer, so Oracle, GCP, home servers and exe.dev are reachable | **Shipped** (`ssh()`, passes provider conformance) |
+| An SSH provider in any sandbox abstraction layer, so Oracle, GCP, home servers and exe.dev are reachable | **Shipped** (`agenthaul/ssh`, passes agenthaul's provider suite) |
 | Local working tree → remote checks, with a fair queue for parallel agents on one free machine | **Shipped** (`check`, `run`, on-machine FIFO queue) |
 | Open-source, agent-ready cloud Android phone on any KVM host (Quick Boot, Expo Go, Maestro, tap by label, hard lifetime) | **Shipped** (`phone`) |
 | PR evidence (screenshots, recordings) from local agents, not just from one vendor's VMs | Screenshots **shipped** (`publish`); recordings next |
@@ -49,7 +49,7 @@ Status: **v0.1** shipped, **next** (v0.2), **later**, **no** (non-goal). "Plugs 
 | Distributing one check's tasks across machines | later | Nx Agents (DTE), Bazel remote execution (BuildBuddy, EngFlow) |
 | Capability routing and provider fallback (e.g. Instabox queue long → Freestyle or E2B) | later | ComputeSDK multi-provider |
 | Offloaded Android APK and Gradle builds | later (`run` already does it by hand) | EAS Build, Codemagic, Bitrise |
-| Metro dev server on the machine behind a preview URL, instead of `--tunnel` from the laptop | later | provider preview URLs |
+| Metro dev server on the machine behind a preview URL, instead of `--tunnel` from the laptop | later | Freestyle TLS rules, Instabox published ports |
 | Scheduled jobs (nightly Maestro sweep on main, capability probes) | later | GitHub Actions schedules |
 | GitHub Action wrapper, so CI uses the same jobs, sinks and reporters | later | WarpBuild and RunsOn nested-virtualization runners, reactivecircus/android-emulator-runner |
 | Running coding agents themselves on cloud VMs | no | vmbridge, Sandcastle, Cursor, Depot do this |
@@ -67,7 +67,7 @@ Status: **v0.1** shipped, **next** (v0.2), **later**, **no** (non-goal). "Plugs 
 | Screen recordings (adb screenrecord → GIF/MP4) in PRs | next | Expo Simulators, Cursor artifacts, Devin |
 | Remote adb bridge: attach mobile-mcp, Maestro Studio or Android Studio to the cloud phone | next | mobile-mcp `--listen`, Appium MCP |
 | Warm phone from a memory snapshot of a booted emulator (skip boot) | next | Freestyle memory snapshots |
-| Phone images on other KVM hosts (SSH) and a docker-android image option | later | budtmo/docker-android, redroid |
+| Phone images on other KVM hosts (SSH, Instabox snapshots) and a docker-android image option | later | budtmo/docker-android, redroid |
 | Expo Simulators as an optional phone backend | later | EAS Simulators REST API |
 | Real devices | no | BrowserStack, Sauce Labs, AWS Device Farm, Mobile Next Cloud (escalation path) |
 | iOS | no (needs macOS hosts) | Expo Simulators, Limrun |
@@ -98,7 +98,7 @@ Status: **v0.1** shipped, **next** (v0.2), **later**, **no** (non-goal). "Plugs 
 
 | Idea | Status | Plugs into / compared with |
 |---|---|---|
-| Reaper: list and delete agenthaul-labelled machines that outlived their lifetime | next | provider metadata labels |
+| Reaper: list and delete agenthaul-labelled machines that outlived their lifetime | next | Provider labels (Freestyle metadata, Instabox metadata) |
 | Usage ledger: phone-hours and machine minutes against each provider's free tier | next | Expo's visible free allowance, Depot's per-second pool |
 | Public capability matrix kept fresh by nightly live probes | later | Every comparison site disagrees; this is a differentiator |
 
@@ -106,12 +106,23 @@ Status: **v0.1** shipped, **next** (v0.2), **later**, **no** (non-goal). "Plugs 
 
 | Idea | Status | Plugs into / compared with |
 |---|---|---|
-| Instabox and Freestyle providers | v0.1 | — |
+| Freestyle through its own SDK, Instabox through its REST API (agenthaul's own `Provider` interface) | v0.2 | `freestyle` npm package, Instabox OpenAPI |
 | SSH driver for static hosts | v0.1 | DevPod and Coder (`coder ssh`) as other SSH-shaped targets |
 | SSH lifecycle plugins: Codespaces (`gh codespace`), exe.dev, GCP and OCI start/stop | later | GitHub Codespaces free hours |
-| Drivers for Sprites (Fly.io), Sandbox0, CreateOS, Cloudflare Sandboxes (bridge Worker) | later | ComputeSDK's adapters as reference |
+| Providers for Sprites (Fly.io), Sandbox0, CreateOS, Cloudflare Sandboxes (bridge Worker), each through its own SDK or API | later | ComputeSDK's adapters as reference |
 | Depot Sandboxes and Namespace providers | later | Depot Sandbox SDK |
 | A hosted routing service | no | SandboxPlease, ComputeSDK router |
+
+## Providers: why agenthaul has its own interface
+
+agenthaul talks to each machine provider through a small interface of its own (`src/core/provider.ts`) with one file per provider, rather than through a generic sandbox abstraction layer:
+
+- Each provider has different assumptions (workspace directories, POSIX `sh` vs `bash`, exec timeout caps, file transfer APIs) that are cleaner to handle directly than to work around behind a generic wrapper.
+- Vendor-specific capabilities — Freestyle snapshots and chunked file uploads, Instabox name lookups, Modal Volumes, Codespaces SSH multiplexing — sit right beside the core operations.
+- Long jobs are one mechanism for every provider (a detached process polled with short commands), instead of relying on provider-specific background-process APIs.
+- Fewer third-party dependencies in core.
+
+The cost: every new provider is a file agenthaul maintains, so additional clouds (E2B, Daytona, etc.) are added only as someone writes and tests them against `conformance/suite.ts`.
 
 ## Risks seen in the market
 

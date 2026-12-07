@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { parseArgs } from "../src/cli.js";
 import { expandHome, pickSteps, statusLine, tail } from "../src/presets/check.js";
-import { parseEntries } from "../src/providers/ssh.js";
+import { hostId, hostMatches } from "../src/providers/ssh.js";
 import type { CheckConfig } from "../src/config.js";
 
 describe("cli args", () => {
@@ -34,11 +34,12 @@ describe("check helpers", () => {
 });
 
 describe("ssh driver", () => {
-  test("parses find -printf records", () => {
-    const out = "f\x00" + "12\x00" + "1700000000.5\x00" + "644\x00" + "/workspace/a b\x00" + "d\x00" + "4096\x00" + "1700000001\x00" + "755\x00" + "/workspace/dir\x00";
-    expect(parseEntries(out)).toEqual([
-      { type: "file", size: 12, modifiedAt: 1700000000500, mode: 0o644, path: "/workspace/a b" },
-      { type: "directory", size: 4096, modifiedAt: 1700000001000, mode: 0o755, path: "/workspace/dir" },
-    ]);
+  test("names a host by its id, user@host or host", () => {
+    const h = { host: "10.0.0.5", user: "ubuntu", port: 2222 };
+    expect(hostId(h)).toBe("ubuntu@10.0.0.5:2222");
+    expect(hostId({ host: "box" })).toBe("box:22");
+    for (const name of ["ubuntu@10.0.0.5:2222", "ubuntu@10.0.0.5", "10.0.0.5"]) expect(hostMatches(h, name)).toBe(true);
+    expect(hostMatches(h, "root@10.0.0.5")).toBe(false);
+    expect(hostMatches(h, "")).toBe(false);
   });
 });

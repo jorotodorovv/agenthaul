@@ -1,0 +1,180 @@
+// Freestyle (https://freestyle.sh) VMs through Freestyle's own SDK, the `freestyle` package
+// (install it next to agenthaul). Freestyle VMs have /dev/kvm, so they can run the Android
+// emulator, and named snapshots, so the phone image boots in seconds.
+import { Freestyle } from "freestyle";
+import { ProviderError, type ExecResult, type ImageStore, type MachineInfo, type MachineState, type Provider } from "../core/provider.js";
+import { bash, quote } from "../core/shell.js";
+
+export interface FreestyleOptions {
+  /** Default: FREESTYLE_API_KEY from the environment. */
+  apiKey?: string;
+  baseUrl?: string;
+  /** Snapshot new machines boot from when a spec gives no `from`. Default: Freestyle's `freestyle/ubuntu`. */
+  snapshot?: string;
+  /** Linux user commands run as. Default `root`. */
+  user?: string;
+  /** Pause a machine after this long without network activity. Default: never. */
+  idleTimeoutMinutes?: number;
+  /** For tests: a client with the parts of the Freestyle SDK this provider uses. */
+  client?: FreestyleClient;
+}
+
+/** The slice of the `freestyle` SDK agenthaul uses (so tests can pass a fake). */
+export interface FreestyleClient {
+  vms: {
+    create(options: {
+      snapshotId?: string | null;
+      ttlSeconds?: number | null;
+      idleTimeoutSeconds?: number | null;
+      metadata?: Record<string, string>;
+      firewall: { rules: { action: "allow"; source: Record<string, never>; destination: { public: true } }[] };
+    }): Promise<{ vmId: string }>;
+    get(vmIdOrSlug: string): Promise<{ id: string; state: string }>;
+    ref(vmIdOrSlug: string): FreestyleVm;
+    snapshots: {
+      get(snapshotIdOrSlug: string): Promise<{ id: string; displayName?: string | null }>;
+      update(snapshotId: string, options: { slug?: string }): Promise<unknown>;
+      delete(snapshotId: string): Promise<void>;
+    };
+  };
+}
+
+export interface FreestyleVm {
+  exec(options: { command: string; linuxUser?: string; timeoutMs?: number }): Promise<{
+    stdout?: string | null;
+    stderr?: string | null;
+    statusCode?: number | null;
+  }>;
+  start(): Promise<unknown>;
+  delete(): Promise<void>;
+  snapshot(options: { slug?: string; displayName?: string }): Promise<unknown>;
+  fs: {
+    writeFile(path: string, content: Uint8Array): Promise<void>;
+    readFile(path: string): Promise<Uint8Array>;
+  };
+}
+
+const NAME = "freestyle";
+const fail = (message: string, code: ProviderError["code"], cause?: unknown) => new ProviderError(message, code, NAME, { cause });
+const status = (error: unknown) => (error as { status?: unknown }).status;
+
+/** Freestyle errors as ProviderErrors; a 404 becomes `not_found`. */
+async function call<T>(what: string, fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn();
+  } catch (error) {
+    if (error instanceof ProviderError) throw error;
+    const s = status(error);
+    const code: ProviderError["code"] =
+      s === 404 ? "not_found" : s === 429 ? "quota" : typeof s === "number" && s >= 500 ? "unavailable" : typeof s === "number" ? "provider" : "unavailable";
+    throw fail(`Freestyle ${what} failed: ${(error as Error).message}`, code, error);
+  }
+}
+
+export function stateOf(state: string): MachineState {
+  if (state === "running") return "running";
+  if (state === "paused" || state === "pausing") return "paused";
+  if (state === "starting") return "starting";
+  return "stopped";
+}
+
+export function freestyle(options: FreestyleOptions = {}): Provider & { images: ImageStore } {
+  let client = options.client;
+  const sdk = (): FreestyleClient => {
+    if (client) return client;
+    const apiKey = (options.apiKey ?? process.env.FREESTYLE_API_KEY)?.trim();
+    if (!apiKey) throw fail("No Freestyle API key: set FREESTYLE_API_KEY or pass apiKey.", "invalid");
+    client = new Freestyle({ apiKey, baseUrl: options.baseUrl }) as unknown as FreestyleClient;
+    return client;
+  };
+  const vm = (id: string) => sdk().vms.ref(id);
+
+  const images: ImageStore = {
+    async get(name) {
+      try {
+        const s = await call("snapshot lookup", () => sdk().vms.snapshots.get(name));
+        return { id: s.id, label: s.displayName ?? "" };
+      } catch (error) {
+        if (error instanceof ProviderError && error.code === "not_found") return undefined;
+        throw error;
+      }
+    },
+    async save(machineId, name, label, replacing) {
+      const take = () => call("snapshot", () => vm(machineId).snapshot({ slug: name, displayName: label }));
+      try {
+        await take();
+      } catch (error) {
+        if (!replacing) throw error;
+        // A snapshot cannot take a slug another one holds: free it (the old one keeps its id), then retry.
+        await call("snapshot rename", () => sdk().vms.snapshots.update(replacing.id, { slug: "" }));
+        await take();
+      }
+    },
+    async remove(id) {
+      await call("snapshot delete", () => sdk().vms.snapshots.delete(id));
+    },
+  };
+
+  const provider: Provider & { images: ImageStore } = {
+    name: NAME,
+    // Without Freestyle's native guest agent one exec may last at most 5 minutes.
+    maxExecMs: 280_000,
+    images,
+
+    async create(input) {
+      const created = await call("VM create", () =>
+        sdk().vms.create({
+          snapshotId: input.from ?? options.snapshot ?? null,
+          ttlSeconds: input.lifetimeMinutes ? Math.round(input.lifetimeMinutes * 60) : null,
+          idleTimeoutSeconds: options.idleTimeoutMinutes ? Math.round(options.idleTimeoutMinutes * 60) : -1,
+          metadata: Object.fromEntries(Object.entries(input.labels).map(([k, v]) => [k.slice(0, 63), v.slice(0, 63)])),
+          firewall: { rules: [{ action: "allow", source: {}, destination: { public: true } }] },
+        }),
+      );
+      return created.vmId;
+    },
+
+    async lookup({ id, name }): Promise<MachineInfo> {
+      const data = await call("VM lookup", () => sdk().vms.get(id ?? name ?? ""));
+      return { id: data.id, state: stateOf(data.state) };
+    },
+
+    async wake(id) {
+      await call("VM start", () => vm(id).start());
+    },
+
+    async exec(id, script, { timeoutMs }): Promise<ExecResult> {
+      const r = await call("exec", () => vm(id).exec({ command: bash(script), linuxUser: options.user ?? "root", timeoutMs }));
+      const timedOut = r.statusCode === null || r.statusCode === undefined;
+      return { code: timedOut ? null : r.statusCode!, stdout: r.stdout ?? "", stderr: r.stderr ?? "", timedOut };
+    },
+
+    async write(id, path, data) {
+      // Large files go up in resumable chunks (the SDK switches over above 8 MiB).
+      try {
+        await call(`write ${path}`, () => vm(id).fs.writeFile(path, data));
+      } catch (error) {
+        // Most likely a missing parent directory: create it and try once more.
+        const dir = path.slice(0, path.lastIndexOf("/"));
+        if (!dir) throw error;
+        const r = await provider.exec(id, `mkdir -p -- ${quote(dir)}`, { timeoutMs: 30_000 });
+        if (r.code !== 0) throw error;
+        await call(`write ${path}`, () => vm(id).fs.writeFile(path, data));
+      }
+    },
+
+    async read(id, path) {
+      return call(`read ${path}`, () => vm(id).fs.readFile(path));
+    },
+
+    async destroy(id) {
+      try {
+        await call("VM delete", () => vm(id).delete());
+      } catch (error) {
+        if (error instanceof ProviderError && error.code === "not_found") return;
+        throw error;
+      }
+    },
+  };
+  return provider;
+}

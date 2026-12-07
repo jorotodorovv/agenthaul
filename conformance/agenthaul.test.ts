@@ -1,7 +1,7 @@
 import { describe, expect, test } from "vitest";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import { ssh } from "../src/providers/ssh.js";
+import { hostId, ssh } from "../src/providers/ssh.js";
 import { makeCtx, type CheckConfig } from "../src/config.js";
 import { acquire } from "../src/core/machine.js";
 import { probe } from "../src/core/probe.js";
@@ -10,7 +10,7 @@ import { runRemote } from "../src/presets/run.js";
 import { gitRepo, tempDir } from "../test/helpers.js";
 import { hosts } from "./hosts.js";
 
-// End to end on real SSH hosts: agenthaul's own jobs over the SSH driver and provider-layer.
+// End to end on real SSH hosts: agenthaul's own jobs over the SSH driver.
 describe.skipIf(hosts.length < 2)("agenthaul on ssh hosts", { timeout: 180_000 }, () => {
   const provider = () => ssh({ hosts: hosts.slice(0, 2), hostKeyChecking: "no" });
   const repo = gitRepo(
@@ -20,7 +20,7 @@ describe.skipIf(hosts.length < 2)("agenthaul on ssh hosts", { timeout: 180_000 }
   const ctx = makeCtx(repo);
 
   const config = (steps: Record<string, string>): CheckConfig => ({
-    machine: { provider: provider(), persistent: { key: "agenthaul-it-check" } },
+    machine: { provider: provider(), persistent: { name: hostId(hosts[0]!) } },
     setup: "test -f package.json && echo installed",
     steps,
     forwardEnv: ["FORWARD_ME"],

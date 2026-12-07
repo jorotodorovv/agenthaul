@@ -35,3 +35,58 @@ export function bashAt(home: string, script: string): { code: number; stdout: st
   const r = spawnSync("bash", ["-c", script], { env: { ...process.env, HOME: home } });
   return { code: r.status ?? 1, stdout: r.stdout.toString(), stderr: r.stderr.toString() };
 }
+
+/**
+ * A provider whose "machine" is this computer: scripts run under bash with HOME set to `home`,
+ * each in its own process group so a timeout can kill everything it started. For unit tests of
+ * the layers above providers (jobs, Machine.sh, queues).
+ */
+export function localProvider(home: string, maxExecMs = 60_000): import("../src/core/provider.js").Provider {
+  const { spawn } = require("node:child_process") as typeof import("node:child_process");
+  const fs = require("node:fs") as typeof import("node:fs");
+  const path = require("node:path") as typeof import("node:path");
+  const { ProviderError } = require("../src/core/provider.js") as typeof import("../src/core/provider.js");
+  return {
+    name: "local",
+    maxExecMs,
+    async create() {
+      return "local";
+    },
+    async lookup({ id, name }) {
+      if ((id ?? name) !== "local") throw new ProviderError(`No machine ${id ?? name}`, "not_found", "local");
+      return { id: "local", state: "running" };
+    },
+    async wake() {},
+    exec(_id, script, { timeoutMs }) {
+      return new Promise((resolve) => {
+        const child = spawn("bash", ["-c", script], { env: { ...process.env, HOME: home }, cwd: home, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+        let stdout = "";
+        let stderr = "";
+        let timedOut = false;
+        child.stdout.on("data", (b: Buffer) => (stdout += b.toString()));
+        child.stderr.on("data", (b: Buffer) => (stderr += b.toString()));
+        const timer = setTimeout(() => {
+          timedOut = true;
+          try {
+            process.kill(-child.pid!, "SIGKILL");
+          } catch {
+            // Already gone.
+          }
+        }, timeoutMs);
+        child.on("close", (code) => {
+          clearTimeout(timer);
+          resolve({ code: timedOut ? null : code, stdout, stderr, timedOut });
+        });
+      });
+    },
+    async write(_id, file, data) {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, data);
+    },
+    async read(_id, file) {
+      if (!fs.existsSync(file)) throw new ProviderError(`No such file: ${file}`, "not_found", "local");
+      return new Uint8Array(fs.readFileSync(file));
+    },
+    async destroy() {},
+  };
+}

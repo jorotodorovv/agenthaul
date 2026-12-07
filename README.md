@@ -5,14 +5,14 @@ Haul heavy dev work off your laptop. agenthaul uploads your working tree to a cl
 ```sh
 bunx agenthaul check typecheck test        # your repo's checks, on a remote machine
 bunx agenthaul run -- ./gradlew assembleDebug --artifact 'app/build/outputs/**/*.apk'
-vm=$(bunx agenthaul phone up)              # a cloud Android phone, in about 40 seconds
+vm=$(bunx agenthaul phone up)              # a cloud Android phone, in about 30 seconds
 bunx agenthaul phone open "$vm" exp://u.expo.dev/...
 bunx agenthaul phone shot "$vm" home.png
 bunx agenthaul publish --pr 123 home.png::"Home, dark mode"
 bunx agenthaul phone down "$vm"
 ```
 
-Machines come from [provider-layer](https://github.com/jorotodorovv/agenthaul) (one TypeScript API over E2B, Daytona, Vercel Sandbox, Modal, Instabox, Freestyle and others), plus a built-in SSH driver for any Linux host you can `ssh` into: Oracle Cloud, a Google Cloud VM, a home server, exe.dev.
+Machines come from three built-in providers: [Freestyle](https://freestyle.sh) VMs (through Freestyle's own SDK), [Instabox](https://instabox.sh) machines (through its REST API), and any Linux host you can `ssh` into: Oracle Cloud, a Google Cloud VM, a home server, exe.dev. Adding another is one small interface (see [Providers](#providers)).
 
 ## Why
 
@@ -23,7 +23,8 @@ Machines come from [provider-layer](https://github.com/jorotodorovv/agenthaul) (
 ## Install
 
 ```sh
-bun add -d agenthaul agenthaul-providers
+bun add -d agenthaul
+bun add -d freestyle    # only if you use Freestyle machines
 ```
 
 It needs Node 22+ or Bun. A TypeScript config file needs Bun (or Node 23.6+); `agenthaul.config.mjs` works everywhere.
@@ -33,8 +34,8 @@ It needs Node 22+ or Bun. A TypeScript config file needs Bun (or Node 23.6+); `a
 `agenthaul.config.ts` at the repository root:
 
 ```ts
-import { instabox } from "agenthaul-providers/instabox";
-import { freestyle } from "agenthaul-providers/freestyle";
+import { instabox } from "agenthaul/instabox";
+import { freestyle } from "agenthaul/freestyle";
 import { defineConfig, fromEnv, githubBranchSink } from "agenthaul";
 
 export default defineConfig({
@@ -68,17 +69,32 @@ export default defineConfig({
 | Spec | Behaviour |
 |---|---|
 | `{ provider, from?, lifetimeMinutes? }` | A fresh machine per run, deleted at the end. `lifetimeMinutes` is enforced by the provider, so a crashed run still cleans up. |
-| `{ provider, persistent: { id \| name \| key } }` | One long-lived machine. Its disk keeps package and build caches. Runs queue first-come, first-served; the queue lives on the machine, so every laptop and CI job shares it. |
+| `{ provider, persistent: { id \| name } }` | One long-lived machine, woken if it is paused. Its disk keeps package and build caches. Runs queue first-come, first-served; the queue lives on the machine, so every laptop and CI job shares it. |
 
-Any provider-layer provider works. For plain hosts:
+Work that outlasts a provider's per-command limit (Freestyle allows 5 minutes, Instabox 10) runs as a detached job on the machine: agenthaul starts it, then polls for its output, so a 40-minute build or a dropped connection doesn't kill it.
+
+### Providers
+
+| Provider | Import | Notes |
+|---|---|---|
+| Freestyle | `freestyle({ apiKey?, snapshot?, user?, idleTimeoutMinutes? })` from `agenthaul/freestyle` | Needs the `freestyle` package. VMs have KVM and named snapshots, so this is the phone provider. Commands run as `root` unless you set `user`. |
+| Instabox | `instabox({ apiKey?, template? })` from `agenthaul/instabox` | No extra package. A named machine (`persistent: { name }`) makes a good shared check machine; agenthaul wakes it when it is suspended. |
+| SSH | `ssh({ hosts, hostKeyChecking?, sshArgs? })` from `agenthaul/ssh` | Any Linux host with bash and `setsid`. See below. |
+
+API keys default to `FREESTYLE_API_KEY` and `INSTABOX_API_KEY` in the environment; pass `fromEnv(...)` to read them from `.env.local` too.
+
+For plain hosts:
 
 ```ts
-import { ssh } from "agenthaul";
+import { ssh } from "agenthaul/ssh";
 const pool = ssh({ hosts: [{ host: "oci-box.example.com", user: "ubuntu" }] });
-// check: { machine: { provider: pool, persistent: { key: "checks" } }, ... }
+// One shared host:   check: { machine: { provider: pool, persistent: { name: "ubuntu@oci-box.example.com" } }, ... }
+// Any free host:     run:   { machine: { provider: pool } }
 ```
 
-The SSH driver passes provider-layer's conformance suite. It uses your SSH config and agent, trusts a host key on first contact and refuses a changed one, and needs `/workspace` on the host (it creates it with passwordless `sudo` when it can).
+A persistent spec names one host, and the on-machine queue shares it. An ephemeral spec claims any free host in the pool (an atomic `mkdir` on the host, so laptops and CI never claim the same one) and, at the end, kills the processes it started and frees the host; the host's disk and caches stay. The driver uses your SSH config and agent and reuses one connection per host. It trusts a host key on first contact and refuses a changed one.
+
+A provider is an object with nine members (`name`, `maxExecMs`, `create`, `lookup`, `wake`, `exec`, `write`, `read`, `destroy`, plus optional `images` for named snapshots); see [`src/core/provider.ts`](src/core/provider.ts). [`conformance/suite.ts`](conformance/suite.ts) is the test suite every provider must pass.
 
 ## Commands
 
@@ -109,7 +125,7 @@ Progress goes to stderr and results to stdout, so `vm=$(agenthaul phone up)` wor
 
 ## Phones need KVM
 
-The Android emulator needs hardware virtualization inside the machine. Most sandbox providers run Firecracker microVMs or containers without it. Freestyle VMs have it, and so does any Linux host with `/dev/kvm` reachable over SSH. `agenthaul probe phone` tells you.
+The Android emulator needs hardware virtualization inside the machine. Most sandbox services run Firecracker microVMs or containers without it. Freestyle VMs have it, and so does any Linux host with `/dev/kvm` reachable over SSH. `agenthaul probe phone` tells you. `phone image` builds images only on Freestyle for now; on an SSH host, set up the Android SDK and AVD once (`assets/phone-image.sh` does it) and leave `image` out of the config.
 
 ## Develop
 
@@ -117,8 +133,11 @@ The Android emulator needs hardware virtualization inside the machine. Most sand
 bun install
 bun run typecheck && bun test test/      # unit tests
 bash conformance/hosts.sh up             # four local sshd containers (Docker)
-bun run test:conformance                 # provider-layer conformance + end-to-end jobs over SSH
+bun run test:conformance                 # provider suite + end-to-end jobs over SSH
 bash conformance/hosts.sh down
+
+# The provider suite on the real clouds (one short-lived Freestyle VM; Instabox only uses the named machine):
+AGENTHAUL_LIVE=1 FREESTYLE_API_KEY=... INSTABOX_API_KEY=... INSTABOX_MACHINE=my-box bun run test:conformance live.test.ts
 ```
 
 ## License

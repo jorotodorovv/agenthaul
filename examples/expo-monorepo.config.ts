@@ -4,8 +4,8 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
-import { instabox } from "agenthaul-providers/instabox";
-import { freestyle } from "agenthaul-providers/freestyle";
+import { instabox } from "agenthaul/instabox";
+import { freestyle } from "agenthaul/freestyle";
 import { defineConfig, fromEnv, githubBranchSink, type Ctx } from "agenthaul";
 
 const git = (root: string, ...args: string[]) => spawnSync("git", args, { cwd: root, maxBuffer: 1 << 30 }).stdout;
