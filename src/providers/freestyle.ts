@@ -2,15 +2,17 @@
 // (install it next to agenthaul). Freestyle VMs have /dev/kvm, so they can run the Android
 // emulator, and named snapshots, so the phone image boots in seconds.
 import { Freestyle } from "freestyle";
+import { z } from "zod";
+import { errorMessage } from "../core/json.js";
 import { ProviderError, type ExecResult, type ImageStore, type ListedMachine, type MachineInfo, type MachineState, type Provider } from "../core/provider.js";
 import { bash, quote } from "../core/shell.js";
 
 export interface FreestyleOptions {
   /** Default: FREESTYLE_API_KEY from the environment. */
-  apiKey?: string;
-  baseUrl?: string;
+  apiKey?: string | undefined;
+  baseUrl?: string | undefined;
   /** Snapshot new machines boot from when a spec gives no `from`. Default: Freestyle's `freestyle/ubuntu`. */
-  snapshot?: string;
+  snapshot?: string | undefined;
   /** Linux user commands run as. Default `root`. */
   user?: string;
   /** Pause a machine after this long without network activity. Default: never. */
@@ -67,7 +69,7 @@ export interface FreestyleVm {
 
 const NAME = "freestyle";
 const fail = (message: string, code: ProviderError["code"], cause?: unknown) => new ProviderError(message, code, NAME, { cause });
-const status = (error: unknown) => (error as { status?: unknown }).status;
+const HttpStatusSchema = z.object({ status: z.number() });
 
 /** Freestyle errors as ProviderErrors; a 404 becomes `not_found`. */
 async function call<T>(what: string, fn: () => Promise<T>): Promise<T> {
@@ -75,10 +77,11 @@ async function call<T>(what: string, fn: () => Promise<T>): Promise<T> {
     return await fn();
   } catch (error) {
     if (error instanceof ProviderError) throw error;
-    const s = status(error);
+    const parsed = HttpStatusSchema.safeParse(error);
+    const s = parsed.success ? parsed.data.status : undefined;
     const code: ProviderError["code"] =
-      s === 404 ? "not_found" : s === 429 ? "quota" : typeof s === "number" && s >= 500 ? "unavailable" : typeof s === "number" ? "provider" : "unavailable";
-    throw fail(`Freestyle ${what} failed: ${(error as Error).message}`, code, error);
+      s === 404 ? "not_found" : s === 429 ? "quota" : s !== undefined && s >= 500 ? "unavailable" : s !== undefined ? "provider" : "unavailable";
+    throw fail(`Freestyle ${what} failed: ${errorMessage(error)}`, code, error);
   }
 }
 
@@ -95,7 +98,10 @@ export function freestyle(options: FreestyleOptions = {}): Provider & { images: 
     if (client) return client;
     const apiKey = (options.apiKey ?? process.env.FREESTYLE_API_KEY)?.trim();
     if (!apiKey) throw fail("No Freestyle API key: set FREESTYLE_API_KEY or pass apiKey.", "invalid");
-    client = new Freestyle({ apiKey, baseUrl: options.baseUrl }) as unknown as FreestyleClient;
+    client = new Freestyle({
+      apiKey,
+      ...(options.baseUrl !== undefined ? { baseUrl: options.baseUrl } : {}),
+    }) as unknown as FreestyleClient;
     return client;
   };
   const vm = (id: string) => sdk().vms.ref(id);
@@ -156,8 +162,8 @@ export function freestyle(options: FreestyleOptions = {}): Provider & { images: 
 
     async exec(id, script, { timeoutMs }): Promise<ExecResult> {
       const r = await call("exec", () => vm(id).exec({ command: bash(script), linuxUser: options.user ?? "root", timeoutMs }));
-      const timedOut = r.statusCode === null || r.statusCode === undefined;
-      return { code: timedOut ? null : r.statusCode!, stdout: r.stdout ?? "", stderr: r.stderr ?? "", timedOut };
+      const code = r.statusCode ?? null;
+      return { code, stdout: r.stdout ?? "", stderr: r.stderr ?? "", timedOut: code === null };
     },
 
     async write(id, path, data) {

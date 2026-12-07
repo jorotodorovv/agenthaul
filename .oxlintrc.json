@@ -1,0 +1,40 @@
+{
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "plugins": ["typescript", "import"],
+  "categories": {
+    "correctness": "error",
+    "suspicious": "error"
+  },
+  "rules": {
+    "no-console": "error",
+    "typescript/no-explicit-any": "error",
+    "typescript/no-non-null-assertion": "error",
+    "no-unused-vars": "off",
+    "typescript/no-unused-vars": "off"
+  },
+  "overrides": [
+    {
+      "files": ["src/core/**/*.ts"],
+      "rules": {
+        "no-restricted-imports": [
+          "error",
+          {
+            "patterns": [
+              {
+                "group": ["**/providers/*", "**/providers/**", "**/presets/*", "**/presets/**", "**/sinks/*", "**/sinks/**", "**/reporters/*", "**/reporters/**"],
+                "message": "src/core/ must remain free of provider, preset, sink, and reporter imports."
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "files": ["test/**/*.ts", "conformance/**/*.ts", "examples/**/*.ts"],
+      "rules": {
+        "typescript/no-non-null-assertion": "off"
+      }
+    }
+  ],
+  "ignorePatterns": ["dist", "node_modules"]
+}

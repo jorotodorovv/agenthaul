@@ -1,16 +1,19 @@
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { CheckConfig, Ctx } from "../config.js";
 import { acquire, isPersistent, type Machine } from "../core/machine.js";
 import { takeLease, type Lease } from "../core/lease.js";
-import { uploadTree } from "../core/workspace.js";
+import { repoName, uploadTree } from "../core/workspace.js";
 import type { SyncOptions } from "../core/sync.js";
 import { exportsFor, quote } from "../core/shell.js";
 import { log, seconds } from "../core/log.js";
 
 /** Runs on one shared machine wait in this queue, whatever command they are. */
 export const MACHINE_QUEUE = "machine";
+
+const LOCKFILES = ["package.json", "bun.lock", "bun.lockb", "package-lock.json", "pnpm-lock.yaml", "yarn.lock"] as const;
 
 export interface CheckResult {
   ok: boolean;
@@ -37,6 +40,22 @@ export function statusLine(name: string, ok: boolean, ms: number): string {
 
 export function tail(text: string, lines: number): string[] {
   return text.trimEnd().split("\n").slice(-lines);
+}
+
+function setupDigest(root: string, setupScript: string): { hash: string; hasPackageJson: boolean } {
+  const h = createHash("sha256");
+  h.update(setupScript);
+  let hasPackageJson = false;
+  for (const name of LOCKFILES) {
+    const full = join(root, name);
+    if (!existsSync(full)) continue;
+    if (name === "package.json") hasPackageJson = true;
+    h.update("\0");
+    h.update(name);
+    h.update("\0");
+    h.update(readFileSync(full));
+  }
+  return { hash: h.digest("hex"), hasPackageJson };
 }
 
 /**
@@ -72,26 +91,81 @@ export async function runCheck(
     const ws = await uploadTree(machine, ctx.root, options.sync);
     log(`Machine ${machine.id} ready in ${seconds(Date.now() - started)} (${ws.files} files, ${(ws.bytes / 1048576).toFixed(1)} MB)`);
 
+    const activeMachine = machine;
     const env = { CI: "1", ...expandHome(config.env ?? {}, ws.home), ...forwarded };
     const deadline = started + timeoutMinutes * 60_000;
-    const runStep = async (name: string, script: string): Promise<boolean> => {
+
+    interface StepOutcome {
+      name: string;
+      ok: boolean;
+      ms: number;
+      timedOut: boolean;
+      file: string;
+    }
+
+    const executeStep = async (name: string, script: string): Promise<StepOutcome> => {
       const file = join(logs, `${name}.log`);
       appendFileSync(file, "");
       const t = Date.now();
-      const r = await machine!.job(`${exportsFor(env)} cd ${quote(ws.dir)} && { ${script}\n} 2>&1`, {
+      const r = await activeMachine.job(`${exportsFor(env)} cd ${quote(ws.dir)} && { ${script}\n} 2>&1`, {
         name: `check-${name}-${Date.now()}`,
         timeoutMs: Math.max(60_000, deadline - Date.now()),
         onLine: (line) => appendFileSync(file, `${line}\n`),
       });
-      const ok = r.code === 0 && !r.timedOut;
-      results.push({ name, ok, ms: Date.now() - t });
-      process.stdout.write(`${statusLine(name, ok, Date.now() - t)}${r.timedOut ? " (timed out)" : ""}\n`);
-      if (!ok) for (const line of tail(readFileSync(file, "utf8"), config.tailLines ?? 30)) process.stdout.write(`    ${line}\n`);
-      return ok;
+      return {
+        name,
+        ok: r.code === 0 && !r.timedOut,
+        ms: Date.now() - t,
+        timedOut: r.timedOut,
+        file,
+      };
     };
 
-    if (config.setup && !(await runStep("setup", config.setup))) return { ok: false, steps: results, logs };
-    for (const step of steps) await runStep(step, config.steps[step]!);
+    const reportStep = (o: StepOutcome): void => {
+      results.push({ name: o.name, ok: o.ok, ms: o.ms });
+      process.stdout.write(`${statusLine(o.name, o.ok, o.ms)}${o.timedOut ? " (timed out)" : ""}\n`);
+      if (!o.ok) {
+        for (const line of tail(readFileSync(o.file, "utf8"), config.tailLines ?? 30)) {
+          process.stdout.write(`    ${line}\n`);
+        }
+      }
+    };
+
+    if (config.setup) {
+      const { hash, hasPackageJson } = setupDigest(ctx.root, config.setup);
+      const setupMarker = `${ws.home}/.agenthaul/manifests/${repoName(ctx.root)}.setup`;
+      const checkCmd = hasPackageJson
+        ? `test -d ${quote(`${ws.dir}/node_modules`)} && cat ${quote(setupMarker)} 2>/dev/null || true`
+        : `cat ${quote(setupMarker)} 2>/dev/null || true`;
+      const current = (await activeMachine.sh(checkCmd)).stdout.trim();
+      if (current === hash) {
+        results.push({ name: "setup", ok: true, ms: 0 });
+        process.stdout.write(`${statusLine("setup", true, 0)} (cached)\n`);
+      } else {
+        const outcome = await executeStep("setup", config.setup);
+        reportStep(outcome);
+        if (!outcome.ok) {
+          await activeMachine.sh(`rm -f ${quote(setupMarker)}`).catch(() => undefined);
+          return { ok: false, steps: results, logs };
+        }
+        await activeMachine.write(setupMarker, hash);
+      }
+    }
+
+    if (config.parallel && steps.length > 1) {
+      const outcomes = await Promise.all(
+        steps.flatMap((step) => {
+          const script = config.steps[step];
+          return script !== undefined ? [executeStep(step, script)] : [];
+        }),
+      );
+      for (const o of outcomes) reportStep(o);
+    } else {
+      for (const step of steps) {
+        const script = config.steps[step];
+        if (script !== undefined) reportStep(await executeStep(step, script));
+      }
+    }
     return { ok: results.every((s) => s.ok), steps: results, logs };
   } finally {
     await lease?.release();

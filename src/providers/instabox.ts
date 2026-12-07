@@ -2,16 +2,18 @@
 // No package to install. Machines are Firecracker microVMs with a persistent disk, so a named
 // machine is a good persistent check machine: its caches survive between runs and suspensions.
 import { randomUUID } from "node:crypto";
+import { z } from "zod";
 import { ProviderError, type ExecResult, type ListedMachine, type MachineInfo, type MachineState, type Provider } from "../core/provider.js";
+import { errorMessage, parseJson, tryParseJson } from "../core/json.js";
 import { sleep } from "../core/log.js";
 
 export interface InstaboxOptions {
   /** Default: INSTABOX_API_KEY from the environment. */
-  apiKey?: string;
+  apiKey?: string | undefined;
   /** Default: INSTABOX_API_URL, else https://api.instabox.sh. */
-  baseUrl?: string;
+  baseUrl?: string | undefined;
   /** Template for new machines when a spec gives no `from` (a snapshot id `sn_...` or a template id). */
-  template?: string;
+  template?: string | undefined;
   /** For tests. */
   fetch?: typeof fetch;
 }
@@ -37,21 +39,49 @@ interface Request {
   signal?: AbortSignal;
 }
 
-interface Operation {
-  id: string;
-  machineId: string;
-  state: string;
-  error?: string;
-}
+const OperationErrorSchema = z.union([z.string(), z.object({ code: z.string().optional() })]);
 
-interface ApiMachine {
-  id: string;
-  name: string;
-  state: string;
-  metadata?: Record<string, string>;
-  createdAt?: string;
-  deleteAt?: string | null;
-}
+const OperationSchema = z.object({
+  id: z.string(),
+  machineId: z.string(),
+  state: z.string(),
+  error: OperationErrorSchema.optional(),
+});
+type Operation = z.infer<typeof OperationSchema>;
+
+const ApiMachineSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  state: z.string(),
+  metadata: z.record(z.string(), z.string()).optional(),
+  createdAt: z.string().optional(),
+  deleteAt: z.string().nullish(),
+});
+type ApiMachine = z.infer<typeof ApiMachineSchema>;
+
+const MachineListPageSchema = z.object({
+  machines: z.array(ApiMachineSchema).optional(),
+  nextCursor: z.string().nullish(),
+});
+
+const ErrorBodySchema = z.object({
+  error: z
+    .object({
+      code: z.string().optional(),
+      message: z.string().optional(),
+    })
+    .optional(),
+});
+
+const SseDataSchema = z.object({ data: z.string() });
+const SseExitSchema = z.object({
+  timedOut: z.boolean().optional(),
+  exitCode: z.number().optional(),
+});
+const SseErrorSchema = z.object({
+  code: z.string().optional(),
+  error: z.object({ code: z.string().optional() }).optional(),
+});
 
 export function stateOf(state: string): MachineState {
   if (state === "running") return "running";
@@ -83,15 +113,9 @@ export class SseParser {
 }
 
 function errorOf(status: number, body: string): ProviderError {
-  let code = "unknown";
-  let message = "";
-  try {
-    const parsed = JSON.parse(body) as { error?: { code?: unknown; message?: unknown } };
-    if (typeof parsed.error?.code === "string") code = parsed.error.code;
-    if (typeof parsed.error?.message === "string") message = parsed.error.message;
-  } catch {
-    // Not JSON; the status says enough.
-  }
+  const parsed = tryParseJson(body, ErrorBodySchema);
+  const code = parsed?.error?.code ?? "unknown";
+  const message = parsed?.error?.message ?? "";
   const kind: ProviderError["code"] =
     status === 404 || code === "not_found"
       ? "not_found"
@@ -139,7 +163,7 @@ export function instabox(options: InstaboxOptions = {}): Provider {
         res = await doFetch(url, {
           method: req.method,
           headers,
-          body,
+          ...(body !== undefined ? { body } : {}),
           signal: req.signal ? AbortSignal.any([req.signal, timeout]) : timeout,
           redirect: "error",
         });
@@ -149,7 +173,7 @@ export function instabox(options: InstaboxOptions = {}): Provider {
           await sleep(500 * 2 ** attempt);
           continue;
         }
-        throw fail(`Instabox ${req.method} ${req.path} failed: ${(error as Error).message}`, timeout.aborted ? "timeout" : "unavailable", error);
+        throw fail(`Instabox ${req.method} ${req.path} failed: ${errorMessage(error)}`, timeout.aborted ? "timeout" : "unavailable", error);
       }
       if (res.ok) return res;
       const text = await res.text().catch(() => "");
@@ -163,9 +187,14 @@ export function instabox(options: InstaboxOptions = {}): Provider {
     }
   }
 
-  async function json<T>(req: Request): Promise<T> {
+  async function json<T>(req: Request, schema: z.ZodType<T>): Promise<T> {
     const text = await (await send(req)).text();
-    return (text ? JSON.parse(text) : undefined) as T;
+    if (!text) throw fail(`Instabox ${req.method} ${req.path} returned an empty response`, "provider");
+    try {
+      return parseJson(text, schema, `Instabox ${req.method} ${req.path} response`);
+    } catch (error) {
+      throw fail(errorMessage(error), "provider", error);
+    }
   }
 
   /** Long-polls an asynchronous operation until it succeeds; throws when it fails. */
@@ -173,10 +202,13 @@ export function instabox(options: InstaboxOptions = {}): Provider {
     const deadline = Date.now() + OPERATION_TIMEOUT_MS;
     while (op.state !== "succeeded" && op.state !== "failed") {
       if (Date.now() > deadline) throw fail(`Instabox operation ${op.id} did not finish in time`, "timeout");
-      op = await json<Operation>({ method: "GET", path: `/v1/operations/${encodeURIComponent(op.id)}`, query: { wait: "25s" }, timeoutMs: 40_000 });
+      op = await json(
+        { method: "GET", path: `/v1/operations/${encodeURIComponent(op.id)}`, query: { wait: "25s" }, timeoutMs: 40_000 },
+        OperationSchema,
+      );
     }
     if (op.state === "failed") {
-      const code = typeof op.error === "object" && op.error ? (op.error as { code?: string }).code : op.error;
+      const code = typeof op.error === "string" ? op.error : op.error?.code;
       throw fail(`Instabox operation ${op.id} failed${code ? ` (${code})` : ""}`, "provider");
     }
     return op;
@@ -187,11 +219,14 @@ export function instabox(options: InstaboxOptions = {}): Provider {
   async function byName(name: string): Promise<ApiMachine> {
     let cursor: string | undefined;
     do {
-      const page = await json<{ machines?: ApiMachine[]; nextCursor?: string | null }>({
-        method: "GET",
-        path: "/v1/machines",
-        query: { limit: "200", cursor },
-      });
+      const page = await json(
+        {
+          method: "GET",
+          path: "/v1/machines",
+          query: { limit: "200", cursor },
+        },
+        MachineListPageSchema,
+      );
       const hit = page.machines?.find((m) => m.name === name && m.state !== "deleting");
       if (hit) return hit;
       cursor = page.nextCursor ?? undefined;
@@ -201,7 +236,7 @@ export function instabox(options: InstaboxOptions = {}): Provider {
 
   async function destroy(id: string): Promise<void> {
     try {
-      await settle(await json<Operation>({ method: "DELETE", path: machinePath(id), idempotent: true, confirmDelete: id }));
+      await settle(await json({ method: "DELETE", path: machinePath(id), idempotent: true, confirmDelete: id }, OperationSchema));
     } catch (error) {
       if (error instanceof ProviderError && error.code === "not_found") return;
       throw error;
@@ -218,7 +253,7 @@ export function instabox(options: InstaboxOptions = {}): Provider {
       if (from?.startsWith("sn_")) body.snapshotId = from;
       else if (from) body.templateId = from;
       if (input.lifetimeMinutes) body.deleteAfterSeconds = Math.min(86_400, Math.max(60, Math.round(input.lifetimeMinutes * 60)));
-      const op = await json<Operation>({ method: "POST", path: "/v1/machines", json: body, idempotent: true });
+      const op = await json({ method: "POST", path: "/v1/machines", json: body, idempotent: true }, OperationSchema);
       try {
         await settle(op);
       } catch (error) {
@@ -229,14 +264,14 @@ export function instabox(options: InstaboxOptions = {}): Provider {
     },
 
     async lookup({ id, name }): Promise<MachineInfo> {
-      const m = id ? await json<ApiMachine>({ method: "GET", path: machinePath(id) }) : await byName(name ?? "");
+      const m = id ? await json({ method: "GET", path: machinePath(id) }, ApiMachineSchema) : await byName(name ?? "");
       return { id: m.id, state: stateOf(m.state) };
     },
 
     async wake(id) {
-      const m = await json<ApiMachine>({ method: "GET", path: machinePath(id) });
+      const m = await json({ method: "GET", path: machinePath(id) }, ApiMachineSchema);
       const action = m.state === "suspended" || m.state === "suspending" ? "resume" : m.state === "stopped" ? "start" : undefined;
-      if (action) await settle(await json<Operation>({ method: "POST", path: `${machinePath(id)}/${action}`, idempotent: true }));
+      if (action) await settle(await json({ method: "POST", path: `${machinePath(id)}/${action}`, idempotent: true }, OperationSchema));
     },
 
     async exec(id, script, { timeoutMs }): Promise<ExecResult> {
@@ -245,20 +280,18 @@ export function instabox(options: InstaboxOptions = {}): Provider {
       let exit: { code: number | null; timedOut: boolean } | undefined;
       let failure: string | undefined;
       const parser = new SseParser((event, data) => {
-        let value: Record<string, unknown>;
-        try {
-          value = JSON.parse(data) as Record<string, unknown>;
-        } catch {
-          return;
-        }
         if (event === "stdout" || event === "stderr") {
-          if (typeof value.data === "string") (event === "stdout" ? stdout : stderr).push(value.data);
+          const parsed = tryParseJson(data, SseDataSchema);
+          if (parsed) (event === "stdout" ? stdout : stderr).push(parsed.data);
         } else if (event === "exit") {
-          const timedOut = value.timedOut === true;
-          exit = { code: !timedOut && typeof value.exitCode === "number" ? value.exitCode : null, timedOut };
+          const parsed = tryParseJson(data, SseExitSchema);
+          if (parsed) {
+            const timedOut = parsed.timedOut === true;
+            exit = { code: !timedOut && parsed.exitCode !== undefined ? parsed.exitCode : null, timedOut };
+          }
         } else if (event === "error") {
-          const e = (value.error ?? value) as { code?: unknown };
-          failure = typeof e.code === "string" ? e.code : "unknown";
+          const parsed = tryParseJson(data, SseErrorSchema);
+          failure = parsed?.error?.code ?? parsed?.code ?? "unknown";
         }
       });
       const client = new AbortController();
@@ -284,10 +317,11 @@ export function instabox(options: InstaboxOptions = {}): Provider {
         if (!reader) throw fail("Instabox exec returned no stream", "provider");
         const decoder = new TextDecoder();
         try {
-          while (!exit && !failure) {
+          for (;;) {
             const chunk = await reader.read();
             if (chunk.done) break;
             parser.push(decoder.decode(chunk.value, { stream: true }));
+            if (exit || failure) break;
           }
         } catch (error) {
           if (client.signal.aborted) return timedOut();
@@ -326,11 +360,14 @@ export function instabox(options: InstaboxOptions = {}): Provider {
       const all: ListedMachine[] = [];
       let cursor: string | undefined;
       do {
-        const page = await json<{ machines?: ApiMachine[]; nextCursor?: string | null }>({
-          method: "GET",
-          path: "/v1/machines",
-          query: { limit: "200", cursor },
-        });
+        const page = await json(
+          {
+            method: "GET",
+            path: "/v1/machines",
+            query: { limit: "200", cursor },
+          },
+          MachineListPageSchema,
+        );
         for (const m of page.machines ?? []) {
           if (m.state === "deleting") continue;
           all.push({

@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { z } from "zod";
 import { loadConfig, makeCtx, type AgenthaulConfig, type Ctx } from "./config.js";
+import { errorMessage, parseJson } from "./core/json.js";
 import { acquire } from "./core/machine.js";
 import { probe } from "./core/probe.js";
 import { formatReapTable, reap } from "./core/reaper.js";
@@ -27,7 +29,8 @@ Usage: agenthaul [--config <file>] <command> [args]
   phone up                         boot a cloud phone; prints its id
   phone open <id> <url>            open an exp:// or https:// URL in Expo Go (--browser: default handler)
   phone ui <id>                    on-screen labels with tap points ("x y label")
-  phone tap <id> <label> [n]       tap the nth element with that exact label
+  phone tap <id> <label> [n] [--retries <n>] [--retry-delay-ms <ms>]
+                                   tap the nth element with that exact label
   phone type <id> <text>           type into the focused field
   phone type-env <id> <VAR>        type a value from the environment or .env.local without printing it
   phone shot <id> <file.png>       save a screenshot here
@@ -57,13 +60,17 @@ export function parseArgs(argv: readonly string[], booleans: readonly string[] =
   const flags = new Map<string, string[]>();
   let rest: string[] = [];
   for (let i = 0; i < argv.length; i++) {
-    const a = argv[i]!;
+    const a = argv[i];
+    if (a === undefined) continue;
     if (a === "--") {
       rest = argv.slice(i + 1);
       break;
     }
     if (a.startsWith("--") && a.length > 2) {
-      const [name, inline] = a.slice(2).split(/=(.*)/s, 2) as [string, string | undefined];
+      const rawFlag = a.slice(2);
+      const eq = rawFlag.indexOf("=");
+      const name = eq >= 0 ? rawFlag.slice(0, eq) : rawFlag;
+      const inline = eq >= 0 ? rawFlag.slice(eq + 1) : undefined;
       const value = inline ?? (booleans.includes(name) ? "true" : argv[++i]);
       if (value === undefined) throw new Error(`--${name} needs a value`);
       flags.set(name, [...(flags.get(name) ?? []), value]);
@@ -83,6 +90,15 @@ export function rawAfter(argv: readonly string[], prefix: readonly string[]): st
     if (prefix.every((p, j) => argv[i + j] === p)) return argv.slice(i + prefix.length);
   }
   return [];
+}
+
+const PackageJsonSchema = z.object({ version: z.string() });
+const PositiveIntSchema = z.coerce.number().int().positive();
+
+export function parsePositiveInt(raw: string, what: string): number {
+  const result = PositiveIntSchema.safeParse(raw);
+  if (!result.success) throw new Error(`Invalid ${what}: "${raw}" (expected a positive integer).`);
+  return result.data;
 }
 
 function need<T>(value: T | undefined, what: string): T {
@@ -115,9 +131,16 @@ async function phone(config: AgenthaulConfig, ctx: Ctx, args: Parsed, argv: read
       case "ui":
         process.stdout.write(`${await p.ui()}\n`);
         return 0;
-      case "tap":
-        await p.tap(need(more[0], "label"), more[1] ? Number(more[1]) : 1);
+      case "tap": {
+        const nth = more[1] !== undefined ? parsePositiveInt(more[1], "tap match index") : 1;
+        const retriesRaw = one(args, "retries");
+        const delayRaw = one(args, "retry-delay-ms");
+        await p.tap(need(more[0], "label"), nth, {
+          ...(retriesRaw !== undefined ? { retries: parsePositiveInt(retriesRaw, "--retries") } : {}),
+          ...(delayRaw !== undefined ? { delayMs: parsePositiveInt(delayRaw, "--retry-delay-ms") } : {}),
+        });
         return 0;
+      }
       case "type":
         await p.type(need(rawAfter(argv, ["phone", sub ?? "", id ?? ""])[0], "text"));
         return 0;
@@ -166,7 +189,7 @@ export async function main(argv: readonly string[]): Promise<number> {
   const args = parseArgs(argv, ["full", "browser", "help", "version", "dry-run", "list", "all", "json"]);
   const [command, ...positional] = args.positional;
   if (command === "version" || one(args, "version")) {
-    const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string };
+    const pkg = parseJson(readFileSync(new URL("../package.json", import.meta.url), "utf8"), PackageJsonSchema, "package.json");
     process.stdout.write(`${pkg.version}\n`);
     return 0;
   }
@@ -180,7 +203,12 @@ export async function main(argv: readonly string[]): Promise<number> {
 
   switch (command) {
     case "check": {
-      const r = await runCheck(need(config.check, "check config"), ctx, positional, { sync: config.sync });
+      const r = await runCheck(
+        need(config.check, "check config"),
+        ctx,
+        positional,
+        config.sync !== undefined ? { sync: config.sync } : {},
+      );
       return r.ok ? 0 : 1;
     }
     case "run": {
@@ -190,13 +218,16 @@ export async function main(argv: readonly string[]): Promise<number> {
         const v = ctx.env(name);
         if (v !== undefined) env[name] = v;
       }
+      const timeoutRaw = one(args, "timeout");
+      const out = one(args, "out");
+      const artifacts = args.flags.get("artifact");
       return runRemote(spec, ctx, {
         command: need(args.rest.length ? args.rest.join(" ") : undefined, "command after --"),
-        artifacts: args.flags.get("artifact"),
-        out: one(args, "out"),
-        timeoutMinutes: Number(one(args, "timeout") ?? config.run?.timeoutMinutes ?? 30),
+        ...(artifacts !== undefined ? { artifacts } : {}),
+        ...(out !== undefined ? { out } : {}),
+        timeoutMinutes: timeoutRaw !== undefined ? parsePositiveInt(timeoutRaw, "--timeout") : (config.run?.timeoutMinutes ?? 30),
         env,
-        sync: config.sync,
+        ...(config.sync !== undefined ? { sync: config.sync } : {}),
       });
     }
     case "probe": {
@@ -248,11 +279,12 @@ export async function main(argv: readonly string[]): Promise<number> {
       if (!sink) throw new Error(`No sink named ${sinkName} in the config.`);
       const items = need(positional.length ? positional : undefined, "files to publish").map(parseArtifactArg);
       const pr = one(args, "pr");
-      const prefix = one(args, "prefix") ?? (pr ? `pr-${pr}` : "uploads");
+      const prNumber = pr !== undefined ? parsePositiveInt(pr, "--pr") : undefined;
+      const prefix = one(args, "prefix") ?? (prNumber !== undefined ? `pr-${prNumber}` : "uploads");
       const published = await upload(sink, items, prefix);
       for (const p of published) process.stdout.write(`${p.url}\n`);
       const table = markdownTable(published, one(args, "title") ?? "Screenshots");
-      if (pr) log(`Commented: ${await commentOnPr(Number(pr), table)}`);
+      if (prNumber !== undefined) log(`Commented: ${await commentOnPr(prNumber, table)}`);
       if (jobSummary(table)) log("Added to the GitHub job summary.");
       return 0;
     }
@@ -267,7 +299,7 @@ if (invoked.endsWith("cli.js") || invoked.endsWith("cli.ts") || invoked.endsWith
   main(process.argv.slice(2)).then(
     (code) => process.exit(code),
     (error: unknown) => {
-      log(`agenthaul: ${error instanceof Error ? error.message : String(error)}`);
+      log(`agenthaul: ${errorMessage(error)}`);
       process.exit(1);
     },
   );

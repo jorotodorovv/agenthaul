@@ -15,9 +15,7 @@ jobs:
         with:
           bun-version: 1.4.5
       - run: bun install --frozen-lockfile
-      - run: bun run typecheck
-      - run: bun test test/
-      - run: bun run build
+      - run: bun run verify
       - run: node dist/cli.js --version
 
   conformance:

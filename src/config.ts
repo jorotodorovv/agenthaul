@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { z } from "zod";
 import type { MachineSpec } from "./core/machine.js";
 import type { Sink } from "./sinks/types.js";
 import { localEnv } from "./core/env.js";
@@ -26,6 +27,8 @@ export interface CheckConfig {
   forwardEnv?: string[];
   /** Extra environment for the steps. `~/` is expanded to the remote home. */
   env?: Record<string, string>;
+  /** Run independent steps concurrently on the machine. Default false. */
+  parallel?: boolean;
   /** Upper bound for one run, and for how long it holds a shared machine. Default 30. */
   timeoutMinutes?: number;
   /** Lines of a failing step's log to print. Default 30. */
@@ -98,10 +101,118 @@ export function defineConfig(config: AgenthaulConfig): AgenthaulConfig {
   return config;
 }
 
-export const CONFIG_FILES = ["agenthaul.config.ts", "agenthaul.config.mts", "agenthaul.config.js", "agenthaul.config.mjs"];
+const CONFIG_FILES = ["agenthaul.config.ts", "agenthaul.config.mts", "agenthaul.config.js", "agenthaul.config.mjs"];
 
 export function makeCtx(root: string): Ctx {
   return { root, env: (name) => localEnv(name, root) };
+}
+
+const ProviderShapeSchema = z.looseObject({
+  name: z.string().min(1),
+  maxExecMs: z.number().positive(),
+  create: z.custom<(...args: unknown[]) => unknown>((v) => typeof v === "function", "must be a function"),
+  lookup: z.custom<(...args: unknown[]) => unknown>((v) => typeof v === "function", "must be a function"),
+  wake: z.custom<(...args: unknown[]) => unknown>((v) => typeof v === "function", "must be a function"),
+  exec: z.custom<(...args: unknown[]) => unknown>((v) => typeof v === "function", "must be a function"),
+  write: z.custom<(...args: unknown[]) => unknown>((v) => typeof v === "function", "must be a function"),
+  read: z.custom<(...args: unknown[]) => unknown>((v) => typeof v === "function", "must be a function"),
+  destroy: z.custom<(...args: unknown[]) => unknown>((v) => typeof v === "function", "must be a function"),
+});
+
+const EphemeralSpecSchema = z.object({
+  provider: ProviderShapeSchema,
+  from: z.string().optional(),
+  lifetimeMinutes: z.number().positive().optional(),
+  labels: z.record(z.string(), z.string()).optional(),
+});
+
+const PersistentSpecSchema = z.object({
+  provider: ProviderShapeSchema,
+  persistent: z
+    .object({
+      id: z.string().min(1).optional(),
+      name: z.string().min(1).optional(),
+    })
+    .refine((p) => Boolean(p.id || p.name), "persistent machine needs id or name"),
+  queue: z.boolean().optional(),
+});
+
+const MachineSpecSchema = z.union([PersistentSpecSchema, EphemeralSpecSchema]);
+
+const SinkShapeSchema = z.looseObject({
+  name: z.string().min(1),
+  put: z.custom<(...args: unknown[]) => unknown>((v) => typeof v === "function", "must be a function"),
+});
+
+const FnSchema = z.custom<(...args: unknown[]) => unknown>((v) => typeof v === "function", "must be a function");
+
+const AgenthaulConfigSchema = z.object({
+  check: z
+    .object({
+      machine: MachineSpecSchema,
+      setup: z.string().optional(),
+      steps: z.record(z.string(), z.string()),
+      defaultSteps: z.array(z.string()).optional(),
+      forwardEnv: z.array(z.string()).optional(),
+      env: z.record(z.string(), z.string()).optional(),
+      parallel: z.boolean().optional(),
+      timeoutMinutes: z.number().positive().optional(),
+      tailLines: z.number().int().positive().optional(),
+    })
+    .optional(),
+  run: z
+    .object({
+      machine: MachineSpecSchema,
+      timeoutMinutes: z.number().positive().optional(),
+      forwardEnv: z.array(z.string()).optional(),
+    })
+    .optional(),
+  phone: z
+    .object({
+      machine: MachineSpecSchema,
+      avd: z.string().optional(),
+      sdkDir: z.string().optional(),
+      user: z.string().optional(),
+      quickBoot: z.string().optional(),
+      expoGo: z.object({ sdk: FnSchema }).optional(),
+      maestro: z
+        .object({
+          dir: z.string().optional(),
+          version: z.string().optional(),
+          appId: z.string().optional(),
+          env: FnSchema.optional(),
+        })
+        .optional(),
+      image: z
+        .object({
+          snapshot: z.string().min(1),
+          label: FnSchema,
+          autoRebuild: z.boolean().optional(),
+          expoSdk: FnSchema.optional(),
+          warm: FnSchema.optional(),
+          reuse: FnSchema.optional(),
+        })
+        .optional(),
+    })
+    .optional(),
+  sinks: z.record(z.string(), SinkShapeSchema).optional(),
+  sync: z
+    .object({
+      exclude: z.array(z.string()).optional(),
+      allow: z.array(z.string()).optional(),
+    })
+    .optional(),
+});
+
+/** Validate a loaded config object at runtime, failing fast with clear field paths. */
+export function validateConfig(raw: unknown, source = "agenthaul config"): AgenthaulConfig {
+  const result = AgenthaulConfigSchema.safeParse(raw);
+  if (!result.success) {
+    const issue = result.error.issues[0];
+    const path = issue?.path.length ? `${issue.path.join(".")}: ` : "";
+    throw new Error(`Invalid ${source}: ${path}${issue?.message ?? "validation failed"}`);
+  }
+  return raw as AgenthaulConfig;
 }
 
 /** Load the config: --config path, else agenthaul.config.* at the repo root. */
@@ -111,7 +222,7 @@ export async function loadConfig(explicit?: string, cwd: string = process.cwd())
   if (!file || !existsSync(file)) {
     throw new Error(`No agenthaul config found. Create ${CONFIG_FILES[0]} at ${root}, or pass --config <file>.`);
   }
-  const mod = (await import(pathToFileURL(file).href)) as { default?: AgenthaulConfig };
+  const mod = (await import(pathToFileURL(file).href)) as { default?: unknown };
   if (!mod.default) throw new Error(`${file} has no default export (use \`export default defineConfig({...})\`).`);
-  return { config: mod.default, root, file };
+  return { config: validateConfig(mod.default, file), root, file };
 }

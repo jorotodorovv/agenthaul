@@ -71,9 +71,9 @@ function harness(
     const call: RecordedCall = {
       cmd,
       args: [...args],
-      stdin: cmdOptions?.stdin,
-      signal: cmdOptions?.signal,
-      timeoutMs: cmdOptions?.timeoutMs,
+      ...(cmdOptions?.stdin !== undefined ? { stdin: cmdOptions.stdin } : {}),
+      ...(cmdOptions?.signal !== undefined ? { signal: cmdOptions.signal } : {}),
+      ...(cmdOptions?.timeoutMs !== undefined ? { timeoutMs: cmdOptions.timeoutMs } : {}),
     };
     const index = calls.push(call) - 1;
     return handler(call, index);

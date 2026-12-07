@@ -266,6 +266,6 @@ export function formatReapTable(machines: readonly ReapMachine[], options: { now
       return [m.provider, m.id, m.purpose, m.state, age, expiry, status];
     }),
   ];
-  const widths = rows[0]!.map((_, col) => Math.max(...rows.map((r) => r[col]!.length)));
-  return rows.map((r) => r.map((cell, col) => (col === widths.length - 1 ? cell : cell.padEnd(widths[col]!))).join("  ")).join("\n");
+  const widths = (rows[0] ?? []).map((_, col) => Math.max(...rows.map((r) => (r[col] ?? "").length)));
+  return rows.map((r) => r.map((cell, col) => (col === widths.length - 1 ? cell : cell.padEnd(widths[col] ?? 0))).join("  ")).join("\n");
 }
