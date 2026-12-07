@@ -27,6 +27,14 @@ bun add -d agenthaul
 bun add -d freestyle    # only if you use Freestyle machines
 ```
 
+Until it is on npm, install a release tag from git; each tag carries the built package:
+
+```sh
+bun add -d git+ssh://git@github.com/jorotodorovv/agenthaul.git#v0.2.0
+```
+
+Maintainers cut a tag with `scripts/git-release.sh` (checks, build, then a tag whose commit adds `dist/` on top of `main`).
+
 It needs Node 22+ or Bun. A TypeScript config file needs Bun (or Node 23.6+); `agenthaul.config.mjs` works everywhere.
 
 ## Configure
