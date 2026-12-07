@@ -1,0 +1,152 @@
+// Plain SSH hosts as machines: Oracle Cloud, Google Cloud VMs, a home server, exe.dev,
+// Codespaces (through your SSH config) - anything you can `ssh` into without a password.
+//
+// Hosts are always on. A persistent spec names one host (`persistent: { name: "user@host" }`) and
+// agenthaul's on-machine queue shares it. An ephemeral spec claims any free host in the pool
+// with an atomic mkdir on the host itself, so laptops and CI share the pool safely; "deleting"
+// it kills the processes the claim started and frees the host, keeping its disk (and caches).
+import { spawn } from "node:child_process";
+import { mkdirSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { tmpdir } from "node:os";
+import { join, posix } from "node:path";
+import { ProviderError } from "../core/provider.js";
+import { quote as q } from "../core/shell.js";
+const NAME = "ssh";
+const fail = (message, code, cause) => new ProviderError(message, code, NAME, { cause });
+export const hostId = (h) => `${h.user ? `${h.user}@` : ""}${h.host}:${h.port ?? 22}`;
+/** Whether `name` refers to host `h`: its id, `user@host`, or `host`. */
+export const hostMatches = (h, name) => name === hostId(h) || name === h.host || (h.user !== undefined && name === `${h.user}@${h.host}`);
+export function ssh(options) {
+    if (!options.hosts.length)
+        throw fail("ssh() needs at least one host", "invalid");
+    const state = options.stateDir ? q(options.stateDir) : '"$HOME/.agenthaul/ssh"';
+    const claim = `${state}/claim`;
+    const control = join(tmpdir(), `agenthaul-ssh-${process.getuid?.() ?? "u"}`);
+    mkdirSync(control, { recursive: true, mode: 0o700 });
+    const hosts = new Map(options.hosts.map((h) => [hostId(h), h]));
+    const checking = options.hostKeyChecking ?? "accept-new";
+    function hostOf(id) {
+        const h = hosts.get(id);
+        if (!h)
+            throw fail(`No host ${id} in this pool`, "not_found");
+        return h;
+    }
+    /** One ssh round trip over a shared (multiplexed) connection. Never throws for a non-zero exit. */
+    function run(h, command, io = {}) {
+        const args = [
+            "-p", String(h.port ?? 22),
+            ...(h.identityFile ? ["-i", h.identityFile] : []),
+            "-o", "BatchMode=yes",
+            "-o", `StrictHostKeyChecking=${checking}`,
+            ...(checking === "no" ? ["-o", "UserKnownHostsFile=/dev/null"] : []),
+            "-o", "LogLevel=ERROR",
+            "-o", "ControlMaster=auto",
+            "-o", `ControlPath=${control}/%C`,
+            "-o", "ControlPersist=120",
+            "-o", "ServerAliveInterval=30",
+            ...(options.sshArgs ?? []),
+            h.user ? `${h.user}@${h.host}` : h.host,
+            "--",
+            command,
+        ];
+        return new Promise((resolve, reject) => {
+            const child = spawn("ssh", args, { stdio: ["pipe", "pipe", "pipe"], signal: io.signal });
+            const out = [];
+            const err = [];
+            child.stdout.on("data", (b) => out.push(b));
+            child.stderr.on("data", (b) => err.push(b));
+            child.on("error", (e) => e.name === "AbortError"
+                ? resolve({ code: null, stdout: Buffer.concat(out), stderr: Buffer.concat(err) })
+                : reject(fail(`ssh failed: ${e.message}`, "unavailable", e)));
+            child.on("close", (code) => {
+                // 255 is ssh's own failure (connection, auth, host key), not the remote command's.
+                if (code === 255)
+                    return reject(fail(`ssh to ${hostId(h)} failed: ${Buffer.concat(err).toString().trim()}`, "unavailable"));
+                resolve({ code, stdout: Buffer.concat(out), stderr: Buffer.concat(err) });
+            });
+            child.stdin.on("error", () => undefined);
+            child.stdin.end(io.stdin ?? "");
+        });
+    }
+    return {
+        name: NAME,
+        maxExecMs: 24 * 3600_000,
+        async create() {
+            const token = randomUUID();
+            for (const [id, h] of hosts) {
+                let r;
+                try {
+                    r = await run(h, `mkdir -p ${state} && mkdir ${claim} 2>/dev/null || exit 9; echo ${token} > ${claim}/token`);
+                }
+                catch (error) {
+                    // An unreachable host is skipped; the next one may be up.
+                    if (error.code === "unavailable")
+                        continue;
+                    throw error;
+                }
+                if (r.code === 9)
+                    continue; // Someone else holds this host.
+                if (r.code !== 0)
+                    throw fail(`Could not claim ${id}: ${r.stderr.toString().trim()}`, "provider");
+                return id;
+            }
+            throw fail("Every host in the pool is in use or unreachable", "quota");
+        },
+        async lookup({ id, name }) {
+            const h = id ? hosts.get(id) : options.hosts.find((x) => hostMatches(x, name ?? ""));
+            if (!h)
+                throw fail(`No host ${id ?? name} in this pool`, "not_found");
+            await run(h, "true");
+            return { id: hostId(h), state: "running" };
+        },
+        async wake() { },
+        async exec(id, script, { timeoutMs }) {
+            const h = hostOf(id);
+            const pidfile = `/tmp/.agenthaul-exec-${randomUUID()}.pid`;
+            // Processes started under a claim carry its token, so releasing the claim can kill them.
+            // A new session per command, so a timeout kills its whole process group.
+            const command = `t=$(cat ${claim}/token 2>/dev/null) && export AGENTHAUL_SANDBOX="$t"; ` +
+                `setsid -w bash -c 'echo $$ > "$1"; eval "$2"' _ ${q(pidfile)} ${q(script)} </dev/null; ` +
+                `rc=$?; rm -f ${q(pidfile)}; exit $rc`;
+            const local = new AbortController();
+            let timedOut = false;
+            const timer = setTimeout(() => {
+                timedOut = true;
+                void run(h, `p=$(cat ${q(pidfile)} 2>/dev/null) && kill -9 -- -$p 2>/dev/null; rm -f ${q(pidfile)}; true`)
+                    .catch(() => undefined)
+                    .finally(() => local.abort());
+            }, timeoutMs);
+            try {
+                const r = await run(h, command, { signal: local.signal });
+                return { code: timedOut ? null : r.code, stdout: r.stdout.toString(), stderr: r.stderr.toString(), timedOut };
+            }
+            finally {
+                clearTimeout(timer);
+            }
+        },
+        async write(id, path, data) {
+            const r = await run(hostOf(id), `mkdir -p -- ${q(posix.dirname(path))} && cat > ${q(path)}`, { stdin: data });
+            if (r.code !== 0)
+                throw fail(`Could not write ${path}: ${r.stderr.toString().trim()}`, "provider");
+        },
+        async read(id, path) {
+            const r = await run(hostOf(id), `[ -f ${q(path)} ] || exit 3; cat -- ${q(path)}`);
+            if (r.code === 3)
+                throw fail(`No such file: ${path}`, "not_found");
+            if (r.code !== 0)
+                throw fail(`Could not read ${path}: ${r.stderr.toString().trim()}`, "provider");
+            return new Uint8Array(r.stdout);
+        },
+        async destroy(id) {
+            const h = hosts.get(id);
+            if (!h)
+                return;
+            // Kill only the processes this claim started (tagged by its token), then free the host.
+            await run(h, `t=$(cat ${claim}/token 2>/dev/null) || exit 0; ` +
+                `for p in /proc/[0-9]*; do grep -qz "AGENTHAUL_SANDBOX=$t" $p/environ 2>/dev/null && kill -9 \${p#/proc/} 2>/dev/null; done; ` +
+                `rm -rf ${claim}; true`);
+        },
+    };
+}
+//# sourceMappingURL=ssh.js.map
