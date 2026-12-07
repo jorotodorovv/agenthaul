@@ -2,7 +2,7 @@
 // No package to install. Machines are Firecracker microVMs with a persistent disk, so a named
 // machine is a good persistent check machine: its caches survive between runs and suspensions.
 import { randomUUID } from "node:crypto";
-import { ProviderError, type ExecResult, type MachineInfo, type MachineState, type Provider } from "../core/provider.js";
+import { ProviderError, type ExecResult, type ListedMachine, type MachineInfo, type MachineState, type Provider } from "../core/provider.js";
 import { sleep } from "../core/log.js";
 
 export interface InstaboxOptions {
@@ -48,6 +48,9 @@ interface ApiMachine {
   id: string;
   name: string;
   state: string;
+  metadata?: Record<string, string>;
+  createdAt?: string;
+  deleteAt?: string | null;
 }
 
 export function stateOf(state: string): MachineState {
@@ -318,5 +321,30 @@ export function instabox(options: InstaboxOptions = {}): Provider {
     },
 
     destroy,
+
+    async list(): Promise<ListedMachine[]> {
+      const all: ListedMachine[] = [];
+      let cursor: string | undefined;
+      do {
+        const page = await json<{ machines?: ApiMachine[]; nextCursor?: string | null }>({
+          method: "GET",
+          path: "/v1/machines",
+          query: { limit: "200", cursor },
+        });
+        for (const m of page.machines ?? []) {
+          if (m.state === "deleting") continue;
+          all.push({
+            id: m.id,
+            ...(m.name ? { name: m.name } : {}),
+            state: stateOf(m.state),
+            labels: m.metadata ?? {},
+            ...(m.createdAt ? { createdAt: m.createdAt } : {}),
+            ...(m.deleteAt ? { expiresAt: m.deleteAt } : {}),
+          });
+        }
+        cursor = page.nextCursor ?? undefined;
+      } while (cursor);
+      return all;
+    },
   };
 }

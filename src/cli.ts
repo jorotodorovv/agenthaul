@@ -4,6 +4,7 @@ import { resolve } from "node:path";
 import { loadConfig, makeCtx, type AgenthaulConfig, type Ctx } from "./config.js";
 import { acquire } from "./core/machine.js";
 import { probe } from "./core/probe.js";
+import { formatReapTable, reap } from "./core/reaper.js";
 import { log } from "./core/log.js";
 import { runCheck } from "./presets/check.js";
 import { runRemote } from "./presets/run.js";
@@ -20,6 +21,8 @@ Usage: agenthaul [--config <file>] <command> [args]
   run [--artifact <glob>]... [--out <dir>] [--timeout <min>] -- <command...>
                                    run any command in your working tree on a remote machine
   probe <check|run|phone>          print what the job's machine offers (KVM, CPUs, memory, tools)
+  reap [--dry-run|--list] [--all] [--json]
+                                   list or delete agenthaul-labelled machines past their lifetime
 
   phone up                         boot a cloud phone; prints its id
   phone open <id> <url>            open an exp:// or https:// URL in Expo Go (--browser: default handler)
@@ -160,7 +163,7 @@ async function phone(config: AgenthaulConfig, ctx: Ctx, args: Parsed, argv: read
 }
 
 export async function main(argv: readonly string[]): Promise<number> {
-  const args = parseArgs(argv, ["full", "browser", "help", "version"]);
+  const args = parseArgs(argv, ["full", "browser", "help", "version", "dry-run", "list", "all", "json"]);
   const [command, ...positional] = args.positional;
   if (command === "version" || one(args, "version")) {
     const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string };
@@ -206,6 +209,36 @@ export async function main(argv: readonly string[]): Promise<number> {
         await (machine.owned ? machine.destroy() : machine.close());
       }
       return 0;
+    }
+    case "reap": {
+      const dryRun = one(args, "dry-run") === "true" || one(args, "list") === "true";
+      const all = one(args, "all") === "true";
+      const asJson = one(args, "json") === "true";
+      const result = await reap(config, { dryRun, all });
+      for (const name of result.unsupported) log(`Skipping ${name}: provider does not support listing machines.`);
+      for (const err of result.errors) log(`Reaper error (${err.provider}${err.id ? ` ${err.id}` : ""}): ${err.message}`);
+      if (asJson) {
+        process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+      } else if (dryRun) {
+        if (result.machines.length) process.stdout.write(`${formatReapTable(result.machines)}\n`);
+        const eligible = result.machines.filter((m) => m.eligible).length;
+        const expired = result.machines.filter((m) => m.expired).length;
+        log(
+          result.machines.length
+            ? `Found ${result.machines.length} agenthaul machine(s) (${expired} expired, ${eligible} eligible to reap).`
+            : "No agenthaul machines found.",
+        );
+      } else {
+        if (result.deleted.length) process.stdout.write(`${formatReapTable(result.deleted, { deleted: true })}\n`);
+        log(
+          result.deleted.length
+            ? `Reaped ${result.deleted.length} machine(s).`
+            : all
+              ? "No agenthaul machines to reap."
+              : "No expired agenthaul machines to reap.",
+        );
+      }
+      return result.errors.length ? 1 : 0;
     }
     case "phone":
       return phone(config, ctx, sub, argv);

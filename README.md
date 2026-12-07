@@ -105,7 +105,7 @@ const pool = ssh({ hosts: [{ host: "oci-box.example.com", user: "ubuntu" }] });
 
 A persistent spec names one host, and the on-machine queue shares it. An ephemeral spec claims any free host in the pool (an atomic `mkdir` on the host, so laptops and CI never claim the same one) and, at the end, kills the processes it started and frees the host; the host's disk and caches stay. The driver uses your SSH config and agent and reuses one connection per host. It trusts a host key on first contact and refuses a changed one.
 
-A provider is an object with nine members (`name`, `maxExecMs`, `create`, `lookup`, `wake`, `exec`, `write`, `read`, `destroy`, plus optional `images` for named snapshots); see [`src/core/provider.ts`](src/core/provider.ts). [`conformance/suite.ts`](conformance/suite.ts) is the test suite every provider must pass.
+A provider is an object with nine members (`name`, `maxExecMs`, `create`, `lookup`, `wake`, `exec`, `write`, `read`, `destroy`, plus optional `list` for reaping and `images` for named snapshots); see [`src/core/provider.ts`](src/core/provider.ts). [`conformance/suite.ts`](conformance/suite.ts) is the test suite every provider must pass.
 
 ## Commands
 
@@ -123,6 +123,7 @@ A provider is an object with nine members (`name`, `maxExecMs`, `create`, `looku
 | `phone logcat <id> [--fail-on text]` | Prints the React Native log; exits 1 when a `--fail-on` text appears. |
 | `phone image [--full]` | Builds the phone image (Android SDK, AVD, Expo Go, Maestro, Quick Boot snapshot). |
 | `publish [--pr n] [--sink name] <file[::caption]>...` | Uploads files and, with `--pr`, comments them on the PR as a table. In GitHub Actions it also writes the job summary. |
+| `reap [--dry-run\|--list] [--all] [--json]` | Lists or deletes agenthaul-labelled ephemeral machines that outlived their lifetime (`--all` deletes unexpired ones too; never touches persistent or unlabelled machines). |
 
 Progress goes to stderr and results to stdout, so `vm=$(agenthaul phone up)` works.
 

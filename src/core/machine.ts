@@ -213,11 +213,35 @@ export class Machine {
   }
 }
 
+export const AGENTHAUL_LABEL = "agenthaul";
+export const CREATED_AT_LABEL = "agenthaul_created_at";
+export const EXPIRES_AT_LABEL = "agenthaul_expires_at";
+export const LIFETIME_MINUTES_LABEL = "agenthaul_lifetime_minutes";
+
+/** Build consistent labels for an ephemeral machine (keys and values stay within 63 chars). */
+export function ephemeralLabels(
+  purpose: string,
+  options: { lifetimeMinutes?: number; labels?: Record<string, string> } = {},
+  now: Date = new Date(),
+): Record<string, string> {
+  const labels: Record<string, string> = {
+    ...options.labels,
+    [AGENTHAUL_LABEL]: purpose,
+    [CREATED_AT_LABEL]: now.toISOString(),
+  };
+  if (options.lifetimeMinutes !== undefined && Number.isFinite(options.lifetimeMinutes) && options.lifetimeMinutes > 0) {
+    labels[LIFETIME_MINUTES_LABEL] = String(options.lifetimeMinutes);
+    labels[EXPIRES_AT_LABEL] = new Date(now.getTime() + Math.round(options.lifetimeMinutes * 60_000)).toISOString();
+  }
+  return labels;
+}
+
 /** Get the machine a spec describes: boot a fresh one, or wake and attach to the persistent one. */
 export async function acquire(spec: MachineSpec, purpose: string): Promise<Machine> {
   const { provider } = spec;
   if (!isPersistent(spec)) {
-    const id = await provider.create({ from: spec.from, lifetimeMinutes: spec.lifetimeMinutes, labels: { agenthaul: purpose, ...spec.labels } });
+    const labels = ephemeralLabels(purpose, { lifetimeMinutes: spec.lifetimeMinutes, labels: spec.labels });
+    const id = await provider.create({ from: spec.from, lifetimeMinutes: spec.lifetimeMinutes, labels });
     return new Machine(provider, id, true);
   }
   const { id, name } = spec.persistent;

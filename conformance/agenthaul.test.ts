@@ -5,6 +5,7 @@ import { hostId, ssh } from "../src/providers/ssh.js";
 import { makeCtx, type CheckConfig } from "../src/config.js";
 import { acquire } from "../src/core/machine.js";
 import { probe } from "../src/core/probe.js";
+import { reap } from "../src/core/reaper.js";
 import { runCheck } from "../src/presets/check.js";
 import { runRemote } from "../src/presets/run.js";
 import { gitRepo, tempDir } from "../test/helpers.js";
@@ -85,6 +86,42 @@ describe.skipIf(hosts.length < 2)("agenthaul on ssh hosts", { timeout: 180_000 }
       expect(caps.cpus).toBeGreaterThan(0);
     } finally {
       await machine.destroy();
+    }
+  });
+
+  test("reap lists SSH claims, releases expired and --all claims, and protects persistent hosts", async () => {
+    const p = provider();
+    const m0 = await acquire({ provider: p, lifetimeMinutes: 5 }, "check");
+    const m1 = await acquire({ provider: p, lifetimeMinutes: 5 }, "phone");
+    const cfg = {
+      check: { machine: { provider: p, persistent: { name: m0.id } }, steps: { ok: "true" } },
+      phone: { machine: { provider: p, lifetimeMinutes: 5 } },
+    };
+    try {
+      // Dry-run sees both claims without releasing either.
+      const dry = await reap(cfg, { dryRun: true });
+      expect(dry.deleted).toEqual([]);
+      expect(dry.machines.find((m) => m.id === m0.id)).toMatchObject({ persistent: true, eligible: false, purpose: "check" });
+      expect(dry.machines.find((m) => m.id === m1.id)).toMatchObject({ persistent: false, expired: false, eligible: false, purpose: "phone" });
+
+      // Default reap before expiry releases nothing.
+      const before = await reap(cfg);
+      expect(before.deleted).toEqual([]);
+
+      // Reap past expiry releases m1 while sparing persistent m0.
+      const expired = await reap(cfg, { now: new Date(Date.now() + 10 * 60_000) });
+      expect(expired.deleted.map((m) => m.id)).toEqual([m1.id]);
+      expect((await p.list!()).map((m) => m.id)).toEqual([m0.id]);
+
+      // Re-claim the freed host with a long lifetime, then reap with --all: releases m1Again, spares m0.
+      const m1Again = await acquire({ provider: p, lifetimeMinutes: 60 }, "phone");
+      expect(m1Again.id).toBe(m1.id);
+      const forced = await reap(cfg, { all: true });
+      expect(forced.deleted.map((m) => m.id)).toEqual([m1.id]);
+      expect((await p.list!()).map((m) => m.id)).toEqual([m0.id]);
+    } finally {
+      await m0.destroy().catch(() => undefined);
+      await m1.destroy().catch(() => undefined);
     }
   });
 });

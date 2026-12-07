@@ -34,6 +34,16 @@ export interface MachineInfo {
   state: MachineState;
 }
 
+export interface ListedMachine extends MachineInfo {
+  /** Machine name or slug, when the provider names machines. */
+  name?: string;
+  labels: Record<string, string>;
+  /** ISO 8601 timestamp when the machine (or claim) was created, if known. */
+  createdAt?: string;
+  /** ISO 8601 timestamp when the machine's lifetime runs out, if known. */
+  expiresAt?: string;
+}
+
 export interface ExecResult {
   /** Exit code, or null when the command was killed by its timeout. */
   code: number | null;
@@ -74,5 +84,7 @@ export interface Provider {
   read(id: string, path: string): Promise<Uint8Array>;
   /** Delete the machine (or, for a static host, release it). Deleting a missing machine is not an error. */
   destroy(id: string): Promise<void>;
+  /** List machines known to this provider (or active claims on a static pool). Optional. */
+  list?(): Promise<ListedMachine[]>;
   readonly images?: ImageStore;
 }
