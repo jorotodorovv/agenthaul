@@ -12,7 +12,7 @@ bunx agenthaul publish --pr 123 home.png::"Home, dark mode"
 bunx agenthaul phone down "$vm"
 ```
 
-Machines come from three built-in providers: [Freestyle](https://freestyle.sh) VMs (through Freestyle's own SDK), [Instabox](https://instabox.sh) machines (through its REST API), and any Linux host you can `ssh` into: Oracle Cloud, a Google Cloud VM, a home server, exe.dev. Adding another is one small interface (see [Providers](#providers)).
+Machines come from four built-in providers: [Freestyle](https://freestyle.sh) VMs (through Freestyle's own SDK), [Instabox](https://instabox.sh) machines (through its REST API), [GitHub Codespaces](https://github.com/features/codespaces) (through your `gh` CLI login), and any Linux host you can `ssh` into: Oracle Cloud, a Google Cloud VM, a home server, exe.dev. Adding another is one small interface (see [Providers](#providers)).
 
 ## Why
 
@@ -90,6 +90,7 @@ Work that outlasts a provider's per-command limit (Freestyle allows 5 minutes, I
 |---|---|---|
 | Freestyle | `freestyle({ apiKey?, snapshot?, user?, idleTimeoutMinutes? })` from `agenthaul/freestyle` | Needs the `freestyle` package. VMs have KVM and named snapshots, so this is the phone provider. Commands run as `root` unless you set `user`. |
 | Instabox | `instabox({ apiKey?, template? })` from `agenthaul/instabox` | No extra package. A named machine (`persistent: { name }`) makes a good shared check machine; agenthaul wakes it when it is suspended. |
+| Codespaces | `codespaces({ repo?, branch?, machine?, devcontainerPath?, location?, idleTimeoutMinutes?, retentionPeriodHours?, sshArgs? })` from `agenthaul/codespaces` | No extra package; uses your `gh` CLI login and multiplexed OpenSSH. See below. |
 | SSH | `ssh({ hosts, hostKeyChecking?, sshArgs? })` from `agenthaul/ssh` | Any Linux host with bash and `setsid`. See below. |
 
 API keys default to `FREESTYLE_API_KEY` and `INSTABOX_API_KEY` in the environment; pass `fromEnv(...)` to read them from `.env.local` too.
@@ -104,6 +105,19 @@ const pool = ssh({ hosts: [{ host: "oci-box.example.com", user: "ubuntu" }] });
 ```
 
 A persistent spec names one host, and the on-machine queue shares it. An ephemeral spec claims any free host in the pool (an atomic `mkdir` on the host, so laptops and CI never claim the same one) and, at the end, kills the processes it started and frees the host; the host's disk and caches stay. The driver uses your SSH config and agent and reuses one connection per host. It trusts a host key on first contact and refuses a changed one.
+
+For GitHub Codespaces (uses your existing `gh auth login`, no API key needed):
+
+```ts
+import { codespaces } from "agenthaul/codespaces";
+const cs = codespaces({ repo: "owner/repo", machine: "basicLinux32gb" });
+// One persistent codespace (woken automatically when stopped):
+//   check: { machine: { provider: cs, persistent: { name: "my-ci-codespace" } }, ... }
+// Ephemeral codespace (deleted when done; repo defaults to git origin):
+//   run:   { machine: { provider: cs } }
+```
+
+GitHub Free accounts include 120 core-hours/month (60 hours on a 2-core `basicLinux32gb` machine) and 15 GB-month of storage. To conserve free-tier quota, `codespaces()` defaults to a 15-minute idle timeout (`idleTimeoutMinutes: 15`) and immediate deletion on stop (`retentionPeriodHours: 0`) for ephemeral codespaces. The devcontainer image must include an SSH server (GitHub's default universal image does; custom containers can enable `ghcr.io/devcontainers/features/sshd:1`).
 
 A provider is an object with nine members (`name`, `maxExecMs`, `create`, `lookup`, `wake`, `exec`, `write`, `read`, `destroy`, plus optional `list` for reaping and `images` for named snapshots); see [`src/core/provider.ts`](src/core/provider.ts). [`conformance/suite.ts`](conformance/suite.ts) is the test suite every provider must pass.
 
@@ -148,7 +162,7 @@ bash conformance/hosts.sh up             # four local sshd containers (Docker)
 bun run test:conformance                 # provider suite + end-to-end jobs over SSH
 bash conformance/hosts.sh down
 
-# The provider suite on the real clouds (one short-lived Freestyle VM; Instabox only uses the named machine):
+# The provider suite on the real clouds (Freestyle ephemeral VM; Instabox named machine; optional Codespaces via CODESPACES_REPO or CODESPACES_NAME):
 AGENTHAUL_LIVE=1 FREESTYLE_API_KEY=... INSTABOX_API_KEY=... INSTABOX_MACHINE=my-box bun run test:conformance live.test.ts
 ```
 
