@@ -14,9 +14,7 @@ git fetch -q origin main
 git rev-parse -q --verify "refs/tags/${tag}" >/dev/null && { echo "Tag ${tag} already exists; bump the version." >&2; exit 1; }
 
 bun install --frozen-lockfile
-bun run typecheck
-bun test test/
-bun run build
+bun run verify
 
 git tag -a "${tag}" -m "agenthaul ${tag}"
 git push origin "refs/tags/${tag}"
