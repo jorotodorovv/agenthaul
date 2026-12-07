@@ -12,7 +12,7 @@ bunx agenthaul publish --pr 123 home.png::"Home, dark mode"
 bunx agenthaul phone down "$vm"
 ```
 
-Machines come from four built-in providers: [Freestyle](https://freestyle.sh) VMs (through Freestyle's own SDK), [Instabox](https://instabox.sh) machines (through its REST API), [GitHub Codespaces](https://github.com/features/codespaces) (through your `gh` CLI login), and any Linux host you can `ssh` into: Oracle Cloud, a Google Cloud VM, a home server, exe.dev. Adding another is one small interface (see [Providers](#providers)).
+Machines come from five built-in providers: [Freestyle](https://freestyle.sh) VMs (through Freestyle's own SDK), [Instabox](https://instabox.sh) machines (through its REST API), [GitHub Codespaces](https://github.com/features/codespaces) (through your `gh` CLI login), [Modal](https://modal.com) Sandboxes (through Modal's TypeScript SDK), and any Linux host you can `ssh` into: Oracle Cloud, a Google Cloud VM, a home server, exe.dev. Adding another is one small interface (see [Providers](#providers)).
 
 ## Why
 
@@ -34,6 +34,7 @@ Then install it under the name `agenthaul`, so imports read `agenthaul`, `agenth
 ```sh
 GITHUB_PACKAGES_TOKEN=$(gh auth token) bun add -d agenthaul@npm:@jorotodorovv/agenthaul@0.2.2
 bun add -d freestyle    # only if you use Freestyle machines
+bun add -d modal        # only if you use Modal sandboxes
 ```
 
 To release: bump `version` in `package.json`, push it to `main`, and run `scripts/release.sh`. It runs the checks and pushes a `v<version>` tag; the Release workflow builds and publishes the package.
@@ -91,9 +92,35 @@ Work that outlasts a provider's per-command limit (Freestyle allows 5 minutes, I
 | Freestyle | `freestyle({ apiKey?, snapshot?, user?, idleTimeoutMinutes? })` from `agenthaul/freestyle` | Needs the `freestyle` package. VMs have KVM and named snapshots, so this is the phone provider. Commands run as `root` unless you set `user`. |
 | Instabox | `instabox({ apiKey?, template? })` from `agenthaul/instabox` | No extra package. A named machine (`persistent: { name }`) makes a good shared check machine; agenthaul wakes it when it is suspended. |
 | Codespaces | `codespaces({ repo?, branch?, machine?, devcontainerPath?, location?, idleTimeoutMinutes?, retentionPeriodHours?, sshArgs? })` from `agenthaul/codespaces` | No extra package; uses your `gh` CLI login and multiplexed OpenSSH. See below. |
+| Modal | `modal({ app?, image?, dockerfileCommands?, cpu?, memoryMiB?, gpu?, idleTimeoutMinutes?, volumes?, tokenId?, tokenSecret? })` from `agenthaul/modal` | Needs the `modal` package. Fast-booting ephemeral sandboxes billed per second; mount persistent Modal Volumes to keep package and build caches warm with zero idle cost. |
 | SSH | `ssh({ hosts, hostKeyChecking?, sshArgs? })` from `agenthaul/ssh` | Any Linux host with bash and `setsid`. See below. |
 
-API keys default to `FREESTYLE_API_KEY` and `INSTABOX_API_KEY` in the environment; pass `fromEnv(...)` to read them from `.env.local` too.
+API keys default to `FREESTYLE_API_KEY`, `INSTABOX_API_KEY`, and `MODAL_TOKEN_ID` / `MODAL_TOKEN_SECRET` (or `~/.modal.toml` for Modal) in the environment; pass `fromEnv(...)` to read them from `.env.local` too.
+
+For ephemeral checks on Modal with persistent cache volumes:
+
+```ts
+import { modal } from "agenthaul/modal";
+import { defineConfig, fromEnv } from "agenthaul";
+
+export default defineConfig({
+  check: {
+    machine: {
+      provider: modal({
+        tokenId: fromEnv("MODAL_TOKEN_ID"),
+        tokenSecret: fromEnv("MODAL_TOKEN_SECRET"),
+        image: "oven/bun:1-debian",
+        idleTimeoutMinutes: 5,
+        volumes: { "/cache": "agenthaul-cache" },
+      }),
+      lifetimeMinutes: 30,
+    },
+    setup: "bun install --frozen-lockfile",
+    steps: { typecheck: "bun x turbo run typecheck", test: "bun x turbo run test" },
+    env: { BUN_INSTALL_CACHE_DIR: "/cache/bun", TURBO_CACHE_DIR: "/cache/turbo" },
+  },
+});
+```
 
 For plain hosts:
 
@@ -162,8 +189,8 @@ bash conformance/hosts.sh up             # four local sshd containers (Docker)
 bun run test:conformance                 # provider suite + end-to-end jobs over SSH
 bash conformance/hosts.sh down
 
-# The provider suite on the real clouds (Freestyle ephemeral VM; Instabox named machine; optional Codespaces via CODESPACES_REPO or CODESPACES_NAME):
-AGENTHAUL_LIVE=1 FREESTYLE_API_KEY=... INSTABOX_API_KEY=... INSTABOX_MACHINE=my-box bun run test:conformance live.test.ts
+# The provider suite on the real clouds (short-lived Freestyle/Modal sandboxes; Instabox named machine; optional Codespaces via CODESPACES_REPO or CODESPACES_NAME):
+AGENTHAUL_LIVE=1 FREESTYLE_API_KEY=... INSTABOX_API_KEY=... INSTABOX_MACHINE=my-box MODAL_TOKEN_ID=... MODAL_TOKEN_SECRET=... bun run test:conformance live.test.ts
 ```
 
 ## License
