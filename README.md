@@ -148,6 +148,58 @@ GitHub Free accounts include 120 core-hours/month (60 hours on a 2-core `basicLi
 
 A provider is an object with nine members (`name`, `maxExecMs`, `create`, `lookup`, `wake`, `exec`, `write`, `read`, `destroy`, plus optional `list` for reaping and `images` for named snapshots); see [`src/core/provider.ts`](src/core/provider.ts). [`conformance/suite.ts`](conformance/suite.ts) is the test suite every provider must pass.
 
+### Batch CI Runners (iOS Simulator & Checks)
+
+For Apple Silicon **iOS Simulator** runs, Maestro UI tests, and offloaded build/lint/test checks without an always-on Mac, configure an `ios` section backed by one or more `BatchRunner`s (zero extra packages):
+
+| Runner | Import | Notes |
+|---|---|---|
+| GitHub Actions | `githubActions({ repo?, token?, workflow?, machine?, apiUrl?, pollIntervalMs? })` from `agenthaul/github-actions` | Uses `GITHUB_TOKEN`, `GH_TOKEN`, or your `gh auth login`. Defaults to `macos-latest` (Apple Silicon); also supports `macos-15` or `ubuntu-latest`. Unlimited free minutes on public repos; on private repos, GitHub Free includes **2,000 Linux min/mo** (10x multiplier for macOS, i.e. **~200 macOS min/mo**). |
+| Codemagic | `codemagic({ appId?, apiToken?, workflow?, instanceType?, apiUrl? })` from `agenthaul/codemagic` | Uses `CODEMAGIC_APP_ID` and `CODEMAGIC_API_TOKEN` (or `.env.local` via `fromEnv(...)`). Free tier includes **500 Apple Silicon Mac mini M2 min/mo** (`instanceType: "mac_mini_m2"` default) and also supports `"linux_x2"` for Linux checks. |
+
+Configure a single `runner` or pool multiple named `runners` and switch with `--runner <name>`:
+
+```ts
+import { githubActions } from "agenthaul/github-actions";
+import { codemagic } from "agenthaul/codemagic";
+import { defineConfig, fromEnv, githubBranchSink } from "agenthaul";
+
+export default defineConfig({
+  ios: {
+    runners: {
+      gha: githubActions({ machine: "macos-latest" }),
+      codemagic: codemagic({
+        appId: fromEnv("CODEMAGIC_APP_ID"),
+        apiToken: fromEnv("CODEMAGIC_API_TOKEN"),
+        // workflow: "agenthaul-ios",      // default
+        // instanceType: "mac_mini_m2",    // default (or "linux_x2" for Linux checks)
+      }),
+    },
+    defaultRunner: "gha",
+    device: "iPhone 16",
+    setup: "bun install --frozen-lockfile",
+    expoGo: { sdk: () => "58" },
+    maestro: { dir: ".maestro", appId: "host.exp.Exponent" },
+    checks: {
+      typecheck: "bun run typecheck",
+      lint: "bun run lint",
+      test: "bun test",
+    },
+  },
+  sinks: { default: githubBranchSink({ branch: "pr-screenshots" }) },
+});
+```
+
+Generate and commit starter workflow file(s) once, then trigger simulator or check runs from your local working tree. Clean pushed branches run directly; dirty working trees are snapshotted to a temporary remote branch (filtered so gitignored files and `.env*` secrets never leave your laptop) and deleted once the build finishes:
+
+```sh
+bunx agenthaul ios init                                              # writes .github/workflows/agenthaul-ios.yml and/or codemagic.yaml
+bunx agenthaul ios run --url exp://u.expo.dev/... --out ios-shots    # boots Apple Silicon iOS Simulator, runs Maestro, downloads screenshots
+bunx agenthaul publish --pr 123 ios-shots/final.png::"iOS Simulator"
+bunx agenthaul ios check --machine ubuntu-latest typecheck lint test # runs ios.checks on Linux to preserve macOS minutes
+bunx agenthaul ios exec --runner codemagic --machine linux_x2 -- bun run build
+bunx agenthaul ios exec --artifact 'build/**/*.app' -- xcodebuild -scheme MyApp -sdk iphonesimulator
+```
 ## Commands
 
 | Command | What it does |
@@ -163,6 +215,10 @@ A provider is an object with nine members (`name`, `maxExecMs`, `create`, `looku
 | `phone maestro <id> [flow] [dir]` | Runs Maestro flows on the phone and copies screenshots and reports back. |
 | `phone logcat <id> [--fail-on text]` | Prints the React Native log; exits 1 when a `--fail-on` text appears. |
 | `phone image [--full]` | Builds the phone image (Android SDK, AVD, Expo Go, Maestro, Quick Boot snapshot). |
+| `ios init [--runner name] [--force]` | Writes starter CI workflow file(s) (e.g. `.github/workflows/agenthaul-ios.yml`, `codemagic.yaml`) for the configured batch runner(s). |
+| `ios run [--runner name] [--ref branch] [--device name] [--machine label] [--url url] [--flow path] [--out dir]` | Boots an Apple Silicon iOS Simulator on a batch CI runner, runs Expo Go/app + Maestro flows, and downloads screenshots and JUnit reports. |
+| `ios check [--runner name] [--ref branch] [--machine label] [--out dir] [step...]` | Runs configured `ios.checks` (build, lint, test) on a batch CI runner (e.g. `--machine ubuntu-latest` or `linux_x2` for Linux checks) and downloads logs. |
+| `ios exec [--runner name] [--ref branch] [--machine label] [--artifact glob]... [--out dir] -- <cmd>` | Runs any command on a batch CI runner and downloads matching artifacts. |
 | `publish [--pr n] [--sink name] <file[::caption]>...` | Uploads files and, with `--pr`, comments them on the PR as a table. In GitHub Actions it also writes the job summary. |
 | `reap [--dry-run\|--list] [--all] [--json]` | Lists or deletes agenthaul-labelled ephemeral machines that outlived their lifetime (`--all` deletes unexpired ones too; never touches persistent or unlabelled machines). |
 

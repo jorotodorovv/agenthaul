@@ -1,10 +1,22 @@
 export { defineConfig, loadConfig, makeCtx } from "./config.js";
-export type { AgenthaulConfig, CheckConfig, PhoneConfig, RunConfig, Ctx } from "./config.js";
+export type { AgenthaulConfig, CheckConfig, IosConfig, PhoneConfig, RunConfig, Ctx } from "./config.js";
 
 export { acquire, attach, ephemeralLabels, AGENTHAUL_LABEL, CREATED_AT_LABEL, EXPIRES_AT_LABEL, LIFETIME_MINUTES_LABEL, Machine } from "./core/machine.js";
 export type { MachineSpec, EphemeralSpec, PersistentSpec, ShOptions, ShResult, JobOptions, JobResult } from "./core/machine.js";
 export { ProviderError, isNotFound } from "./core/provider.js";
 export type { Provider, ProviderErrorCode, CreateInput, ListedMachine, MachineInfo, MachineState, ExecResult, ImageStore } from "./core/provider.js";
+export { RunnerError, isTerminalStatus, waitForRun, withTempBranch, extractArtifact } from "./core/runner.js";
+export type {
+  BatchRunner,
+  RunnerErrorCode,
+  RunnerStatus,
+  TriggerInput,
+  RunStatus,
+  RunnerArtifact,
+  WorkflowTemplate,
+  WaitOptions,
+  RefSyncOptions,
+} from "./core/runner.js";
 export { takeLease } from "./core/lease.js";
 export { probe, type Capabilities } from "./core/probe.js";
 export { reap, reapSpecs, specsFromConfig, resolveExpiry, formatReapTable, formatDuration } from "./core/reaper.js";
@@ -16,6 +28,7 @@ export { quote } from "./core/shell.js";
 
 export { runCheck, type CheckResult } from "./presets/check.js";
 export { runRemote, type RunOptions } from "./presets/run.js";
+export { iosRun, iosCheck, iosExec, iosInit, pickRunner, type IosRunOptions, type IosExecOptions, type IosBatchResult } from "./presets/ios.js";
 export { Phone, phoneUp, phoneAt } from "./presets/phone/index.js";
 export { ensureImage, currentSnapshot } from "./presets/phone/image.js";
 export { parseUiDump, type UiNode } from "./presets/phone/ui.js";

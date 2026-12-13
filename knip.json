@@ -3,6 +3,7 @@
   "entry": [
     "src/index.ts",
     "src/providers/*.ts",
+    "src/runners/*.ts",
     "examples/*.ts",
     "conformance/vitest.config.ts"
   ],

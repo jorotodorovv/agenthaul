@@ -1,0 +1,254 @@
+import { describe, expect, test } from "bun:test";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { makeCtx, validateConfig, type IosConfig } from "../src/config.js";
+import { git, runLocal } from "../src/core/proc.js";
+import {
+  extractArtifact,
+  isTerminalStatus,
+  waitForRun,
+  withTempBranch,
+  type BatchRunner,
+  type RunStatus,
+  type RunnerArtifact,
+  type TriggerInput,
+} from "../src/core/runner.js";
+import { iosCheck, iosExec, iosInit, iosRun, pickRunner } from "../src/presets/ios.js";
+import { gitRepo, tempDir } from "./helpers.js";
+
+function makeZip(entries: Record<string, string>): Uint8Array {
+  const dir = tempDir();
+  const zipFile = join(dir, "out.zip");
+  const script = [
+    "import json, sys, zipfile",
+    "entries = json.loads(sys.argv[2])",
+    "with zipfile.ZipFile(sys.argv[1], 'w') as zf:",
+    "    for name, content in entries.items():",
+    "        zf.writestr(name, content)",
+  ].join("\n");
+  const r = runLocal("python3", ["-c", script, zipFile, JSON.stringify(entries)]);
+  if (r.code !== 0) throw new Error(r.stderr);
+  return new Uint8Array(readFileSync(zipFile));
+}
+
+function fakeRunner(overrides: Partial<BatchRunner> = {}): BatchRunner & {
+  triggers: TriggerInput[];
+  cancelled: string[];
+} {
+  const triggers: TriggerInput[] = [];
+  const cancelled: string[] = [];
+  let polls = 0;
+  return {
+    name: "fake-ci",
+    defaultWorkflow: "agenthaul-ios.yml",
+    triggers,
+    cancelled,
+    async trigger(input) {
+      triggers.push(input);
+      return { id: "run-1", url: "https://ci.example/runs/1" };
+    },
+    async status(id) {
+      polls++;
+      return {
+        id,
+        status: polls === 1 ? "running" : "succeeded",
+        url: "https://ci.example/runs/1",
+      };
+    },
+    async cancel(id) {
+      cancelled.push(id);
+    },
+    async artifacts() {
+      return [{ id: "art-1", name: "agenthaul-ios-artifacts" }];
+    },
+    async downloadArtifact() {
+      return makeZip({ "opened.png": "PNGDATA", "report.xml": "<testsuite/>" });
+    },
+    workflowTemplate() {
+      return { path: ".fake-ci/ios.yml", content: "name: ios\n" };
+    },
+    ...overrides,
+  };
+}
+
+describe("runner core", () => {
+  test("isTerminalStatus classifies statuses", () => {
+    expect(isTerminalStatus("queued")).toBe(false);
+    expect(isTerminalStatus("running")).toBe(false);
+    expect(isTerminalStatus("succeeded")).toBe(true);
+    expect(isTerminalStatus("failed")).toBe(true);
+    expect(isTerminalStatus("cancelled")).toBe(true);
+    expect(isTerminalStatus("timed_out")).toBe(true);
+  });
+
+  test("waitForRun polls until terminal and cancels on timeout", async () => {
+    const r = fakeRunner();
+    const seen: RunStatus["status"][] = [];
+    const done = await waitForRun(r, "run-1", { pollMs: 10, handleSignals: false, onStatus: (s) => seen.push(s.status) });
+    expect(done.status).toBe("succeeded");
+    expect(seen).toEqual(["running", "succeeded"]);
+
+    const stuck = fakeRunner({
+      async status(id) {
+        return { id, status: "running" };
+      },
+    });
+    const timed = await waitForRun(stuck, "run-2", { timeoutMs: 25, pollMs: 5, handleSignals: false });
+    expect(timed.status).toBe("timed_out");
+    expect(stuck.cancelled).toEqual(["run-2"]);
+  });
+
+  test("extractArtifact unpacks zip, tgz, and raw files while rejecting path traversal", () => {
+    const outZip = tempDir();
+    const zipFiles = extractArtifact(makeZip({ "shots/home.png": "abc", "report.xml": "<ok/>" }), outZip, "artifacts");
+    expect(zipFiles.map((f) => f.slice(outZip.length + 1))).toEqual(["report.xml", "shots/home.png"]);
+
+    const outRaw = tempDir();
+    const rawFiles = extractArtifact(new TextEncoder().encode("hello"), outRaw, "build.log");
+    expect(rawFiles).toEqual([join(outRaw, "build.log")]);
+    expect(readFileSync(join(outRaw, "build.log"), "utf8")).toBe("hello");
+
+    const badZip = makeZip({ "../escape.txt": "nope" });
+    expect(() => extractArtifact(badZip, tempDir(), "bad.zip")).toThrow(/unsafe zip entry/);
+  });
+
+  test("withTempBranch reuses clean pushed branch and pushes filtered snapshot for dirty trees", async () => {
+    const bare = tempDir();
+    git(bare, ["init", "--bare"]);
+    const repo = gitRepo({ "app.ts": "export const x = 1;\n" }, { ".env.local": "SECRET=CANARY_DO_NOT_PUSH\n" });
+    git(repo, ["remote", "add", "origin", bare]);
+    const branch = git(repo, ["symbolic-ref", "--short", "HEAD"]).trim();
+    git(repo, ["push", "-u", "origin", branch]);
+
+    // Clean and pushed (even with untracked .env.local): reuses branch without pushing a temp ref.
+    let reusedRef = "";
+    let wasTemp = true;
+    await withTempBranch(repo, {}, async (ref, temp) => {
+      reusedRef = ref;
+      wasTemp = temp;
+    });
+    expect(reusedRef).toBe(branch);
+    expect(wasTemp).toBe(false);
+
+    // Dirty edit: pushes a temporary snapshot without .env.local and deletes the remote ref afterwards.
+    writeFileSync(join(repo, "app.ts"), "export const x = 2;\n");
+    writeFileSync(join(repo, "new-file.ts"), "export const y = 3;\n");
+    let snapRef = "";
+    let remoteFiles: string[] = [];
+    await withTempBranch(repo, {}, async (ref, temp) => {
+      snapRef = ref;
+      expect(temp).toBe(true);
+      expect(ref).toMatch(/^agenthaul\/tmp\//);
+      remoteFiles = git(bare, ["ls-tree", "-r", "--name-only", ref]).trim().split("\n");
+    });
+    expect(remoteFiles).toContain("app.ts");
+    expect(remoteFiles).toContain("new-file.ts");
+    expect(remoteFiles).not.toContain(".env.local");
+    // Remote temp ref must be deleted in finally.
+    expect(git(bare, ["rev-parse", "--verify", `refs/heads/${snapRef}`], { allowFail: true }).trim()).toBe("");
+  });
+});
+
+describe("ios preset", () => {
+  test("validateConfig accepts ios runner/runners and rejects missing runner", () => {
+    const r = fakeRunner();
+    expect(() => validateConfig({ ios: { runner: r, device: "iPhone 16" } }, "ok.ts")).not.toThrow();
+    expect(() => validateConfig({ ios: { runners: { gha: r }, defaultRunner: "gha" } }, "ok.ts")).not.toThrow();
+    expect(() => validateConfig({ ios: { device: "iPhone 16" } }, "bad.ts")).toThrow(/ios config needs runner or runners/);
+  });
+
+  test("pickRunner resolves single or named runners", () => {
+    const gha = fakeRunner({ name: "github-actions" });
+    const cm = fakeRunner({ name: "codemagic" });
+    expect(pickRunner({ runner: gha })).toBe(gha);
+    expect(pickRunner({ runners: { gha, cm }, defaultRunner: "cm" })).toBe(cm);
+    expect(pickRunner({ runners: { gha, cm } }, "gha")).toBe(gha);
+    expect(() => pickRunner({ runners: { gha } }, "nope")).toThrow(/Unknown iOS runner: nope/);
+  });
+
+  test("iosRun triggers workflow with iOS env, isolates secrets, and extracts screenshots", async () => {
+    const repo = gitRepo({ "package.json": "{}" }, { ".env.local": "ALLOWED=yes\nHIDDEN=no\n" });
+    const runner = fakeRunner();
+    const out = tempDir();
+    const config: IosConfig = {
+      runner,
+      device: "iPhone 16 Pro",
+      setup: "bun install --frozen-lockfile",
+      expoGo: { sdk: () => "58" },
+      maestro: { dir: ".maestro", appId: "host.exp.Exponent", env: () => ({ FLOW_VAR: "hello" }) },
+      forwardEnv: ["ALLOWED"],
+    };
+
+    const res = await iosRun(config, makeCtx(repo), { ref: "main", url: "exp://example", out, pollMs: 5 });
+    expect(res.ok).toBe(true);
+    expect(res.screenshots.length).toBe(1);
+    expect(res.screenshots[0]).toEndWith("opened.png");
+    expect(runner.triggers).toHaveLength(1);
+    const env = runner.triggers[0]!.env;
+    expect(env.AGENTHAUL_MODE).toBe("ios");
+    expect(env.AGENTHAUL_IOS_DEVICE).toBe("iPhone 16 Pro");
+    expect(env.AGENTHAUL_IOS_EXPO_SDK).toBe("58");
+    expect(env.AGENTHAUL_IOS_OPEN_URL).toBe("exp://example");
+    expect(env.AGENTHAUL_MAESTRO_TARGET).toBe(".maestro");
+    expect(env.ALLOWED).toBe("yes");
+    expect(env.HIDDEN).toBeUndefined();
+    expect(JSON.parse(Buffer.from(env.AGENTHAUL_MAESTRO_ENV_B64!, "base64").toString("utf8"))).toEqual({
+      FLOW_VAR: "hello",
+    });
+  });
+
+  test("iosCheck and iosExec run cmd mode and collect artifacts", async () => {
+    const repo = gitRepo({ "package.json": "{}" });
+    const runner = fakeRunner({
+      async artifacts(): Promise<RunnerArtifact[]> {
+        return [{ id: "a", name: "command.log" }];
+      },
+      async downloadArtifact() {
+        return new TextEncoder().encode("lint ok\n");
+      },
+    });
+    const config: IosConfig = {
+      runner,
+      checks: { lint: "bun run lint", test: "bun test" },
+    };
+
+    const r1 = await iosCheck(config, makeCtx(repo), ["lint"], { ref: "main", out: tempDir(), pollMs: 5 });
+    expect(r1.ok).toBe(true);
+    expect(runner.triggers[0]!.env.AGENTHAUL_MODE).toBe("cmd");
+    expect(runner.triggers[0]!.env.AGENTHAUL_CMD).toContain("bun run lint");
+    expect(runner.triggers[0]!.env.AGENTHAUL_CMD).not.toContain("bun test");
+
+    const r2 = await iosExec(config, makeCtx(repo), {
+      ref: "main",
+      command: "xcodebuild -version",
+      artifacts: ["build/**/*.app"],
+      out: tempDir(),
+      pollMs: 5,
+    });
+    expect(r2.ok).toBe(true);
+    expect(runner.triggers[1]!.env.AGENTHAUL_CMD).toBe("xcodebuild -version");
+    expect(runner.triggers[1]!.env.AGENTHAUL_ARTIFACTS).toBe("build/**/*.app");
+  });
+
+  test("iosInit writes templates and respects --force", () => {
+    const repo = gitRepo({ "README.md": "hi\n" });
+    mkdirSync(repo, { recursive: true });
+    const runner = fakeRunner();
+    const first = iosInit({ runner }, makeCtx(repo));
+    expect(first.written).toEqual([".fake-ci/ios.yml"]);
+    expect(first.skipped).toEqual([]);
+    expect(existsSync(join(repo, ".fake-ci/ios.yml"))).toBe(true);
+
+    const second = iosInit({ runner }, makeCtx(repo));
+    expect(second.written).toEqual([]);
+    expect(second.skipped).toEqual([".fake-ci/ios.yml"]);
+
+    const forced = iosInit({ runner }, makeCtx(repo), { force: true });
+    expect(forced.written).toEqual([".fake-ci/ios.yml"]);
+  });
+
+  test("assets/ios-sim.sh passes bash syntax check", () => {
+    const r = runLocal("bash", ["-n", "assets/ios-sim.sh"]);
+    expect(r.code).toBe(0);
+  });
+});

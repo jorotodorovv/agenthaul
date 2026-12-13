@@ -3,6 +3,7 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { z } from "zod";
 import type { MachineSpec } from "./core/machine.js";
+import type { BatchRunner } from "./core/runner.js";
 import type { Sink } from "./sinks/types.js";
 import { localEnv } from "./core/env.js";
 import { repoRoot } from "./core/proc.js";
@@ -86,11 +87,56 @@ export interface RunConfig {
   forwardEnv?: string[];
 }
 
+export interface IosConfig {
+  /** Single batch CI runner (e.g. `githubActions()`, `codemagic()`). */
+  runner?: BatchRunner;
+  /** Multiple named batch CI runners so you can pool free macOS minutes via `--runner <name>`. */
+  runners?: Record<string, BatchRunner>;
+  /** Default key in `runners` when `--runner` is omitted. */
+  defaultRunner?: string;
+  /** Workflow id/filename on the CI platform. Defaults to the runner's `defaultWorkflow`. */
+  workflow?: string;
+  /** Simulator device name (e.g. `"iPhone 16"`). */
+  device?: string;
+  /** Runner machine/stack override (e.g. `"macos-latest"`, `"mac_mini_m2"`). */
+  machine?: string;
+  /** Setup script run before iOS simulator or check steps (e.g. `bun install --frozen-lockfile`). */
+  setup?: string;
+  /** Optional command to build the `.app` simulator bundle on the runner. */
+  buildCommand?: string;
+  /** Path to an existing `.app` simulator bundle inside the repo or build output. */
+  appPath?: string;
+  /** URL to a `.zip`/`.tar.gz` archive containing a simulator `.app` bundle. */
+  appUrl?: string;
+  /** Expo Go: install the simulator Expo Go matching the app's Expo SDK major version. */
+  expoGo?: { sdk: (ctx: Ctx) => string | undefined };
+  maestro?: {
+    /** Flows directory or file, relative to the repo root (e.g. `.maestro`). */
+    dir?: string;
+    /** Maestro CLI version to install when missing. Default `2.13.0`. */
+    version?: string;
+    /** App bundle id passed as `APP_ID`. */
+    appId?: string;
+    /** Extra `-e KEY=VALUE` variables for Maestro runs. */
+    env?: (ctx: Ctx) => Promise<Record<string, string>> | Record<string, string>;
+  };
+  /** Named build/lint/test commands runnable via `agenthaul ios check [step...]`. */
+  checks?: Record<string, string>;
+  /** Variable names forwarded from this machine (environment or `.env.local`) to the runner. */
+  forwardEnv?: string[];
+  /** Extra non-secret environment variables passed to the workflow. */
+  env?: Record<string, string>;
+  /** Upper bound for one batch CI run in minutes. Default 45. */
+  timeoutMinutes?: number;
+}
+
 export interface AgenthaulConfig {
   check?: CheckConfig;
   /** Machine for `agenthaul run`. Default: the check machine. */
   run?: RunConfig;
   phone?: PhoneConfig;
+  /** Batch CI iOS Simulator + macOS/Linux build & check configuration. */
+  ios?: IosConfig;
   /** Where artifacts go. `default` is used when no sink is named. */
   sinks?: Record<string, Sink>;
   /** Upload filter, on top of .gitignore and the built-in secret patterns. */
@@ -144,6 +190,15 @@ const SinkShapeSchema = z.looseObject({
   put: z.custom<(...args: unknown[]) => unknown>((v) => typeof v === "function", "must be a function"),
 });
 
+const BatchRunnerShapeSchema = z.looseObject({
+  name: z.string().min(1),
+  trigger: z.custom<(...args: unknown[]) => unknown>((v) => typeof v === "function", "must be a function"),
+  status: z.custom<(...args: unknown[]) => unknown>((v) => typeof v === "function", "must be a function"),
+  cancel: z.custom<(...args: unknown[]) => unknown>((v) => typeof v === "function", "must be a function"),
+  artifacts: z.custom<(...args: unknown[]) => unknown>((v) => typeof v === "function", "must be a function"),
+  downloadArtifact: z.custom<(...args: unknown[]) => unknown>((v) => typeof v === "function", "must be a function"),
+});
+
 const FnSchema = z.custom<(...args: unknown[]) => unknown>((v) => typeof v === "function", "must be a function");
 
 const AgenthaulConfigSchema = z.object({
@@ -194,6 +249,34 @@ const AgenthaulConfigSchema = z.object({
         })
         .optional(),
     })
+    .optional(),
+  ios: z
+    .object({
+      runner: BatchRunnerShapeSchema.optional(),
+      runners: z.record(z.string(), BatchRunnerShapeSchema).optional(),
+      defaultRunner: z.string().min(1).optional(),
+      workflow: z.string().min(1).optional(),
+      device: z.string().min(1).optional(),
+      machine: z.string().min(1).optional(),
+      setup: z.string().optional(),
+      buildCommand: z.string().optional(),
+      appPath: z.string().optional(),
+      appUrl: z.string().optional(),
+      expoGo: z.object({ sdk: FnSchema }).optional(),
+      maestro: z
+        .object({
+          dir: z.string().optional(),
+          version: z.string().optional(),
+          appId: z.string().optional(),
+          env: FnSchema.optional(),
+        })
+        .optional(),
+      checks: z.record(z.string(), z.string()).optional(),
+      forwardEnv: z.array(z.string()).optional(),
+      env: z.record(z.string(), z.string()).optional(),
+      timeoutMinutes: z.number().positive().optional(),
+    })
+    .refine((c) => Boolean(c.runner || (c.runners && Object.keys(c.runners).length > 0)), "ios config needs runner or runners")
     .optional(),
   sinks: z.record(z.string(), SinkShapeSchema).optional(),
   sync: z

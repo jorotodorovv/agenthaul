@@ -29,7 +29,8 @@
         "./src/index.ts"
       ],
       "agenthaul/*": [
-        "./src/providers/*.ts"
+        "./src/providers/*.ts",
+        "./src/runners/*.ts"
       ]
     }
   },

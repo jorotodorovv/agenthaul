@@ -20,7 +20,10 @@
     "freestyle",
     "instabox",
     "codespaces",
-    "modal"
+    "modal",
+    "codemagic",
+    "github-actions",
+    "ios-simulator"
   ],
   "bin": {
     "agenthaul": "./dist/cli.js"
@@ -49,6 +52,14 @@
     "./modal": {
       "types": "./dist/providers/modal.d.ts",
       "default": "./dist/providers/modal.js"
+    },
+    "./codemagic": {
+      "types": "./dist/runners/codemagic.d.ts",
+      "default": "./dist/runners/codemagic.js"
+    },
+    "./github-actions": {
+      "types": "./dist/runners/github-actions.d.ts",
+      "default": "./dist/runners/github-actions.js"
     },
     "./package.json": "./package.json"
   },

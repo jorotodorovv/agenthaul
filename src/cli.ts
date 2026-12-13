@@ -10,6 +10,7 @@ import { formatReapTable, reap } from "./core/reaper.js";
 import { log } from "./core/log.js";
 import { runCheck } from "./presets/check.js";
 import { runRemote } from "./presets/run.js";
+import { iosCheck, iosExec, iosInit, iosRun } from "./presets/ios.js";
 import { phoneAt, phoneUp } from "./presets/phone/index.js";
 import { ensureImage } from "./presets/phone/image.js";
 import { localSink } from "./sinks/index.js";
@@ -42,6 +43,15 @@ Usage: agenthaul [--config <file>] <command> [args]
   phone expo-go <id>               install the Expo Go that matches the app's Expo SDK
   phone down <id>                  delete the phone
   phone image [--full]             (re)build the phone image (Freestyle snapshot)
+
+  ios run [--runner <name>] [--ref <branch>] [--device <name>] [--url <url>] [--flow <path>] [--out <dir>] [--timeout <min>]
+                                   boot an iOS Simulator on a CI runner, run Maestro/URL, download screenshots
+  ios check [--runner <name>] [--ref <branch>] [--out <dir>] [--timeout <min>] [step...]
+                                   run configured ios.checks (build, lint, test) on a CI runner
+  ios exec [--runner <name>] [--ref <branch>] [--artifact <glob>]... [--out <dir>] [--timeout <min>] -- <command...>
+                                   run any command on a CI runner and copy matching artifacts back
+  ios init [--runner <name>] [--force]
+                                   write starter CI workflow template(s) for configured iOS runner(s)
 
   publish [--sink <name>] [--pr <n>] [--title <text>] [--prefix <path>] <file[::caption]>...
                                    upload files to a sink; with --pr, comment them as a table
@@ -185,8 +195,81 @@ async function phone(config: AgenthaulConfig, ctx: Ctx, args: Parsed, argv: read
   }
 }
 
+async function ios(config: AgenthaulConfig, ctx: Ctx, args: Parsed): Promise<number> {
+  const iosConfig = need(config.ios, "ios config (ios: {...} in agenthaul.config.ts)");
+  const [sub, ...restPositional] = args.positional;
+  const runner = one(args, "runner");
+  const ref = one(args, "ref");
+  const machine = one(args, "machine");
+  const workflow = one(args, "workflow");
+  const out = one(args, "out");
+  const timeoutRaw = one(args, "timeout");
+  const timeoutMinutes = timeoutRaw !== undefined ? parsePositiveInt(timeoutRaw, "--timeout") : undefined;
+
+  switch (sub) {
+    case "run": {
+      const device = one(args, "device");
+      const url = one(args, "url");
+      const flow = one(args, "flow");
+      const r = await iosRun(iosConfig, ctx, {
+        ...(runner !== undefined ? { runner } : {}),
+        ...(ref !== undefined ? { ref } : {}),
+        ...(device !== undefined ? { device } : {}),
+        ...(machine !== undefined ? { machine } : {}),
+        ...(workflow !== undefined ? { workflow } : {}),
+        ...(url !== undefined ? { url } : {}),
+        ...(flow !== undefined ? { flow } : {}),
+        ...(out !== undefined ? { out } : {}),
+        ...(timeoutMinutes !== undefined ? { timeoutMinutes } : {}),
+        ...(config.sync !== undefined ? { sync: config.sync } : {}),
+      });
+      for (const s of r.screenshots) process.stdout.write(`${s}\n`);
+      return r.ok ? 0 : 1;
+    }
+    case "check": {
+      const r = await iosCheck(iosConfig, ctx, restPositional, {
+        ...(runner !== undefined ? { runner } : {}),
+        ...(ref !== undefined ? { ref } : {}),
+        ...(machine !== undefined ? { machine } : {}),
+        ...(workflow !== undefined ? { workflow } : {}),
+        ...(out !== undefined ? { out } : {}),
+        ...(timeoutMinutes !== undefined ? { timeoutMinutes } : {}),
+        ...(config.sync !== undefined ? { sync: config.sync } : {}),
+      });
+      return r.ok ? 0 : 1;
+    }
+    case "exec": {
+      const artifacts = args.flags.get("artifact");
+      const r = await iosExec(iosConfig, ctx, {
+        command: need(args.rest.length ? args.rest.join(" ") : undefined, "command after --"),
+        ...(artifacts !== undefined ? { artifacts } : {}),
+        ...(runner !== undefined ? { runner } : {}),
+        ...(ref !== undefined ? { ref } : {}),
+        ...(machine !== undefined ? { machine } : {}),
+        ...(workflow !== undefined ? { workflow } : {}),
+        ...(out !== undefined ? { out } : {}),
+        ...(timeoutMinutes !== undefined ? { timeoutMinutes } : {}),
+        ...(config.sync !== undefined ? { sync: config.sync } : {}),
+      });
+      for (const f of r.files) process.stdout.write(`${f}\n`);
+      return r.ok ? 0 : 1;
+    }
+    case "init": {
+      const r = iosInit(iosConfig, ctx, {
+        ...(runner !== undefined ? { runner } : {}),
+        force: one(args, "force") === "true",
+      });
+      for (const p of r.written) process.stdout.write(`${p}\n`);
+      if (r.skipped.length) log(`Skipped existing file(s) (pass --force to overwrite): ${r.skipped.join(", ")}`);
+      return 0;
+    }
+    default:
+      throw new Error(`Unknown ios command: ${sub ?? "(none)"}. Run \`agenthaul help\`.`);
+  }
+}
+
 export async function main(argv: readonly string[]): Promise<number> {
-  const args = parseArgs(argv, ["full", "browser", "help", "version", "dry-run", "list", "all", "json"]);
+  const args = parseArgs(argv, ["full", "browser", "help", "version", "dry-run", "list", "all", "json", "force"]);
   const [command, ...positional] = args.positional;
   if (command === "version" || one(args, "version")) {
     const pkg = parseJson(readFileSync(new URL("../package.json", import.meta.url), "utf8"), PackageJsonSchema, "package.json");
@@ -273,6 +356,8 @@ export async function main(argv: readonly string[]): Promise<number> {
     }
     case "phone":
       return phone(config, ctx, sub, argv);
+    case "ios":
+      return ios(config, ctx, sub);
     case "publish": {
       const sinkName = one(args, "sink") ?? "default";
       const sink = config.sinks?.[sinkName] ?? (sinkName === "default" ? localSink({ dir: resolve(root, "agenthaul-published") }) : undefined);
