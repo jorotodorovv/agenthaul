@@ -22,6 +22,8 @@ export interface RunOptions {
   timeoutMinutes?: number;
   sync?: SyncOptions;
   cache?: TurboCacheConfig;
+  /** Line sink for streamed command output. Defaults to writing lines to stdout. */
+  onLine?: (line: string) => void;
 }
 
 /** `agenthaul run -- <cmd>`: upload the tree, run any command remotely, stream it, pull artifacts back. */
@@ -36,10 +38,11 @@ export async function runRemote(spec: MachineSpec, ctx: Ctx, options: RunOptions
   try {
     const ws = await uploadTree(machine, ctx.root, options.sync);
     log(`Machine ${machine.id} ready in ${seconds(Date.now() - started)} (${ws.files} files)`);
+    const onLine = options.onLine ?? ((line: string) => process.stdout.write(`${line}\n`));
     const r = await machine.job(`${exportsFor({ CI: "1", ...cacheEnv, ...options.env })} cd ${quote(ws.dir)} && { ${options.command}\n}`, {
       name: "run",
       timeoutMs: timeoutMinutes * 60_000,
-      onLine: (line) => process.stdout.write(`${line}\n`),
+      onLine,
     });
     if (options.artifacts?.length) {
       const out = resolve(options.out ?? "agenthaul-artifacts");

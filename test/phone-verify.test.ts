@@ -1,0 +1,417 @@
+import { describe, expect, test } from "bun:test";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { main, parseKeyValueArgs } from "../src/cli.js";
+import { makeCtx, validateConfig, type AgenthaulConfig, type PhoneConfig } from "../src/config.js";
+import { Machine } from "../src/core/machine.js";
+import { Phone, phoneUp } from "../src/presets/phone/index.js";
+import { phoneVerify } from "../src/presets/phone/verify.js";
+import { localSink } from "../src/sinks/index.js";
+import { FAKE_PNG, fakePhoneProvider, tempDir } from "./helpers.js";
+
+describe("phone.prepare", () => {
+  test("runs after boot and ensureExpoGo, receives args, and is skipped with skipPrepare", async () => {
+    const root = tempDir();
+    const fake = fakePhoneProvider({ expoGoSdk: "58" });
+    const receivedArgs: Array<Record<string, string> | undefined> = [];
+
+    const config: PhoneConfig = {
+      machine: { provider: fake.provider, from: "snap-1", lifetimeMinutes: 15 },
+      expoGo: { sdk: () => "58" },
+      prepare: async (phone, ctx) => {
+        fake.events.push("prepare");
+        receivedArgs.push(ctx.args);
+        await phone.open("exp://example.test/app");
+      },
+    };
+
+    const p1 = await phoneUp(config, makeCtx(root), { args: { url: "exp://example.test/app", mode: "dark" } });
+    expect(receivedArgs).toEqual([{ url: "exp://example.test/app", mode: "dark" }]);
+    const bootIdx = fake.events.indexOf("boot:ready");
+    const expoIdx = fake.events.indexOf("ensureExpoGo");
+    const prepIdx = fake.events.indexOf("prepare");
+    expect(bootIdx).toBeGreaterThanOrEqual(0);
+    expect(expoIdx).toBeGreaterThan(bootIdx);
+    expect(prepIdx).toBeGreaterThan(expoIdx);
+    await p1.machine.destroy();
+
+    const p2 = await phoneUp(config, makeCtx(root), { skipPrepare: true, args: { url: "ignored" } });
+    expect(receivedArgs).toHaveLength(1);
+    await p2.machine.destroy();
+  });
+
+  test("destroys VM when prepare throws", async () => {
+    const root = tempDir();
+    const fake = fakePhoneProvider();
+    const config: PhoneConfig = {
+      machine: { provider: fake.provider, from: "snap-1", lifetimeMinutes: 15 },
+      prepare: async () => {
+        throw new Error("sign-in failed in prepare");
+      },
+    };
+
+    await expect(phoneUp(config, makeCtx(root))).rejects.toThrow(/sign-in failed in prepare/);
+    expect(fake.created).toEqual(["phone-vm-1"]);
+    expect(fake.destroyed).toEqual(["phone-vm-1"]);
+  });
+
+  test("validateConfig accepts phone.prepare function and rejects non-functions", () => {
+    const fake = fakePhoneProvider();
+    expect(() =>
+      validateConfig(
+        {
+          phone: {
+            machine: { provider: fake.provider, from: "snap", lifetimeMinutes: 10 },
+            prepare: () => undefined,
+          },
+        },
+        "test.ts",
+      ),
+    ).not.toThrow();
+
+    expect(() =>
+      validateConfig(
+        {
+          phone: {
+            machine: { provider: fake.provider, from: "snap", lifetimeMinutes: 10 },
+            prepare: "not-a-fn",
+          },
+        },
+        "test.ts",
+      ),
+    ).toThrow(/Invalid test\.ts: phone\.prepare/);
+  });
+
+  test("parseKeyValueArgs parses --arg key=value pairs and rejects malformed entries", () => {
+    expect(parseKeyValueArgs(undefined)).toBeUndefined();
+    expect(parseKeyValueArgs(["url=exp://a?b=1&c=2", "env=staging"])).toEqual({
+      url: "exp://a?b=1&c=2",
+      env: "staging",
+    });
+    expect(() => parseKeyValueArgs(["noequals"])).toThrow(/expected key=value/);
+    expect(() => parseKeyValueArgs(["=emptykey"])).toThrow(/expected key=value/);
+  });
+});
+
+describe("phone.act", () => {
+  test("executes all step types and returns inline shots and latest UI tree", async () => {
+    const root = tempDir();
+    const outDir = tempDir("agenthaul-act-out-");
+    const fake = fakePhoneProvider({
+      uiXml: '<hierarchy><node text="Sign in" bounds="[10,20][110,120]" /><node text="Email" bounds="[10,150][210,250]" /></hierarchy>',
+    });
+    const machine = new Machine(fake.provider, "phone-vm-1", true);
+    const phone = new Phone(
+      machine,
+      { machine: { provider: fake.provider, from: "snap", lifetimeMinutes: 10 } },
+      { root, env: (name) => (name === "TEST_SECRET" ? "s3cr3t@pass" : undefined) },
+    );
+
+    const r = await phone.act(
+      [
+        { action: "open", url: "exp://example.test" },
+        { action: "open", url: "https://example.test", browser: true },
+        { action: "tap", label: "Sign in", nth: 1, retries: 2, delayMs: 1 },
+        { action: "type", text: "user@example.com" },
+        { action: "typeEnv", name: "TEST_SECRET" },
+        { action: "wait", ms: 1 },
+        { action: "adb", args: ["shell", "echo", "hello"] },
+        { action: "ui" },
+        { action: "shot", path: "custom.png", caption: "Signed in" },
+        { action: "shot", caption: "Auto path" },
+      ],
+      { outDir },
+    );
+
+    expect(r.ok).toBe(true);
+    expect(r.completed).toBe(10);
+    expect(r.error).toBeUndefined();
+    expect(r.ui).toContain("60 70 Sign in");
+    expect(r.shots).toHaveLength(2);
+    expect(r.shots[0]!.path).toBe(join(outDir, "custom.png"));
+    expect(r.shots[0]!.caption).toBe("Signed in");
+    expect(Buffer.from(r.shots[0]!.bytes)).toEqual(Buffer.from(FAKE_PNG));
+    expect(r.shots[1]!.path).toBe(join(outDir, "shot-02.png"));
+    expect(r.shots[1]!.caption).toBe("Auto path");
+    expect(existsSync(r.shots[0]!.path)).toBe(true);
+    expect(existsSync(r.shots[1]!.path)).toBe(true);
+    // Secret never appears in serialized result.
+    expect(JSON.stringify(r)).not.toContain("s3cr3t@pass");
+  });
+
+  test("stops on first failed step and preserves prior ui and shots", async () => {
+    const root = tempDir();
+    const outDir = tempDir("agenthaul-act-fail-");
+    const fake = fakePhoneProvider({
+      uiXml: '<hierarchy><node text="Home" bounds="[0,0][100,100]" /></hierarchy>',
+    });
+    const machine = new Machine(fake.provider, "phone-vm-1", true);
+    const phone = new Phone(
+      machine,
+      { machine: { provider: fake.provider, from: "snap", lifetimeMinutes: 10 } },
+      { root, env: () => undefined },
+    );
+
+    const r = await phone.act(
+      [
+        { action: "ui" },
+        { action: "shot", path: "before.png" },
+        { action: "tap", label: "DoesNotExist", retries: 1, delayMs: 1 },
+        { action: "shot", path: "after.png" },
+      ],
+      { outDir },
+    );
+
+    expect(r.ok).toBe(false);
+    expect(r.completed).toBe(2);
+    expect(r.ui).toContain("50 50 Home");
+    expect(r.shots).toHaveLength(1);
+    expect(r.shots[0]!.path).toBe(join(outDir, "before.png"));
+    expect(existsSync(join(outDir, "after.png"))).toBe(false);
+    expect(r.error).toContain("Step 3 (tap) failed");
+  });
+
+  test("typeEnv never leaks secret value into errors or stderr", async () => {
+    const canary = "CANARY_PHONE_SECRET_424299";
+    const root = tempDir();
+    const fake = fakePhoneProvider();
+    const machine = new Machine(fake.provider, "phone-vm-1", true);
+    const phone = new Phone(
+      machine,
+      { machine: { provider: fake.provider, from: "snap", lifetimeMinutes: 10 } },
+      { root, env: (name) => (name === "SECRET_PW" ? canary : undefined) },
+    );
+    phone.type = async (value) => {
+      throw new Error(`adb input text '${value}' crashed`);
+    };
+
+    const stderrChunks: string[] = [];
+    const origWrite = process.stderr.write.bind(process.stderr);
+    process.stderr.write = ((chunk: string | Uint8Array) => {
+      stderrChunks.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
+      return true;
+    }) as typeof process.stderr.write;
+
+    try {
+      const r = await phone.act([{ action: "typeEnv", name: "SECRET_PW" }]);
+      expect(r.ok).toBe(false);
+      expect(r.completed).toBe(0);
+      expect(r.error).toContain("[REDACTED]");
+      expect(r.error).not.toContain(canary);
+      expect(stderrChunks.join("")).not.toContain(canary);
+    } finally {
+      process.stderr.write = origWrite;
+    }
+
+    const missing = await phone.act([{ action: "typeEnv", name: "UNSET_VAR" }]);
+    expect(missing.ok).toBe(false);
+    expect(missing.error).toContain("Missing UNSET_VAR");
+  });
+});
+
+describe("phoneVerify", () => {
+  test("runs full flow, publishes screenshots to sink, and destroys VM on success", async () => {
+    const root = tempDir("agenthaul-verify-repo-");
+    mkdirSync(join(root, ".maestro"), { recursive: true });
+    writeFileSync(join(root, ".maestro/01-smoke.yaml"), "appId: ${APP_ID}\n");
+    const publishDir = tempDir("agenthaul-verify-pub-");
+    const outDir = tempDir("agenthaul-verify-out-");
+    const fake = fakePhoneProvider({
+      maestroExitCode: 0,
+      maestroShots: ["01-home.png"],
+      logcat: "ReactNativeJS: App mounted cleanly\n",
+    });
+
+    let prepareRan = false;
+    const config: AgenthaulConfig = {
+      phone: {
+        machine: { provider: fake.provider, from: "snap-1", lifetimeMinutes: 20 },
+        prepare: async (phone, ctx) => {
+          prepareRan = true;
+          expect(ctx.args?.branch).toBe("feat-1");
+          await phone.open("exp://preview.test");
+        },
+      },
+      sinks: {
+        default: localSink({ dir: publishDir }),
+      },
+    };
+
+    const r = await phoneVerify(config, makeCtx(root), {
+      flow: ".maestro/01-smoke.yaml",
+      steps: [{ action: "shot", path: "act-shot.png", caption: "Before Maestro" }],
+      failOn: ["Font loading failed"],
+      sink: "default",
+      out: outDir,
+      args: { branch: "feat-1" },
+    });
+
+    expect(r.ok).toBe(true);
+    expect(prepareRan).toBe(true);
+    expect(r.act?.ok).toBe(true);
+    expect(r.maestro?.code).toBe(0);
+    expect(r.logcat?.hits).toEqual([]);
+    expect(r.shots).toHaveLength(2);
+    expect(r.published).toHaveLength(2);
+    expect(fake.created).toEqual(["phone-vm-1"]);
+    expect(fake.destroyed).toEqual(["phone-vm-1"]);
+    expect(existsSync(join(outDir, "act-shot.png"))).toBe(true);
+    expect(existsSync(join(outDir, "01-home.png"))).toBe(true);
+    expect(readFileSync(join(outDir, "01-home.png"))).toEqual(Buffer.from(FAKE_PNG));
+  });
+
+  test("guarantees VM destroy on prepare failure", async () => {
+    const root = tempDir();
+    const fake = fakePhoneProvider();
+    const config: PhoneConfig = {
+      machine: { provider: fake.provider, from: "snap-1", lifetimeMinutes: 20 },
+      prepare: async () => {
+        throw new Error("prepare exploded");
+      },
+    };
+
+    await expect(phoneVerify(config, makeCtx(root))).rejects.toThrow(/prepare exploded/);
+    expect(fake.created).toEqual(["phone-vm-1"]);
+    expect(fake.destroyed).toEqual(["phone-vm-1"]);
+  });
+
+  test("guarantees VM destroy on Maestro failure", async () => {
+    const root = tempDir();
+    mkdirSync(join(root, ".maestro"), { recursive: true });
+    writeFileSync(join(root, ".maestro/fail.yaml"), "appId: ${APP_ID}\n");
+    const fake = fakePhoneProvider({ maestroExitCode: 1, maestroShots: ["failure.png"] });
+    const config: PhoneConfig = {
+      machine: { provider: fake.provider, from: "snap-1", lifetimeMinutes: 20 },
+    };
+
+    const r = await phoneVerify(config, makeCtx(root), { flow: ".maestro/fail.yaml" });
+    expect(r.ok).toBe(false);
+    expect(r.maestro?.code).toBe(1);
+    expect(r.error).toContain("Maestro exited with code 1");
+    expect(r.shots).toHaveLength(1);
+    expect(fake.created).toEqual(["phone-vm-1"]);
+    expect(fake.destroyed).toEqual(["phone-vm-1"]);
+  });
+
+  test("guarantees VM destroy on logcat --fail-on failure", async () => {
+    const root = tempDir();
+    mkdirSync(join(root, ".maestro"), { recursive: true });
+    writeFileSync(join(root, ".maestro/smoke.yaml"), "appId: ${APP_ID}\n");
+    const fake = fakePhoneProvider({
+      maestroExitCode: 0,
+      logcat: "ReactNativeJS: OK\nReactNativeJS: Font loading failed for Inter\n",
+    });
+    const config: PhoneConfig = {
+      machine: { provider: fake.provider, from: "snap-1", lifetimeMinutes: 20 },
+    };
+
+    const r = await phoneVerify(config, makeCtx(root), {
+      flow: ".maestro/smoke.yaml",
+      failOn: ["Font loading failed"],
+    });
+    expect(r.ok).toBe(false);
+    expect(r.maestro?.code).toBe(0);
+    expect(r.logcat?.hits).toEqual(["ReactNativeJS: Font loading failed for Inter"]);
+    expect(r.error).toContain("1 logcat line(s) matching failOn");
+    expect(fake.created).toEqual(["phone-vm-1"]);
+    expect(fake.destroyed).toEqual(["phone-vm-1"]);
+  });
+
+  test("respects skipPrepare in phoneVerify", async () => {
+    const root = tempDir();
+    const fake = fakePhoneProvider();
+    let prepareCalled = false;
+    const config: PhoneConfig = {
+      machine: { provider: fake.provider, from: "snap-1", lifetimeMinutes: 20 },
+      prepare: () => {
+        prepareCalled = true;
+      },
+    };
+
+    const r = await phoneVerify(config, makeCtx(root), {
+      skipPrepare: true,
+      steps: [{ action: "ui" }],
+    });
+    expect(r.ok).toBe(true);
+    expect(prepareCalled).toBe(false);
+    expect(fake.destroyed).toEqual(["phone-vm-1"]);
+  });
+
+  test("CLI `agenthaul phone verify` parses flags, runs prepare/maestro/logcat/publish, and returns exit code", async () => {
+    const root = tempDir("agenthaul-cli-verify-");
+    mkdirSync(join(root, ".maestro"), { recursive: true });
+    writeFileSync(join(root, ".maestro/smoke.yaml"), "appId: ${APP_ID}\n");
+    const outDir = join(root, "out");
+    const pubDir = join(root, "pub");
+    const helpersUrl = pathToFileURL(join(process.cwd(), "test/helpers.ts")).href;
+    const indexUrl = pathToFileURL(join(process.cwd(), "src/index.ts")).href;
+    const configPath = join(root, "agenthaul.config.ts");
+    const markerPath = join(root, "prepare-args.json");
+
+    writeFileSync(
+      configPath,
+      `
+import { writeFileSync } from "node:fs";
+import { fakePhoneProvider } from ${JSON.stringify(helpersUrl)};
+import { localSink } from ${JSON.stringify(indexUrl)};
+
+const fake = fakePhoneProvider({
+  maestroExitCode: 0,
+  maestroShots: ["screen.png"],
+  logcat: "ReactNativeJS: OK\\n",
+});
+
+export default {
+  phone: {
+    machine: { provider: fake.provider, from: "snap", lifetimeMinutes: 15 },
+    prepare: (_phone, ctx) => {
+      writeFileSync(${JSON.stringify(markerPath)}, JSON.stringify(ctx.args ?? {}));
+    },
+  },
+  sinks: {
+    local: localSink({ dir: ${JSON.stringify(pubDir)} }),
+  },
+};
+`,
+    );
+
+    const stdoutChunks: string[] = [];
+    const origWrite = process.stdout.write.bind(process.stdout);
+    process.stdout.write = ((chunk: string | Uint8Array) => {
+      stdoutChunks.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
+      return true;
+    }) as typeof process.stdout.write;
+
+    try {
+      const code = await main([
+        "--config",
+        configPath,
+        "phone",
+        "verify",
+        join(root, ".maestro/smoke.yaml"),
+        "--sink",
+        "local",
+        "--title",
+        "Verify Shots",
+        "--prefix",
+        "verify-run",
+        "--fail-on",
+        "Font loading failed",
+        "--out",
+        outDir,
+        "--arg",
+        "env=staging",
+        "--arg",
+        "mode=dark",
+      ]);
+      expect(code).toBe(0);
+    } finally {
+      process.stdout.write = origWrite;
+    }
+
+    expect(JSON.parse(readFileSync(markerPath, "utf8"))).toEqual({ env: "staging", mode: "dark" });
+    expect(stdoutChunks.join("").trim()).toContain("screen.png");
+    expect(existsSync(join(outDir, "screen.png"))).toBe(true);
+  });
+});

@@ -259,7 +259,8 @@ To share the same cache with local `turbo` runs on your laptop and GitHub Action
 | `check [step...]` | Uploads the tree (tracked and untracked files, nothing gitignored, never `.env*`, keys or local settings), runs `setup`, then each step. Prints one line per step and the failing log's tail; exits non-zero when any step fails. |
 | `run [--artifact glob]... [--out dir] -- <cmd>` | Runs any command in the uploaded tree and copies matching files back, even when the command fails. |
 | `probe <check\|run\|phone>` | Reports what the machine actually offers: KVM, CPUs, memory, free disk, sudo, tools. |
-| `phone up` / `down <id>` | Boots a phone (Quick Boot snapshot, cold boot fallback) and prints its id; deletes it. |
+| `phone up [--no-prepare] [--arg k=v]` / `down <id>` | Boots a phone (Quick Boot snapshot, cold boot fallback, then optional `phone.prepare`) and prints its id; deletes it. |
+| `phone verify [flow] [--pr n] [--sink name] [--title text] [--prefix path] [--fail-on text]... [--out dir] [--no-prepare] [--arg k=v]...` | Atomic verification flow: `phone up` (with `prepare`) → Maestro → `logcat --fail-on` → `publish` (when `--pr` or `--sink` is set and screenshots exist) → guaranteed `phone down` on every path. |
 | `phone open <id> <url>` | Opens an `exp://` or deep link in Expo Go (`--browser` for the default handler). |
 | `phone ui <id>` / `tap <id> <label> [n]` | Lists labels with tap points; taps the nth exact match, waiting for it and dismissing "isn't responding" dialogs. Password fields read `[password]`. |
 | `phone type <id> <text>` / `type-env <id> <VAR>` | Types text; `type-env` types a secret from `.env.local` without printing it. |
@@ -275,8 +276,62 @@ To share the same cache with local `turbo` runs on your laptop and GitHub Action
 | `cache init [dir] [--name worker] [--bucket r2] [--team slug] [--force]` | Scaffolds a zero-dependency Cloudflare Workers + R2 Turborepo Remote Cache project (works before `agenthaul.config.ts` exists). |
 | `cache status [--probe] [--json]` | Checks the configured remote cache (`GET /v8/artifacts/status`); `--probe` also runs a `PUT -> HEAD -> GET -> DELETE` roundtrip without printing secrets. |
 | `reap [--dry-run\|--list] [--all] [--json]` | Lists or deletes agenthaul-labelled ephemeral machines that outlived their lifetime (`--all` deletes unexpired ones too; never touches persistent or unlabelled machines). |
+| `tool <name> [--json <json>]` | Runs a custom tool defined under `tools` in `agenthaul.config.*` with Zod validation. |
+| `mcp` | Starts the built-in zero-dependency stdio MCP server exposing tools backed by `agenthaul.config.*`. |
+| `mcp init [--path file] [--command cmd] [--force]` | Writes or merges an `agenthaul` server entry into `.mcp.json` (pass `--path -` to print the JSON snippet; works even before `agenthaul.config.ts` exists). |
 
 Progress goes to stderr and results to stdout, so `vm=$(agenthaul phone up)` works.
+
+## MCP Server & Custom Tools
+
+agenthaul ships a built-in zero-dependency MCP stdio server (`agenthaul mcp`) so coding agents can run checks, remote commands, atomic phone verification, interactive phone sessions, and repo-specific tools natively—with inline PNG screenshots returned directly in tool responses and automatic VM cleanup when the MCP session closes.
+
+```sh
+bunx agenthaul mcp init                   # writes/merges .mcp.json (or pass --path - to print)
+bunx agenthaul mcp                        # starts newline-delimited JSON-RPC 2.0 stdio server
+```
+
+To avoid schema bloat, `agenthaul mcp` only registers tools backed by your `agenthaul.config.*`:
+
+- `agenthaul_check` (when `check` is configured)
+- `agenthaul_run` (when `run` or `check` is configured)
+- `agenthaul_phone_verify`, `agenthaul_phone_session`, `agenthaul_phone_act` (when `phone` is configured)
+- `agenthaul_reap`, `agenthaul_probe` (when any machine is configured)
+- `agenthaul_tool_<name>` for every custom tool defined under `tools`
+
+### Phone `prepare`, batched `phone.act`, and `tools`
+
+Configure repo-specific phone setup (opening an app URL, dismissing onboarding, signing in with `typeEnv`) via `phone.prepare`, and expose repo-specific helpers via `tools` (available in both `agenthaul tool <name>` and `agenthaul mcp`):
+
+```ts
+import { z } from "zod";
+import { defineConfig, defineTool } from "agenthaul";
+
+export default defineConfig({
+  phone: {
+    // ...machine, image, expoGo
+    prepare: async (phone, { args, env }) => {
+      const url = args?.url ?? env("APP_URL");
+      if (!url) return;
+      const res = await phone.act([
+        { action: "open", url },
+        { action: "wait", ms: 2_000 },
+        { action: "ui" },
+      ]);
+      if (!res.ok) throw new Error(res.error ?? "prepare failed");
+    },
+  },
+  tools: {
+    greet: defineTool({
+      description: "Example custom tool exposed via CLI and MCP",
+      input: z.object({ name: z.string().min(1) }),
+      run: ({ name }) => ({ greeting: `hello ${name}` }),
+    }),
+  },
+});
+```
+
+Run custom tools from the CLI with `bunx agenthaul tool greet --json '{"name":"world"}'`, or run an atomic phone verification in one command with `bunx agenthaul phone verify .maestro/smoke.yaml --arg url=exp://... --fail-on "Error" --pr 123`.
 
 ## Sinks
 

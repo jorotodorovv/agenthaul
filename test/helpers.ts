@@ -90,3 +90,182 @@ export function localProvider(home: string, maxExecMs = 60_000): import("../src/
     async destroy() {},
   };
 }
+
+/** Valid minimal 1x1 transparent PNG bytes for screenshot tests. */
+export const FAKE_PNG = new Uint8Array(
+  Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=", "base64"),
+);
+
+export interface FakePhoneOptions {
+  /** UI XML returned by `uiautomator dump`. */
+  uiXml?: string | (() => string);
+  /** Text returned by `adb logcat -d -s ReactNativeJS:V`. */
+  logcat?: string | (() => string);
+  /** Exit code returned by Maestro job. Default 0. */
+  maestroExitCode?: number;
+  /** Optional PNG filenames produced inside Maestro's artifact tarball (e.g. `["01-home.png"]`). */
+  maestroShots?: string[];
+  /** Installed Expo Go SDK major reported by `dumpsys package host.exp.exponent`. Default `"58"`. */
+  expoGoSdk?: string;
+  /** Optional handler to override any `exec` call (return `undefined` to fall through to default). */
+  onExec?: (
+    id: string,
+    script: string,
+  ) => import("../src/core/provider.js").ExecResult | undefined;
+}
+
+export interface FakePhoneHandle {
+  provider: import("../src/core/provider.js").Provider;
+  created: string[];
+  destroyed: string[];
+  scripts: string[];
+  events: string[];
+}
+
+/**
+ * In-memory KVM phone provider that exercises the real `phoneUp`, `Phone.boot`, `ensureExpoGo`,
+ * `prepare`, `act`, `maestro`, `logcat`, and `machine.destroy` code paths in milliseconds.
+ */
+export function fakePhoneProvider(options: FakePhoneOptions = {}): FakePhoneHandle {
+  const { ProviderError } = require("../src/core/provider.js") as typeof import("../src/core/provider.js");
+  let seq = 0;
+  const created: string[] = [];
+  const destroyed: string[] = [];
+  const scripts: string[] = [];
+  const events: string[] = [];
+  const files = new Map<string, Uint8Array>();
+
+  const makeMaestroTarball = (names: readonly string[]): Uint8Array => {
+    const dir = tempDir("agenthaul-fake-maestro-");
+    for (const name of names) {
+      const full = join(dir, name);
+      mkdirSync(dirname(full), { recursive: true });
+      writeFileSync(full, FAKE_PNG);
+    }
+    const r = spawnSync("tar", ["-czf", "-", "-C", dir, "."]);
+    if (r.status !== 0) throw new Error(`tar failed: ${r.stderr.toString()}`);
+    return new Uint8Array(r.stdout);
+  };
+
+  const provider: import("../src/core/provider.js").Provider = {
+    name: "fake-phone",
+    maxExecMs: 10 * 60_000,
+    async create() {
+      seq += 1;
+      const id = `phone-vm-${seq}`;
+      created.push(id);
+      events.push(`create:${id}`);
+      return id;
+    },
+    async lookup({ id, name }) {
+      const target = id ?? name ?? "";
+      if (!created.includes(target) || destroyed.includes(target)) {
+        throw new ProviderError(`No machine ${target}`, "not_found", "fake-phone");
+      }
+      return { id: target, state: "running" };
+    },
+    async wake() {},
+    async exec(id, script) {
+      scripts.push(script);
+      const custom = options.onExec?.(id, script);
+      if (custom) return custom;
+
+      if (script.includes("test -e /dev/kvm")) {
+        events.push("boot:kvm");
+        return { code: 0, stdout: "", stderr: "", timedOut: false };
+      }
+      if (script.includes("snapshot.pb")) {
+        return { code: 0, stdout: "", stderr: "", timedOut: false };
+      }
+      if (script.includes("agenthaul-emulator")) {
+        events.push("boot:emulator");
+        return { code: 0, stdout: "", stderr: "", timedOut: false };
+      }
+      if (script.includes("sys.boot_completed")) {
+        events.push("boot:ready");
+        return { code: 0, stdout: "", stderr: "", timedOut: false };
+      }
+      if (script.includes("dumpsys") && script.includes("host.exp.exponent")) {
+        events.push("ensureExpoGo");
+        return { code: 0, stdout: `versionName=${options.expoGoSdk ?? "58"}.0.0\n`, stderr: "", timedOut: false };
+      }
+      if (script.includes("screencap -p")) {
+        events.push("adb:shot");
+        files.set("/tmp/agenthaul-shot.png", FAKE_PNG);
+        return { code: 0, stdout: "", stderr: "", timedOut: false };
+      }
+      if (script.includes("uiautomator") && script.includes("dump")) {
+        events.push("adb:ui");
+        const xml =
+          typeof options.uiXml === "function"
+            ? options.uiXml()
+            : (options.uiXml ?? '<hierarchy><node text="Home" bounds="[0,0][100,100]" /></hierarchy>');
+        return { code: 0, stdout: xml, stderr: "", timedOut: false };
+      }
+      if (script.includes("logcat")) {
+        events.push("adb:logcat");
+        const text = typeof options.logcat === "function" ? options.logcat() : (options.logcat ?? "ReactNativeJS: Ready\n");
+        return { code: 0, stdout: text, stderr: "", timedOut: false };
+      }
+      if (script.includes("am") && script.includes("start")) {
+        events.push("adb:open");
+        return { code: 0, stdout: "Starting: Intent\n", stderr: "", timedOut: false };
+      }
+      if (script.includes("input") && script.includes("tap")) {
+        events.push("adb:tap");
+        return { code: 0, stdout: "", stderr: "", timedOut: false };
+      }
+      if (script.includes("input") && (script.includes("text") || script.includes("keyevent"))) {
+        events.push("adb:type");
+        return { code: 0, stdout: "", stderr: "", timedOut: false };
+      }
+      if (script.includes('mkdir -p "$HOME/.agenthaul/jobs"')) {
+        events.push("job:start");
+        return { code: 0, stdout: "4242\n", stderr: "", timedOut: false };
+      }
+      if (script.includes('echo "AGENTHAUL-JOB')) {
+        events.push("job:poll");
+        const exitCode = options.maestroExitCode ?? 0;
+        const out = Buffer.from(exitCode === 0 ? "Maestro passed\n" : "Maestro failed\n");
+        return {
+          code: 0,
+          stdout: `AGENTHAUL-JOB ${exitCode} ${out.length} 0 0\n${out.toString("base64")}\n\n`,
+          stderr: "",
+          timedOut: false,
+        };
+      }
+      if (script.includes("rm -rf") && script.includes(".agenthaul/jobs")) {
+        return { code: 0, stdout: "", stderr: "", timedOut: false };
+      }
+      if (script.includes("tar -czf /tmp/agenthaul-maestro-out.tgz")) {
+        const shots = options.maestroShots ?? [];
+        files.set("/tmp/agenthaul-maestro-out.tgz", makeMaestroTarball(shots));
+        return { code: 0, stdout: "", stderr: "", timedOut: false };
+      }
+      return { code: 0, stdout: "", stderr: "", timedOut: false };
+    },
+    async write(_id, file, data) {
+      files.set(file, typeof data === "string" ? new Uint8Array(Buffer.from(data)) : new Uint8Array(data));
+    },
+    async read(_id, file) {
+      const data = files.get(file);
+      if (!data) throw new ProviderError(`No such file: ${file}`, "not_found", "fake-phone");
+      return data;
+    },
+    async destroy(id) {
+      destroyed.push(id);
+      events.push(`destroy:${id}`);
+    },
+    async list() {
+      return created
+        .filter((id) => !destroyed.includes(id))
+        .map((id) => ({
+          id,
+          state: "running" as const,
+          labels: { "agenthaul.purpose": "phone" },
+        }));
+    },
+  };
+
+  return { provider, created, destroyed, scripts, events };
+}

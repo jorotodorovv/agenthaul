@@ -1,0 +1,169 @@
+import { existsSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import type { AgenthaulConfig, Ctx, PhoneConfig } from "../../config.js";
+import { log } from "../../core/log.js";
+import { commentOnPr, jobSummary, markdownTable, upload, type Artifact, type Published } from "../../reporters/index.js";
+import { localSink, type Sink } from "../../sinks/index.js";
+import { phoneUp, type PhoneActResult, type PhoneActStep, type PhoneShot } from "./index.js";
+
+export interface PhoneVerifyOptions {
+  /** Maestro flow file or directory (relative to repo root). */
+  flow?: string;
+  /** Optional batched `phone.act` steps to execute before Maestro (or standalone when `flow` is omitted). */
+  steps?: readonly PhoneActStep[];
+  /** Pull request number to comment uploaded screenshots on. */
+  pr?: number;
+  /** Sink name from `sinks` (defaults to `"default"` when `pr` is set). */
+  sink?: string;
+  /** Markdown table title when publishing. Default `"Screenshots"`. */
+  title?: string;
+  /** Upload prefix when publishing. Default `pr-<n>` when `pr` is set, else `"uploads"`. */
+  prefix?: string;
+  /** Substrings in React Native logcat that fail verification. */
+  failOn?: readonly string[];
+  /** Local output directory for screenshots and Maestro artifacts. Default: a temporary directory. */
+  out?: string;
+  /** Skip `phone.prepare` hook even when configured. Default false. */
+  skipPrepare?: boolean;
+  /** Optional key-value arguments forwarded to `phone.prepare(phone, { ...ctx, args })`. */
+  args?: Record<string, string>;
+  /** Sinks map used when `config` is a `PhoneConfig` instead of an `AgenthaulConfig`. */
+  sinks?: Record<string, Sink>;
+}
+
+export interface PhoneVerifyResult {
+  ok: boolean;
+  outDir: string;
+  act?: PhoneActResult;
+  maestro?: { code: number | null; files: string[] };
+  logcat?: { text: string; hits: string[] };
+  shots: PhoneShot[];
+  published?: Published[];
+  prCommentUrl?: string;
+  error?: string;
+}
+
+function resolvePhoneAndSinks(
+  config: PhoneConfig | AgenthaulConfig,
+  optionsSinks?: Record<string, Sink>,
+): { phoneConfig: PhoneConfig; sinks: Record<string, Sink> | undefined } {
+  if ("machine" in config) {
+    return { phoneConfig: config, sinks: optionsSinks };
+  }
+  if (!config.phone) {
+    throw new Error("Missing phone config (phone: {...} in agenthaul.config.ts).");
+  }
+  return { phoneConfig: config.phone, sinks: optionsSinks ?? config.sinks };
+}
+
+/**
+ * Atomic phone verification flow:
+ * `phoneUp` (including `prepare` unless `skipPrepare`) -> `act` / `maestro` -> `logcat` (`failOn`) ->
+ * `publish` (when `pr` or `sink` is set and screenshots exist) -> `machine.destroy()` in `finally` on every path.
+ */
+export async function phoneVerify(
+  config: PhoneConfig | AgenthaulConfig,
+  ctx: Ctx,
+  options: PhoneVerifyOptions = {},
+): Promise<PhoneVerifyResult> {
+  const { phoneConfig, sinks } = resolvePhoneAndSinks(config, options.sinks);
+
+  const wantPublish = options.pr !== undefined || options.sink !== undefined;
+  let sink: Sink | undefined;
+  if (wantPublish) {
+    const sinkName = options.sink ?? "default";
+    sink = sinks?.[sinkName] ?? (sinkName === "default" ? localSink({ dir: resolve(ctx.root, "agenthaul-published") }) : undefined);
+    if (!sink) throw new Error(`No sink named ${sinkName} in the config.`);
+  }
+
+  const outDir = options.out ? resolve(options.out) : mkdtempSync(join(tmpdir(), "agenthaul-phone-verify-"));
+  mkdirSync(outDir, { recursive: true });
+
+  const phone = await phoneUp(phoneConfig, ctx, {
+    ...(options.skipPrepare !== undefined ? { skipPrepare: options.skipPrepare } : {}),
+    ...(options.args !== undefined ? { args: options.args } : {}),
+  });
+
+  try {
+    let ok = true;
+    const errors: string[] = [];
+    const shots: PhoneShot[] = [];
+    const seenPaths = new Set<string>();
+
+    let act: PhoneActResult | undefined;
+    if (options.steps?.length) {
+      act = await phone.act(options.steps, { outDir });
+      for (const shot of act.shots) {
+        if (!seenPaths.has(shot.path)) {
+          seenPaths.add(shot.path);
+          shots.push(shot);
+        }
+      }
+      if (!act.ok) {
+        ok = false;
+        errors.push(act.error ?? "Phone act steps failed.");
+      }
+    }
+
+    let maestro: { code: number | null; files: string[] } | undefined;
+    const defaultMaestroPath = resolve(ctx.root, phoneConfig.maestro?.dir ?? ".maestro");
+    const shouldRunMaestro =
+      ok &&
+      (options.flow !== undefined ||
+        (!options.steps?.length && (phoneConfig.maestro !== undefined || existsSync(defaultMaestroPath))));
+    if (shouldRunMaestro) {
+      maestro = await phone.maestro(options.flow, outDir);
+      for (const file of maestro.files) {
+        if (!seenPaths.has(file)) {
+          seenPaths.add(file);
+          shots.push({ path: file, bytes: new Uint8Array(readFileSync(file)) });
+        }
+      }
+      if (maestro.code !== 0) {
+        ok = false;
+        errors.push(`Maestro exited with code ${maestro.code ?? "null"}.`);
+      }
+    }
+
+    let logcat: { text: string; hits: string[] } | undefined;
+    if (options.failOn?.length) {
+      logcat = await phone.logcat(options.failOn);
+      if (logcat.hits.length) {
+        ok = false;
+        errors.push(`Found ${logcat.hits.length} logcat line(s) matching failOn.`);
+      }
+    }
+
+    let published: Published[] | undefined;
+    let prCommentUrl: string | undefined;
+    if (sink && shots.length > 0) {
+      const artifacts: Artifact[] = shots.map((s) => ({
+        file: s.path,
+        ...(s.caption !== undefined ? { description: s.caption } : {}),
+      }));
+      const prefix = options.prefix ?? (options.pr !== undefined ? `pr-${options.pr}` : "uploads");
+      published = await upload(sink, artifacts, prefix);
+      const table = markdownTable(published, options.title ?? "Screenshots");
+      if (options.pr !== undefined) {
+        prCommentUrl = await commentOnPr(options.pr, table);
+        log(`Commented: ${prCommentUrl}`);
+      }
+      if (jobSummary(table)) log("Added to the GitHub job summary.");
+    }
+
+    return {
+      ok,
+      outDir,
+      ...(act !== undefined ? { act } : {}),
+      ...(maestro !== undefined ? { maestro } : {}),
+      ...(logcat !== undefined ? { logcat } : {}),
+      shots,
+      ...(published !== undefined ? { published } : {}),
+      ...(prCommentUrl !== undefined ? { prCommentUrl } : {}),
+      ...(errors.length ? { error: errors.join(" ") } : {}),
+    };
+  } finally {
+    await phone.machine.destroy().catch(() => undefined);
+  }
+}

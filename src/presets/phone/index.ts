@@ -1,6 +1,9 @@
-import { mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { z } from "zod";
 import type { Ctx, PhoneConfig } from "../../config.js";
+import { errorMessage } from "../../core/json.js";
 import { acquire, attach, isPersistent, type Machine } from "../../core/machine.js";
 import { runLocal } from "../../core/proc.js";
 import { join as joinArgv, quote } from "../../core/shell.js";
@@ -9,6 +12,82 @@ import { anrButton, findNode, formatNodes, parseUiDump, splitAt, type UiNode } f
 import { ensureImage } from "./image.js";
 
 const EXPO_GO = "host.exp.exponent";
+
+export const PhoneActStepSchema = z.discriminatedUnion("action", [
+  z.object({
+    action: z.literal("open"),
+    url: z.string().min(1),
+    browser: z.boolean().optional(),
+  }),
+  z.object({
+    action: z.literal("tap"),
+    label: z.string().min(1),
+    nth: z.number().int().positive().optional(),
+    retries: z.number().int().positive().optional(),
+    delayMs: z.number().int().positive().optional(),
+  }),
+  z.object({
+    action: z.literal("type"),
+    text: z.string(),
+  }),
+  z.object({
+    action: z.literal("typeEnv"),
+    name: z.string().min(1),
+  }),
+  z.object({
+    action: z.literal("wait"),
+    ms: z.number().int().min(0).max(300_000),
+  }),
+  z.object({
+    action: z.literal("adb"),
+    args: z.array(z.string()).min(1),
+    timeoutMs: z.number().int().positive().optional(),
+  }),
+  z.object({
+    action: z.literal("ui"),
+  }),
+  z.object({
+    action: z.literal("shot"),
+    path: z.string().min(1).optional(),
+    caption: z.string().optional(),
+  }),
+]);
+
+export type PhoneActStep =
+  | { action: "open"; url: string; browser?: boolean | undefined }
+  | { action: "tap"; label: string; nth?: number | undefined; retries?: number | undefined; delayMs?: number | undefined }
+  | { action: "type"; text: string }
+  | { action: "typeEnv"; name: string }
+  | { action: "wait"; ms: number }
+  | { action: "adb"; args: string[]; timeoutMs?: number | undefined }
+  | { action: "ui" }
+  | { action: "shot"; path?: string | undefined; caption?: string | undefined };
+
+export interface PhoneShot {
+  path: string;
+  bytes: Uint8Array;
+  caption?: string;
+}
+
+export interface PhoneActOptions {
+  /** Directory used for relative or unnamed screenshot paths. Defaults to a temp directory when unnamed. */
+  outDir?: string;
+}
+
+export interface PhoneActResult {
+  ok: boolean;
+  completed: number;
+  ui?: string;
+  shots: PhoneShot[];
+  error?: string;
+}
+
+export interface PhoneUpOptions {
+  /** Skip `config.prepare` even if configured. Default false. */
+  skipPrepare?: boolean;
+  /** Optional key-value arguments passed to `config.prepare(phone, { ...ctx, args })`. */
+  args?: Record<string, string>;
+}
 
 export function phoneDefaults(config: PhoneConfig) {
   return {
@@ -183,6 +262,97 @@ rm -f /tmp/expo-go.apk`,
     return { text: r.stdout, hits };
   }
 
+  /**
+   * Execute a batch of phone actions in order, stopping on the first failure.
+   * `typeEnv` reads from `ctx.env` and never logs or returns the secret value.
+   */
+  async act(steps: readonly PhoneActStep[], options: PhoneActOptions = {}): Promise<PhoneActResult> {
+    let completed = 0;
+    let ui: string | undefined;
+    const shots: PhoneShot[] = [];
+    let shotCount = 0;
+    let tempShotDir: string | undefined;
+
+    for (let i = 0; i < steps.length; i++) {
+      const step = steps[i];
+      if (!step) continue;
+      let activeSecret: string | undefined;
+      try {
+        switch (step.action) {
+          case "open":
+            await this.open(step.url, step.browser ? "" : undefined);
+            break;
+          case "tap":
+            await this.tap(step.label, step.nth ?? 1, {
+              ...(step.retries !== undefined ? { retries: step.retries } : {}),
+              ...(step.delayMs !== undefined ? { delayMs: step.delayMs } : {}),
+            });
+            break;
+          case "type":
+            await this.type(step.text);
+            break;
+          case "typeEnv": {
+            const secret = this.ctx.env(step.name);
+            if (!secret) throw new Error(`Missing ${step.name} (set it in your environment or .env.local).`);
+            activeSecret = secret;
+            await this.type(secret);
+            break;
+          }
+          case "wait":
+            await sleep(step.ms);
+            break;
+          case "adb": {
+            const r = await this.adbRun(step.args, step.timeoutMs);
+            if (!r.ok) {
+              throw new Error(`adb ${step.args[0] ?? ""} failed (exit ${r.code ?? "null"}): ${r.output.trim()}`);
+            }
+            break;
+          }
+          case "ui":
+            ui = await this.ui();
+            break;
+          case "shot": {
+            shotCount += 1;
+            const fileName = `shot-${String(shotCount).padStart(2, "0")}.png`;
+            const target = step.path
+              ? isAbsolute(step.path)
+                ? step.path
+                : options.outDir
+                  ? resolve(options.outDir, step.path)
+                  : resolve(step.path)
+              : join(options.outDir ? resolve(options.outDir) : (tempShotDir ??= mkdtempSync(join(tmpdir(), "agenthaul-phone-act-"))), fileName);
+            const saved = await this.shot(target);
+            const bytes = new Uint8Array(readFileSync(saved));
+            shots.push({
+              path: saved,
+              bytes,
+              ...(step.caption !== undefined ? { caption: step.caption } : {}),
+            });
+            break;
+          }
+        }
+        completed += 1;
+      } catch (error) {
+        const rawMsg = errorMessage(error);
+        const safeMsg = activeSecret ? rawMsg.split(activeSecret).join("[REDACTED]") : rawMsg;
+        return {
+          ok: false,
+          completed,
+          ...(ui !== undefined ? { ui } : {}),
+          shots,
+          error: `Step ${i + 1} (${step.action}) failed: ${safeMsg}`,
+        };
+      }
+    }
+
+    return {
+      ok: true,
+      completed,
+      ...(ui !== undefined ? { ui } : {}),
+      shots,
+    };
+  }
+
   /** Run Maestro flows (a file or directory) and copy reports and screenshots back. */
   async maestro(target: string | undefined, artifacts?: string): Promise<{ code: number | null; files: string[] }> {
     const m = this.config.maestro ?? {};
@@ -272,8 +442,8 @@ export function packFlows(target: string, root: string): { tar: Buffer; entry: s
   return { tar: r.stdout, entry, text };
 }
 
-/** `phone up`: boot a phone and print nothing but its id to stdout. */
-export async function phoneUp(config: PhoneConfig, ctx: Ctx): Promise<Phone> {
+/** `phone up`: boot a phone, run optional `prepare` hook, and print nothing but its id to stdout. */
+export async function phoneUp(config: PhoneConfig, ctx: Ctx, options: PhoneUpOptions = {}): Promise<Phone> {
   if (isPersistent(config.machine)) throw new Error("The phone needs an ephemeral machine spec (from + lifetimeMinutes).");
   if (config.image) await ensureImage(config, ctx, { onlyIfStale: true, auto: config.image.autoRebuild ?? false });
   const from = config.machine.from ?? config.image?.snapshot;
@@ -287,6 +457,13 @@ export async function phoneUp(config: PhoneConfig, ctx: Ctx): Promise<Phone> {
     const phone = new Phone(machine, config, ctx);
     await phone.boot();
     await phone.ensureExpoGo();
+    if (config.prepare && !options.skipPrepare) {
+      log("Running phone.prepare...");
+      await config.prepare(phone, {
+        ...ctx,
+        ...(options.args !== undefined ? { args: options.args } : {}),
+      });
+    }
     return phone;
   } catch (error) {
     await machine.destroy().catch(() => undefined);

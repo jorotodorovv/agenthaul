@@ -68,8 +68,9 @@ export async function runCheck(
   config: CheckConfig,
   ctx: Ctx,
   requested: readonly string[],
-  options: { sync?: SyncOptions; logsDir?: string; cache?: TurboCacheConfig } = {},
+  options: { sync?: SyncOptions; logsDir?: string; cache?: TurboCacheConfig; onOutput?: (text: string) => void } = {},
 ): Promise<CheckResult> {
+  const writeOut = options.onOutput ?? ((text: string) => process.stdout.write(text));
   const steps = pickSteps(config, requested);
   const timeoutMinutes = config.timeoutMinutes ?? 30;
   const logs = options.logsDir ?? mkdtempSync(join(tmpdir(), "agenthaul-check-"));
@@ -125,10 +126,10 @@ export async function runCheck(
 
     const reportStep = (o: StepOutcome): void => {
       results.push({ name: o.name, ok: o.ok, ms: o.ms });
-      process.stdout.write(`${statusLine(o.name, o.ok, o.ms)}${o.timedOut ? " (timed out)" : ""}\n`);
+      writeOut(`${statusLine(o.name, o.ok, o.ms)}${o.timedOut ? " (timed out)" : ""}\n`);
       if (!o.ok) {
         for (const line of tail(readFileSync(o.file, "utf8"), config.tailLines ?? 30)) {
-          process.stdout.write(`    ${line}\n`);
+          writeOut(`    ${line}\n`);
         }
       }
     };
@@ -142,7 +143,7 @@ export async function runCheck(
       const current = (await activeMachine.sh(checkCmd)).stdout.trim();
       if (current === hash) {
         results.push({ name: "setup", ok: true, ms: 0 });
-        process.stdout.write(`${statusLine("setup", true, 0)} (cached)\n`);
+        writeOut(`${statusLine("setup", true, 0)} (cached)\n`);
       } else {
         const outcome = await executeStep("setup", config.setup);
         reportStep(outcome);

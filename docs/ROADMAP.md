@@ -63,7 +63,7 @@ Status: **v0.1** shipped, **next** (v0.2), **later**, **no** (non-goal). "Plugs 
 | Maestro flows with env forwarding and artifacts | v0.1 | Maestro CLI and MCP, Maestro Cloud |
 | `logcat --fail-on` (font errors, crashes) | v0.1 | mobile-mcp `mobile_list_crashes` as a model for richer crash tools |
 | Image builds with a staleness label, automatic rebuild and fast cache-only refresh | v0.1 (Freestyle) | Freestyle snapshots |
-| `phone verify`: preview URL → up → open → sign-in → Maestro → publish → down, cleaning up on every path | next | Expo's `eas simulator:start` skill flow |
+| `phone verify`: atomic up (with optional `phone.prepare`) → `act` / Maestro → `logcat --fail-on` → `publish` → `down`, cleaning up on every path | v0.2 | Expo's `eas simulator:start` skill flow |
 | Screen recordings (adb screenrecord → GIF/MP4) in PRs | next | Expo Simulators, Cursor artifacts, Devin |
 | Remote adb bridge: attach mobile-mcp, Maestro Studio or Android Studio to the cloud phone | next | mobile-mcp `--listen`, Appium MCP |
 | Warm phone from a memory snapshot of a booted emulator (skip boot) | next | Freestyle memory snapshots |
@@ -91,7 +91,7 @@ Status: **v0.1** shipped, **next** (v0.2), **later**, **no** (non-goal). "Plugs 
 | Idea | Status | Plugs into / compared with |
 |---|---|---|
 | Agent skill shipped in the package (`skills/agenthaul/SKILL.md`) | v0.1 | skills.sh (`npx skills add`, 20 agents) |
-| MCP server with typed tools (`check`, `phone.ui`, `phone.tap`, `phone.shot`), batching, bearer-token HTTP mode | next | mobile-mcp tool names and `--listen`, Depot's `depot-mcp`, BrowserStack MCP |
+| Built-in zero-dependency MCP stdio server (`agenthaul mcp`, `agenthaul mcp init`), batched `phone.act`, inline PNGs, custom `config.tools`, auto session cleanup (bearer-token HTTP mode later) | v0.2 | mobile-mcp tool names, Depot's `depot-mcp`, BrowserStack MCP |
 | Publish the skill on skills.sh | next | skills.sh |
 
 ### Operations

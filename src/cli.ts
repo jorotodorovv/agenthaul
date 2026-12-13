@@ -2,18 +2,21 @@
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { z } from "zod";
-import { loadConfig, makeCtx, type AgenthaulConfig, type Ctx } from "./config.js";
+import { loadConfig, makeCtx, runCustomTool, type AgenthaulConfig, type Ctx } from "./config.js";
 import { normalizeCacheUrl, probeCache, resolveCacheEnv, scaffoldCloudflareCache } from "./core/cache.js";
 import { errorMessage, parseJson } from "./core/json.js";
 import { acquire } from "./core/machine.js";
 import { probe } from "./core/probe.js";
 import { formatReapTable, reap } from "./core/reaper.js";
 import { log } from "./core/log.js";
+import { initMcpConfig } from "./mcp/init.js";
+import { createMcpServer } from "./mcp/server.js";
 import { runCheck } from "./presets/check.js";
 import { runRemote } from "./presets/run.js";
 import { iosCheck, iosExec, iosInit, iosRun } from "./presets/ios.js";
 import { phoneAt, phoneUp } from "./presets/phone/index.js";
 import { ensureImage } from "./presets/phone/image.js";
+import { phoneVerify } from "./presets/phone/verify.js";
 import { localSink } from "./sinks/index.js";
 import { commentOnPr, jobSummary, markdownTable, parseArtifactArg, upload } from "./reporters/index.js";
 
@@ -28,7 +31,10 @@ Usage: agenthaul [--config <file>] <command> [args]
   reap [--dry-run|--list] [--all] [--json]
                                    list or delete agenthaul-labelled machines past their lifetime
 
-  phone up                         boot a cloud phone; prints its id
+  phone up [--no-prepare] [--arg key=value]...
+                                   boot a cloud phone (running phone.prepare unless --no-prepare); prints its id
+  phone verify [flow] [--pr <n>] [--sink <name>] [--title <text>] [--prefix <path>] [--fail-on <text>]... [--out <dir>] [--no-prepare] [--arg key=value]...
+                                   atomic flow: boot, prepare, Maestro, logcat, publish, and always destroy the phone
   phone open <id> <url>            open an exp:// or https:// URL in Expo Go (--browser: default handler)
   phone ui <id>                    on-screen labels with tap points ("x y label")
   phone tap <id> <label> [n] [--retries <n>] [--retry-delay-ms <ms>]
@@ -60,6 +66,11 @@ Usage: agenthaul [--config <file>] <command> [args]
   cache init [dir] [--name <worker>] [--bucket <r2-bucket>] [--team <slug>] [--force]
                                    scaffold a Cloudflare Workers + R2 Turborepo Remote Cache project
   cache status [--probe] [--json]  verify configured remote cache status (--probe runs a read/write roundtrip)
+
+  tool <name> [--json <json>]      run a custom tool defined in agenthaul.config.*
+  mcp                              start the built-in stdio MCP server backed by agenthaul.config.*
+  mcp init [--path <file>] [--command <cmd>] [--force]
+                                   write or print a .mcp.json entry for the agenthaul MCP server
 
 Config: agenthaul.config.ts at the repository root (see README).`;
 
@@ -116,6 +127,17 @@ export function parsePositiveInt(raw: string, what: string): number {
   return result.data;
 }
 
+export function parseKeyValueArgs(raw: readonly string[] | undefined): Record<string, string> | undefined {
+  if (!raw?.length) return undefined;
+  const out: Record<string, string> = {};
+  for (const entry of raw) {
+    const eq = entry.indexOf("=");
+    if (eq <= 0) throw new Error(`Invalid --arg "${entry}" (expected key=value).`);
+    out[entry.slice(0, eq)] = entry.slice(eq + 1);
+  }
+  return out;
+}
+
 function need<T>(value: T | undefined, what: string): T {
   if (value === undefined || value === "") throw new Error(`Missing ${what}. Run \`agenthaul help\`.`);
   return value;
@@ -125,10 +147,45 @@ async function phone(config: AgenthaulConfig, ctx: Ctx, args: Parsed, argv: read
   const phoneConfig = need(config.phone, "phone config (phone: {...} in agenthaul.config.ts)");
   const [sub, id, ...more] = args.positional;
   if (sub === "up") {
-    const p = await phoneUp(phoneConfig, ctx);
+    const skipPrepare = one(args, "no-prepare") === "true";
+    const prepArgs = parseKeyValueArgs(args.flags.get("arg"));
+    const p = await phoneUp(phoneConfig, ctx, {
+      ...(skipPrepare ? { skipPrepare: true } : {}),
+      ...(prepArgs !== undefined ? { args: prepArgs } : {}),
+    });
     await p.machine.close();
     process.stdout.write(`${p.machine.id}\n`);
     return 0;
+  }
+  if (sub === "verify") {
+    const flow = id;
+    const prRaw = one(args, "pr");
+    const pr = prRaw !== undefined ? parsePositiveInt(prRaw, "--pr") : undefined;
+    const sink = one(args, "sink");
+    const title = one(args, "title");
+    const prefix = one(args, "prefix");
+    const failOn = args.flags.get("fail-on");
+    const out = one(args, "out");
+    const skipPrepare = one(args, "no-prepare") === "true";
+    const prepArgs = parseKeyValueArgs(args.flags.get("arg"));
+    const r = await phoneVerify(config, ctx, {
+      ...(flow !== undefined ? { flow } : {}),
+      ...(pr !== undefined ? { pr } : {}),
+      ...(sink !== undefined ? { sink } : {}),
+      ...(title !== undefined ? { title } : {}),
+      ...(prefix !== undefined ? { prefix } : {}),
+      ...(failOn !== undefined ? { failOn } : {}),
+      ...(out !== undefined ? { out } : {}),
+      ...(skipPrepare ? { skipPrepare: true } : {}),
+      ...(prepArgs !== undefined ? { args: prepArgs } : {}),
+    });
+    if (r.published?.length) {
+      for (const pub of r.published) process.stdout.write(`${pub.url}\n`);
+    } else {
+      for (const s of r.shots) process.stdout.write(`${s.path}\n`);
+    }
+    if (!r.ok && r.error) log(r.error);
+    return r.ok ? 0 : 1;
   }
   if (sub === "image") {
     await ensureImage(phoneConfig, ctx, { full: one(args, "full") === "true" });
@@ -316,8 +373,24 @@ async function cacheStatus(config: AgenthaulConfig, args: Parsed): Promise<numbe
   return result.ok ? 0 : 1;
 }
 
+function firstCommand(argv: readonly string[]): string | undefined {
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === undefined || a === "--") return undefined;
+    if (a === "--config") {
+      i += 1;
+      continue;
+    }
+    if (a.startsWith("--")) continue;
+    return a;
+  }
+  return undefined;
+}
+
 export async function main(argv: readonly string[]): Promise<number> {
-  const args = parseArgs(argv, ["full", "browser", "help", "version", "dry-run", "list", "all", "json", "force", "probe"]);
+  const booleans = ["full", "browser", "help", "version", "dry-run", "list", "all", "force", "probe", "no-prepare"];
+  if (firstCommand(argv) !== "tool") booleans.push("json");
+  const args = parseArgs(argv, booleans);
   const [command, ...positional] = args.positional;
   if (command === "version" || one(args, "version")) {
     const pkg = parseJson(readFileSync(new URL("../package.json", import.meta.url), "utf8"), PackageJsonSchema, "package.json");
@@ -349,6 +422,29 @@ export async function main(argv: readonly string[]): Promise<number> {
     if (cacheSub !== "status") {
       throw new Error(`Unknown cache command: ${cacheSub ?? "(none)"}. Run \`agenthaul help\`.`);
     }
+  }
+  if (command === "mcp" && positional[0] === "init") {
+    const path = one(args, "path");
+    const cmd = one(args, "command");
+    const configFlag = one(args, "config");
+    const r = initMcpConfig({
+      ...(path !== undefined ? { path } : {}),
+      ...(cmd !== undefined ? { command: cmd } : {}),
+      ...(configFlag !== undefined ? { config: configFlag } : {}),
+      force: one(args, "force") === "true",
+    });
+    if (path === "-") {
+      process.stdout.write(r.snippet);
+      return 0;
+    }
+    if (r.written && r.path) {
+      process.stdout.write(`${r.path}\n`);
+      log(`Configured agenthaul MCP server in ${r.path}.`);
+    } else if (r.skipped && r.path) {
+      log(`Skipped ${r.path} (agenthaul entry already exists; pass --force to overwrite).`);
+      process.stdout.write(r.snippet);
+    }
+    return 0;
   }
   const { config, root } = await loadConfig(one(args, "config"));
   const ctx = makeCtx(root);
@@ -429,6 +525,42 @@ export async function main(argv: readonly string[]): Promise<number> {
       return phone(config, ctx, sub, argv);
     case "ios":
       return ios(config, ctx, sub);
+    case "mcp": {
+      if (positional.length > 0) {
+        throw new Error(`Unknown mcp command: ${positional[0]}. Run \`agenthaul help\`.`);
+      }
+      const server = createMcpServer(config, ctx);
+      await server.start();
+      return 0;
+    }
+    case "tool": {
+      const name = need(positional[0], "tool name");
+      const tool = config.tools?.[name];
+      if (!tool) {
+        const names = Object.keys(config.tools ?? {});
+        throw new Error(
+          names.length
+            ? `Unknown tool "${name}" (configured: ${names.join(", ")}).`
+            : `Unknown tool "${name}" (no custom tools configured in agenthaul.config.*).`,
+        );
+      }
+      const rawJson = one(args, "json");
+      let rawInput: unknown = {};
+      if (rawJson !== undefined) {
+        try {
+          rawInput = JSON.parse(rawJson);
+        } catch (error) {
+          throw new Error(`Invalid --json input: ${errorMessage(error)}`, { cause: error });
+        }
+      }
+      const result = await runCustomTool(tool, rawInput, ctx, name);
+      if (typeof result === "string") {
+        process.stdout.write(result.endsWith("\n") ? result : `${result}\n`);
+      } else if (result !== undefined) {
+        process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+      }
+      return 0;
+    }
     case "publish": {
       const sinkName = one(args, "sink") ?? "default";
       const sink = config.sinks?.[sinkName] ?? (sinkName === "default" ? localSink({ dir: resolve(root, "agenthaul-published") }) : undefined);

@@ -4,6 +4,7 @@ import { pathToFileURL } from "node:url";
 import { z } from "zod";
 import type { MachineSpec } from "./core/machine.js";
 import type { BatchRunner } from "./core/runner.js";
+import type { Phone } from "./presets/phone/index.js";
 import type { Sink } from "./sinks/types.js";
 import { normalizeCacheUrl, type TurboCacheConfig } from "./core/cache.js";
 import { localEnv } from "./core/env.js";
@@ -49,6 +50,11 @@ export interface PhoneConfig {
   quickBoot?: string;
   /** Expo Go: keep the phone's Expo Go on the app's Expo SDK major version. */
   expoGo?: { sdk: (ctx: Ctx) => string | undefined };
+  /**
+   * Optional hook run after the phone boots and Expo Go is ensured (e.g. open an app URL,
+   * dismiss onboarding, or sign in). Skipped when `skipPrepare` / `--no-prepare` is set.
+   */
+  prepare?: (phone: Phone, ctx: Ctx & { args?: Record<string, string> }) => Promise<void> | void;
   maestro?: {
     /** Flows directory, relative to the repo root. Default `.maestro`. */
     dir?: string;
@@ -131,6 +137,57 @@ export interface IosConfig {
   timeoutMinutes?: number;
 }
 
+/** A generic custom tool exposed via both `agenthaul tool <name>` and `agenthaul mcp`. */
+export interface CustomToolConfig {
+  /** Short description shown to agents and users. */
+  description: string;
+  /** Optional Zod schema validating the tool's input (exported as MCP JSON Schema). */
+  input?: z.ZodType;
+  /** Tool implementation invoked with validated input (or `{}` when no schema is set) and repo context. */
+  run: (input: unknown, ctx: Ctx) => Promise<unknown> | unknown;
+}
+
+/** Type-safe helper for authoring a `CustomToolConfig` with inferred Zod input types. */
+export function defineTool<S extends z.ZodType>(tool: {
+  description: string;
+  input: S;
+  run: (input: z.infer<S>, ctx: Ctx) => Promise<unknown> | unknown;
+}): CustomToolConfig;
+export function defineTool(tool: {
+  description: string;
+  input?: undefined;
+  run: (input: Record<string, never>, ctx: Ctx) => Promise<unknown> | unknown;
+}): CustomToolConfig;
+export function defineTool(tool: {
+  description: string;
+  input?: z.ZodType | undefined;
+  run: (input: never, ctx: Ctx) => Promise<unknown> | unknown;
+}): CustomToolConfig {
+  return {
+    description: tool.description,
+    ...(tool.input !== undefined ? { input: tool.input } : {}),
+    run: (input, ctx) => {
+      const parsed = tool.input ? tool.input.parse(input) : input;
+      return (tool.run as (input: unknown, ctx: Ctx) => Promise<unknown> | unknown)(parsed, ctx);
+    },
+  };
+}
+
+/** Validate `rawInput` against a custom tool's optional Zod schema and invoke its `run` handler. */
+export async function runCustomTool(tool: CustomToolConfig, rawInput: unknown, ctx: Ctx, name = "tool"): Promise<unknown> {
+  const inputValue = rawInput === undefined ? {} : rawInput;
+  if (tool.input) {
+    const parsed = tool.input.safeParse(inputValue);
+    if (!parsed.success) {
+      const issue = parsed.error.issues[0];
+      const path = issue?.path.length ? `${issue.path.join(".")}: ` : "";
+      throw new Error(`Invalid input for tool "${name}": ${path}${issue?.message ?? "validation failed"}`);
+    }
+    return tool.run(parsed.data, ctx);
+  }
+  return tool.run(inputValue, ctx);
+}
+
 export interface AgenthaulConfig {
   check?: CheckConfig;
   /** Machine for `agenthaul run`. Default: the check machine. */
@@ -144,6 +201,8 @@ export interface AgenthaulConfig {
   cache?: TurboCacheConfig;
   /** Upload filter, on top of .gitignore and the built-in secret patterns. */
   sync?: { exclude?: string[]; allow?: string[] };
+  /** Repo-specific custom tools exposed via `agenthaul tool <name>` and `agenthaul mcp`. */
+  tools?: Record<string, CustomToolConfig>;
 }
 
 export function defineConfig(config: AgenthaulConfig): AgenthaulConfig {
@@ -203,6 +262,13 @@ const BatchRunnerShapeSchema = z.looseObject({
 });
 
 const FnSchema = z.custom<(...args: unknown[]) => unknown>((v) => typeof v === "function", "must be a function");
+const ZodTypeSchema = z.custom<z.ZodType>(
+  (v) => typeof v === "object" && v !== null && typeof (v as { safeParse?: unknown }).safeParse === "function",
+  "must be a Zod schema",
+);
+const ToolNameSchema = z
+  .string()
+  .regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/, "tool name must start with a letter or digit and contain only letters, digits, '_' or '-'");
 
 const AgenthaulConfigSchema = z.object({
   check: z
@@ -233,6 +299,7 @@ const AgenthaulConfigSchema = z.object({
       user: z.string().optional(),
       quickBoot: z.string().optional(),
       expoGo: z.object({ sdk: FnSchema }).optional(),
+      prepare: FnSchema.optional(),
       maestro: z
         .object({
           dir: z.string().optional(),
@@ -266,6 +333,7 @@ const AgenthaulConfigSchema = z.object({
       appPath: z.string().optional(),
       appUrl: z.string().optional(),
       expoGo: z.object({ sdk: FnSchema }).optional(),
+      prepare: FnSchema.optional(),
       maestro: z
         .object({
           dir: z.string().optional(),
@@ -308,6 +376,16 @@ const AgenthaulConfigSchema = z.object({
       exclude: z.array(z.string()).optional(),
       allow: z.array(z.string()).optional(),
     })
+    .optional(),
+  tools: z
+    .record(
+      ToolNameSchema,
+      z.object({
+        description: z.string().min(1),
+        input: ZodTypeSchema.optional(),
+        run: FnSchema,
+      }),
+    )
     .optional(),
 });
 

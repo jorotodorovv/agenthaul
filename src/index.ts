@@ -1,5 +1,5 @@
-export { defineConfig, loadConfig, makeCtx } from "./config.js";
-export type { AgenthaulConfig, CheckConfig, IosConfig, PhoneConfig, RunConfig, Ctx } from "./config.js";
+export { defineConfig, defineTool, loadConfig, makeCtx, runCustomTool, validateConfig } from "./config.js";
+export type { AgenthaulConfig, CheckConfig, CustomToolConfig, IosConfig, PhoneConfig, RunConfig, Ctx } from "./config.js";
 
 export { acquire, attach, ephemeralLabels, AGENTHAUL_LABEL, CREATED_AT_LABEL, EXPIRES_AT_LABEL, LIFETIME_MINUTES_LABEL, Machine } from "./core/machine.js";
 export type { MachineSpec, EphemeralSpec, PersistentSpec, ShOptions, ShResult, JobOptions, JobResult } from "./core/machine.js";
@@ -39,9 +39,24 @@ export type {
 export { runCheck, type CheckResult } from "./presets/check.js";
 export { runRemote, type RunOptions } from "./presets/run.js";
 export { iosRun, iosCheck, iosExec, iosInit, pickRunner, type IosRunOptions, type IosExecOptions, type IosBatchResult } from "./presets/ios.js";
-export { Phone, phoneUp, phoneAt } from "./presets/phone/index.js";
+export { Phone, PhoneActStepSchema, phoneUp, phoneAt } from "./presets/phone/index.js";
+export type { PhoneActStep, PhoneActOptions, PhoneActResult, PhoneShot, PhoneUpOptions } from "./presets/phone/index.js";
+export { phoneVerify } from "./presets/phone/verify.js";
+export type { PhoneVerifyOptions, PhoneVerifyResult } from "./presets/phone/verify.js";
 export { ensureImage, currentSnapshot } from "./presets/phone/image.js";
 export { parseUiDump, type UiNode } from "./presets/phone/ui.js";
+
+export { McpServer, createMcpServer } from "./mcp/server.js";
+export type {
+  McpServerOptions,
+  McpToolDefinition,
+  McpToolResult,
+  McpContentBlock,
+  JsonRpcResponse,
+  JsonRpcError,
+} from "./mcp/server.js";
+export { buildMcpEntry, initMcpConfig } from "./mcp/init.js";
+export type { McpInitOptions, McpInitResult, McpServerEntry } from "./mcp/init.js";
 
 export { localSink, githubBranchSink, s3Sink, type Sink, type S3Options } from "./sinks/index.js";
 export { upload, markdownTable, commentOnPr, jobSummary, parseArtifactArg, type Artifact, type Published } from "./reporters/index.js";

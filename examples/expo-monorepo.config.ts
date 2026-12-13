@@ -4,9 +4,10 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
+import { z } from "zod";
 import { instabox } from "agenthaul/instabox";
 import { freestyle } from "agenthaul/freestyle";
-import { defineConfig, fromEnv, githubBranchSink, type Ctx } from "agenthaul";
+import { defineConfig, defineTool, fromEnv, githubBranchSink, type Ctx } from "agenthaul";
 
 const git = (root: string, ...args: string[]) => spawnSync("git", args, { cwd: root, maxBuffer: 1 << 30 }).stdout;
 
@@ -66,6 +67,18 @@ export default defineConfig({
     machine: { provider: freestyle({ apiKey: fromEnv("FREESTYLE_API_KEY") }), lifetimeMinutes: 60 },
     avd: "my_app_pixel",
     expoGo: { sdk: ({ root }) => expoSdk(root) },
+    // Optional hook run after boot + Expo Go (skip with `--no-prepare`).
+    // Opens the requested URL and runs any repo-specific sign-in/onboarding steps.
+    prepare: async (phone, { args, env }) => {
+      const url = args?.url ?? env("PREVIEW_URL");
+      if (!url) return;
+      const result = await phone.act([
+        { action: "open", url },
+        { action: "wait", ms: 3_000 },
+        { action: "ui" },
+      ]);
+      if (!result.ok) throw new Error(result.error ?? "Phone prepare failed.");
+    },
     maestro: {
       // Flows that use ${PREVIEW_URL} get the PR's published preview and share-import test URLs.
       env: ({ flows, env }): Record<string, string> => {
@@ -100,5 +113,31 @@ export default defineConfig({
   sinks: {
     // Screenshots live on a branch with no shared history, so main never carries images.
     default: githubBranchSink({ branch: "pr-screenshots" }),
+  },
+
+  // Repo-specific custom tools exposed via both `agenthaul tool <name>` and `agenthaul mcp`.
+  tools: {
+    preview_url: defineTool({
+      description: "Resolve the Expo preview URL for the current or specified git branch.",
+      input: z.object({
+        branch: z.string().min(1).optional(),
+      }),
+      run: ({ branch }, { env }) => {
+        const fromEnvUrl = env("PREVIEW_URL");
+        if (fromEnvUrl && !branch) return { url: fromEnvUrl.replace(/\/$/, "") };
+        const targetBranch = branch ?? env("PREVIEW_BRANCH");
+        const resolved = spawnSync("bash", [
+          "scripts/preview-url.sh",
+          "preview-url",
+          ...(targetBranch ? [targetBranch] : []),
+        ])
+          .stdout.toString()
+          .trim();
+        if (!resolved) {
+          throw new Error("Could not resolve preview URL (set PREVIEW_URL or ensure scripts/preview-url.sh succeeds).");
+        }
+        return { url: resolved.replace(/\/$/, "") };
+      },
+    }),
   },
 });

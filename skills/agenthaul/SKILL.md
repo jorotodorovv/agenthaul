@@ -16,8 +16,18 @@ The repository has an `agenthaul.config.*` at its root. Run everything with `bun
 
 ## Phone
 
+Prefer the atomic `phone verify` flow whenever you want to boot a phone, run `phone.prepare` + Maestro + `logcat --fail-on`, optionally publish screenshots, and guarantee VM deletion on every exit path:
+
 ```sh
-vm=$(agenthaul phone up)                      # prints only the id
+agenthaul phone verify .maestro/smoke.yaml --fail-on "Font loading failed" --pr 123 --arg url=exp://...
+```
+
+Pass `--no-prepare` to skip a configured `phone.prepare` hook, or `--out <dir>` to keep screenshots locally.
+
+For interactive exploration:
+
+```sh
+vm=$(agenthaul phone up)                      # prints only the id (runs phone.prepare unless --no-prepare)
 trap 'agenthaul phone down "$vm"' EXIT        # always delete it
 agenthaul phone open "$vm" "<exp:// url>"
 agenthaul phone ui "$vm"                      # "x y label" lines
@@ -48,3 +58,9 @@ agenthaul phone logcat "$vm" --fail-on "Font loading failed"
 ## Publishing
 
 `agenthaul publish --pr <number> /tmp/a.png::"Caption" /tmp/b.png::"Caption"` uploads screenshots and comments them on the PR as a table. Without `--pr` it only prints the URLs.
+
+## Custom Tools & MCP
+
+- `agenthaul tool <name> [--json '{"key":"value"}']` runs a repo-defined custom tool from `agenthaul.config.*`.
+- `agenthaul mcp init [--path .mcp.json]` writes or merges an `.mcp.json` entry for the built-in stdio MCP server (`agenthaul mcp`).
+- When connected via MCP, prefer `agenthaul_phone_verify` for one-shot verification (returns inline PNGs and always destroys the VM), or `agenthaul_phone_session` + batched `agenthaul_phone_act` for interactive debugging (open phones auto-destroy when the MCP session closes).
