@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.2.4](https://github.com/jorotodorovv/agenthaul/compare/v0.2.3...v0.2.4) (2026-12-13)
+
+
+### Features
+
+* **cache:** add Turborepo remote cache and Cloudflare R2 template ([#12](https://github.com/jorotodorovv/agenthaul/issues/12)) ([fe30158](https://github.com/jorotodorovv/agenthaul/commit/fe3015815d254d650de72a3d238312b2963e6ed6))
+* **ios:** add batch CI runner contract and iOS simulator preset ([#8](https://github.com/jorotodorovv/agenthaul/issues/8)) ([3861ac6](https://github.com/jorotodorovv/agenthaul/commit/3861ac6fe4b8a2ad57557f787fd9816b17c61da5))
+* **mcp:** add MCP stdio server, phone.prepare, phone verify, and custom tools ([#13](https://github.com/jorotodorovv/agenthaul/issues/13)) ([007c3bb](https://github.com/jorotodorovv/agenthaul/commit/007c3bb945075087a90cd0f1a3a471ec0a79e07f))
+
 ## [0.2.3](https://github.com/jorotodorovv/agenthaul/compare/v0.2.2...v0.2.3) (2026-12-07)
 
 
