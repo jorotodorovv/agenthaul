@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.2.5](https://github.com/jorotodorovv/agenthaul/compare/v0.2.4...v0.2.5) (2026-12-13)
+
+
+### Features
+
+* **sync:** add pre-upload secret scan before syncing working trees ([#25](https://github.com/jorotodorovv/agenthaul/pull/25)) ([2e93a17](https://github.com/jorotodorovv/agenthaul/commit/2e93a17cf03e00e252ea13d7614445cdc289f805))
+* **usage:** add local usage ledger and free-tier budget summary ([#19](https://github.com/jorotodorovv/agenthaul/issues/19), [#24](https://github.com/jorotodorovv/agenthaul/pull/24)) ([3b75deb](https://github.com/jorotodorovv/agenthaul/commit/3b75deb6ea026f5b367d81d0d13b5b82981d34f5))
+
+
+### Bug Fixes
+
+* **instabox:** accept null operation error in API responses ([#14](https://github.com/jorotodorovv/agenthaul/pull/14)) ([a079d2a](https://github.com/jorotodorovv/agenthaul/commit/a079d2ab31e7a82b9b18cf3e912c1bea82080489))
+
 ## [0.2.4](https://github.com/jorotodorovv/agenthaul/compare/v0.2.3...v0.2.4) (2026-12-13)
 
 
