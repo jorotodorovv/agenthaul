@@ -25,6 +25,16 @@ export { listFiles, tarball, DEFAULT_SECRET_PATTERNS, type SyncOptions } from ".
 export { uploadTree } from "./core/workspace.js";
 export { localEnv, fromEnv } from "./core/env.js";
 export { quote } from "./core/shell.js";
+export { normalizeCacheUrl, resolveCacheEnv, probeCache, scaffoldCloudflareCache } from "./core/cache.js";
+export type {
+  TurboCacheConfig,
+  ResolveCacheEnvOptions,
+  ProbeCacheOptions,
+  CacheProbeRoundtrip,
+  CacheProbeResult,
+  ScaffoldCloudflareCacheOptions,
+  ScaffoldResult,
+} from "./core/cache.js";
 
 export { runCheck, type CheckResult } from "./presets/check.js";
 export { runRemote, type RunOptions } from "./presets/run.js";

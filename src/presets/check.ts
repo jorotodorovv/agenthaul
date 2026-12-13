@@ -3,6 +3,7 @@ import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync } from
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { CheckConfig, Ctx } from "../config.js";
+import { resolveCacheEnv, type TurboCacheConfig } from "../core/cache.js";
 import { acquire, isPersistent, type Machine } from "../core/machine.js";
 import { takeLease, type Lease } from "../core/lease.js";
 import { repoName, uploadTree } from "../core/workspace.js";
@@ -67,13 +68,14 @@ export async function runCheck(
   config: CheckConfig,
   ctx: Ctx,
   requested: readonly string[],
-  options: { sync?: SyncOptions; logsDir?: string } = {},
+  options: { sync?: SyncOptions; logsDir?: string; cache?: TurboCacheConfig } = {},
 ): Promise<CheckResult> {
   const steps = pickSteps(config, requested);
   const timeoutMinutes = config.timeoutMinutes ?? 30;
   const logs = options.logsDir ?? mkdtempSync(join(tmpdir(), "agenthaul-check-"));
   mkdirSync(logs, { recursive: true });
   const started = Date.now();
+  const cacheEnv = resolveCacheEnv(options.cache);
   const forwarded: Record<string, string> = {};
   for (const name of config.forwardEnv ?? []) {
     const value = ctx.env(name);
@@ -92,7 +94,7 @@ export async function runCheck(
     log(`Machine ${machine.id} ready in ${seconds(Date.now() - started)} (${ws.files} files, ${(ws.bytes / 1048576).toFixed(1)} MB)`);
 
     const activeMachine = machine;
-    const env = { CI: "1", ...expandHome(config.env ?? {}, ws.home), ...forwarded };
+    const env = { CI: "1", ...cacheEnv, ...expandHome(config.env ?? {}, ws.home), ...forwarded };
     const deadline = started + timeoutMinutes * 60_000;
 
     interface StepOutcome {

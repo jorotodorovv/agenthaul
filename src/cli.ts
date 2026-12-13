@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { z } from "zod";
 import { loadConfig, makeCtx, type AgenthaulConfig, type Ctx } from "./config.js";
+import { normalizeCacheUrl, probeCache, resolveCacheEnv, scaffoldCloudflareCache } from "./core/cache.js";
 import { errorMessage, parseJson } from "./core/json.js";
 import { acquire } from "./core/machine.js";
 import { probe } from "./core/probe.js";
@@ -55,6 +56,10 @@ Usage: agenthaul [--config <file>] <command> [args]
 
   publish [--sink <name>] [--pr <n>] [--title <text>] [--prefix <path>] <file[::caption]>...
                                    upload files to a sink; with --pr, comment them as a table
+
+  cache init [dir] [--name <worker>] [--bucket <r2-bucket>] [--team <slug>] [--force]
+                                   scaffold a Cloudflare Workers + R2 Turborepo Remote Cache project
+  cache status [--probe] [--json]  verify configured remote cache status (--probe runs a read/write roundtrip)
 
 Config: agenthaul.config.ts at the repository root (see README).`;
 
@@ -268,8 +273,51 @@ async function ios(config: AgenthaulConfig, ctx: Ctx, args: Parsed): Promise<num
   }
 }
 
+async function cacheStatus(config: AgenthaulConfig, args: Parsed): Promise<number> {
+  const cacheConfig = need(config.cache, "cache config (cache: {...} in agenthaul.config.ts)");
+  const doProbe = one(args, "probe") === "true";
+  const asJson = one(args, "json") === "true";
+  const url = normalizeCacheUrl(cacheConfig.url);
+  const team = cacheConfig.team?.trim() || "default";
+  const signed = Boolean(cacheConfig.signatureKey?.trim());
+  const allowAnonymous = Boolean(cacheConfig.allowAnonymous);
+  const envEnabled = Object.keys(resolveCacheEnv(cacheConfig, { silent: true })).length > 0;
+
+  log(`${doProbe ? "Probing" : "Checking"} remote cache ${url} (team ${team})...`);
+  if (!cacheConfig.token?.trim() && !allowAnonymous) {
+    log("Note: token is unset and allowAnonymous is false; `agenthaul check` and `run` will skip remote cache injection.");
+  }
+
+  const result = await probeCache(cacheConfig, { roundtrip: doProbe });
+  if (asJson) {
+    process.stdout.write(`${JSON.stringify({ ...result, signed, allowAnonymous, envEnabled }, null, 2)}\n`);
+  } else {
+    const lines = [
+      `url        ${result.url}`,
+      `team       ${result.team}`,
+      `auth       ${result.authenticated ? "token" : allowAnonymous ? "anonymous" : "none (skipped in check/run)"}`,
+      `signed     ${signed ? "yes" : "no"}`,
+      `status     ${result.ok ? (result.status ?? "ok") : "FAILED"}${result.httpStatus !== undefined ? ` (HTTP ${result.httpStatus})` : ""} ${result.latencyMs}ms`,
+    ];
+    if (result.roundtrip) {
+      const rt = result.roundtrip;
+      const parts = [
+        rt.putMs !== undefined ? `put ${rt.putMs}ms` : undefined,
+        rt.headMs !== undefined ? `head ${rt.headMs}ms` : undefined,
+        rt.getMs !== undefined ? `get ${rt.getMs}ms` : undefined,
+        rt.deleted !== undefined ? `delete ${rt.deleted ? "ok" : "skipped"}` : undefined,
+      ].filter((p): p is string => p !== undefined);
+      lines.push(`roundtrip  ${rt.ok ? "ok" : "FAILED"}${parts.length ? ` (${parts.join(", ")})` : ""}`);
+    }
+    if (result.error) lines.push(`error      ${result.error}`);
+    process.stdout.write(`${lines.join("\n")}\n`);
+  }
+
+  return result.ok ? 0 : 1;
+}
+
 export async function main(argv: readonly string[]): Promise<number> {
-  const args = parseArgs(argv, ["full", "browser", "help", "version", "dry-run", "list", "all", "json", "force"]);
+  const args = parseArgs(argv, ["full", "browser", "help", "version", "dry-run", "list", "all", "json", "force", "probe"]);
   const [command, ...positional] = args.positional;
   if (command === "version" || one(args, "version")) {
     const pkg = parseJson(readFileSync(new URL("../package.json", import.meta.url), "utf8"), PackageJsonSchema, "package.json");
@@ -280,18 +328,40 @@ export async function main(argv: readonly string[]): Promise<number> {
     process.stdout.write(`${HELP}\n`);
     return command || one(args, "help") ? 0 : 2;
   }
+  if (command === "cache") {
+    const [cacheSub, ...cacheRest] = positional;
+    if (cacheSub === "init") {
+      const targetDir = resolve(process.cwd(), cacheRest[0] ?? "turbo-cache");
+      const workerName = one(args, "name");
+      const bucketName = one(args, "bucket");
+      const team = one(args, "team");
+      const r = scaffoldCloudflareCache(targetDir, {
+        ...(workerName !== undefined ? { workerName } : {}),
+        ...(bucketName !== undefined ? { bucketName } : {}),
+        ...(team !== undefined ? { team } : {}),
+        force: one(args, "force") === "true",
+      });
+      for (const file of r.written) process.stdout.write(`${join(r.dir, file)}\n`);
+      if (r.skipped.length) log(`Skipped existing file(s) (pass --force to overwrite): ${r.skipped.join(", ")}`);
+      log(`Scaffolded Cloudflare Workers + R2 Turborepo Remote Cache in ${r.dir}. See ${join(r.dir, "README.md")} for deploy steps.`);
+      return 0;
+    }
+    if (cacheSub !== "status") {
+      throw new Error(`Unknown cache command: ${cacheSub ?? "(none)"}. Run \`agenthaul help\`.`);
+    }
+  }
   const { config, root } = await loadConfig(one(args, "config"));
   const ctx = makeCtx(root);
   const sub: Parsed = { ...args, positional };
 
   switch (command) {
+    case "cache":
+      return cacheStatus(config, sub);
     case "check": {
-      const r = await runCheck(
-        need(config.check, "check config"),
-        ctx,
-        positional,
-        config.sync !== undefined ? { sync: config.sync } : {},
-      );
+      const r = await runCheck(need(config.check, "check config"), ctx, positional, {
+        ...(config.sync !== undefined ? { sync: config.sync } : {}),
+        ...(config.cache !== undefined ? { cache: config.cache } : {}),
+      });
       return r.ok ? 0 : 1;
     }
     case "run": {
@@ -311,6 +381,7 @@ export async function main(argv: readonly string[]): Promise<number> {
         timeoutMinutes: timeoutRaw !== undefined ? parsePositiveInt(timeoutRaw, "--timeout") : (config.run?.timeoutMinutes ?? 30),
         env,
         ...(config.sync !== undefined ? { sync: config.sync } : {}),
+        ...(config.cache !== undefined ? { cache: config.cache } : {}),
       });
     }
     case "probe": {

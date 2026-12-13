@@ -27,7 +27,24 @@ function imageLabel({ root }: Ctx): string {
 
 const encodeIfUrl = (v: string) => (/^https?:\/\//.test(v) ? encodeURIComponent(v) : v);
 
+const turboApi = fromEnv("TURBO_API");
+const turboToken = fromEnv("TURBO_TOKEN");
+const turboSignatureKey = fromEnv("TURBO_REMOTE_CACHE_SIGNATURE_KEY");
+
 export default defineConfig({
+  // Optional Turborepo Remote Cache (e.g. Cloudflare Workers + R2 via `agenthaul cache init`).
+  // Enabled automatically whenever TURBO_API is set in the environment or .env.local.
+  ...(turboApi
+    ? {
+        cache: {
+          url: turboApi,
+          team: fromEnv("TURBO_TEAM") ?? "my-org",
+          ...(turboToken !== undefined ? { token: turboToken } : {}),
+          ...(turboSignatureKey !== undefined ? { signatureKey: turboSignatureKey } : {}),
+        },
+      }
+    : {}),
+
   check: {
     machine: {
       provider: instabox({ apiKey: fromEnv("INSTABOX_API_KEY") }),

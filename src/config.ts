@@ -5,6 +5,7 @@ import { z } from "zod";
 import type { MachineSpec } from "./core/machine.js";
 import type { BatchRunner } from "./core/runner.js";
 import type { Sink } from "./sinks/types.js";
+import { normalizeCacheUrl, type TurboCacheConfig } from "./core/cache.js";
 import { localEnv } from "./core/env.js";
 import { repoRoot } from "./core/proc.js";
 
@@ -139,6 +140,8 @@ export interface AgenthaulConfig {
   ios?: IosConfig;
   /** Where artifacts go. `default` is used when no sink is named. */
   sinks?: Record<string, Sink>;
+  /** Turborepo Remote Cache settings, automatically injected into `check` and `run` jobs. */
+  cache?: TurboCacheConfig;
   /** Upload filter, on top of .gitignore and the built-in secret patterns. */
   sync?: { exclude?: string[]; allow?: string[] };
 }
@@ -279,6 +282,27 @@ const AgenthaulConfigSchema = z.object({
     .refine((c) => Boolean(c.runner || (c.runners && Object.keys(c.runners).length > 0)), "ios config needs runner or runners")
     .optional(),
   sinks: z.record(z.string(), SinkShapeSchema).optional(),
+  cache: z
+    .object({
+      url: z
+        .string()
+        .min(1)
+        .refine((v) => {
+          try {
+            normalizeCacheUrl(v);
+            return true;
+          } catch {
+            return false;
+          }
+        }, "must be a valid http:// or https:// URL without query or fragment"),
+      team: z.string().min(1).optional(),
+      token: z.string().optional(),
+      signatureKey: z.string().optional(),
+      timeoutSeconds: z.number().positive().optional(),
+      uploadTimeoutSeconds: z.number().positive().optional(),
+      allowAnonymous: z.boolean().optional(),
+    })
+    .optional(),
   sync: z
     .object({
       exclude: z.array(z.string()).optional(),

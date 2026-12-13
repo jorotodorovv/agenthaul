@@ -1,0 +1,13 @@
+name = "agenthaul-turbo-cache"
+main = "src/index.ts"
+compatibility_date = "2025-05-01"
+
+[[r2_buckets]]
+binding = "CACHE_BUCKET"
+bucket_name = "agenthaul-turbo-cache"
+
+[vars]
+# Optional comma-separated list of permitted TURBO_TEAM values. Leave unset to allow any team slug.
+# ALLOWED_TEAMS = "default"
+# Set to "true" to create a read-only cache endpoint (e.g. for untrusted PRs).
+# READ_ONLY = "false"

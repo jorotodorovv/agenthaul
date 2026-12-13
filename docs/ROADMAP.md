@@ -42,7 +42,7 @@ Status: **v0.1** shipped, **next** (v0.2), **later**, **no** (non-goal). "Plugs 
 | Git-aware upload that never sends `.env*`, keys or local settings | v0.1 | Sandcastle's "secrets only via env" stance |
 | Provider-enforced hard lifetimes, so crashed runs still clean up | v0.1 | Expo's 115-minute session cap |
 | `probe`: KVM, CPUs, memory, disk, sudo, tools, measured on the machine | v0.1 | Cirrus CI's `kvm: true` task flag |
-| Shared Turbo remote cache server on the persistent machine (laptop, agents and CI share hits) | next | ducktors/turborepo-remote-cache (MIT), Vercel Remote Cache |
+| Shared Turbo remote cache integration (`cache` config, `cache init` Cloudflare Workers + R2 template, `cache status --probe`) | v0.2 | Cloudflare Workers + R2, ducktors/turborepo-remote-cache, Vercel Remote Cache |
 | Secret scan before every upload | next | gitleaks, osv-scanner |
 | Whole-run result cache keyed by git tree hash and steps | later | Nx Cloud, Turbo |
 | Per-agent isolated workspaces on one machine instead of a queue | later | Dagger container-use, Sandcastle branch strategies |

@@ -1,6 +1,7 @@
 import { mkdirSync } from "node:fs";
 import { resolve } from "node:path";
 import type { Ctx } from "../config.js";
+import { resolveCacheEnv, type TurboCacheConfig } from "../core/cache.js";
 import { acquire, isPersistent, type MachineSpec } from "../core/machine.js";
 import { takeLease } from "../core/lease.js";
 import { uploadTree } from "../core/workspace.js";
@@ -20,12 +21,14 @@ export interface RunOptions {
   env?: Record<string, string>;
   timeoutMinutes?: number;
   sync?: SyncOptions;
+  cache?: TurboCacheConfig;
 }
 
 /** `agenthaul run -- <cmd>`: upload the tree, run any command remotely, stream it, pull artifacts back. */
 export async function runRemote(spec: MachineSpec, ctx: Ctx, options: RunOptions): Promise<number> {
   const started = Date.now();
   const timeoutMinutes = options.timeoutMinutes ?? 30;
+  const cacheEnv = resolveCacheEnv(options.cache);
   const machine = await acquire(spec, "run");
   const lease = isPersistent(spec) && spec.queue !== false
     ? await takeLease(machine, MACHINE_QUEUE, { leaseMinutes: timeoutMinutes + 5 })
@@ -33,7 +36,7 @@ export async function runRemote(spec: MachineSpec, ctx: Ctx, options: RunOptions
   try {
     const ws = await uploadTree(machine, ctx.root, options.sync);
     log(`Machine ${machine.id} ready in ${seconds(Date.now() - started)} (${ws.files} files)`);
-    const r = await machine.job(`${exportsFor({ CI: "1", ...options.env })} cd ${quote(ws.dir)} && { ${options.command}\n}`, {
+    const r = await machine.job(`${exportsFor({ CI: "1", ...cacheEnv, ...options.env })} cd ${quote(ws.dir)} && { ${options.command}\n}`, {
       name: "run",
       timeoutMs: timeoutMinutes * 60_000,
       onLine: (line) => process.stdout.write(`${line}\n`),

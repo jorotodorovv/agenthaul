@@ -34,6 +34,12 @@ agenthaul phone logcat "$vm" --fail-on "Font loading failed"
 - Type secrets with `phone type-env "$vm" VAR_NAME`; never print them, and never take a screenshot while a password is revealed.
 - Always run `phone down` when finished, on every exit path. Phones also delete themselves after their configured lifetime.
 
+## Remote Cache
+
+- If `cache` is configured in `agenthaul.config.*`, `agenthaul check` and `agenthaul run` automatically inject `TURBO_API`/`TURBO_TEAM`/`TURBO_TOKEN` (skipping cleanly when the token is unset so forks still pass).
+- `agenthaul cache status` checks remote cache reachability; `agenthaul cache status --probe` runs a full `PUT -> HEAD -> GET -> DELETE` roundtrip check (add `--json` for machine-readable output; secrets are never printed).
+- `agenthaul cache init [dir] [--name <worker>] [--bucket <r2-bucket>] [--team <slug>]` scaffolds a ready-to-deploy Cloudflare Workers + R2 Turborepo Remote Cache project.
+
 ## Cleanup
 
 - `agenthaul reap --list` lists agenthaul-labelled ephemeral machines (provider, id, purpose, state, age, expiry).
