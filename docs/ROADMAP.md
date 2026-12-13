@@ -99,7 +99,7 @@ Status: **v0.1** shipped, **next** (v0.2), **later**, **no** (non-goal). "Plugs 
 | Idea | Status | Plugs into / compared with |
 |---|---|---|
 | Reaper: list and delete agenthaul-labelled machines that outlived their lifetime | v0.2 | Provider labels (Freestyle metadata, Instabox metadata, Modal tags, SSH claims) |
-| Usage ledger: phone-hours and machine minutes against each provider's free tier | next | Expo's visible free allowance, Depot's per-second pool |
+| Usage ledger: phone-hours and machine minutes against each provider's free tier (`~/.agenthaul/usage.jsonl`, `agenthaul usage`) | v0.2 | Expo's visible free allowance, Depot's per-second pool |
 | Public capability matrix kept fresh by nightly live probes | later | Every comparison site disagrees; this is a differentiator |
 
 ### Providers

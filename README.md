@@ -276,11 +276,31 @@ To share the same cache with local `turbo` runs on your laptop and GitHub Action
 | `cache init [dir] [--name worker] [--bucket r2] [--team slug] [--force]` | Scaffolds a zero-dependency Cloudflare Workers + R2 Turborepo Remote Cache project (works before `agenthaul.config.ts` exists). |
 | `cache status [--probe] [--json]` | Checks the configured remote cache (`GET /v8/artifacts/status`); `--probe` also runs a `PUT -> HEAD -> GET -> DELETE` roundtrip without printing secrets. |
 | `reap [--dry-run\|--list] [--all] [--json]` | Lists or deletes agenthaul-labelled ephemeral machines that outlived their lifetime (`--all` deletes unexpired ones too; never touches persistent or unlabelled machines). |
+| `usage [--month YYYY-MM] [--all] [--provider name] [--ledger path] [--json]` | Summarizes monthly machine-minutes, phone-hours, and estimated compute units per provider from `~/.agenthaul/usage.jsonl` against default or configured free-tier budgets, warning when approaching limits. |
 | `tool <name> [--json <json>]` | Runs a custom tool defined under `tools` in `agenthaul.config.*` with Zod validation. |
 | `mcp` | Starts the built-in zero-dependency stdio MCP server exposing tools backed by `agenthaul.config.*`. |
 | `mcp init [--path file] [--command cmd] [--force]` | Writes or merges an `agenthaul` server entry into `.mcp.json` (pass `--path -` to print the JSON snippet; works even before `agenthaul.config.ts` exists). |
 
 Progress goes to stderr and results to stdout, so `vm=$(agenthaul phone up)` works.
+
+### Usage Ledger & Free-Tier Budgets
+
+Every `acquire()` / `destroy()` / `close()` lifecycle — including cross-process `phone up` → `phone down` sessions and crashed VMs cleaned up by `agenthaul reap` — appends a lightweight session record (provider, purpose, start/end timestamps, duration, and estimated resource units; never secrets, env values, commands, or custom labels) to `~/.agenthaul/usage.jsonl` (override with `AGENTHAUL_USAGE_LEDGER` or `usage.ledgerPath`).
+
+Run `bunx agenthaul usage` (even outside a repo, or with `--month YYYY-MM`, `--provider <name>`, `--all`, `--json`) to check monthly consumption against built-in free-tier defaults (Freestyle 200 vCPU-h, GitHub Codespaces 120 core-h, Modal $30/mo credits) or custom budgets in `agenthaul.config.ts`:
+
+```ts
+export default defineConfig({
+  usage: {
+    warnAt: 0.8,
+    budgets: {
+      freestyle: { limit: 200, unit: "vcpuHours", vcpus: 4 },
+      modal: { limit: 30, unit: "usd", usdPerHour: 0.063 },
+      instabox: { limit: 600, unit: "machineMinutes" },
+    },
+  },
+});
+```
 
 ## MCP Server & Custom Tools
 

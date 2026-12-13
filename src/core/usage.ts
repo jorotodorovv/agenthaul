@@ -1,0 +1,835 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import { createHash, randomUUID } from "node:crypto";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import { z } from "zod";
+import { errorMessage } from "./json.js";
+import { log } from "./log.js";
+
+/** Environment variable overriding the default local usage ledger path (`~/.agenthaul/usage.jsonl`). */
+export const USAGE_LEDGER_ENV = "AGENTHAUL_USAGE_LEDGER";
+
+/** Default fraction (80%) of a monthly free-tier budget at which a warning is raised. */
+export const DEFAULT_WARN_AT = 0.8;
+
+export type BudgetUnit = "vcpuHours" | "machineMinutes" | "phoneHours" | "usd";
+
+export interface ProviderBudget {
+  /** Human-readable tier name (e.g. `"Free tier"`). */
+  label?: string;
+  /** Assumed vCPUs per machine used to estimate vCPU-hours / core-hours. */
+  vcpus?: number;
+  /** Assumed hourly compute rate in USD used for credit-based free tiers (e.g. Modal). */
+  usdPerHour?: number;
+  /** Monthly allowance cap, measured in `unit`. Omit for unmetered / slot-based providers. */
+  limit?: number;
+  /** Resource unit that `limit` is measured in. */
+  unit?: BudgetUnit;
+  /** Fraction (0..1] of `limit` at which `agenthaul usage` warns. Default `0.8`. */
+  warnAt?: number;
+  /** Optional human-readable note about the provider's free tier. */
+  note?: string;
+}
+
+export interface UsageConfig {
+  /** Override the local JSONL ledger path (relative paths resolve from repo root). Default `~/.agenthaul/usage.jsonl`. */
+  ledgerPath?: string;
+  /** Default warning threshold fraction (0..1] across providers. Default `0.8`. */
+  warnAt?: number;
+  /** Per-provider free-tier budget overrides or budgets for custom providers. */
+  budgets?: Record<string, ProviderBudget>;
+}
+
+export const UsageUnitsSchema = z.object({
+  machineMinutes: z.number().nonnegative(),
+  phoneHours: z.number().nonnegative(),
+  vcpuHours: z.number().nonnegative().optional(),
+  estimatedUsd: z.number().nonnegative().optional(),
+});
+
+export type UsageUnits = z.infer<typeof UsageUnitsSchema>;
+
+export const UsageSessionModeSchema = z.enum(["ephemeral", "persistent"]);
+export type UsageSessionMode = z.infer<typeof UsageSessionModeSchema>;
+
+export const UsageSessionOutcomeSchema = z.enum(["destroyed", "closed", "reaped"]);
+export type UsageSessionOutcome = z.infer<typeof UsageSessionOutcomeSchema>;
+
+export const UsageRecordSchema = z.object({
+  version: z.literal(1),
+  sessionId: z.string().min(1),
+  provider: z.string().min(1),
+  machineId: z.string().min(1),
+  purpose: z.string().min(1),
+  mode: UsageSessionModeSchema,
+  outcome: UsageSessionOutcomeSchema,
+  startedAt: z.string().min(1),
+  endedAt: z.string().min(1),
+  durationMs: z.number().int().nonnegative(),
+  units: UsageUnitsSchema,
+});
+
+export type UsageRecord = z.infer<typeof UsageRecordSchema>;
+
+const ActiveSessionSchema = z.object({
+  version: z.literal(1),
+  sessionId: z.string().min(1),
+  provider: z.string().min(1),
+  machineId: z.string().min(1),
+  purpose: z.string().min(1),
+  mode: UsageSessionModeSchema,
+  startedAt: z.string().min(1),
+  lifetimeMinutes: z.number().positive().optional(),
+  expiresAt: z.string().min(1).optional(),
+});
+
+export type ActiveSession = z.infer<typeof ActiveSessionSchema>;
+
+export type BudgetStatus = "ok" | "warning" | "exceeded" | "unmetered";
+
+export interface PurposeBreakdown {
+  sessions: number;
+  durationMs: number;
+  machineMinutes: number;
+  phoneHours: number;
+}
+
+export interface ProviderBudgetUsage {
+  label?: string;
+  unit: BudgetUnit;
+  used: number;
+  limit: number;
+  remaining: number;
+  percentUsed: number;
+  warnAt: number;
+  status: Exclude<BudgetStatus, "unmetered">;
+  note?: string;
+}
+
+export interface ProviderUsageSummary {
+  provider: string;
+  sessions: number;
+  reapedSessions: number;
+  durationMs: number;
+  machineMinutes: number;
+  phoneHours: number;
+  vcpuHours?: number;
+  estimatedUsd?: number;
+  byPurpose: Record<string, PurposeBreakdown>;
+  budget?: ProviderBudgetUsage;
+  status: BudgetStatus;
+  note?: string;
+  warning?: string;
+}
+
+export interface UsageSummary {
+  /** UTC month (`YYYY-MM`) or `"all"` when summarizing across all months. */
+  month: string;
+  ledgerPath: string;
+  totalSessions: number;
+  totalDurationMs: number;
+  totalMachineMinutes: number;
+  totalPhoneHours: number;
+  providers: ProviderUsageSummary[];
+  warnings: string[];
+  skippedLines: number;
+}
+
+/**
+ * Built-in monthly free-tier budget defaults for agenthaul's providers.
+ * Users can override any field or add custom providers via `usage.budgets` in `agenthaul.config.*`.
+ */
+export const DEFAULT_PROVIDER_BUDGETS: Readonly<Record<string, ProviderBudget>> = {
+  freestyle: {
+    label: "Free tier",
+    vcpus: 4,
+    limit: 200,
+    unit: "vcpuHours",
+    warnAt: DEFAULT_WARN_AT,
+    note: "200 vCPU-h/mo (50h at 4 vCPU) + 60k GiB-storage-h",
+  },
+  codespaces: {
+    label: "GitHub Free",
+    vcpus: 2,
+    limit: 120,
+    unit: "vcpuHours",
+    warnAt: DEFAULT_WARN_AT,
+    note: "120 core-h/mo (60h at 2 cores) + 15 GB-mo storage",
+  },
+  modal: {
+    label: "Starter ($30/mo credits)",
+    vcpus: 1,
+    usdPerHour: 0.063,
+    limit: 30,
+    unit: "usd",
+    warnAt: DEFAULT_WARN_AT,
+    note: "$30/mo recurring credits (~$0.063/h est. for 1 vCPU / 2 GiB)",
+  },
+  instabox: {
+    label: "Free tier",
+    vcpus: 4,
+    note: "1 concurrent machine (pauses after 30m idle)",
+  },
+  ssh: {
+    label: "Self-hosted",
+    note: "Static SSH host pool",
+  },
+};
+
+const DISABLED_LEDGER_VALUES = new Set(["", "0", "false", "off", "none"]);
+const ledgerScope = new AsyncLocalStorage<string>();
+const MONTH_RE = /^(\d{4})-(0[1-9]|1[0-2])$/;
+
+/** Run an async callback with a scoped ledger path override (used when `config.usage.ledgerPath` is set). */
+export function withUsageLedger<T>(ledgerPath: string | undefined, fn: () => T): T {
+  if (!ledgerPath) return fn();
+  return ledgerScope.run(ledgerPath, fn);
+}
+
+/** Return the currently active scoped ledger path from `withUsageLedger`, if any. */
+export function scopedLedgerPath(): string | undefined {
+  return ledgerScope.getStore();
+}
+
+/** Default path for the local usage ledger (`~/.agenthaul/usage.jsonl`). */
+export function defaultLedgerPath(): string {
+  return join(homedir(), ".agenthaul", "usage.jsonl");
+}
+
+function expandTilde(path: string): string {
+  if (path === "~") return homedir();
+  if (path.startsWith("~/")) return join(homedir(), path.slice(2));
+  return path;
+}
+
+/**
+ * Resolve the active ledger path in priority order:
+ * explicit argument -> scoped `config.usage.ledgerPath` -> `AGENTHAUL_USAGE_LEDGER` env -> `~/.agenthaul/usage.jsonl`.
+ * Returns `undefined` when explicitly disabled via `AGENTHAUL_USAGE_LEDGER=off|none|0|false`.
+ */
+export function resolveLedgerPath(explicit?: string): string | undefined {
+  const raw = explicit ?? ledgerScope.getStore() ?? process.env[USAGE_LEDGER_ENV];
+  if (raw !== undefined) {
+    const trimmed = raw.trim();
+    if (DISABLED_LEDGER_VALUES.has(trimmed.toLowerCase())) return undefined;
+    return expandTilde(trimmed);
+  }
+  return defaultLedgerPath();
+}
+
+function roundTo(value: number, decimals: number): number {
+  const factor = 10 ** decimals;
+  return Math.round(value * factor) / factor;
+}
+
+/**
+ * Sanitize an identifier written to the ledger so newlines, control characters,
+ * or embedded URL credentials can never enter the JSONL file.
+ */
+function sanitizeIdentifier(value: string, fallback: string): string {
+  const withoutCreds = value.replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/\s:@]+):[^/\s@]+@/g, "$1@");
+  let cleaned = "";
+  for (const ch of withoutCreds) {
+    const code = ch.charCodeAt(0);
+    cleaned += code < 0x20 || code === 0x7f ? " " : ch;
+  }
+  const stripped = cleaned.trim().slice(0, 128);
+  return stripped || fallback;
+}
+
+function activeSessionFile(ledgerPath: string, provider: string, machineId: string): string {
+  const key = createHash("sha256").update(`${provider}\0${machineId}`).digest("hex").slice(0, 24);
+  return join(dirname(ledgerPath), "sessions", `${key}.json`);
+}
+
+/** Compute estimated resource units for a single session duration. */
+export function estimateUnits(provider: string, purpose: string, durationMs: number, budget?: ProviderBudget): UsageUnits {
+  const safeMs = Math.max(0, Number.isFinite(durationMs) ? durationMs : 0);
+  const hours = safeMs / 3_600_000;
+  const effective = budget ?? DEFAULT_PROVIDER_BUDGETS[provider];
+  const machineMinutes = roundTo(safeMs / 60_000, 4);
+  const phoneHours = purpose === "phone" ? roundTo(hours, 6) : 0;
+  const vcpuHours = effective?.vcpus !== undefined ? roundTo(hours * effective.vcpus, 6) : undefined;
+  const estimatedUsd = effective?.usdPerHour !== undefined ? roundTo(hours * effective.usdPerHour, 6) : undefined;
+  return {
+    machineMinutes,
+    phoneHours,
+    ...(vcpuHours !== undefined ? { vcpuHours } : {}),
+    ...(estimatedUsd !== undefined ? { estimatedUsd } : {}),
+  };
+}
+
+export interface RegisterActiveSessionInput {
+  sessionId: string;
+  provider: string;
+  machineId: string;
+  purpose: string;
+  mode: UsageSessionMode;
+  startedAt: string;
+  lifetimeMinutes?: number;
+  expiresAt?: string;
+  ledgerPath?: string;
+}
+
+/**
+ * Persist lightweight metadata for an active ephemeral machine so a separate process
+ * (`agenthaul phone down` or `agenthaul reap`) can recover its original start time and sessionId.
+ * Never stores secrets, env values, commands, or custom labels. Best-effort: never throws.
+ */
+export function registerActiveSession(input: RegisterActiveSessionInput): void {
+  const ledgerPath = resolveLedgerPath(input.ledgerPath);
+  if (!ledgerPath) return;
+  const payload: ActiveSession = {
+    version: 1,
+    sessionId: sanitizeIdentifier(input.sessionId, randomUUID()),
+    provider: sanitizeIdentifier(input.provider, "unknown"),
+    machineId: sanitizeIdentifier(input.machineId, "unknown"),
+    purpose: sanitizeIdentifier(input.purpose, "session"),
+    mode: input.mode,
+    startedAt: input.startedAt,
+    ...(input.lifetimeMinutes !== undefined && Number.isFinite(input.lifetimeMinutes) && input.lifetimeMinutes > 0
+      ? { lifetimeMinutes: input.lifetimeMinutes }
+      : {}),
+    ...(input.expiresAt ? { expiresAt: input.expiresAt } : {}),
+  };
+  try {
+    const file = activeSessionFile(ledgerPath, payload.provider, payload.machineId);
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+    writeFileSync(file, `${JSON.stringify(payload)}\n`, { encoding: "utf8", mode: 0o600 });
+  } catch {
+    // Best-effort only: never block acquire() on local ledger storage errors.
+  }
+}
+
+/** Read and remove an active session marker if one exists for `(provider, machineId)`. Best-effort. */
+export function consumeActiveSession(provider: string, machineId: string, ledgerPath?: string): ActiveSession | undefined {
+  const resolved = resolveLedgerPath(ledgerPath);
+  if (!resolved) return undefined;
+  const cleanProvider = sanitizeIdentifier(provider, "unknown");
+  const cleanMachineId = sanitizeIdentifier(machineId, "unknown");
+  const file = activeSessionFile(resolved, cleanProvider, cleanMachineId);
+  if (!existsSync(file)) return undefined;
+  let session: ActiveSession | undefined;
+  try {
+    const raw = readFileSync(file, "utf8");
+    const parsed = ActiveSessionSchema.safeParse(JSON.parse(raw));
+    if (parsed.success) session = parsed.data;
+  } catch {
+    // Ignore malformed marker files.
+  }
+  try {
+    rmSync(file, { force: true });
+  } catch {
+    // Best-effort cleanup.
+  }
+  return session;
+}
+
+export interface RecordUsageInput {
+  sessionId?: string;
+  provider: string;
+  machineId: string;
+  purpose: string;
+  mode: UsageSessionMode;
+  outcome: UsageSessionOutcome;
+  startedAt: Date | string;
+  endedAt?: Date | string;
+  ledgerPath?: string;
+}
+
+function toIsoDate(value: Date | string): Date {
+  if (value instanceof Date) return Number.isFinite(value.getTime()) ? value : new Date();
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? new Date(ms) : new Date();
+}
+
+/**
+ * Append a completed (or handed-off) machine session record to the local JSONL usage ledger.
+ * Never stores secrets, env vars, commands, or custom labels. Best-effort: never throws.
+ */
+export function recordUsageSession(input: RecordUsageInput): UsageRecord | undefined {
+  const ledgerPath = resolveLedgerPath(input.ledgerPath);
+  if (!ledgerPath) return undefined;
+
+  const startDate = toIsoDate(input.startedAt);
+  const endDate = toIsoDate(input.endedAt ?? new Date());
+  const durationMs = Math.max(0, Math.round(endDate.getTime() - startDate.getTime()));
+  const provider = sanitizeIdentifier(input.provider, "unknown");
+  const machineId = sanitizeIdentifier(input.machineId, "unknown");
+  const purpose = sanitizeIdentifier(input.purpose, "session");
+  const sessionId = sanitizeIdentifier(input.sessionId ?? randomUUID(), randomUUID());
+
+  const record: UsageRecord = {
+    version: 1,
+    sessionId,
+    provider,
+    machineId,
+    purpose,
+    mode: input.mode,
+    outcome: input.outcome,
+    startedAt: startDate.toISOString(),
+    endedAt: endDate.toISOString(),
+    durationMs,
+    units: estimateUnits(provider, purpose, durationMs),
+  };
+
+  try {
+    mkdirSync(dirname(ledgerPath), { recursive: true, mode: 0o700 });
+    appendFileSync(ledgerPath, `${JSON.stringify(record)}\n`, { encoding: "utf8", mode: 0o600 });
+    return record;
+  } catch (error) {
+    log(`Warning: could not write usage ledger (${ledgerPath}): ${errorMessage(error)}`);
+    return undefined;
+  }
+}
+
+/** Read and validate records from a JSONL usage ledger file, skipping blank or malformed lines. */
+export function readUsageLedger(ledgerPath?: string): { records: UsageRecord[]; skippedLines: number; ledgerPath: string } {
+  const resolved = resolveLedgerPath(ledgerPath) ?? defaultLedgerPath();
+  if (!existsSync(resolved)) {
+    return { records: [], skippedLines: 0, ledgerPath: resolved };
+  }
+  const content = readFileSync(resolved, "utf8");
+  const records: UsageRecord[] = [];
+  let skippedLines = 0;
+  for (const line of content.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      const parsed = UsageRecordSchema.safeParse(JSON.parse(trimmed));
+      if (parsed.success) {
+        records.push(parsed.data);
+      } else {
+        skippedLines += 1;
+      }
+    } catch {
+      skippedLines += 1;
+    }
+  }
+  return { records, skippedLines, ledgerPath: resolved };
+}
+
+function outcomePriority(outcome: UsageSessionOutcome): number {
+  return outcome === "closed" ? 1 : 2;
+}
+
+function shouldReplaceRecord(existing: UsageRecord, candidate: UsageRecord): boolean {
+  const existingPrio = outcomePriority(existing.outcome);
+  const candidatePrio = outcomePriority(candidate.outcome);
+  if (candidatePrio !== existingPrio) return candidatePrio > existingPrio;
+  const existingEnd = Date.parse(existing.endedAt);
+  const candidateEnd = Date.parse(candidate.endedAt);
+  if (Number.isFinite(existingEnd) && Number.isFinite(candidateEnd) && candidateEnd !== existingEnd) {
+    return candidateEnd > existingEnd;
+  }
+  return candidate.durationMs >= existing.durationMs;
+}
+
+/**
+ * Collapse duplicate/superseded session records:
+ * 1. Multiple entries sharing a `sessionId` (e.g. interim `phone up` `closed` followed by `phone down` `destroyed` or `reaped`)
+ *    collapse to the terminal / latest entry.
+ * 2. Ephemeral `closed` entries whose `(provider, machineId)` and `startedAt` (within 5s) are covered by a later ephemeral
+ *    `destroyed` or `reaped` entry (e.g. reaped from another checkout without the local active marker) are superseded.
+ */
+export function collapseSessions(records: readonly UsageRecord[]): UsageRecord[] {
+  const bySessionId = new Map<string, UsageRecord>();
+  for (const record of records) {
+    const existing = bySessionId.get(record.sessionId);
+    if (!existing || shouldReplaceRecord(existing, record)) {
+      bySessionId.set(record.sessionId, record);
+    }
+  }
+
+  const deduped = [...bySessionId.values()];
+  const terminalEphemeral = deduped.filter((r) => r.mode === "ephemeral" && (r.outcome === "destroyed" || r.outcome === "reaped"));
+
+  return deduped.filter((r) => {
+    if (r.mode !== "ephemeral" || r.outcome !== "closed") return true;
+    const rStart = Date.parse(r.startedAt);
+    const rEnd = Date.parse(r.endedAt);
+    if (!Number.isFinite(rStart) || !Number.isFinite(rEnd)) return true;
+    return !terminalEphemeral.some((t) => {
+      if (t.sessionId === r.sessionId) return false;
+      if (t.provider !== r.provider || t.machineId !== r.machineId) return false;
+      const tStart = Date.parse(t.startedAt);
+      const tEnd = Date.parse(t.endedAt);
+      if (!Number.isFinite(tStart) || !Number.isFinite(tEnd)) return false;
+      return Math.abs(tStart - rStart) <= 5_000 && tEnd >= rEnd;
+    });
+  });
+}
+
+/** Return the UTC calendar month (`YYYY-MM`) for `now`. */
+export function currentUtcMonth(now: Date = new Date()): string {
+  return now.toISOString().slice(0, 7);
+}
+
+/** Parse and validate a `YYYY-MM` UTC month string into its half-open `[startMs, endMs)` bounds. */
+export function parseMonth(month: string): { year: number; month: number; startMs: number; endMs: number } {
+  const match = MONTH_RE.exec(month.trim());
+  if (!match) {
+    throw new Error(`Invalid --month "${month}" (expected YYYY-MM, e.g. 2026-12).`);
+  }
+  const year = Number(match[1]);
+  const monthNum = Number(match[2]);
+  const startMs = Date.UTC(year, monthNum - 1, 1);
+  const endMs = Date.UTC(year, monthNum, 1);
+  return { year, month: monthNum, startMs, endMs };
+}
+
+function resolveProviderBudget(provider: string, config?: UsageConfig): { budget: ProviderBudget | undefined; override: ProviderBudget | undefined } {
+  const defaults = DEFAULT_PROVIDER_BUDGETS[provider];
+  const override = config?.budgets?.[provider];
+  if (!defaults && !override) return { budget: undefined, override: undefined };
+  const merged: ProviderBudget = {
+    ...defaults,
+    ...override,
+    warnAt: override?.warnAt ?? config?.warnAt ?? defaults?.warnAt ?? DEFAULT_WARN_AT,
+  };
+  return { budget: merged, override };
+}
+
+function overlapDurationMs(record: UsageRecord, window: { startMs: number; endMs: number }): number | undefined {
+  const startMs = Date.parse(record.startedAt);
+  const endMs = Date.parse(record.endedAt);
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) return undefined;
+  const effectiveEnd = Math.max(startMs, endMs);
+  if (effectiveEnd === startMs) {
+    return startMs >= window.startMs && startMs < window.endMs ? 0 : undefined;
+  }
+  const clippedStart = Math.max(startMs, window.startMs);
+  const clippedEnd = Math.min(effectiveEnd, window.endMs);
+  if (clippedEnd <= clippedStart) return undefined;
+  return clippedEnd - clippedStart;
+}
+
+export function formatBudgetAmount(value: number, unit: BudgetUnit): string {
+  switch (unit) {
+    case "usd":
+      return `$${value.toFixed(2)}`;
+    case "vcpuHours":
+      return `${value.toFixed(1)} vCPU-h`;
+    case "phoneHours":
+      return `${value.toFixed(2)} phone-h`;
+    case "machineMinutes":
+      return `${value.toFixed(1)}m`;
+  }
+}
+
+function formatBudgetLimit(value: number, unit: BudgetUnit): string {
+  switch (unit) {
+    case "usd":
+      return `$${Number.isInteger(value) ? value.toFixed(0) : value.toFixed(2)}`;
+    case "vcpuHours":
+      return `${Number.isInteger(value) ? value : value.toFixed(1)} vCPU-h`;
+    case "phoneHours":
+      return `${Number.isInteger(value) ? value : value.toFixed(2)} phone-h`;
+    case "machineMinutes":
+      return `${Number.isInteger(value) ? value : value.toFixed(1)}m`;
+  }
+}
+
+function formatBudgetProgress(used: number, limit: number, unit: BudgetUnit): string {
+  switch (unit) {
+    case "usd":
+      return `$${used.toFixed(2)} / ${formatBudgetLimit(limit, unit)}`;
+    case "vcpuHours":
+      return `${used.toFixed(1)} / ${formatBudgetLimit(limit, unit)}`;
+    case "phoneHours":
+      return `${used.toFixed(2)} / ${formatBudgetLimit(limit, unit)}`;
+    case "machineMinutes":
+      return `${used.toFixed(1)} / ${formatBudgetLimit(limit, unit)}`;
+  }
+}
+
+export interface SummarizeUsageOptions {
+  ledgerPath?: string;
+  /** UTC month (`YYYY-MM`). Ignored when `all` is true. Defaults to current UTC month. */
+  month?: string;
+  /** Summarize all recorded sessions across all months instead of a single month. */
+  all?: boolean;
+  /** Filter summary to a single provider name. */
+  provider?: string;
+  /** Optional usage config (budget overrides and warning threshold). */
+  config?: UsageConfig;
+  /** Reference clock for defaulting the current month. */
+  now?: Date;
+  /** Optional pre-loaded records (bypasses reading from disk; useful for unit tests). */
+  records?: readonly UsageRecord[];
+}
+
+/** Roll up ledger records per provider and evaluate against default or configured free-tier budgets. */
+export function summarizeUsage(options: SummarizeUsageOptions = {}): UsageSummary {
+  const all = options.all === true;
+  const monthLabel = all ? "all" : (options.month ?? currentUtcMonth(options.now));
+  const window = all ? undefined : parseMonth(monthLabel);
+
+  let rawRecords: readonly UsageRecord[];
+  let skippedLines = 0;
+  let ledgerPath: string;
+  if (options.records !== undefined) {
+    rawRecords = options.records;
+    ledgerPath = options.ledgerPath ?? resolveLedgerPath(options.config?.ledgerPath) ?? defaultLedgerPath();
+  } else {
+    const loaded = readUsageLedger(options.ledgerPath ?? options.config?.ledgerPath);
+    rawRecords = loaded.records;
+    skippedLines = loaded.skippedLines;
+    ledgerPath = loaded.ledgerPath;
+  }
+
+  const collapsed = collapseSessions(rawRecords);
+  const filterProvider = options.provider?.trim();
+
+  interface ProviderAccumulator {
+    provider: string;
+    sessions: number;
+    reapedSessions: number;
+    durationMs: number;
+    phoneDurationMs: number;
+    vcpuHoursSum: number;
+    hasVcpuHours: boolean;
+    estimatedUsdSum: number;
+    hasEstimatedUsd: boolean;
+    byPurpose: Map<string, { sessions: number; durationMs: number; phoneDurationMs: number }>;
+  }
+
+  const byProvider = new Map<string, ProviderAccumulator>();
+
+  for (const record of collapsed) {
+    if (filterProvider && record.provider !== filterProvider) continue;
+
+    let effectiveDurationMs: number;
+    let ratio = 1;
+    if (window) {
+      const overlap = overlapDurationMs(record, window);
+      if (overlap === undefined) continue;
+      effectiveDurationMs = overlap;
+      const fullSpan = Math.max(0, Date.parse(record.endedAt) - Date.parse(record.startedAt));
+      ratio = fullSpan > 0 ? overlap / fullSpan : 1;
+    } else {
+      effectiveDurationMs = record.durationMs;
+    }
+
+    const { budget, override } = resolveProviderBudget(record.provider, options.config);
+    let acc = byProvider.get(record.provider);
+    if (!acc) {
+      acc = {
+        provider: record.provider,
+        sessions: 0,
+        reapedSessions: 0,
+        durationMs: 0,
+        phoneDurationMs: 0,
+        vcpuHoursSum: 0,
+        hasVcpuHours: false,
+        estimatedUsdSum: 0,
+        hasEstimatedUsd: false,
+        byPurpose: new Map(),
+      };
+      byProvider.set(record.provider, acc);
+    }
+
+    acc.sessions += 1;
+    if (record.outcome === "reaped") acc.reapedSessions += 1;
+    acc.durationMs += effectiveDurationMs;
+    const isPhone = record.purpose === "phone";
+    if (isPhone) acc.phoneDurationMs += effectiveDurationMs;
+
+    const hours = effectiveDurationMs / 3_600_000;
+    const vcpuValue =
+      override?.vcpus !== undefined
+        ? hours * override.vcpus
+        : record.units.vcpuHours !== undefined
+          ? record.units.vcpuHours * ratio
+          : budget?.vcpus !== undefined
+            ? hours * budget.vcpus
+            : undefined;
+    if (vcpuValue !== undefined) {
+      acc.vcpuHoursSum += vcpuValue;
+      acc.hasVcpuHours = true;
+    }
+
+    const usdValue =
+      override?.usdPerHour !== undefined
+        ? hours * override.usdPerHour
+        : record.units.estimatedUsd !== undefined
+          ? record.units.estimatedUsd * ratio
+          : budget?.usdPerHour !== undefined
+            ? hours * budget.usdPerHour
+            : undefined;
+    if (usdValue !== undefined) {
+      acc.estimatedUsdSum += usdValue;
+      acc.hasEstimatedUsd = true;
+    }
+
+    const pEntry = acc.byPurpose.get(record.purpose) ?? { sessions: 0, durationMs: 0, phoneDurationMs: 0 };
+    pEntry.sessions += 1;
+    pEntry.durationMs += effectiveDurationMs;
+    if (isPhone) pEntry.phoneDurationMs += effectiveDurationMs;
+    acc.byPurpose.set(record.purpose, pEntry);
+  }
+
+  const providers: ProviderUsageSummary[] = [];
+  let totalSessions = 0;
+  let totalDurationMs = 0;
+  let totalPhoneDurationMs = 0;
+
+  for (const acc of byProvider.values()) {
+    totalSessions += acc.sessions;
+    totalDurationMs += acc.durationMs;
+    totalPhoneDurationMs += acc.phoneDurationMs;
+
+    const machineMinutes = roundTo(acc.durationMs / 60_000, 2);
+    const phoneHours = roundTo(acc.phoneDurationMs / 3_600_000, 3);
+    const vcpuHours = acc.hasVcpuHours ? roundTo(acc.vcpuHoursSum, 3) : undefined;
+    const estimatedUsd = acc.hasEstimatedUsd ? roundTo(acc.estimatedUsdSum, 4) : undefined;
+
+    const byPurpose: Record<string, PurposeBreakdown> = {};
+    for (const [purpose, entry] of [...acc.byPurpose.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+      byPurpose[purpose] = {
+        sessions: entry.sessions,
+        durationMs: entry.durationMs,
+        machineMinutes: roundTo(entry.durationMs / 60_000, 2),
+        phoneHours: roundTo(entry.phoneDurationMs / 3_600_000, 3),
+      };
+    }
+
+    const { budget: resolvedBudget } = resolveProviderBudget(acc.provider, options.config);
+    let budgetUsage: ProviderBudgetUsage | undefined;
+    let status: BudgetStatus = "unmetered";
+    let warning: string | undefined;
+
+    if (!all && resolvedBudget?.limit !== undefined && resolvedBudget.limit > 0 && resolvedBudget.unit) {
+      const unit = resolvedBudget.unit;
+      const used =
+        unit === "vcpuHours"
+          ? (vcpuHours ?? roundTo((acc.durationMs / 3_600_000) * (resolvedBudget.vcpus ?? 1), 3))
+          : unit === "usd"
+            ? (estimatedUsd ?? roundTo((acc.durationMs / 3_600_000) * (resolvedBudget.usdPerHour ?? 0), 4))
+            : unit === "phoneHours"
+              ? phoneHours
+              : machineMinutes;
+      const limit = resolvedBudget.limit;
+      const remaining = roundTo(Math.max(0, limit - used), 3);
+      const percentUsed = roundTo((used / limit) * 100, 1);
+      const warnAt = resolvedBudget.warnAt ?? DEFAULT_WARN_AT;
+      const budgetStatus: Exclude<BudgetStatus, "unmetered"> =
+        used >= limit ? "exceeded" : used / limit >= warnAt ? "warning" : "ok";
+      status = budgetStatus;
+
+      budgetUsage = {
+        ...(resolvedBudget.label ? { label: resolvedBudget.label } : {}),
+        unit,
+        used: roundTo(used, unit === "usd" ? 4 : 3),
+        limit,
+        remaining,
+        percentUsed,
+        warnAt,
+        status: budgetStatus,
+        ...(resolvedBudget.note ? { note: resolvedBudget.note } : {}),
+      };
+
+      const tierName = resolvedBudget.label ?? "free-tier";
+      const progress = formatBudgetProgress(used, limit, unit);
+      if (budgetStatus === "exceeded") {
+        warning = `${acc.provider}: ${progress} (${percentUsed.toFixed(1)}%) — exceeded ${tierName} limit`;
+      } else if (budgetStatus === "warning") {
+        warning = `${acc.provider}: ${progress} (${percentUsed.toFixed(1)}%) — approaching ${tierName} limit (${formatBudgetAmount(remaining, unit)} remaining)`;
+      }
+    }
+
+    providers.push({
+      provider: acc.provider,
+      sessions: acc.sessions,
+      reapedSessions: acc.reapedSessions,
+      durationMs: acc.durationMs,
+      machineMinutes,
+      phoneHours,
+      ...(vcpuHours !== undefined ? { vcpuHours } : {}),
+      ...(estimatedUsd !== undefined ? { estimatedUsd } : {}),
+      byPurpose,
+      ...(budgetUsage ? { budget: budgetUsage } : {}),
+      status,
+      ...(resolvedBudget?.note ? { note: resolvedBudget.note } : {}),
+      ...(warning ? { warning } : {}),
+    });
+  }
+
+  const statusOrder: Record<BudgetStatus, number> = { exceeded: 0, warning: 1, ok: 2, unmetered: 3 };
+  providers.sort((a, b) => {
+    const diff = statusOrder[a.status] - statusOrder[b.status];
+    if (diff !== 0) return diff;
+    if (b.durationMs !== a.durationMs) return b.durationMs - a.durationMs;
+    return a.provider.localeCompare(b.provider);
+  });
+
+  const warnings = providers.map((p) => p.warning).filter((w): w is string => w !== undefined);
+
+  return {
+    month: monthLabel,
+    ledgerPath,
+    totalSessions,
+    totalDurationMs,
+    totalMachineMinutes: roundTo(totalDurationMs / 60_000, 2),
+    totalPhoneHours: roundTo(totalPhoneDurationMs / 3_600_000, 3),
+    providers,
+    warnings,
+    skippedLines,
+  };
+}
+
+function formatPurposes(byPurpose: Record<string, PurposeBreakdown>): string {
+  const entries = Object.entries(byPurpose);
+  if (!entries.length) return "-";
+  return entries.map(([name, info]) => `${name}:${info.sessions}`).join(", ");
+}
+
+function formatBudgetCell(p: ProviderUsageSummary): string {
+  if (p.budget) {
+    return `${formatBudgetProgress(p.budget.used, p.budget.limit, p.budget.unit)} (${p.budget.percentUsed.toFixed(1)}%)`;
+  }
+  if (p.vcpuHours !== undefined && p.vcpuHours > 0) {
+    return `${p.vcpuHours.toFixed(1)} vCPU-h (unmetered)`;
+  }
+  if (p.estimatedUsd !== undefined && p.estimatedUsd > 0) {
+    return `$${p.estimatedUsd.toFixed(2)} (unmetered)`;
+  }
+  return "unmetered";
+}
+
+function formatStatusCell(p: ProviderUsageSummary): string {
+  if (p.budget?.status === "exceeded") return `EXCEEDED (${Math.round(p.budget.percentUsed)}%)`;
+  if (p.budget?.status === "warning") return `WARN (${Math.round(p.budget.percentUsed)}%)`;
+  return "ok";
+}
+
+/** Format the per-provider rows as an aligned terminal table (empty string when no providers). */
+export function formatUsageTable(summary: UsageSummary): string {
+  if (!summary.providers.length) return "";
+  const rows: string[][] = [
+    ["PROVIDER", "SESSIONS", "PURPOSES", "MACHINE-MIN", "PHONE-H", "BUDGET", "STATUS"],
+    ...summary.providers.map((p) => [
+      p.provider,
+      p.reapedSessions > 0 ? `${p.sessions} (${p.reapedSessions} reaped)` : String(p.sessions),
+      formatPurposes(p.byPurpose),
+      `${p.machineMinutes.toFixed(1)}m`,
+      p.phoneHours > 0 ? `${p.phoneHours.toFixed(2)}h` : "-",
+      formatBudgetCell(p),
+      formatStatusCell(p),
+    ]),
+  ];
+  const widths = (rows[0] ?? []).map((_, col) => Math.max(...rows.map((r) => (r[col] ?? "").length)));
+  return rows.map((r) => r.map((cell, col) => (col === widths.length - 1 ? cell : cell.padEnd(widths[col] ?? 0))).join("  ")).join("\n");
+}
+
+/** Format a complete human-readable usage report (header + table, or an empty-state message). */
+export function formatUsageReport(summary: UsageSummary): string {
+  const period = summary.month === "all" ? "all time" : summary.month;
+  if (!summary.providers.length) {
+    return `Usage (${period}): no sessions recorded.`;
+  }
+  const phonePart = summary.totalPhoneHours > 0 ? `, ${summary.totalPhoneHours.toFixed(2)} phone-h` : "";
+  const header = `Usage (${period}): ${summary.totalSessions} session${summary.totalSessions === 1 ? "" : "s"}, ${summary.totalMachineMinutes.toFixed(1)} machine-min${phonePart}`;
+  return `${header}\n\n${formatUsageTable(summary)}`;
+}
