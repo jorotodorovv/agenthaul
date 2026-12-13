@@ -5,33 +5,33 @@
 
 ### Features
 
-* **sync:** add pre-upload secret scan before syncing working trees ([#25](https://github.com/jorotodorovv/agenthaul/pull/25)) ([2e93a17](https://github.com/jorotodorovv/agenthaul/commit/2e93a17cf03e00e252ea13d7614445cdc289f805))
-* **usage:** add local usage ledger and free-tier budget summary ([#19](https://github.com/jorotodorovv/agenthaul/issues/19), [#24](https://github.com/jorotodorovv/agenthaul/pull/24)) ([3b75deb](https://github.com/jorotodorovv/agenthaul/commit/3b75deb6ea026f5b367d81d0d13b5b82981d34f5))
+* **sync:** add pre-upload secret scan before syncing working trees ([#25](https://github.com/jorotodorovv/agenthaul/pull/25)) ([a24aa91](https://github.com/jorotodorovv/agenthaul/commit/a24aa91d5fc5c6bf556eef15f5790386454816cc))
+* **usage:** add local usage ledger and free-tier budget summary ([#19](https://github.com/jorotodorovv/agenthaul/issues/19), [#24](https://github.com/jorotodorovv/agenthaul/pull/24)) ([050240e](https://github.com/jorotodorovv/agenthaul/commit/050240ee9df5cc7b077afeb659986d02156f3af0))
 
 
 ### Bug Fixes
 
-* **instabox:** accept null operation error in API responses ([#14](https://github.com/jorotodorovv/agenthaul/pull/14)) ([a079d2a](https://github.com/jorotodorovv/agenthaul/commit/a079d2ab31e7a82b9b18cf3e912c1bea82080489))
+* **instabox:** accept null operation error in API responses ([#14](https://github.com/jorotodorovv/agenthaul/pull/14)) ([dc143e7](https://github.com/jorotodorovv/agenthaul/commit/dc143e785b531cea5cb2a0a65caede1357bc5dfb))
 
 ## [0.2.4](https://github.com/jorotodorovv/agenthaul/compare/v0.2.3...v0.2.4) (2026-12-13)
 
 
 ### Features
 
-* **cache:** add Turborepo remote cache and Cloudflare R2 template ([#12](https://github.com/jorotodorovv/agenthaul/issues/12)) ([fe30158](https://github.com/jorotodorovv/agenthaul/commit/fe3015815d254d650de72a3d238312b2963e6ed6))
-* **ios:** add batch CI runner contract and iOS simulator preset ([#8](https://github.com/jorotodorovv/agenthaul/issues/8)) ([3861ac6](https://github.com/jorotodorovv/agenthaul/commit/3861ac6fe4b8a2ad57557f787fd9816b17c61da5))
-* **mcp:** add MCP stdio server, phone.prepare, phone verify, and custom tools ([#13](https://github.com/jorotodorovv/agenthaul/issues/13)) ([007c3bb](https://github.com/jorotodorovv/agenthaul/commit/007c3bb945075087a90cd0f1a3a471ec0a79e07f))
+* **cache:** add Turborepo remote cache and Cloudflare R2 template ([#12](https://github.com/jorotodorovv/agenthaul/issues/12)) ([03b625e](https://github.com/jorotodorovv/agenthaul/commit/03b625e19d72282c32bf32b54590f7a1e8651c37))
+* **ios:** add batch CI runner contract and iOS simulator preset ([#8](https://github.com/jorotodorovv/agenthaul/issues/8)) ([39d98ec](https://github.com/jorotodorovv/agenthaul/commit/39d98ec0d492d71366f6c2b169d4997ba1803da1))
+* **mcp:** add MCP stdio server, phone.prepare, phone verify, and custom tools ([#13](https://github.com/jorotodorovv/agenthaul/issues/13)) ([9b9aee3](https://github.com/jorotodorovv/agenthaul/commit/9b9aee37e7f0d88e78c74566520f79e2117507d8))
 
 ## [0.2.3](https://github.com/jorotodorovv/agenthaul/compare/v0.2.2...v0.2.3) (2026-12-07)
 
 
 ### Features
 
-* add Zod boundary validation, strict quality gates, incremental sync, and parallel checks ([6cae360](https://github.com/jorotodorovv/agenthaul/commit/6cae360e31b621b8b60bbb9b84fe1b6cb2c30337))
-* add Zod validation, strict lint/knip/TS guardrails, incremental sync, and parallel checks ([8505a8a](https://github.com/jorotodorovv/agenthaul/commit/8505a8a34d9f5a7f2833ffd8c951f83486d29509))
-* **codespaces:** add GitHub Codespaces provider ([db19028](https://github.com/jorotodorovv/agenthaul/commit/db19028f262d98d62f88c89fca81625e083b186a))
-* **codespaces:** add GitHub Codespaces provider ([3db8794](https://github.com/jorotodorovv/agenthaul/commit/3db8794c599e97e647d60d0daf9e6cf0a17a2dbf))
-* **modal:** add Modal sandbox provider ([f3cd54c](https://github.com/jorotodorovv/agenthaul/commit/f3cd54ca6aeee49873faa259a0e367e95730c7b9))
-* **modal:** add Modal sandbox provider ([d108fb8](https://github.com/jorotodorovv/agenthaul/commit/d108fb8285ddb6a8dce84877c07be18f61e21eed))
-* **reaper:** list and delete expired agenthaul-labelled machines ([6ed7d37](https://github.com/jorotodorovv/agenthaul/commit/6ed7d37b2064d4795186fd71500086b30d7a0054))
-* **reaper:** list and delete expired agenthaul-labelled machines ([b99c43b](https://github.com/jorotodorovv/agenthaul/commit/b99c43b60db511ebf0ea5012c4f7817bc23d0e8c))
+* add Zod boundary validation, strict quality gates, incremental sync, and parallel checks ([6231b51](https://github.com/jorotodorovv/agenthaul/commit/6231b51a6dc1a2289ebf693c16cfa446c7672a79))
+* add Zod validation, strict lint/knip/TS guardrails, incremental sync, and parallel checks ([aa6357b](https://github.com/jorotodorovv/agenthaul/commit/aa6357b88b333ca7119f3d3e952cb552a899ce81))
+* **codespaces:** add GitHub Codespaces provider ([dfae291](https://github.com/jorotodorovv/agenthaul/commit/dfae291c04ae3f4d2e0fb6f4bd088131f5a88a5d))
+* **codespaces:** add GitHub Codespaces provider ([31526d1](https://github.com/jorotodorovv/agenthaul/commit/31526d1e54510940063f5fda53b60c6f0240ae2a))
+* **modal:** add Modal sandbox provider ([b7a40e1](https://github.com/jorotodorovv/agenthaul/commit/b7a40e1b1fcc934171a242349a799e1815028bc9))
+* **modal:** add Modal sandbox provider ([3904e5d](https://github.com/jorotodorovv/agenthaul/commit/3904e5db2ce09cc1b444e1586e7feef3d3798d52))
+* **reaper:** list and delete expired agenthaul-labelled machines ([6a7d661](https://github.com/jorotodorovv/agenthaul/commit/6a7d661d68d74350324b90544b03539efe70bc8e))
+* **reaper:** list and delete expired agenthaul-labelled machines ([e9af095](https://github.com/jorotodorovv/agenthaul/commit/e9af095f29d7d85fa42577d3ad5a852c061640d4))
