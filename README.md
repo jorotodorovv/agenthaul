@@ -22,24 +22,26 @@ Machines come from five built-in providers: [Freestyle](https://freestyle.sh) VM
 
 ## Install
 
-Releases are published to GitHub Packages as `@jorotodorovv/agenthaul`. Point the scope at that registry with a token that has `read:packages` (for example your `gh` login after `gh auth refresh -s read:packages`), in `bunfig.toml`:
-
-```toml
-[install.scopes]
-"@jorotodorovv" = { url = "https://npm.pkg.github.com/", token = "$GITHUB_PACKAGES_TOKEN" }
-```
-
-Then install it under the name `agenthaul`, so imports read `agenthaul`, `agenthaul/ssh` and so on:
+Run directly with `bunx` or `npx`, or add it to a repository as a dev dependency:
 
 ```sh
-GITHUB_PACKAGES_TOKEN=$(gh auth token) bun add -d agenthaul@npm:@jorotodorovv/agenthaul@0.2.2
-bun add -d freestyle    # only if you use Freestyle machines
-bun add -d modal        # only if you use Modal sandboxes
+bunx agenthaul --help
+# or
+npx agenthaul --help
 ```
 
-To release: merging the automated Release Please PR on `main` runs the verification and conformance suites, bumps `package.json`, tags `v<version>`, and publishes `@jorotodorovv/agenthaul` to GitHub Packages.
+```sh
+bun add -d agenthaul
+# or: npm install -D agenthaul
 
-It needs Node 22+ or Bun. A TypeScript config file needs Bun (or Node 23.6+); `agenthaul.config.mjs` works everywhere.
+# Optional provider SDKs (install only what you use):
+bun add -d freestyle    # Freestyle VMs
+bun add -d modal        # Modal sandboxes
+```
+
+It needs Node 22+ or Bun. A TypeScript config file (`agenthaul.config.ts`) needs Bun or Node 23.6+; `agenthaul.config.mjs` works everywhere.
+
+To release: merging the automated Release Please PR on `main` runs the verification and conformance suites, tags `v<version>`, and publishes `agenthaul` to npm with provenance.
 
 ## Configure
 
@@ -74,7 +76,7 @@ export default defineConfig({
 
 `fromEnv` reads the environment, then `.env.local` in this checkout, then the main checkout's `.env.local`, so linked git worktrees work without copying secrets. Keys stay on your machine: only the variables you list in `forwardEnv` reach the remote one. Before uploading changed files (`toUpload`), agenthaul also runs a built-in zero-dependency secret scanner (plus optional `gitleaks` when installed) and aborts on hardcoded keys or private key blocks without printing the matched secret values. Configure per-repo allowlists under `sync.secretScan` (`allowPaths`, `allowPatterns`, `allowRules`, `gitleaks`), annotate safe fixture lines with `agenthaul:allow-secret`, or pass `--skip-secret-scan` as an explicit escape hatch.
 
-[`examples/expo-monorepo.config.ts`](examples/expo-monorepo.config.ts) is a complete real-world config: a bun and Turbo monorepo with an Expo app, Maestro flows and an image that follows `main`.
+[`examples/expo-monorepo.config.ts`](examples/expo-monorepo.config.ts) is a complete example config: a bun and Turbo monorepo with an Expo app, Maestro flows and an image that follows `main`.
 
 ### Machines
 

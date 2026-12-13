@@ -43,7 +43,7 @@ Status: **v0.1** shipped, **next** (v0.2), **later**, **no** (non-goal). "Plugs 
 | Provider-enforced hard lifetimes, so crashed runs still clean up | v0.1 | Expo's 115-minute session cap |
 | `probe`: KVM, CPUs, memory, disk, sudo, tools, measured on the machine | v0.1 | Cirrus CI's `kvm: true` task flag |
 | Shared Turbo remote cache integration (`cache` config, `cache init` Cloudflare Workers + R2 template, `cache status --probe`) | v0.2 | Cloudflare Workers + R2, ducktors/turborepo-remote-cache, Vercel Remote Cache |
-| Secret scan before every upload | next | gitleaks, osv-scanner |
+| Secret scan before every upload (`sync.secretScan` + optional `gitleaks`) | v0.2 | gitleaks, osv-scanner |
 | Whole-run result cache keyed by git tree hash and steps | later | Nx Cloud, Turbo |
 | Per-agent isolated workspaces on one machine instead of a queue | later | Dagger container-use, Sandcastle branch strategies |
 | Distributing one check's tasks across machines | later | Nx Agents (DTE), Bazel remote execution (BuildBuddy, EngFlow) |
@@ -70,7 +70,7 @@ Status: **v0.1** shipped, **next** (v0.2), **later**, **no** (non-goal). "Plugs 
 | Phone images on other KVM hosts (SSH, Instabox snapshots) and a docker-android image option | later | budtmo/docker-android, redroid |
 | Expo Simulators as an optional phone backend | later | EAS Simulators REST API |
 | Real devices | no | BrowserStack, Sauce Labs, AWS Device Farm, Mobile Next Cloud (escalation path) |
-| iOS | no (needs macOS hosts) | Expo Simulators, Limrun |
+| iOS Simulator via batch CI runners (`ios init`/`run`/`check`/`exec` on GitHub Actions & Codemagic; interactive macOS VMs remain out of scope) | v0.2 | Expo Simulators, Limrun, Codemagic, GitHub Actions |
 
 ### Artifacts, sinks and reporters
 

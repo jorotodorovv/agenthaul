@@ -1,5 +1,5 @@
-// A real-world config: a bun + Turbo monorepo with an Expo app. Checks run on one
-// persistent Instabox machine; the phone boots on Freestyle from a shared snapshot.
+// Example configuration for a bun + Turborepo monorepo with an Expo app.
+// Checks run on one persistent Instabox machine; the Android phone boots on Freestyle from a shared snapshot.
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -19,7 +19,7 @@ function expoSdk(root: string, ref?: string): string {
   return sdk;
 }
 
-/** The image follows main: its Expo Go and its bun package cache. */
+/** The phone image tracks origin/main: its Expo Go version and bun package cache. */
 function imageLabel({ root }: Ctx): string {
   spawnSync("git", ["fetch", "-q", "origin", "main"], { cwd: root });
   const lock = createHash("sha256").update(git(root, "show", "origin/main:bun.lock")).digest("hex").slice(0, 12);
@@ -49,7 +49,7 @@ export default defineConfig({
   check: {
     machine: {
       provider: instabox({ apiKey: fromEnv("INSTABOX_API_KEY") }),
-      persistent: { name: fromEnv("INSTABOX_MACHINE") ?? "my-org" },
+      persistent: { name: fromEnv("INSTABOX_MACHINE") ?? "my-app-ci" },
     },
     setup: "bun install --frozen-lockfile",
     steps: {
@@ -80,17 +80,15 @@ export default defineConfig({
       if (!result.ok) throw new Error(result.error ?? "Phone prepare failed.");
     },
     maestro: {
-      // Flows that use ${PREVIEW_URL} get the PR's published preview and share-import test URLs.
+      // Forward preview and test fixture URLs only to flows that reference ${PREVIEW_URL}.
       env: ({ flows, env }): Record<string, string> => {
         if (!flows.includes("PREVIEW_URL")) return {};
-        const preview =
-          env("PREVIEW_URL") ??
-          spawnSync("bash", ["scripts/preview-url.sh", "preview-url", ...(env("PREVIEW_BRANCH") ? [env("PREVIEW_BRANCH")!] : [])]).stdout.toString().trim();
-        if (!preview) throw new Error("PREVIEW_URL is required for these flows (set it, or make `preview-url.sh` succeed).");
+        const preview = env("PREVIEW_URL");
+        if (!preview) throw new Error("PREVIEW_URL is required for these flows.");
         return {
           PREVIEW_URL: preview.replace(/\/$/, ""),
-          VALID_URL: encodeIfUrl(env("VALID_URL") ?? env("TEST_VALID_URL") ?? "https://example.com/items/demo"),
-          INVALID_URL: encodeIfUrl(env("INVALID_URL") ?? env("TEST_INVALID_URL") ?? "https://example.com/invalid"),
+          VALID_URL: encodeIfUrl(env("VALID_URL") ?? "https://example.com/items/demo"),
+          INVALID_URL: encodeIfUrl(env("INVALID_URL") ?? "https://example.com/invalid"),
         };
       },
     },
@@ -99,7 +97,7 @@ export default defineConfig({
       label: imageLabel,
       autoRebuild: true,
       expoSdk: ({ root }) => `${expoSdk(root, "origin/main")}.0.0`,
-      // Same Expo SDK: only refresh the package cache (under a minute) instead of a full build.
+      // Same Expo SDK: refresh only the package cache instead of a full image rebuild.
       reuse: (current, want) => current.split(",")[0] === want.split(",")[0],
       warm: ({ root }) => ({
         files: { "/tmp/agenthaul-main.tgz": git(root, "archive", "--format=tar.gz", "origin/main") },
@@ -118,25 +116,20 @@ export default defineConfig({
   // Repo-specific custom tools exposed via both `agenthaul tool <name>` and `agenthaul mcp`.
   tools: {
     preview_url: defineTool({
-      description: "Resolve the Expo preview URL for the current or specified git branch.",
+      description: "Build the Expo preview URL for a git branch or PREVIEW_URL override.",
       input: z.object({
         branch: z.string().min(1).optional(),
       }),
-      run: ({ branch }, { env }) => {
+      run: ({ branch }, { root, env }) => {
         const fromEnvUrl = env("PREVIEW_URL");
         if (fromEnvUrl && !branch) return { url: fromEnvUrl.replace(/\/$/, "") };
-        const targetBranch = branch ?? env("PREVIEW_BRANCH");
-        const resolved = spawnSync("bash", [
-          "scripts/preview-url.sh",
-          "preview-url",
-          ...(targetBranch ? [targetBranch] : []),
-        ])
-          .stdout.toString()
-          .trim();
-        if (!resolved) {
-          throw new Error("Could not resolve preview URL (set PREVIEW_URL or ensure scripts/preview-url.sh succeeds).");
+        const targetBranch =
+          branch ?? env("PREVIEW_BRANCH") ?? git(root, "rev-parse", "--abbrev-ref", "HEAD").toString().trim();
+        const base = env("PREVIEW_BASE_URL");
+        if (!base) {
+          throw new Error("Set PREVIEW_URL or PREVIEW_BASE_URL in the environment or .env.local.");
         }
-        return { url: resolved.replace(/\/$/, "") };
+        return { url: `${base.replace(/\/$/, "")}/${encodeURIComponent(targetBranch)}` };
       },
     }),
   },

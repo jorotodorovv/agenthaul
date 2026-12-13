@@ -1,0 +1,23 @@
+name: Feature request
+description: Suggest a new provider, runner, sink, or CLI/MCP capability
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or missing capability
+      description: What are you trying to run or offload that agenthaul does not support today?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed shape (optional)
+      description: Suggested CLI flag, config field, provider/runner interface, or MCP tool.
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered (optional)
+      description: Any workarounds or existing tools you tried.

@@ -1,10 +1,14 @@
 {
-  "name": "@jorotodorovv/agenthaul",
+  "name": "agenthaul",
   "version": "0.2.5",
   "description": "Haul heavy dev work off your laptop: repo checks, a cloud Android phone and artifact uploads on cloud machines (Freestyle, Instabox or any SSH host), built for coding agents.",
   "type": "module",
   "license": "MIT",
   "author": "Georgi Todorov",
+  "homepage": "https://github.com/jorotodorovv/agenthaul#readme",
+  "bugs": {
+    "url": "https://github.com/jorotodorovv/agenthaul/issues"
+  },
   "repository": {
     "type": "git",
     "url": "git+https://github.com/jorotodorovv/agenthaul.git"
@@ -112,7 +116,7 @@
     }
   },
   "publishConfig": {
-    "registry": "https://npm.pkg.github.com",
-    "access": "restricted"
+    "registry": "https://registry.npmjs.org",
+    "access": "public"
   }
 }
