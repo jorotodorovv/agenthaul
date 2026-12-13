@@ -9,6 +9,7 @@ import type { Sink } from "./sinks/types.js";
 import { normalizeCacheUrl, type TurboCacheConfig } from "./core/cache.js";
 import { localEnv } from "./core/env.js";
 import { repoRoot } from "./core/proc.js";
+import { DEFAULT_PROVIDER_BUDGETS, type UsageConfig } from "./core/usage.js";
 
 /** Context handed to config callbacks. */
 export interface Ctx {
@@ -201,6 +202,8 @@ export interface AgenthaulConfig {
   cache?: TurboCacheConfig;
   /** Upload filter, on top of .gitignore and the built-in secret patterns. */
   sync?: { exclude?: string[]; allow?: string[] };
+  /** Local usage ledger and per-provider free-tier budget overrides (`agenthaul usage`). */
+  usage?: UsageConfig;
   /** Repo-specific custom tools exposed via `agenthaul tool <name>` and `agenthaul mcp`. */
   tools?: Record<string, CustomToolConfig>;
 }
@@ -269,6 +272,16 @@ const ZodTypeSchema = z.custom<z.ZodType>(
 const ToolNameSchema = z
   .string()
   .regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/, "tool name must start with a letter or digit and contain only letters, digits, '_' or '-'");
+const BudgetUnitSchema = z.enum(["vcpuHours", "machineMinutes", "phoneHours", "usd"]);
+const ProviderBudgetSchema = z.object({
+  label: z.string().min(1).optional(),
+  vcpus: z.number().positive().optional(),
+  usdPerHour: z.number().nonnegative().optional(),
+  limit: z.number().positive().optional(),
+  unit: BudgetUnitSchema.optional(),
+  warnAt: z.number().gt(0).lte(1).optional(),
+  note: z.string().optional(),
+});
 
 const AgenthaulConfigSchema = z.object({
   check: z
@@ -375,6 +388,22 @@ const AgenthaulConfigSchema = z.object({
     .object({
       exclude: z.array(z.string()).optional(),
       allow: z.array(z.string()).optional(),
+    })
+    .optional(),
+  usage: z
+    .object({
+      ledgerPath: z.string().min(1).optional(),
+      warnAt: z.number().gt(0).lte(1).optional(),
+      budgets: z
+        .record(z.string().min(1), ProviderBudgetSchema)
+        .refine(
+          (budgets) =>
+            Object.entries(budgets).every(
+              ([name, b]) => b.limit === undefined || b.unit !== undefined || DEFAULT_PROVIDER_BUDGETS[name]?.unit !== undefined,
+            ),
+          "custom provider budget with limit needs a unit (vcpuHours, machineMinutes, phoneHours, or usd)",
+        )
+        .optional(),
     })
     .optional(),
   tools: z

@@ -7,6 +7,9 @@ export function tempDir(prefix = "agenthaul-test-"): string {
   return mkdtempSync(join(tmpdir(), prefix));
 }
 
+// Isolate unit tests from the developer's real ~/.agenthaul/usage.jsonl unless explicitly configured.
+process.env.AGENTHAUL_USAGE_LEDGER ??= join(tempDir("agenthaul-test-usage-"), "usage.jsonl");
+
 /** A git repository with the given files committed (or left untracked with `untracked`). */
 export function gitRepo(files: Record<string, string>, untracked: Record<string, string> = {}): string {
   const dir = tempDir();

@@ -1,0 +1,675 @@
+import { describe, expect, test } from "bun:test";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { main } from "../src/cli.js";
+import { makeCtx, validateConfig, type CheckConfig } from "../src/config.js";
+import { acquire, attach } from "../src/core/machine.js";
+import { ProviderError, type ListedMachine, type Provider } from "../src/core/provider.js";
+import { reap, reapSpecs } from "../src/core/reaper.js";
+import {
+  collapseSessions,
+  DEFAULT_PROVIDER_BUDGETS,
+  estimateUnits,
+  formatUsageReport,
+  formatUsageTable,
+  parseMonth,
+  readUsageLedger,
+  recordUsageSession,
+  resolveLedgerPath,
+  summarizeUsage,
+  withUsageLedger,
+  type UsageRecord,
+} from "../src/core/usage.js";
+import { runCheck } from "../src/presets/check.js";
+import { runRemote } from "../src/presets/run.js";
+import { gitRepo, localProvider, tempDir } from "./helpers.js";
+
+function makeFakeProvider(options: {
+  name?: string;
+  machines?: ListedMachine[];
+  failDestroy?: boolean;
+} = {}) {
+  const name = options.name ?? "freestyle";
+  let seq = 0;
+  const listed = [...(options.machines ?? [])];
+  const destroyed: string[] = [];
+
+  const provider: Provider = {
+    name,
+    maxExecMs: 60_000,
+    async create(input) {
+      seq += 1;
+      const id = `vm-${seq}`;
+      listed.push({
+        id,
+        state: "running",
+        labels: { ...input.labels },
+        ...(input.labels.agenthaul_created_at ? { createdAt: input.labels.agenthaul_created_at } : {}),
+        ...(input.labels.agenthaul_expires_at ? { expiresAt: input.labels.agenthaul_expires_at } : {}),
+      });
+      return id;
+    },
+    async lookup({ id, name: lookupName }) {
+      const target = id ?? lookupName ?? "";
+      if (!target) throw new ProviderError("Missing ref", "not_found", name);
+      return { id: target, state: "running" };
+    },
+    async wake() {},
+    async exec() {
+      return { code: 0, stdout: "", stderr: "", timedOut: false };
+    },
+    async write() {},
+    async read() {
+      return new Uint8Array();
+    },
+    async destroy(id) {
+      if (options.failDestroy) throw new Error("transient destroy failure");
+      destroyed.push(id);
+      const idx = listed.findIndex((m) => m.id === id);
+      if (idx >= 0) listed.splice(idx, 1);
+    },
+    async list() {
+      return [...listed];
+    },
+  };
+  return { provider, destroyed, listed };
+}
+
+function captureCli(argv: string[], cwd?: string): Promise<{ code: number; stdout: string; stderr: string }> {
+  const origOut = process.stdout.write.bind(process.stdout);
+  const origErr = process.stderr.write.bind(process.stderr);
+  const origCwd = process.cwd();
+  let stdout = "";
+  let stderr = "";
+  process.stdout.write = ((chunk: string | Uint8Array) => {
+    stdout += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+    return true;
+  }) as typeof process.stdout.write;
+  process.stderr.write = ((chunk: string | Uint8Array) => {
+    stderr += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+    return true;
+  }) as typeof process.stderr.write;
+  if (cwd) process.chdir(cwd);
+  return main(argv)
+    .then((code) => ({ code, stdout, stderr }))
+    .finally(() => {
+      process.stdout.write = origOut;
+      process.stderr.write = origErr;
+      if (cwd) process.chdir(origCwd);
+    });
+}
+
+describe("usage ledger recording & lifecycle", () => {
+  test("records ephemeral acquire -> destroy and is idempotent across subsequent close/destroy", async () => {
+    const ledgerPath = join(tempDir(), "usage.jsonl");
+    const { provider } = makeFakeProvider({ name: "freestyle" });
+    let clockMs = Date.parse("2026-12-10T10:00:00.000Z");
+    const now = () => new Date(clockMs);
+
+    const machine = await acquire({ provider, lifetimeMinutes: 60 }, "phone", { ledgerPath, now });
+    clockMs += 15 * 60_000;
+    await machine.destroy();
+    // Subsequent close() and destroy() must not double-record.
+    await machine.close();
+    await machine.destroy();
+
+    const { records, skippedLines } = readUsageLedger(ledgerPath);
+    expect(skippedLines).toBe(0);
+    expect(records).toHaveLength(1);
+    expect(records[0]).toMatchObject({
+      version: 1,
+      provider: "freestyle",
+      machineId: "vm-1",
+      purpose: "phone",
+      mode: "ephemeral",
+      outcome: "destroyed",
+      startedAt: "2026-12-10T10:00:00.000Z",
+      endedAt: "2026-12-10T10:15:00.000Z",
+      durationMs: 15 * 60_000,
+      units: {
+        machineMinutes: 15,
+        phoneHours: 0.25,
+        vcpuHours: 1,
+      },
+    });
+  });
+
+  test("records persistent acquire -> close sessions independently", async () => {
+    const ledgerPath = join(tempDir(), "usage.jsonl");
+    const { provider } = makeFakeProvider({ name: "instabox" });
+    let clockMs = Date.parse("2026-12-10T11:00:00.000Z");
+    const now = () => new Date(clockMs);
+
+    const m1 = await acquire({ provider, persistent: { name: "ci-box" } }, "check", { ledgerPath, now });
+    clockMs += 3 * 60_000;
+    await m1.close();
+    await m1.close();
+
+    clockMs += 60_000;
+    const m2 = await acquire({ provider, persistent: { name: "ci-box" } }, "run", { ledgerPath, now });
+    clockMs += 2 * 60_000;
+    await m2.close();
+
+    const { records } = readUsageLedger(ledgerPath);
+    expect(records).toHaveLength(2);
+    expect(records[0]!.sessionId).not.toBe(records[1]!.sessionId);
+    expect(records.map((r) => [r.mode, r.outcome, r.purpose, r.durationMs])).toEqual([
+      ["persistent", "closed", "check", 180_000],
+      ["persistent", "closed", "run", 120_000],
+    ]);
+  });
+
+  test("tracks cross-process phone up -> phone shot -> phone down as a single full-duration session", async () => {
+    const ledgerPath = join(tempDir(), "usage.jsonl");
+    const { provider } = makeFakeProvider({ name: "freestyle" });
+    let clockMs = Date.parse("2026-12-10T12:00:00.000Z");
+    const now = () => new Date(clockMs);
+
+    // Process 1: `phone up` acquires an ephemeral VM and calls close() so it keeps running.
+    const up = await acquire({ provider, lifetimeMinutes: 60 }, "phone", { ledgerPath, now });
+    clockMs += 30_000;
+    await up.close();
+
+    // Process 2: `phone shot` attaches and closes without destroying — must not add a duplicate session.
+    clockMs += 5 * 60_000;
+    const attached = await attach(provider, up.id, { purpose: "phone", ledgerPath, now });
+    clockMs += 5_000;
+    await attached.close();
+
+    // Process 3: `phone down` attaches, destroys, and then finally calls close().
+    clockMs += 10 * 60_000;
+    const down = await attach(provider, up.id, { purpose: "phone", ledgerPath, now });
+    await down.destroy();
+    await down.close();
+
+    const { records } = readUsageLedger(ledgerPath);
+    // Raw ledger has interim `closed` + terminal `destroyed` sharing the same sessionId.
+    expect(records).toHaveLength(2);
+    expect(records[0]!.sessionId).toBe(records[1]!.sessionId);
+
+    const collapsed = collapseSessions(records);
+    expect(collapsed).toHaveLength(1);
+    expect(collapsed[0]).toMatchObject({
+      provider: "freestyle",
+      machineId: up.id,
+      purpose: "phone",
+      mode: "ephemeral",
+      outcome: "destroyed",
+      startedAt: "2026-12-10T12:00:00.000Z",
+      durationMs: 15 * 60_000 + 35_000,
+    });
+  });
+
+  test("reap logs full observed lifetime for crashed/abandoned runs and skips dryRun", async () => {
+    const ledgerPath = join(tempDir(), "usage.jsonl");
+    const createdAt = "2026-12-10T08:00:00.000Z";
+    const expiresAt = "2026-12-10T09:00:00.000Z";
+    const reapTime = new Date("2026-12-10T09:30:00.000Z");
+
+    const { provider } = makeFakeProvider({
+      name: "freestyle",
+      machines: [
+        // Simulates a VM whose process crashed on another machine (no local active marker).
+        {
+          id: "vm-crashed",
+          state: "running",
+          labels: { agenthaul: "phone", agenthaul_created_at: createdAt, agenthaul_expires_at: expiresAt },
+          createdAt,
+          expiresAt,
+        },
+      ],
+    });
+
+    // Dry run must not record anything.
+    const dry = await reapSpecs([{ provider }], { dryRun: true, now: reapTime, ledgerPath });
+    expect(dry.machines).toHaveLength(1);
+    expect(readUsageLedger(ledgerPath).records).toEqual([]);
+
+    // Real reap deletes the expired VM and logs 90m observed lifetime.
+    const res = await reapSpecs([{ provider }], { now: reapTime, ledgerPath });
+    expect(res.deleted.map((m) => m.id)).toEqual(["vm-crashed"]);
+
+    const { records } = readUsageLedger(ledgerPath);
+    expect(records).toHaveLength(1);
+    expect(records[0]).toMatchObject({
+      provider: "freestyle",
+      machineId: "vm-crashed",
+      purpose: "phone",
+      mode: "ephemeral",
+      outcome: "reaped",
+      startedAt: createdAt,
+      endedAt: reapTime.toISOString(),
+      durationMs: 90 * 60_000,
+      units: {
+        machineMinutes: 90,
+        phoneHours: 1.5,
+        vcpuHours: 6,
+      },
+    });
+  });
+
+  test("reap supersedes interim closed session from phone up without double counting", async () => {
+    const ledgerPath = join(tempDir(), "usage.jsonl");
+    let clockMs = Date.parse("2026-12-10T10:00:00.000Z");
+    const now = () => new Date(clockMs);
+    const { provider } = makeFakeProvider({ name: "freestyle" });
+
+    // User boots a phone via `phone up` (acquire + close) and forgets to call `phone down`.
+    const phone = await acquire({ provider, lifetimeMinutes: 60 }, "phone", { ledgerPath, now });
+    clockMs += 45_000;
+    await phone.close();
+
+    // 70 minutes later, reaper cleans up the expired phone.
+    const reapNow = new Date(Date.parse("2026-12-10T10:00:00.000Z") + 70 * 60_000);
+    const res = await reap({ phone: { machine: { provider, lifetimeMinutes: 60 } }, usage: { ledgerPath } }, { now: reapNow });
+    expect(res.deleted.map((m) => m.id)).toEqual([phone.id]);
+
+    const summary = summarizeUsage({ ledgerPath, month: "2026-12" });
+    expect(summary.totalSessions).toBe(1);
+    expect(summary.providers[0]).toMatchObject({
+      provider: "freestyle",
+      sessions: 1,
+      reapedSessions: 1,
+      machineMinutes: 70,
+    });
+  });
+
+  test("does not record destroyed session if provider.destroy throws, and never throws on unwritable ledger", async () => {
+    const ledgerPath = join(tempDir(), "usage.jsonl");
+    const failing = makeFakeProvider({ name: "freestyle", failDestroy: true });
+    const m = await acquire({ provider: failing.provider }, "run", { ledgerPath });
+    await expect(m.destroy()).rejects.toThrow(/transient destroy failure/);
+    expect(readUsageLedger(ledgerPath).records).toEqual([]);
+
+    // Unwritable ledger path (parent is a regular file) must not break machine.destroy().
+    const blockerFile = join(tempDir(), "not-a-dir");
+    writeFileSync(blockerFile, "x");
+    const ok = makeFakeProvider({ name: "freestyle" });
+    const m2 = await acquire({ provider: ok.provider }, "run", { ledgerPath: join(blockerFile, "usage.jsonl") });
+    await expect(m2.destroy()).resolves.toBeUndefined();
+    expect(ok.destroyed).toEqual(["vm-1"]);
+  });
+
+  test("skips malformed lines cleanly when reading the ledger", () => {
+    const ledgerPath = join(tempDir(), "usage.jsonl");
+    recordUsageSession({
+      provider: "modal",
+      machineId: "sb-1",
+      purpose: "check",
+      mode: "ephemeral",
+      outcome: "destroyed",
+      startedAt: "2026-12-11T10:00:00.000Z",
+      endedAt: "2026-12-11T10:10:00.000Z",
+      ledgerPath,
+    });
+    const validLine = readFileSync(ledgerPath, "utf8");
+    writeFileSync(ledgerPath, `${validLine}\n{corrupt json\n{"version":2,"bad":true}\n\n`);
+
+    const loaded = readUsageLedger(ledgerPath);
+    expect(loaded.records).toHaveLength(1);
+    expect(loaded.skippedLines).toBe(2);
+  });
+
+  test("never stores secrets, env values, commands, or custom labels in ledger or active session markers", async () => {
+    const canary = "AGENTHAUL_LEDGER_CANARY_SECRET_999111";
+    const root = gitRepo(
+      { "package.json": '{"name":"x"}' },
+      { ".env.local": `TOP_SECRET=${canary}\n` },
+    );
+    const home = tempDir();
+    const ledgerPath = join(tempDir(), "usage.jsonl");
+    const provider = localProvider(home);
+
+    await withUsageLedger(ledgerPath, async () => {
+      const checkConfig: CheckConfig = {
+        machine: { provider, persistent: { name: "local" }, queue: false },
+        steps: { ok: "echo done" },
+        forwardEnv: ["TOP_SECRET"],
+        env: { INLINE_SECRET: canary },
+      };
+      await runCheck(checkConfig, makeCtx(root), [], { logsDir: tempDir() });
+
+      await runRemote(
+        { provider, labels: { custom_secret: canary } },
+        makeCtx(root),
+        { command: `echo ${canary} >/dev/null`, env: { API_TOKEN: canary } },
+      );
+
+      // Keep an active ephemeral session open to inspect session marker contents too.
+      const open = await acquire({ provider, labels: { leak: canary } }, "phone", { ledgerPath });
+      const sessionsDir = join(dirname(ledgerPath), "sessions");
+      expect(existsSync(sessionsDir)).toBe(true);
+      for (const f of readdirSync(sessionsDir)) {
+        const text = readFileSync(join(sessionsDir, f), "utf8");
+        expect(text).not.toContain(canary);
+      }
+      await open.destroy();
+    });
+
+    // Also verify URL-credential stripping if a machineId ever contains user:pass@host.
+    recordUsageSession({
+      provider: "ssh",
+      machineId: `https://user:${canary}@box.example.com`,
+      purpose: "run",
+      mode: "ephemeral",
+      outcome: "destroyed",
+      startedAt: "2026-12-12T10:00:00.000Z",
+      endedAt: "2026-12-12T10:01:00.000Z",
+      ledgerPath,
+    });
+
+    const ledgerContent = readFileSync(ledgerPath, "utf8");
+    expect(ledgerContent).not.toContain(canary);
+    expect(readUsageLedger(ledgerPath).records.length).toBeGreaterThanOrEqual(3);
+  });
+});
+
+describe("monthly rollups, budgets, and formatting", () => {
+  const makeRecord = (overrides: Partial<UsageRecord> & { provider: string; startedAt: string; endedAt: string }): UsageRecord => {
+    const durationMs = overrides.durationMs ?? Math.max(0, Date.parse(overrides.endedAt) - Date.parse(overrides.startedAt));
+    const purpose = overrides.purpose ?? "check";
+    return {
+      version: 1,
+      sessionId: overrides.sessionId ?? crypto.randomUUID(),
+      provider: overrides.provider,
+      machineId: overrides.machineId ?? "m-1",
+      purpose,
+      mode: overrides.mode ?? "ephemeral",
+      outcome: overrides.outcome ?? "destroyed",
+      startedAt: overrides.startedAt,
+      endedAt: overrides.endedAt,
+      durationMs,
+      units: overrides.units ?? estimateUnits(overrides.provider, purpose, durationMs),
+    };
+  };
+
+  test("rolls up monthly machine-minutes, phone-hours, vCPU-hours, and warnings against default free tiers", () => {
+    const records: UsageRecord[] = [
+      // Freestyle: 42h phone (168 vCPU-h = 84% of 200 vCPU-h -> warning)
+      makeRecord({
+        provider: "freestyle",
+        purpose: "phone",
+        startedAt: "2026-12-02T00:00:00.000Z",
+        endedAt: "2026-12-03T18:00:00.000Z",
+      }),
+      // Codespaces: 65h check on 2-core (130 core-h = 108.3% of 120 core-h -> exceeded)
+      makeRecord({
+        provider: "codespaces",
+        purpose: "check",
+        startedAt: "2026-12-05T00:00:00.000Z",
+        endedAt: "2026-12-07T17:00:00.000Z",
+      }),
+      // Modal: 10h run (~$0.63 of $30 -> ok)
+      makeRecord({
+        provider: "modal",
+        purpose: "run",
+        startedAt: "2026-12-08T00:00:00.000Z",
+        endedAt: "2026-12-08T10:00:00.000Z",
+      }),
+      // Instabox: 30m check (unmetered by default)
+      makeRecord({
+        provider: "instabox",
+        purpose: "check",
+        mode: "persistent",
+        outcome: "closed",
+        startedAt: "2026-12-09T10:00:00.000Z",
+        endedAt: "2026-12-09T10:30:00.000Z",
+      }),
+      // Previous month: must be excluded from 2026-12 rollup
+      makeRecord({
+        provider: "freestyle",
+        purpose: "phone",
+        startedAt: "2026-11-15T10:00:00.000Z",
+        endedAt: "2026-11-15T12:00:00.000Z",
+      }),
+    ];
+
+    const summary = summarizeUsage({ records, month: "2026-12" });
+    expect(summary.month).toBe("2026-12");
+    expect(summary.totalSessions).toBe(4);
+    expect(summary.totalPhoneHours).toBe(42);
+    // Sorted by severity: exceeded (codespaces) -> warning (freestyle) -> ok (modal) -> unmetered (instabox)
+    expect(summary.providers.map((p) => [p.provider, p.status])).toEqual([
+      ["codespaces", "exceeded"],
+      ["freestyle", "warning"],
+      ["modal", "ok"],
+      ["instabox", "unmetered"],
+    ]);
+
+    const cs = summary.providers[0]!;
+    expect(cs.budget).toMatchObject({ unit: "vcpuHours", used: 130, limit: 120, remaining: 0, percentUsed: 108.3, status: "exceeded" });
+
+    const fs = summary.providers[1]!;
+    expect(fs.phoneHours).toBe(42);
+    expect(fs.machineMinutes).toBe(2520);
+    expect(fs.budget).toMatchObject({ unit: "vcpuHours", used: 168, limit: 200, remaining: 32, percentUsed: 84, status: "warning" });
+
+    expect(summary.warnings).toHaveLength(2);
+    expect(summary.warnings[0]).toContain("codespaces");
+    expect(summary.warnings[0]).toContain("exceeded");
+    expect(summary.warnings[1]).toContain("freestyle");
+    expect(summary.warnings[1]).toContain("approaching");
+
+    // Provider filter and all-time rollup
+    const onlyModal = summarizeUsage({ records, month: "2026-12", provider: "modal" });
+    expect(onlyModal.providers.map((p) => p.provider)).toEqual(["modal"]);
+    expect(onlyModal.totalSessions).toBe(1);
+
+    const allTime = summarizeUsage({ records, all: true });
+    expect(allTime.month).toBe("all");
+    expect(allTime.totalSessions).toBe(5);
+    expect(allTime.totalPhoneHours).toBe(44);
+    expect(allTime.warnings).toEqual([]);
+  });
+
+  test("prorates sessions that cross a UTC month boundary", () => {
+    const spanning = makeRecord({
+      provider: "freestyle",
+      purpose: "phone",
+      startedAt: "2026-11-30T23:40:00.000Z",
+      endedAt: "2026-12-01T00:10:00.000Z",
+    });
+
+    const nov = summarizeUsage({ records: [spanning], month: "2026-11" });
+    const dec = summarizeUsage({ records: [spanning], month: "2026-12" });
+    expect(nov.totalMachineMinutes).toBe(20);
+    expect(dec.totalMachineMinutes).toBe(10);
+    expect(nov.providers[0]!.vcpuHours).toBeCloseTo((20 / 60) * 4, 3);
+    expect(dec.providers[0]!.vcpuHours).toBeCloseTo((10 / 60) * 4, 3);
+  });
+
+  test("applies custom usage config budget overrides and warnAt thresholds", () => {
+    const records: UsageRecord[] = [
+      makeRecord({
+        provider: "modal",
+        purpose: "check",
+        startedAt: "2026-12-01T00:00:00.000Z",
+        endedAt: "2026-12-01T10:00:00.000Z",
+      }),
+      makeRecord({
+        provider: "instabox",
+        purpose: "check",
+        startedAt: "2026-12-02T00:00:00.000Z",
+        endedAt: "2026-12-02T05:00:00.000Z",
+      }),
+    ];
+
+    const summary = summarizeUsage({
+      records,
+      month: "2026-12",
+      config: {
+        warnAt: 0.7,
+        budgets: {
+          // Override hourly estimate on Modal: 10h * $2.20/h = $22.00 / $30 (73.3% >= 70% -> warning)
+          modal: { usdPerHour: 2.2 },
+          // Custom machineMinutes budget on Instabox: 300m / 400m (75% >= 70% -> warning)
+          instabox: { limit: 400, unit: "machineMinutes", label: "Team cap" },
+        },
+      },
+    });
+
+    const modalSummary = summary.providers.find((p) => p.provider === "modal")!;
+    expect(modalSummary.budget).toMatchObject({ unit: "usd", used: 22, limit: 30, status: "warning" });
+
+    const instaboxSummary = summary.providers.find((p) => p.provider === "instabox")!;
+    expect(instaboxSummary.budget).toMatchObject({ unit: "machineMinutes", used: 300, limit: 400, status: "warning" });
+    expect(summary.warnings).toHaveLength(2);
+  });
+
+  test("validates month strings, ledger path resolution, and usage config schema", () => {
+    expect(parseMonth("2026-12")).toEqual({
+      year: 2026,
+      month: 12,
+      startMs: Date.UTC(2026, 11, 1),
+      endMs: Date.UTC(2027, 0, 1),
+    });
+    expect(() => parseMonth("2026-13")).toThrow(/Invalid --month/);
+    expect(() => parseMonth("december")).toThrow(/Invalid --month/);
+
+    expect(resolveLedgerPath("off")).toBeUndefined();
+    expect(resolveLedgerPath("none")).toBeUndefined();
+    expect(resolveLedgerPath("~/custom.jsonl")).toContain("custom.jsonl");
+    expect(DEFAULT_PROVIDER_BUDGETS.freestyle?.limit).toBe(200);
+    expect(DEFAULT_PROVIDER_BUDGETS.codespaces?.limit).toBe(120);
+    expect(DEFAULT_PROVIDER_BUDGETS.modal?.limit).toBe(30);
+
+    expect(() =>
+      validateConfig(
+        {
+          usage: {
+            ledgerPath: ".agenthaul/usage.jsonl",
+            warnAt: 0.75,
+            budgets: {
+              freestyle: { limit: 150 },
+              mycloud: { limit: 100, unit: "machineMinutes" },
+            },
+          },
+        },
+        "test.ts",
+      ),
+    ).not.toThrow();
+
+    expect(() =>
+      validateConfig({ usage: { warnAt: 1.5 } }, "test.ts"),
+    ).toThrow(/Invalid test\.ts/);
+
+    expect(() =>
+      validateConfig({ usage: { budgets: { mycloud: { limit: 100 } } } }, "test.ts"),
+    ).toThrow(/needs a unit/);
+  });
+
+  test("formats empty, ok, warning, exceeded, and reaped usage tables clearly", () => {
+    const empty = summarizeUsage({ records: [], month: "2026-12" });
+    expect(formatUsageTable(empty)).toBe("");
+    expect(formatUsageReport(empty)).toBe("Usage (2026-12): no sessions recorded.");
+
+    const records: UsageRecord[] = [
+      makeRecord({
+        provider: "freestyle",
+        purpose: "phone",
+        outcome: "reaped",
+        startedAt: "2026-12-01T00:00:00.000Z",
+        endedAt: "2026-12-02T20:00:00.000Z", // 44h -> 176 vCPU-h (88% -> WARN)
+      }),
+      makeRecord({
+        provider: "ssh",
+        purpose: "check",
+        startedAt: "2026-12-03T10:00:00.000Z",
+        endedAt: "2026-12-03T10:15:00.000Z",
+      }),
+    ];
+    const summary = summarizeUsage({ records, month: "2026-12" });
+    const report = formatUsageReport(summary);
+    expect(report).toContain("Usage (2026-12): 2 sessions, 2655.0 machine-min, 44.00 phone-h");
+    expect(report).toContain("PROVIDER");
+    expect(report).toContain("freestyle");
+    expect(report).toContain("1 (1 reaped)");
+    expect(report).toContain("phone:1");
+    expect(report).toContain("44.00h");
+    expect(report).toContain("176.0 / 200 vCPU-h (88.0%)");
+    expect(report).toContain("WARN (88%)");
+    expect(report).toContain("ssh");
+    expect(report).toContain("unmetered");
+  });
+});
+
+describe("CLI `agenthaul usage`", () => {
+  test("works without a config or git repo, separates stdout/stderr, and supports --json", async () => {
+    const outsideDir = tempDir("agenthaul-no-repo-");
+    const ledgerPath = join(outsideDir, "usage.jsonl");
+    recordUsageSession({
+      provider: "freestyle",
+      machineId: "vm-a",
+      purpose: "phone",
+      mode: "ephemeral",
+      outcome: "destroyed",
+      startedAt: "2026-12-04T00:00:00.000Z",
+      endedAt: "2026-12-05T19:00:00.000Z", // 43h -> 172 vCPU-h (86% -> warning)
+      ledgerPath,
+    });
+
+    const tableRes = await captureCli(["usage", "--ledger", ledgerPath, "--month", "2026-12"], outsideDir);
+    expect(tableRes.code).toBe(0);
+    expect(tableRes.stdout).toContain("Usage (2026-12):");
+    expect(tableRes.stdout).toContain("freestyle");
+    expect(tableRes.stdout).toContain("WARN (86%)");
+    expect(tableRes.stderr).toContain("Warning: freestyle:");
+
+    const jsonRes = await captureCli(["usage", "--ledger", ledgerPath, "--month", "2026-12", "--json"], outsideDir);
+    expect(jsonRes.code).toBe(0);
+    const parsed = JSON.parse(jsonRes.stdout) as { month: string; totalSessions: number; warnings: string[] };
+    expect(parsed.month).toBe("2026-12");
+    expect(parsed.totalSessions).toBe(1);
+    expect(parsed.warnings).toHaveLength(1);
+  });
+
+  test("records sessions into configured usage.ledgerPath and applies configured budget overrides", async () => {
+    const dir = gitRepo({ "README.md": "x" });
+    const cfgPath = join(dir, "agenthaul.config.mjs");
+    writeFileSync(
+      cfgPath,
+      `
+const provider = {
+  name: "mybox",
+  maxExecMs: 300000,
+  async create() { return "box-1"; },
+  async lookup() { return { id: "box-1", state: "running" }; },
+  async wake() {},
+  async exec() { return { code: 0, stdout: "user=u\\nhome=/tmp\\narch=x86_64\\ncpus=2\\nmem=1024\\ndisk=10\\nkvm=absent\\nsudo=false\\nsystemd=false\\n", stderr: "", timedOut: false }; },
+  async write() {},
+  async read() { return new Uint8Array(); },
+  async destroy() {},
+};
+export default {
+  check: { machine: { provider }, steps: { ok: "true" } },
+  usage: {
+    ledgerPath: ".agenthaul/custom-usage.jsonl",
+    budgets: {
+      mybox: { limit: 60, unit: "machineMinutes", label: "Local quota" },
+    },
+  },
+};
+`,
+    );
+
+    const probeRes = await captureCli(["--config", cfgPath, "probe", "check"], dir);
+    expect(probeRes.code).toBe(0);
+
+    const ledgerFile = join(dir, ".agenthaul/custom-usage.jsonl");
+    expect(existsSync(ledgerFile)).toBe(true);
+    expect(readUsageLedger(ledgerFile).records).toHaveLength(1);
+
+    // Also verifies `agenthaul usage` auto-discovers agenthaul.config.mjs from the repo root.
+    const usageRes = await captureCli(["usage", "--json"], dir);
+    expect(usageRes.code).toBe(0);
+    const summary = JSON.parse(usageRes.stdout) as {
+      totalSessions: number;
+      providers: { provider: string; budget?: { label?: string; limit: number; unit: string } }[];
+    };
+    expect(summary.totalSessions).toBe(1);
+    expect(summary.providers[0]).toMatchObject({
+      provider: "mybox",
+      budget: { label: "Local quota", limit: 60, unit: "machineMinutes" },
+    });
+  });
+});

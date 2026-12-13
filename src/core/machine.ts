@@ -3,6 +3,12 @@ import type { Provider } from "./provider.js";
 import { exportsFor, quote } from "./shell.js";
 import { log, sleep } from "./log.js";
 import { cleanupScript, killScript, LineSplitter, parsePoll, pollScript, startScript } from "./jobs.js";
+import {
+  consumeActiveSession,
+  recordUsageSession,
+  registerActiveSession,
+  type UsageSessionMode,
+} from "./usage.js";
 
 /** Where a job's machine comes from. */
 export type MachineSpec = EphemeralSpec | PersistentSpec;
@@ -68,16 +74,59 @@ const KEEP_BYTES = 32 * 1024 * 1024;
 const prefix = (options: ShOptions) =>
   `${options.cwd ? `cd ${quote(options.cwd)} || exit 1; ` : ""}${options.env ? exportsFor(options.env) : ""}\n`;
 
+/** Optional session metadata passed to `Machine` for local usage ledger tracking. */
+export interface MachineSessionOptions {
+  sessionId?: string;
+  purpose?: string;
+  mode?: UsageSessionMode;
+  startedAt?: Date;
+  /** True when obtained via `attach()` rather than `acquire()`. */
+  attached?: boolean;
+  /** Optional usage ledger file override. */
+  ledgerPath?: string;
+  /** Optional clock for deterministic tests. */
+  now?: () => Date;
+}
+
+export interface AcquireOptions {
+  /** Optional usage ledger file override. */
+  ledgerPath?: string;
+  /** Optional clock for deterministic tests. */
+  now?: () => Date;
+}
+
+export interface AttachOptions extends AcquireOptions {
+  /** Fallback purpose if the machine's original active session marker is absent locally. */
+  purpose?: string;
+}
+
 /** A machine from any provider, with bash-first helpers that work the same everywhere. */
 export class Machine {
   #home: string | undefined;
+  readonly #sessionId: string;
+  readonly #purpose: string;
+  readonly #mode: UsageSessionMode;
+  readonly #startedAt: Date;
+  readonly #attached: boolean;
+  readonly #ledgerPath: string | undefined;
+  readonly #now: () => Date;
+  #ended = false;
 
   constructor(
     readonly provider: Provider,
     readonly id: string,
     /** True when this run created the machine and should delete it at the end. */
     readonly owned: boolean,
-  ) {}
+    session: MachineSessionOptions = {},
+  ) {
+    this.#now = session.now ?? (() => new Date());
+    this.#sessionId = session.sessionId ?? randomUUID();
+    this.#purpose = session.purpose ?? "session";
+    this.#mode = session.mode ?? (owned ? "ephemeral" : "persistent");
+    this.#startedAt = session.startedAt ?? this.#now();
+    this.#attached = session.attached === true;
+    this.#ledgerPath = session.ledgerPath;
+  }
 
   /**
    * Run a bash script and collect its output. Scripts that may run longer than the provider's
@@ -205,11 +254,45 @@ export class Machine {
   }
 
   /** Let go of the machine without deleting it (it keeps running). */
-  async close(): Promise<void> {}
+  async close(): Promise<void> {
+    if (this.#ended) return;
+    this.#ended = true;
+    // Attached sessions (e.g. `phone ui` / `phone shot`) leave the VM running under its original acquire() session.
+    if (this.#attached) return;
+    recordUsageSession({
+      sessionId: this.#sessionId,
+      provider: this.provider.name,
+      machineId: this.id,
+      purpose: this.#purpose,
+      mode: this.#mode,
+      outcome: "closed",
+      startedAt: this.#startedAt,
+      endedAt: this.#now(),
+      ...(this.#ledgerPath !== undefined ? { ledgerPath: this.#ledgerPath } : {}),
+    });
+  }
 
   /** Delete the machine (a static SSH host is released instead). */
   async destroy(): Promise<void> {
     await this.provider.destroy(this.id);
+    if (this.#ended) return;
+    this.#ended = true;
+    const marker = consumeActiveSession(this.provider.name, this.id, this.#ledgerPath);
+    const sessionId = this.#attached && marker ? marker.sessionId : this.#sessionId;
+    const startedAt = this.#attached && marker ? marker.startedAt : this.#startedAt;
+    const purpose = this.#attached && marker ? marker.purpose : this.#purpose;
+    const mode: UsageSessionMode = this.#attached ? (marker?.mode ?? "ephemeral") : this.#mode;
+    recordUsageSession({
+      sessionId,
+      provider: this.provider.name,
+      machineId: this.id,
+      purpose,
+      mode,
+      outcome: "destroyed",
+      startedAt,
+      endedAt: this.#now(),
+      ...(this.#ledgerPath !== undefined ? { ledgerPath: this.#ledgerPath } : {}),
+    });
   }
 }
 
@@ -237,19 +320,45 @@ export function ephemeralLabels(
 }
 
 /** Get the machine a spec describes: boot a fresh one, or wake and attach to the persistent one. */
-export async function acquire(spec: MachineSpec, purpose: string): Promise<Machine> {
+export async function acquire(spec: MachineSpec, purpose: string, options: AcquireOptions = {}): Promise<Machine> {
   const { provider } = spec;
+  const now = options.now ?? (() => new Date());
+  const startedAt = now();
+  const sessionId = randomUUID();
+
   if (!isPersistent(spec)) {
-    const labels = ephemeralLabels(purpose, {
-      ...(spec.lifetimeMinutes !== undefined ? { lifetimeMinutes: spec.lifetimeMinutes } : {}),
-      ...(spec.labels !== undefined ? { labels: spec.labels } : {}),
-    });
+    const labels = ephemeralLabels(
+      purpose,
+      {
+        ...(spec.lifetimeMinutes !== undefined ? { lifetimeMinutes: spec.lifetimeMinutes } : {}),
+        ...(spec.labels !== undefined ? { labels: spec.labels } : {}),
+      },
+      startedAt,
+    );
     const id = await provider.create({
       ...(spec.from !== undefined ? { from: spec.from } : {}),
       ...(spec.lifetimeMinutes !== undefined ? { lifetimeMinutes: spec.lifetimeMinutes } : {}),
       labels,
     });
-    return new Machine(provider, id, true);
+    registerActiveSession({
+      sessionId,
+      provider: provider.name,
+      machineId: id,
+      purpose,
+      mode: "ephemeral",
+      startedAt: startedAt.toISOString(),
+      ...(spec.lifetimeMinutes !== undefined ? { lifetimeMinutes: spec.lifetimeMinutes } : {}),
+      ...(labels[EXPIRES_AT_LABEL] ? { expiresAt: labels[EXPIRES_AT_LABEL] } : {}),
+      ...(options.ledgerPath !== undefined ? { ledgerPath: options.ledgerPath } : {}),
+    });
+    return new Machine(provider, id, true, {
+      sessionId,
+      purpose,
+      mode: "ephemeral",
+      startedAt,
+      ...(options.ledgerPath !== undefined ? { ledgerPath: options.ledgerPath } : {}),
+      ...(options.now !== undefined ? { now: options.now } : {}),
+    });
   }
   const { id, name } = spec.persistent;
   if (!id && !name) throw new Error(`The persistent machine for ${purpose} needs an id or a name.`);
@@ -261,11 +370,26 @@ export async function acquire(spec: MachineSpec, purpose: string): Promise<Machi
     log(`Waking ${provider.name} machine ${name ?? info.id}...`);
     await provider.wake(info.id);
   }
-  return new Machine(provider, info.id, false);
+  return new Machine(provider, info.id, false, {
+    sessionId,
+    purpose,
+    mode: "persistent",
+    startedAt,
+    ...(options.ledgerPath !== undefined ? { ledgerPath: options.ledgerPath } : {}),
+    ...(options.now !== undefined ? { now: options.now } : {}),
+  });
 }
 
 /** Attach to a machine by id (e.g. a phone booted by an earlier `phone up`). */
-export async function attach(provider: Provider, id: string): Promise<Machine> {
+export async function attach(provider: Provider, id: string, options: AttachOptions = {}): Promise<Machine> {
   const info = await provider.lookup({ id });
-  return new Machine(provider, info.id, false);
+  const now = options.now ?? (() => new Date());
+  return new Machine(provider, info.id, false, {
+    purpose: options.purpose ?? "session",
+    mode: "ephemeral",
+    startedAt: now(),
+    attached: true,
+    ...(options.ledgerPath !== undefined ? { ledgerPath: options.ledgerPath } : {}),
+    ...(options.now !== undefined ? { now: options.now } : {}),
+  });
 }

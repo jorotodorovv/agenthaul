@@ -473,5 +473,5 @@ export async function phoneUp(config: PhoneConfig, ctx: Ctx, options: PhoneUpOpt
 
 /** Attach to a phone booted earlier. */
 export async function phoneAt(config: PhoneConfig, ctx: Ctx, id: string): Promise<Phone> {
-  return new Phone(await attach(config.machine.provider, id), config, ctx);
+  return new Phone(await attach(config.machine.provider, id, { purpose: "phone" }), config, ctx);
 }

@@ -10,6 +10,7 @@ import {
   type PersistentSpec,
 } from "./machine.js";
 import type { ListedMachine, MachineState, Provider } from "./provider.js";
+import { consumeActiveSession, recordUsageSession, scopedLedgerPath } from "./usage.js";
 
 export interface ReapOptions {
   /** List matching machines without deleting them. Default false. */
@@ -18,6 +19,8 @@ export interface ReapOptions {
   all?: boolean;
   /** Reference time for age and expiry calculations. Default: now. */
   now?: Date;
+  /** Optional usage ledger path override for recording reaped machine lifetimes. */
+  ledgerPath?: string;
 }
 
 export interface ReapMachine {
@@ -206,11 +209,29 @@ export async function reapSpecs(specs: readonly MachineSpec[], options: ReapOpti
 
   const deleted: ReapMachine[] = [];
   if (!dryRun) {
+    const endedAt = new Date(nowMs);
     for (const { provider, machine } of targets) {
       log(`Reaping ${machine.provider} ${machine.id} (${machine.purpose})...`);
       try {
         await provider.destroy(machine.id);
         deleted.push(machine);
+        const marker = consumeActiveSession(machine.provider, machine.id, options.ledgerPath);
+        const markerStartMs = marker ? Date.parse(marker.startedAt) : Number.NaN;
+        const startedAt =
+          marker && Number.isFinite(markerStartMs) && markerStartMs <= nowMs
+            ? marker.startedAt
+            : (machine.createdAt ?? endedAt);
+        recordUsageSession({
+          ...(marker ? { sessionId: marker.sessionId } : {}),
+          provider: machine.provider,
+          machineId: machine.id,
+          purpose: marker?.purpose ?? machine.purpose,
+          mode: "ephemeral",
+          outcome: "reaped",
+          startedAt,
+          endedAt,
+          ...(options.ledgerPath !== undefined ? { ledgerPath: options.ledgerPath } : {}),
+        });
       } catch (error) {
         errors.push({
           provider: machine.provider,
@@ -226,7 +247,11 @@ export async function reapSpecs(specs: readonly MachineSpec[], options: ReapOpti
 
 /** Reap expired (or with `all: true`, all non-persistent) agenthaul machines across a config. */
 export async function reap(config: AgenthaulConfig, options: ReapOptions = {}): Promise<ReapResult> {
-  return reapSpecs(specsFromConfig(config), options);
+  const ledgerPath = options.ledgerPath ?? scopedLedgerPath() ?? config.usage?.ledgerPath;
+  return reapSpecs(specsFromConfig(config), {
+    ...options,
+    ...(ledgerPath !== undefined ? { ledgerPath } : {}),
+  });
 }
 
 export function formatDuration(ms: number): string {

@@ -8,6 +8,7 @@ import { errorMessage, parseJson } from "./core/json.js";
 import { acquire } from "./core/machine.js";
 import { probe } from "./core/probe.js";
 import { formatReapTable, reap } from "./core/reaper.js";
+import { formatUsageReport, summarizeUsage, withUsageLedger, type UsageConfig } from "./core/usage.js";
 import { log } from "./core/log.js";
 import { initMcpConfig } from "./mcp/init.js";
 import { createMcpServer } from "./mcp/server.js";
@@ -30,6 +31,8 @@ Usage: agenthaul [--config <file>] <command> [args]
   probe <check|run|phone>          print what the job's machine offers (KVM, CPUs, memory, tools)
   reap [--dry-run|--list] [--all] [--json]
                                    list or delete agenthaul-labelled machines past their lifetime
+  usage [--month YYYY-MM] [--all] [--provider <name>] [--ledger <path>] [--json]
+                                   summarize monthly machine-minutes and phone-hours against free-tier budgets
 
   phone up [--no-prepare] [--arg key=value]...
                                    boot a cloud phone (running phone.prepare unless --no-prepare); prints its id
@@ -373,6 +376,56 @@ async function cacheStatus(config: AgenthaulConfig, args: Parsed): Promise<numbe
   return result.ok ? 0 : 1;
 }
 
+async function loadOptionalConfig(explicit?: string): Promise<{ config: AgenthaulConfig; root: string } | undefined> {
+  if (explicit) return loadConfig(explicit);
+  try {
+    return await loadConfig();
+  } catch (error) {
+    const msg = errorMessage(error);
+    if (/No agenthaul config found|not inside a git repository/.test(msg)) return undefined;
+    throw error;
+  }
+}
+
+async function runUsageCommand(args: Parsed): Promise<number> {
+  const loaded = await loadOptionalConfig(one(args, "config"));
+  const rawLedger = one(args, "ledger");
+  const configLedger = loaded?.config.usage?.ledgerPath;
+  const resolveConfigured = (value: string, base: string) =>
+    value === "~" || value.startsWith("~/") ? value : resolve(base, value);
+  const ledgerPath = rawLedger
+    ? resolveConfigured(rawLedger, process.cwd())
+    : configLedger && loaded
+      ? resolveConfigured(configLedger, loaded.root)
+      : undefined;
+  const usageConfig: UsageConfig | undefined = loaded?.config.usage;
+  const month = one(args, "month");
+  const provider = one(args, "provider");
+  const all = one(args, "all") === "true";
+  const asJson = one(args, "json") === "true";
+
+  const summary = summarizeUsage({
+    ...(ledgerPath !== undefined ? { ledgerPath } : {}),
+    ...(month !== undefined ? { month } : {}),
+    ...(provider !== undefined ? { provider } : {}),
+    ...(all ? { all: true } : {}),
+    ...(usageConfig !== undefined ? { config: usageConfig } : {}),
+  });
+
+  if (summary.skippedLines > 0) {
+    log(`Note: skipped ${summary.skippedLines} malformed line(s) in ${summary.ledgerPath}.`);
+  }
+  for (const warning of summary.warnings) {
+    log(`Warning: ${warning}`);
+  }
+  if (asJson) {
+    process.stdout.write(`${JSON.stringify(summary, null, 2)}\n`);
+  } else {
+    process.stdout.write(`${formatUsageReport(summary)}\n`);
+  }
+  return 0;
+}
+
 function firstCommand(argv: readonly string[]): string | undefined {
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -446,10 +499,19 @@ export async function main(argv: readonly string[]): Promise<number> {
     }
     return 0;
   }
+  if (command === "usage") {
+    return runUsageCommand(args);
+  }
   const { config, root } = await loadConfig(one(args, "config"));
   const ctx = makeCtx(root);
   const sub: Parsed = { ...args, positional };
+  const configuredLedger = config.usage?.ledgerPath
+    ? config.usage.ledgerPath === "~" || config.usage.ledgerPath.startsWith("~/")
+      ? config.usage.ledgerPath
+      : resolve(root, config.usage.ledgerPath)
+    : undefined;
 
+  return withUsageLedger(configuredLedger, async () => {
   switch (command) {
     case "cache":
       return cacheStatus(config, sub);
@@ -495,7 +557,11 @@ export async function main(argv: readonly string[]): Promise<number> {
       const dryRun = one(args, "dry-run") === "true" || one(args, "list") === "true";
       const all = one(args, "all") === "true";
       const asJson = one(args, "json") === "true";
-      const result = await reap(config, { dryRun, all });
+      const result = await reap(config, {
+        dryRun,
+        all,
+        ...(configuredLedger !== undefined ? { ledgerPath: configuredLedger } : {}),
+      });
       for (const name of result.unsupported) log(`Skipping ${name}: provider does not support listing machines.`);
       for (const err of result.errors) log(`Reaper error (${err.provider}${err.id ? ` ${err.id}` : ""}): ${err.message}`);
       if (asJson) {
@@ -579,6 +645,7 @@ export async function main(argv: readonly string[]): Promise<number> {
     default:
       throw new Error(`Unknown command: ${command}. Run \`agenthaul help\`.`);
   }
+  });
 }
 
 // Run when executed directly (bin or `bun src/cli.ts`), not when imported by tests.

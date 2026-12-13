@@ -50,10 +50,11 @@ agenthaul phone logcat "$vm" --fail-on "Font loading failed"
 - `agenthaul cache status` checks remote cache reachability; `agenthaul cache status --probe` runs a full `PUT -> HEAD -> GET -> DELETE` roundtrip check (add `--json` for machine-readable output; secrets are never printed).
 - `agenthaul cache init [dir] [--name <worker>] [--bucket <r2-bucket>] [--team <slug>]` scaffolds a ready-to-deploy Cloudflare Workers + R2 Turborepo Remote Cache project.
 
-## Cleanup
+## Cleanup & Usage
 
 - `agenthaul reap --list` lists agenthaul-labelled ephemeral machines (provider, id, purpose, state, age, expiry).
 - `agenthaul reap` deletes expired agenthaul-labelled machines; `agenthaul reap --all` deletes all agenthaul-labelled ephemeral machines (never touching configured persistent or unrelated machines). Add `--json` for machine-readable output.
+- `agenthaul usage [--month YYYY-MM] [--all] [--provider <name>] [--json]` summarizes monthly machine-minutes and phone-hours per provider from `~/.agenthaul/usage.jsonl` against default or configured free-tier budgets, warning on stderr when approaching limits.
 
 ## Publishing
 
