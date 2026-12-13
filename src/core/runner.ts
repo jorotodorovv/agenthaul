@@ -4,6 +4,7 @@ import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { log, seconds, sleep } from "./log.js";
 import { git, runLocal } from "./proc.js";
+import { assertNoSecrets } from "./secrets.js";
 import { listFiles, type SyncOptions } from "./sync.js";
 
 /** Why a batch CI runner call failed. */
@@ -188,6 +189,7 @@ export async function withTempBranch<T>(
 
   const files = listFiles(root, options.sync);
   if (!files.length) throw new Error(`No files to snapshot in ${root}.`);
+  assertNoSecrets(root, files, options.sync);
 
   const tmpDir = mkdtempSync(join(tmpdir(), "agenthaul-git-"));
   const indexFile = join(tmpDir, "index");

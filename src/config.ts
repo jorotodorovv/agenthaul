@@ -4,6 +4,7 @@ import { pathToFileURL } from "node:url";
 import { z } from "zod";
 import type { MachineSpec } from "./core/machine.js";
 import type { BatchRunner } from "./core/runner.js";
+import type { SyncOptions } from "./core/sync.js";
 import type { Phone } from "./presets/phone/index.js";
 import type { Sink } from "./sinks/types.js";
 import { normalizeCacheUrl, type TurboCacheConfig } from "./core/cache.js";
@@ -200,8 +201,8 @@ export interface AgenthaulConfig {
   sinks?: Record<string, Sink>;
   /** Turborepo Remote Cache settings, automatically injected into `check` and `run` jobs. */
   cache?: TurboCacheConfig;
-  /** Upload filter, on top of .gitignore and the built-in secret patterns. */
-  sync?: { exclude?: string[]; allow?: string[] };
+  /** Upload filter and pre-upload secret scan settings, on top of .gitignore and the built-in secret patterns. */
+  sync?: SyncOptions;
   /** Local usage ledger and per-provider free-tier budget overrides (`agenthaul usage`). */
   usage?: UsageConfig;
   /** Repo-specific custom tools exposed via `agenthaul tool <name>` and `agenthaul mcp`. */
@@ -282,6 +283,34 @@ const ProviderBudgetSchema = z.object({
   warnAt: z.number().gt(0).lte(1).optional(),
   note: z.string().optional(),
 });
+
+const SecretScanConfigSchema = z.union([
+  z.boolean(),
+  z.object({
+    enabled: z.boolean().optional(),
+    allowPaths: z.array(z.string().min(1)).optional(),
+    allowPatterns: z
+      .array(
+        z.union([
+          z
+            .string()
+            .min(1)
+            .refine((pattern) => {
+              try {
+                return Boolean(new RegExp(pattern));
+              } catch {
+                return false;
+              }
+            }, "must be a valid regular expression"),
+          z.instanceof(RegExp),
+        ]),
+      )
+      .optional(),
+    allowRules: z.array(z.string().min(1)).optional(),
+    gitleaks: z.union([z.enum(["auto", "always", "never"]), z.boolean()]).optional(),
+    gitleaksPath: z.string().min(1).optional(),
+  }),
+]);
 
 const AgenthaulConfigSchema = z.object({
   check: z
@@ -388,6 +417,7 @@ const AgenthaulConfigSchema = z.object({
     .object({
       exclude: z.array(z.string()).optional(),
       allow: z.array(z.string()).optional(),
+      secretScan: SecretScanConfigSchema.optional(),
     })
     .optional(),
   usage: z

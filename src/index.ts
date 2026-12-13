@@ -75,6 +75,17 @@ export type {
   SummarizeUsageOptions,
 } from "./core/usage.js";
 export { listFiles, tarball, DEFAULT_SECRET_PATTERNS, type SyncOptions } from "./core/sync.js";
+export {
+  scanContent,
+  scanFiles,
+  assertNoSecrets,
+  formatSecretFindings,
+  isSecretScanEnabled,
+  resolveSecretScanOptions,
+  shannonEntropy,
+  SecretScanError,
+} from "./core/secrets.js";
+export type { SecretFinding, SecretScanOptions, SecretScanConfig } from "./core/secrets.js";
 export { uploadTree } from "./core/workspace.js";
 export { localEnv, fromEnv } from "./core/env.js";
 export { quote } from "./core/shell.js";

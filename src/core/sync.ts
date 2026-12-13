@@ -1,6 +1,7 @@
 import { existsSync, lstatSync } from "node:fs";
 import { join } from "node:path";
 import { git, runLocal } from "./proc.js";
+import type { SecretScanConfig } from "./secrets.js";
 
 /** Files that never leave this machine, even when .gitignore misses them. */
 export const DEFAULT_SECRET_PATTERNS: readonly string[] = [
@@ -46,6 +47,8 @@ export interface SyncOptions {
   exclude?: readonly string[];
   /** Patterns to keep even when a secret pattern matches. */
   allow?: readonly string[];
+  /** Pre-upload content secret scanning configuration (`false` to disable). Default enabled. */
+  secretScan?: SecretScanConfig;
 }
 
 /**

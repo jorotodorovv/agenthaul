@@ -5,6 +5,7 @@ import { z } from "zod";
 import { tryParseJson } from "./json.js";
 import type { Machine } from "./machine.js";
 import { git } from "./proc.js";
+import { assertNoSecrets } from "./secrets.js";
 import { quote } from "./shell.js";
 import { listFiles, tarball, type SyncOptions } from "./sync.js";
 
@@ -84,6 +85,10 @@ export async function uploadTree(machine: Machine, root: string, sync?: SyncOpti
   } else {
     toUpload = [...files];
     toDelete = [];
+  }
+
+  if (toUpload.length > 0) {
+    assertNoSecrets(root, toUpload, sync);
   }
 
   for (let i = 0; i < toDelete.length; i += 200) {

@@ -8,6 +8,7 @@ import { errorMessage, parseJson } from "./core/json.js";
 import { acquire } from "./core/machine.js";
 import { probe } from "./core/probe.js";
 import { formatReapTable, reap } from "./core/reaper.js";
+import type { SyncOptions } from "./core/sync.js";
 import { formatUsageReport, summarizeUsage, withUsageLedger, type UsageConfig } from "./core/usage.js";
 import { log } from "./core/log.js";
 import { initMcpConfig } from "./mcp/init.js";
@@ -25,8 +26,9 @@ const HELP = `agenthaul - haul heavy dev work off your laptop
 
 Usage: agenthaul [--config <file>] <command> [args]
 
-  check [step...]                  run the configured checks on the check machine
-  run [--artifact <glob>]... [--out <dir>] [--timeout <min>] -- <command...>
+  check [--skip-secret-scan] [step...]
+                                   run the configured checks on the check machine
+  run [--skip-secret-scan] [--artifact <glob>]... [--out <dir>] [--timeout <min>] -- <command...>
                                    run any command in your working tree on a remote machine
   probe <check|run|phone>          print what the job's machine offers (KVM, CPUs, memory, tools)
   reap [--dry-run|--list] [--all] [--json]
@@ -144,6 +146,13 @@ export function parseKeyValueArgs(raw: readonly string[] | undefined): Record<st
 function need<T>(value: T | undefined, what: string): T {
   if (value === undefined || value === "") throw new Error(`Missing ${what}. Run \`agenthaul help\`.`);
   return value;
+}
+
+function effectiveSync(config: AgenthaulConfig, args: Parsed): SyncOptions | undefined {
+  if (one(args, "skip-secret-scan") === "true") {
+    return { ...config.sync, secretScan: false };
+  }
+  return config.sync;
 }
 
 async function phone(config: AgenthaulConfig, ctx: Ctx, args: Parsed, argv: readonly string[]): Promise<number> {
@@ -270,6 +279,7 @@ async function ios(config: AgenthaulConfig, ctx: Ctx, args: Parsed): Promise<num
   const out = one(args, "out");
   const timeoutRaw = one(args, "timeout");
   const timeoutMinutes = timeoutRaw !== undefined ? parsePositiveInt(timeoutRaw, "--timeout") : undefined;
+  const sync = effectiveSync(config, args);
 
   switch (sub) {
     case "run": {
@@ -286,7 +296,7 @@ async function ios(config: AgenthaulConfig, ctx: Ctx, args: Parsed): Promise<num
         ...(flow !== undefined ? { flow } : {}),
         ...(out !== undefined ? { out } : {}),
         ...(timeoutMinutes !== undefined ? { timeoutMinutes } : {}),
-        ...(config.sync !== undefined ? { sync: config.sync } : {}),
+        ...(sync !== undefined ? { sync } : {}),
       });
       for (const s of r.screenshots) process.stdout.write(`${s}\n`);
       return r.ok ? 0 : 1;
@@ -299,7 +309,7 @@ async function ios(config: AgenthaulConfig, ctx: Ctx, args: Parsed): Promise<num
         ...(workflow !== undefined ? { workflow } : {}),
         ...(out !== undefined ? { out } : {}),
         ...(timeoutMinutes !== undefined ? { timeoutMinutes } : {}),
-        ...(config.sync !== undefined ? { sync: config.sync } : {}),
+        ...(sync !== undefined ? { sync } : {}),
       });
       return r.ok ? 0 : 1;
     }
@@ -314,7 +324,7 @@ async function ios(config: AgenthaulConfig, ctx: Ctx, args: Parsed): Promise<num
         ...(workflow !== undefined ? { workflow } : {}),
         ...(out !== undefined ? { out } : {}),
         ...(timeoutMinutes !== undefined ? { timeoutMinutes } : {}),
-        ...(config.sync !== undefined ? { sync: config.sync } : {}),
+        ...(sync !== undefined ? { sync } : {}),
       });
       for (const f of r.files) process.stdout.write(`${f}\n`);
       return r.ok ? 0 : 1;
@@ -441,7 +451,7 @@ function firstCommand(argv: readonly string[]): string | undefined {
 }
 
 export async function main(argv: readonly string[]): Promise<number> {
-  const booleans = ["full", "browser", "help", "version", "dry-run", "list", "all", "force", "probe", "no-prepare"];
+  const booleans = ["full", "browser", "help", "version", "dry-run", "list", "all", "force", "probe", "no-prepare", "skip-secret-scan"];
   if (firstCommand(argv) !== "tool") booleans.push("json");
   const args = parseArgs(argv, booleans);
   const [command, ...positional] = args.positional;
@@ -516,8 +526,9 @@ export async function main(argv: readonly string[]): Promise<number> {
     case "cache":
       return cacheStatus(config, sub);
     case "check": {
+      const sync = effectiveSync(config, sub);
       const r = await runCheck(need(config.check, "check config"), ctx, positional, {
-        ...(config.sync !== undefined ? { sync: config.sync } : {}),
+        ...(sync !== undefined ? { sync } : {}),
         ...(config.cache !== undefined ? { cache: config.cache } : {}),
       });
       return r.ok ? 0 : 1;
@@ -532,13 +543,14 @@ export async function main(argv: readonly string[]): Promise<number> {
       const timeoutRaw = one(args, "timeout");
       const out = one(args, "out");
       const artifacts = args.flags.get("artifact");
+      const sync = effectiveSync(config, sub);
       return runRemote(spec, ctx, {
         command: need(args.rest.length ? args.rest.join(" ") : undefined, "command after --"),
         ...(artifacts !== undefined ? { artifacts } : {}),
         ...(out !== undefined ? { out } : {}),
         timeoutMinutes: timeoutRaw !== undefined ? parsePositiveInt(timeoutRaw, "--timeout") : (config.run?.timeoutMinutes ?? 30),
         env,
-        ...(config.sync !== undefined ? { sync: config.sync } : {}),
+        ...(sync !== undefined ? { sync } : {}),
         ...(config.cache !== undefined ? { cache: config.cache } : {}),
       });
     }

@@ -165,14 +165,16 @@ export class McpServer {
       const checkConfig = config.check;
       const checkSchema = z.object({
         steps: z.array(z.string().min(1)).optional(),
+        skipSecretScan: z.boolean().optional(),
       });
       this.#register(
         "agenthaul_check",
         `Run configured repository checks remotely (${Object.keys(checkConfig.steps).join(", ")}).`,
         checkSchema,
         async (args) => {
+          const sync = args.skipSecretScan ? { ...config.sync, secretScan: false } : config.sync;
           const r = await runCheck(checkConfig, ctx, args.steps ?? [], {
-            ...(config.sync !== undefined ? { sync: config.sync } : {}),
+            ...(sync !== undefined ? { sync } : {}),
             ...(config.cache !== undefined ? { cache: config.cache } : {}),
             onOutput: (text) => process.stderr.write(text),
           });
@@ -189,6 +191,7 @@ export class McpServer {
           artifacts: z.array(z.string().min(1)).optional(),
           out: z.string().min(1).optional(),
           timeoutMinutes: z.number().int().positive().optional(),
+          skipSecretScan: z.boolean().optional(),
         });
         this.#register(
           "agenthaul_run",
@@ -202,13 +205,14 @@ export class McpServer {
             }
             const lines: string[] = [];
             const artifactsDir = args.artifacts?.length ? resolve(args.out ?? "agenthaul-artifacts") : undefined;
+            const sync = args.skipSecretScan ? { ...config.sync, secretScan: false } : config.sync;
             const code = await runRemote(spec, ctx, {
               command: args.command,
               ...(args.artifacts !== undefined ? { artifacts: args.artifacts } : {}),
               ...(args.out !== undefined ? { out: args.out } : {}),
               timeoutMinutes: args.timeoutMinutes ?? config.run?.timeoutMinutes ?? 30,
               env,
-              ...(config.sync !== undefined ? { sync: config.sync } : {}),
+              ...(sync !== undefined ? { sync } : {}),
               ...(config.cache !== undefined ? { cache: config.cache } : {}),
               onLine: (line) => {
                 lines.push(line);

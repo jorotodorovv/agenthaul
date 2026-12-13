@@ -72,7 +72,7 @@ export default defineConfig({
 });
 ```
 
-`fromEnv` reads the environment, then `.env.local` in this checkout, then the main checkout's `.env.local`, so linked git worktrees work without copying secrets. Keys stay on your machine: only the variables you list in `forwardEnv` reach the remote one.
+`fromEnv` reads the environment, then `.env.local` in this checkout, then the main checkout's `.env.local`, so linked git worktrees work without copying secrets. Keys stay on your machine: only the variables you list in `forwardEnv` reach the remote one. Before uploading changed files (`toUpload`), agenthaul also runs a built-in zero-dependency secret scanner (plus optional `gitleaks` when installed) and aborts on hardcoded keys or private key blocks without printing the matched secret values. Configure per-repo allowlists under `sync.secretScan` (`allowPaths`, `allowPatterns`, `allowRules`, `gitleaks`), annotate safe fixture lines with `agenthaul:allow-secret`, or pass `--skip-secret-scan` as an explicit escape hatch.
 
 [`examples/expo-monorepo.config.ts`](examples/expo-monorepo.config.ts) is a complete real-world config: a bun and Turbo monorepo with an Expo app, Maestro flows and an image that follows `main`.
 
@@ -256,8 +256,8 @@ To share the same cache with local `turbo` runs on your laptop and GitHub Action
 
 | Command | What it does |
 |---|---|
-| `check [step...]` | Uploads the tree (tracked and untracked files, nothing gitignored, never `.env*`, keys or local settings), runs `setup`, then each step. Prints one line per step and the failing log's tail; exits non-zero when any step fails. |
-| `run [--artifact glob]... [--out dir] -- <cmd>` | Runs any command in the uploaded tree and copies matching files back, even when the command fails. |
+| `check [--skip-secret-scan] [step...]` | Uploads the tree (tracked and untracked files, nothing gitignored, never `.env*`, keys or local settings, after scanning changed files for hardcoded secrets), runs `setup`, then each step. Prints one line per step and the failing log's tail; exits non-zero when any step fails. |
+| `run [--skip-secret-scan] [--artifact glob]... [--out dir] -- <cmd>` | Scans changed files for secrets, runs any command in the uploaded tree, and copies matching files back, even when the command fails. |
 | `probe <check\|run\|phone>` | Reports what the machine actually offers: KVM, CPUs, memory, free disk, sudo, tools. |
 | `phone up [--no-prepare] [--arg k=v]` / `down <id>` | Boots a phone (Quick Boot snapshot, cold boot fallback, then optional `phone.prepare`) and prints its id; deletes it. |
 | `phone verify [flow] [--pr n] [--sink name] [--title text] [--prefix path] [--fail-on text]... [--out dir] [--no-prepare] [--arg k=v]...` | Atomic verification flow: `phone up` (with `prepare`) → Maestro → `logcat --fail-on` → `publish` (when `--pr` or `--sink` is set and screenshots exist) → guaranteed `phone down` on every path. |
