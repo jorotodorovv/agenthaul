@@ -119,6 +119,14 @@ describe("instabox provider", () => {
     }
   });
 
+  test("wake accepts a null operation error from Instabox", async () => {
+    const { provider } = fakeInstabox({
+      "GET /v1/machines/m1": () => json({ id: "m1", name: "box", state: "suspended" }),
+      "POST /v1/machines/m1/resume": () => json({ id: "op", machineId: "m1", state: "succeeded", error: null }),
+    });
+    await provider.wake("m1");
+  });
+
   test("files, missing files and retried rate limits", async () => {
     let limited = true;
     const { provider, calls } = fakeInstabox({

@@ -45,7 +45,7 @@ const OperationSchema = z.object({
   id: z.string(),
   machineId: z.string(),
   state: z.string(),
-  error: OperationErrorSchema.optional(),
+  error: OperationErrorSchema.nullish(),
 });
 type Operation = z.infer<typeof OperationSchema>;
 
