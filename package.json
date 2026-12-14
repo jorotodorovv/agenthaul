@@ -1,6 +1,6 @@
 {
   "name": "agenthaul",
-  "version": "0.2.5",
+  "version": "0.2.6",
   "description": "Haul heavy dev work off your laptop: repo checks, a cloud Android phone and artifact uploads on cloud machines (Freestyle, Instabox or any SSH host), built for coding agents.",
   "type": "module",
   "license": "MIT",
@@ -86,7 +86,8 @@
     "verify": "bun run typecheck && bun run lint && bun run knip && bun test test/ && bun run build && bun run publint",
     "test": "bun test test/",
     "test:conformance": "vitest run --root conformance",
-    "dev": "bun src/cli.ts"
+    "dev": "bun src/cli.ts",
+    "prepublishOnly": "bun run build"
   },
   "dependencies": {
     "aws4fetch": "1.0.20",
