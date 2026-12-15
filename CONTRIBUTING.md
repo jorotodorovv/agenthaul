@@ -41,6 +41,11 @@ Changes to cloud provider implementations (`src/providers/freestyle.ts`, `src/pr
 - Keep pull requests focused and include unit tests (or conformance tests) covering behavioral changes.
 - For security vulnerabilities, see [`SECURITY.md`](SECURITY.md) instead of opening a public issue or PR.
 
+## CI & Releases
+
+- **Pull requests (`.github/workflows/ci.yml`):** Runs `verify` and Docker SSH `conformance` on PRs targeting `main`, cancelling superseded runs on new pushes and skipping automated `release-please--*` version-bump PRs.
+- **Main branch (`.github/workflows/release.yml`):** Runs the same checks once per push to `main`, then updates the Release Please PR. Merging that Release PR tags `v<version>`, creates the GitHub Release, and publishes `agenthaul` to npm (with provenance) and `@jorotodorovv/agenthaul` to GitHub Packages in parallel.
+
 ## License
 
 By contributing to `agenthaul`, you agree that your contributions will be licensed under the [MIT License](LICENSE).
