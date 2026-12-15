@@ -46,9 +46,10 @@ agenthaul phone logcat "$vm" --fail-on "Font loading failed"
 
 ## Remote Cache
 
-- If `cache` is configured in `agenthaul.config.*`, `agenthaul check` and `agenthaul run` automatically inject `TURBO_API`/`TURBO_TEAM`/`TURBO_TOKEN` (skipping cleanly when the token is unset so forks still pass).
+- If `cache` is configured in `agenthaul.config.*`, `agenthaul check` and `agenthaul run` automatically inject `TURBO_API`/`TURBO_TEAM`/`TURBO_TOKEN` (`token` defaults to `TURBO_TOKEN` and `signatureKey` defaults to `TURBO_REMOTE_CACHE_SIGNATURE_KEY` from the environment or `.env.local`, skipping cleanly when the token is unset so forks still pass).
+- `agenthaul cache deploy [--name <worker>] [--bucket <r2>] [--team <slug[,slug2]>] [--expire-days <n>] [--read-only] [--write-env] [--json]` idempotently provisions the R2 bucket + `artifacts/` lifecycle rule, sets or generates `TURBO_TOKEN`, deploys the bundled Cloudflare Worker (directly via `CLOUDFLARE_API_TOKEN` REST API with zero Wrangler dependency, or falling back to Wrangler), and runs an end-to-end `probeCache` roundtrip without vendoring Worker code into the repo.
 - `agenthaul cache status` checks remote cache reachability; `agenthaul cache status --probe` runs a full `PUT -> HEAD -> GET -> DELETE` roundtrip check (add `--json` for machine-readable output; secrets are never printed).
-- `agenthaul cache init [dir] [--name <worker>] [--bucket <r2-bucket>] [--team <slug>]` scaffolds a ready-to-deploy Cloudflare Workers + R2 Turborepo Remote Cache project.
+- `agenthaul cache init [dir] [--name <worker>] [--bucket <r2-bucket>] [--team <slug>]` is an eject hatch that scaffolds a customizable standalone Cloudflare Workers + R2 project.
 
 ## Cleanup & Usage
 

@@ -3,7 +3,9 @@ import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { z } from "zod";
 import { loadConfig, makeCtx, runCustomTool, type AgenthaulConfig, type Ctx } from "./config.js";
-import { normalizeCacheUrl, probeCache, resolveCacheEnv, scaffoldCloudflareCache } from "./core/cache.js";
+import { normalizeCacheUrl, probeCache, resolveCacheConfig, resolveCacheEnv, scaffoldCloudflareCache } from "./core/cache.js";
+import { deployCloudflareCache, writeTokenToEnvLocal } from "./core/cache-deploy.js";
+import { localEnv } from "./core/env.js";
 import { errorMessage, parseJson } from "./core/json.js";
 import { acquire } from "./core/machine.js";
 import { probe } from "./core/probe.js";
@@ -68,9 +70,11 @@ Usage: agenthaul [--config <file>] <command> [args]
   publish [--sink <name>] [--pr <n>] [--title <text>] [--prefix <path>] <file[::caption]>...
                                    upload files to a sink; with --pr, comment them as a table
 
-  cache init [dir] [--name <worker>] [--bucket <r2-bucket>] [--team <slug>] [--force]
-                                   scaffold a Cloudflare Workers + R2 Turborepo Remote Cache project
+  cache deploy [--name <worker>] [--bucket <r2-bucket>] [--team <slug[,slug2]>] [--expire-days <n>] [--token <token>] [--read-only] [--account-id <id>] [--write-env] [--no-probe] [--json]
+                                   provision R2 bucket + lifecycle rule and deploy the bundled Cloudflare Worker
   cache status [--probe] [--json]  verify configured remote cache status (--probe runs a read/write roundtrip)
+  cache init [dir] [--name <worker>] [--bucket <r2-bucket>] [--team <slug>] [--force]
+                                   eject/scaffold a customizable Cloudflare Workers + R2 cache project
 
   tool <name> [--json <json>]      run a custom tool defined in agenthaul.config.*
   mcp                              start the built-in stdio MCP server backed by agenthaul.config.*
@@ -343,8 +347,8 @@ async function ios(config: AgenthaulConfig, ctx: Ctx, args: Parsed): Promise<num
   }
 }
 
-async function cacheStatus(config: AgenthaulConfig, args: Parsed): Promise<number> {
-  const cacheConfig = need(config.cache, "cache config (cache: {...} in agenthaul.config.ts)");
+async function cacheStatus(config: AgenthaulConfig, ctx: Ctx, args: Parsed): Promise<number> {
+  const cacheConfig = resolveCacheConfig(need(config.cache, "cache config (cache: {...} in agenthaul.config.ts)"), ctx.env);
   const doProbe = one(args, "probe") === "true";
   const asJson = one(args, "json") === "true";
   const url = normalizeCacheUrl(cacheConfig.url);
@@ -378,6 +382,98 @@ async function cacheStatus(config: AgenthaulConfig, args: Parsed): Promise<numbe
         rt.deleted !== undefined ? `delete ${rt.deleted ? "ok" : "skipped"}` : undefined,
       ].filter((p): p is string => p !== undefined);
       lines.push(`roundtrip  ${rt.ok ? "ok" : "FAILED"}${parts.length ? ` (${parts.join(", ")})` : ""}`);
+    }
+    if (result.error) lines.push(`error      ${result.error}`);
+    process.stdout.write(`${lines.join("\n")}\n`);
+  }
+
+  return result.ok ? 0 : 1;
+}
+
+async function cacheDeploy(args: Parsed): Promise<number> {
+  const loaded = await loadOptionalConfig(one(args, "config"));
+  const envRoot = loaded?.root ?? process.cwd();
+  const readEnv = (name: string) => localEnv(name, envRoot);
+
+  const workerName = one(args, "name");
+  const bucketName = one(args, "bucket");
+  const teamFlags = args.flags.get("team");
+  const configCache = loaded?.config.cache;
+  const teams = teamFlags?.length ? teamFlags : configCache?.team ? [configCache.team] : undefined;
+  const expireDaysRaw = one(args, "expire-days");
+  const expireDays = expireDaysRaw !== undefined ? parsePositiveInt(expireDaysRaw, "--expire-days") : undefined;
+  const tokenFlag = one(args, "token");
+  const configToken = configCache && Object.hasOwn(configCache, "token") ? configCache.token : undefined;
+  const token = tokenFlag ?? configToken ?? readEnv("TURBO_TOKEN");
+  const readOnly = one(args, "read-only") === "true";
+  const accountId = one(args, "account-id") ?? readEnv("CLOUDFLARE_ACCOUNT_ID");
+  const apiToken = readEnv("CLOUDFLARE_API_TOKEN");
+  const doProbe = one(args, "no-probe") !== "true";
+  const writeEnv = one(args, "write-env") === "true";
+  const asJson = one(args, "json") === "true";
+
+  const result = await deployCloudflareCache({
+    ...(workerName !== undefined ? { workerName } : {}),
+    ...(bucketName !== undefined ? { bucketName } : {}),
+    ...(teams !== undefined ? { teams } : {}),
+    ...(expireDays !== undefined ? { expireDays } : {}),
+    ...(token !== undefined ? { token } : {}),
+    readOnly,
+    ...(accountId !== undefined ? { accountId } : {}),
+    ...(apiToken !== undefined ? { apiToken } : {}),
+    ...(configCache?.url !== undefined ? { url: configCache.url } : {}),
+    probe: doProbe,
+  });
+
+  let tokenFile: string | undefined;
+  if (result.generatedToken && writeEnv) {
+    tokenFile = writeTokenToEnvLocal(envRoot, result.generatedToken);
+    log(`Saved generated TURBO_TOKEN to ${tokenFile}.`);
+  } else if (result.generatedToken) {
+    log("Generated a new TURBO_TOKEN secret for first-time deploy; save it to .env.local and CI secrets (use --write-env to write .env.local without printing).");
+  }
+
+  if (asJson) {
+    const { generatedToken, ...rest } = result;
+    const payload = {
+      ...rest,
+      ...(tokenFile !== undefined ? { tokenFile } : generatedToken !== undefined ? { generatedToken } : {}),
+    };
+    process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
+  } else {
+    const tokenLine =
+      result.tokenAction === "generated"
+        ? tokenFile
+          ? `generated (written to ${tokenFile})`
+          : `generated (shown once — save to .env.local & CI secrets): ${result.generatedToken}`
+        : result.tokenAction;
+    const lines = [
+      `url        ${result.url}`,
+      `method     ${result.method}`,
+      `worker     ${result.workerName}`,
+      `bucket     ${result.bucketName} (${result.bucketCreated ? "created" : "existing"}, expire artifacts/ after ${result.expireDays}d)`,
+      `teams      ${result.teams.length > 0 ? result.teams.join(", ") : "any"}`,
+      `read-only  ${result.readOnly ? "yes" : "no"}`,
+      `token      ${tokenLine}`,
+    ];
+    if (result.probe) {
+      const p = result.probe;
+      const rt = p.roundtrip;
+      const rtParts = rt
+        ? [
+            rt.putMs !== undefined ? `put ${rt.putMs}ms` : undefined,
+            rt.headMs !== undefined ? `head ${rt.headMs}ms` : undefined,
+            rt.getMs !== undefined ? `get ${rt.getMs}ms` : undefined,
+            rt.deleted !== undefined ? `delete ${rt.deleted ? "ok" : "skipped"}` : undefined,
+          ].filter((x): x is string => x !== undefined)
+        : [];
+      lines.push(
+        `probe      ${p.ok ? "ok" : "FAILED"} (status ${p.status ?? (p.ok ? "ok" : "error")}${rtParts.length ? `, ${rtParts.join(", ")}` : ""})`,
+      );
+    } else if (result.healthOk !== undefined) {
+      lines.push(
+        `health     ${result.healthOk ? "ok" : "FAILED"} (existing token preserved; set TURBO_TOKEN locally to verify auth)`,
+      );
     }
     if (result.error) lines.push(`error      ${result.error}`);
     process.stdout.write(`${lines.join("\n")}\n`);
@@ -451,7 +547,22 @@ function firstCommand(argv: readonly string[]): string | undefined {
 }
 
 export async function main(argv: readonly string[]): Promise<number> {
-  const booleans = ["full", "browser", "help", "version", "dry-run", "list", "all", "force", "probe", "no-prepare", "skip-secret-scan"];
+  const booleans = [
+    "full",
+    "browser",
+    "help",
+    "version",
+    "dry-run",
+    "list",
+    "all",
+    "force",
+    "probe",
+    "no-probe",
+    "read-only",
+    "write-env",
+    "no-prepare",
+    "skip-secret-scan",
+  ];
   if (firstCommand(argv) !== "tool") booleans.push("json");
   const args = parseArgs(argv, booleans);
   const [command, ...positional] = args.positional;
@@ -466,6 +577,9 @@ export async function main(argv: readonly string[]): Promise<number> {
   }
   if (command === "cache") {
     const [cacheSub, ...cacheRest] = positional;
+    if (cacheSub === "deploy") {
+      return cacheDeploy(args);
+    }
     if (cacheSub === "init") {
       const targetDir = resolve(process.cwd(), cacheRest[0] ?? "turbo-cache");
       const workerName = one(args, "name");
@@ -524,7 +638,7 @@ export async function main(argv: readonly string[]): Promise<number> {
   return withUsageLedger(configuredLedger, async () => {
   switch (command) {
     case "cache":
-      return cacheStatus(config, sub);
+      return cacheStatus(config, ctx, sub);
     case "check": {
       const sync = effectiveSync(config, sub);
       const r = await runCheck(need(config.check, "check config"), ctx, positional, {

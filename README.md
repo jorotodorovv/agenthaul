@@ -233,18 +233,29 @@ Every provider and batch CI runner has different free/paid caps, timeouts, and b
 
 ### Turborepo Remote Cache (Cloudflare Workers + R2)
 
-Share Turborepo task hits across your laptop, remote `agenthaul check`/`run` machines (including ephemeral sandboxes), and CI runners by adding a `cache` block to `agenthaul.config.ts`:
+Share Turborepo task hits across your laptop, remote `agenthaul check`/`run` machines (including ephemeral sandboxes), and CI runners by deploying the bundled Cloudflare Workers + R2 cache (10 GB-month R2 free tier, 100k Workers requests/day, **$0 egress**) in one command—with zero Worker files vendored into your repo:
+
+```sh
+# Option A: zero-Wrangler deploy using a Cloudflare API token (auto-discovers account, or set CLOUDFLARE_ACCOUNT_ID)
+CLOUDFLARE_API_TOKEN=... bunx agenthaul cache deploy --name my-turbo-cache --team my-org --write-env
+
+# Option B: deploy via your existing `wrangler login` session (uses a temp wrangler.toml cleaned up automatically)
+bunx agenthaul cache deploy --name my-turbo-cache --team my-org --write-env
+```
+
+`cache deploy` is idempotent: it ensures the R2 bucket exists, configures the `artifacts/` object lifecycle expiry rule (`--expire-days 14` by default), sets or generates `TURBO_TOKEN` on first deploy (preserving an existing Worker secret on re-deploys when no local token is passed; pass `--write-env` to save a generated token directly to `.env.local` without printing it), deploys the bundled ES module Worker with `CACHE_BUCKET`, `ALLOWED_TEAMS` (comma-separated teams so one Worker can serve multiple repos), and optional `--read-only`, and runs an end-to-end `probeCache` roundtrip check.
+
+Then add a `cache` block to `agenthaul.config.ts`:
 
 ```ts
-import { defineConfig, fromEnv } from "agenthaul";
+import { defineConfig } from "agenthaul";
 
 export default defineConfig({
   cache: {
-    url: "https://agenthaul-turbo-cache.<your-subdomain>.workers.dev",
+    url: "https://my-turbo-cache.<your-subdomain>.workers.dev",
     team: "my-org",
-    token: fromEnv("TURBO_TOKEN"),
-    // Optional: sign & verify artifacts end-to-end with HMAC
-    // signatureKey: fromEnv("TURBO_REMOTE_CACHE_SIGNATURE_KEY"),
+    // `token` defaults to TURBO_TOKEN and `signatureKey` defaults to TURBO_REMOTE_CACHE_SIGNATURE_KEY
+    // from your environment or .env.local (or pass explicit `fromEnv("...")` values).
   },
   // ...check / run / phone config
 });
@@ -252,35 +263,15 @@ export default defineConfig({
 
 `agenthaul check` and `agenthaul run` automatically inject `TURBO_API`, `TURBO_TEAM`, `TURBO_TOKEN` (and optional `TURBO_REMOTE_CACHE_SIGNATURE_KEY`, `TURBO_REMOTE_CACHE_TIMEOUT`, `TURBO_REMOTE_CACHE_UPLOAD_TIMEOUT`) into remote commands; explicit `env` or `forwardEnv` entries override them. When `token` is unset and `allowAnonymous` is false (default), agenthaul logs a notice to stderr and skips cache injection so forks and unauthenticated checkouts still succeed.
 
-To deploy your own zero-dependency remote cache on **Cloudflare Workers + R2** (10 GB-month R2 free tier, 100k Workers requests/day, **$0 egress**):
-
-```sh
-# 1. Scaffold the standalone Worker + R2 project (works even before agenthaul.config.ts exists)
-bunx agenthaul cache init infra/turbo-cache --name my-turbo-cache --bucket my-turbo-cache --team my-org
-cd infra/turbo-cache
-bun install && npx wrangler login
-
-# 2. Create the R2 bucket and add a 7–14 day lifecycle expiry rule (keeps storage inside the 10 GB free tier)
-npx wrangler r2 bucket create my-turbo-cache
-npx wrangler r2 bucket lifecycle add my-turbo-cache \
-  --id expire-turbo-cache \
-  --prefix artifacts/ \
-  --expire-days 14 \
-  --force
-
-# 3. Generate a strong Bearer token, store it as a Worker secret, and deploy
-openssl rand -hex 32
-npx wrangler secret put TURBO_TOKEN
-npx wrangler deploy
-```
-
-Then put `TURBO_TOKEN=...` in your repo's `.env.local` (never committed or uploaded) and verify both auth and read/write roundtrip:
+Verify auth and read/write roundtrip any time:
 
 ```sh
 bunx agenthaul cache status --probe
 ```
 
 To share the same cache with local `turbo` runs on your laptop and GitHub Actions CI, export `TURBO_API`, `TURBO_TEAM`, and `TURBO_TOKEN` (as a repository Actions secret in CI).
+
+Need to customize the Worker code yourself? Use `bunx agenthaul cache init [dir]` as an eject hatch to scaffold the full standalone Cloudflare Workers project (`src/index.ts`, `wrangler.toml`, `package.json`, `tsconfig.json`, `README.md`).
 
 ## Commands
 
@@ -303,8 +294,9 @@ To share the same cache with local `turbo` runs on your laptop and GitHub Action
 | `ios check [--runner name] [--ref branch] [--machine label] [--out dir] [step...]` | Runs configured `ios.checks` (build, lint, test) on a batch CI runner (e.g. `--machine ubuntu-latest` or `linux_x2` for Linux checks) and downloads logs. |
 | `ios exec [--runner name] [--ref branch] [--machine label] [--artifact glob]... [--out dir] -- <cmd>` | Runs any command on a batch CI runner and downloads matching artifacts. |
 | `publish [--pr n] [--sink name] <file[::caption]>...` | Uploads files and, with `--pr`, comments them on the PR as a table. In GitHub Actions it also writes the job summary. |
-| `cache init [dir] [--name worker] [--bucket r2] [--team slug] [--force]` | Scaffolds a zero-dependency Cloudflare Workers + R2 Turborepo Remote Cache project (works before `agenthaul.config.ts` exists). |
+| `cache deploy [--name worker] [--bucket r2] [--team slug[,slug2]] [--expire-days n] [--token tok] [--read-only] [--account-id id] [--write-env] [--no-probe] [--json]` | Idempotently provisions the R2 bucket + `artifacts/` lifecycle rule, sets/generates `TURBO_TOKEN`, deploys the bundled Cloudflare Worker (via direct Cloudflare REST API with `CLOUDFLARE_API_TOKEN`, or Wrangler fallback), and probes end-to-end. |
 | `cache status [--probe] [--json]` | Checks the configured remote cache (`GET /v8/artifacts/status`); `--probe` also runs a `PUT -> HEAD -> GET -> DELETE` roundtrip without printing secrets. |
+| `cache init [dir] [--name worker] [--bucket r2] [--team slug] [--force]` | Eject hatch: scaffolds a customizable standalone Cloudflare Workers + R2 Turborepo Remote Cache project (works before `agenthaul.config.ts` exists). |
 | `reap [--dry-run\|--list] [--all] [--json]` | Lists or deletes agenthaul-labelled ephemeral machines that outlived their lifetime (`--all` deletes unexpired ones too; never touches persistent or unlabelled machines). |
 | `usage [--month YYYY-MM] [--all] [--provider name] [--ledger path] [--json]` | Summarizes monthly machine-minutes, phone-hours, and estimated compute units per provider from `~/.agenthaul/usage.jsonl` against default or configured free-tier budgets, warning when approaching limits. |
 | `tool <name> [--json <json>]` | Runs a custom tool defined under `tools` in `agenthaul.config.*` with Zod validation. |

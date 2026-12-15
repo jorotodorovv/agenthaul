@@ -76,7 +76,7 @@ export async function runCheck(
   const logs = options.logsDir ?? mkdtempSync(join(tmpdir(), "agenthaul-check-"));
   mkdirSync(logs, { recursive: true });
   const started = Date.now();
-  const cacheEnv = resolveCacheEnv(options.cache);
+  const cacheEnv = resolveCacheEnv(options.cache, { env: ctx.env });
   const forwarded: Record<string, string> = {};
   for (const name of config.forwardEnv ?? []) {
     const value = ctx.env(name);
