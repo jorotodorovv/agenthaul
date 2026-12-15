@@ -41,7 +41,19 @@ bun add -d modal        # Modal sandboxes
 
 It needs Node 22+ or Bun. A TypeScript config file (`agenthaul.config.ts`) needs Bun or Node 23.6+; `agenthaul.config.mjs` works everywhere.
 
-To release: merging the automated Release Please PR on `main` runs the verification and conformance suites, tags `v<version>`, and publishes `agenthaul` to npm with provenance.
+Also mirrored to [GitHub Packages](https://github.com/jorotodorovv/agenthaul/packages) as `@jorotodorovv/agenthaul`. GitHub Packages requires a token with `read:packages` even for public packages — add to `.npmrc` and install:
+
+```ini
+@jorotodorovv:registry=https://npm.pkg.github.com
+//npm.pkg.github.com/:_authToken=${NODE_AUTH_TOKEN}
+```
+
+```sh
+bun add -d @jorotodorovv/agenthaul
+# or: npm install -D @jorotodorovv/agenthaul
+```
+
+To release: merging the automated Release Please PR on `main` runs the verification and conformance suites, tags `v<version>`, publishes `agenthaul` to npm with provenance, and mirrors `@jorotodorovv/agenthaul` to GitHub Packages.
 
 ## Configure
 
