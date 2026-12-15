@@ -1,6 +1,6 @@
 # Roadmap and landscape
 
-Every idea from the design discussions, where it stands, and which products elsewhere it competes with or plugs into. Background ecosystem notes and project links are in [research/landscape-2026-12.md](research/landscape-2026-12.md).
+Every idea from the design discussions, where it stands, and which products elsewhere it competes with or plugs into. Folded in from the December 2026 ecosystem landscape survey; commercial plans and quotas change frequently, so check each project's own documentation for current terms.
 
 ## Where agenthaul fits
 
@@ -58,9 +58,10 @@ Status: **v0.1** shipped, **next** (v0.2), **later**, **no** (non-goal). "Plugs 
 
 | Idea | Status | Plugs into / compared with |
 |---|---|---|
-| Emulator on any KVM machine, Quick Boot with cold-boot fallback, Expo Go kept on the app's SDK | v0.1 | Expo Simulators, Genymotion, budtmo/docker-android |
+| Emulator on any KVM machine, Quick Boot with cold-boot fallback, Expo Go kept on the app's SDK (opens `exp://` preview URLs from EAS Update or local dev servers) | v0.1 | Expo Simulators, Genymotion, budtmo/docker-android, EAS Build/Update |
 | `ui` / `tap` by label / `type` / `type-env` / `shot`, password fields masked | v0.1 | mobile-mcp's accessibility-tree tools |
 | Maestro flows with env forwarding and artifacts | v0.1 | Maestro CLI and MCP, Maestro Cloud |
+| [mobilewright](https://github.com/mobile-next/mobilewright) as an alternative Playwright-style test runner on top of a phone | later | mobile-next/mobilewright, Playwright |
 | `logcat --fail-on` (font errors, crashes) | v0.1 | mobile-mcp `mobile_list_crashes` as a model for richer crash tools |
 | Image builds with a staleness label, automatic rebuild and fast cache-only refresh | v0.1 (Freestyle) | Freestyle snapshots |
 | `phone verify`: atomic up (with optional `phone.prepare`) → `act` / Maestro → `logcat --fail-on` → `publish` → `down`, cleaning up on every path | v0.2 | Expo's `eas simulator:start` skill flow |
@@ -69,17 +70,17 @@ Status: **v0.1** shipped, **next** (v0.2), **later**, **no** (non-goal). "Plugs 
 | Warm phone from a memory snapshot of a booted emulator (skip boot) | next | Freestyle memory snapshots |
 | Phone images on other KVM hosts (SSH, Instabox snapshots) and a docker-android image option | later | budtmo/docker-android, redroid |
 | Expo Simulators as an optional phone backend | later | EAS Simulators REST API |
-| Real devices | no | BrowserStack, Sauce Labs, AWS Device Farm, Mobile Next Cloud (escalation path) |
-| iOS Simulator via batch CI runners (`ios init`/`run`/`check`/`exec` on GitHub Actions & Codemagic) | v0.2 | Expo Simulators, Limrun, Codemagic, GitHub Actions |
+| Real devices | no | BrowserStack, Sauce Labs, AWS Device Farm, Firebase Test Lab (batch virtual/physical), Mobile Next Cloud (escalation path) |
+| iOS Simulator via batch CI runners (`ios init`/`run`/`check`/`exec` on GitHub Actions & Codemagic, Maestro executed by `ios run`) | shipped (`src/presets/ios.ts`, `src/runners/github-actions.ts`, `agenthaul/codemagic`) | Expo Simulators, Limrun, Codemagic, GitHub Actions |
 | Interactive iOS phone: macOS provider + simulator primitives (boot, install `.app`, deep link, `ui`/`tap`, `simctl io screenshot`, Maestro, publish) at parity with Android `phone verify` | later | Mobilebox, Bitrise RDE, Namespace, Scaleway/owned Mac mini + Tart |
 
 ### Artifacts, sinks and reporters
 
 | Idea | Status | Plugs into / compared with |
 |---|---|---|
-| GitHub orphan-branch sink, S3-compatible sink (R2, S3, B2, Tigris, Supabase, MinIO), local sink | v0.1 | Cloudflare R2, Backblaze B2 |
+| GitHub orphan-branch sink (isolated history, `main` never carries images), S3-compatible sink (R2, S3, B2, Tigris, Supabase, MinIO; objects are never made public automatically), local sink (default when no remote sink is configured) | v0.1 | Cloudflare R2, Backblaze B2 |
 | PR comment table, GitHub job summary, terminal URLs | v0.1 | Cursor's "post artifacts to GitHub" |
-| Visual diff against baselines from main, posting only changed screens | next | reg-suit design; odiff or pixelmatch; Argos as an optional upload target |
+| Visual diff against baselines from main, posting only changed screens | next | reg-suit design; odiff or pixelmatch; Argos, Chromatic, Percy or Happo as optional upload/review targets |
 | Release-asset sink (videos, APKs), Vercel Blob sink | next | GitHub Releases, Vercel Blob |
 | Pruning a PR's artifacts some days after merge or close | next | — |
 | Web screenshots at any width with headless Chromium on the machine | later | Browserbase, Steel, Browserless as optional backends |
@@ -94,6 +95,7 @@ Status: **v0.1** shipped, **next** (v0.2), **later**, **no** (non-goal). "Plugs 
 | Agent skill shipped in the package (`skills/agenthaul/SKILL.md`) | v0.1 | skills.sh (`npx skills add`, 20 agents) |
 | Built-in zero-dependency MCP stdio server (`agenthaul mcp`, `agenthaul mcp init`), batched `phone.act`, inline PNGs, custom `config.tools`, auto session cleanup (bearer-token HTTP mode later) | v0.2 | mobile-mcp tool names, Depot's `depot-mcp`, BrowserStack MCP |
 | Publish the skill on skills.sh | next | skills.sh |
+| Position alongside GitHub's MCP server, not against it: it covers repository/CI inspection, agenthaul covers pre-push remote execution and phones | v0.1 (positioning) | GitHub MCP Server |
 
 ### Operations
 
@@ -114,6 +116,10 @@ Status: **v0.1** shipped, **next** (v0.2), **later**, **no** (non-goal). "Plugs 
 | SSH lifecycle plugins: exe.dev, GCP and OCI start/stop | later | Cloud VM start/stop |
 | Providers for Sprites (Fly.io), Sandbox0, CreateOS, Cloudflare Sandboxes (bridge Worker), each through its own SDK or API | later | ComputeSDK's adapters as reference |
 | Depot Sandboxes and Namespace providers | later | Depot Sandbox SDK |
+| [microsandbox](https://github.com/superradcompany/microsandbox) (local-first `libkrun` microVM) as a local isolated-execution provider | later | microsandbox SDKs |
+| [Daytona](https://www.daytona.io) and [E2B](https://e2b.dev) cloud sandbox providers, each through its own SDK/API (Daytona also a macOS candidate, see iOS section) | later | Daytona, E2B |
+| [Ubicloud](https://www.ubicloud.com) as an SSH-reachable host / GitHub Actions runner source (open-source cloud) | later | Ubicloud VMs and runners |
+| [Rivet agentOS](https://rivet.dev) (V8 isolate + WASM, virtual filesystem mounts) for lightweight tool runs — no KVM, so never a phone host | later (evaluate) | Rivet agentOS |
 | A hosted routing service | no | SandboxPlease, ComputeSDK router |
 
 ## Providers: why agenthaul has its own interface
