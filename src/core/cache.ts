@@ -7,12 +7,12 @@ import { errorMessage, tryParseJson } from "./json.js";
 import { log } from "./log.js";
 
 const DEFAULT_TEAM = "default";
-const DEFAULT_WORKER_NAME = "agenthaul-turbo-cache";
+export const DEFAULT_WORKER_NAME = "agenthaul-turbo-cache";
 const DEFAULT_BUCKET_NAME = "agenthaul-turbo-cache";
 const DEFAULT_PROBE_TIMEOUT_MS = 10_000;
 
-const CLOUDFLARE_NAME_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
-const TEAM_RE = /^[A-Za-z0-9._-]{1,64}$/;
+export const CLOUDFLARE_NAME_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
+export const TEAM_RE = /^[A-Za-z0-9._-]{1,64}$/;
 
 const TEMPLATE_DIR = fileURLToPath(new URL("../../assets/cloudflare-turbo-cache/", import.meta.url));
 const TEMPLATE_FILES = ["src/index.ts", "wrangler.toml", "package.json", "tsconfig.json", "README.md"] as const;
@@ -25,24 +25,26 @@ export interface TurboCacheConfig {
   /** Base URL of the Turborepo Remote Cache server (e.g. `https://turbo-cache.you.workers.dev`). */
   url: string;
   /** Team slug/id passed as `TURBO_TEAM`. Defaults to `"default"`. */
-  team?: string;
-  /** Bearer token passed as `TURBO_TOKEN` (use `fromEnv("TURBO_TOKEN")`). */
-  token?: string;
-  /** Optional HMAC artifact signing key passed as `TURBO_REMOTE_CACHE_SIGNATURE_KEY`. */
-  signatureKey?: string;
+  team?: string | undefined;
+  /** Bearer token passed as `TURBO_TOKEN`. When omitted, defaults to `TURBO_TOKEN` from the environment or `.env.local`. */
+  token?: string | undefined;
+  /** Optional HMAC artifact signing key passed as `TURBO_REMOTE_CACHE_SIGNATURE_KEY`. When omitted, defaults to `TURBO_REMOTE_CACHE_SIGNATURE_KEY` from the environment or `.env.local`. */
+  signatureKey?: string | undefined;
   /** Request timeout in seconds (`TURBO_REMOTE_CACHE_TIMEOUT`). */
-  timeoutSeconds?: number;
+  timeoutSeconds?: number | undefined;
   /** Upload timeout in seconds (`TURBO_REMOTE_CACHE_UPLOAD_TIMEOUT`). */
-  uploadTimeoutSeconds?: number;
+  uploadTimeoutSeconds?: number | undefined;
   /** Allow injecting `TURBO_API`/`TURBO_TEAM` without a `token` (for trusted private networks). Default false. */
-  allowAnonymous?: boolean;
+  allowAnonymous?: boolean | undefined;
 }
 
 export interface ResolveCacheEnvOptions {
   /** Suppress the stderr notice when `token` is unset and `allowAnonymous` is false. */
-  silent?: boolean;
+  silent?: boolean | undefined;
   /** Custom notice logger (defaults to `log` on stderr). */
-  log?: (message: string) => void;
+  log?: ((message: string) => void) | undefined;
+  /** Optional env lookup (e.g. `ctx.env`) used to default omitted `token` / `signatureKey` from `TURBO_TOKEN` / `TURBO_REMOTE_CACHE_SIGNATURE_KEY`. */
+  env?: ((name: string) => string | undefined) | undefined;
 }
 
 export interface ProbeCacheOptions {
@@ -123,6 +125,27 @@ function resolveTeam(team: string | undefined): string {
 }
 
 /**
+ * Fill in omitted `token` (`TURBO_TOKEN`) and `signatureKey` (`TURBO_REMOTE_CACHE_SIGNATURE_KEY`)
+ * from an environment lookup (e.g. `ctx.env`). Explicit properties (including `token: fromEnv("...")`
+ * or `token: ""`) are preserved verbatim without fallback.
+ */
+export function resolveCacheConfig(
+  cache: TurboCacheConfig,
+  env?: (name: string) => string | undefined,
+): TurboCacheConfig {
+  if (!env) return cache;
+  const token = Object.hasOwn(cache, "token") ? cache.token : env("TURBO_TOKEN");
+  const signatureKey = Object.hasOwn(cache, "signatureKey")
+    ? cache.signatureKey
+    : env("TURBO_REMOTE_CACHE_SIGNATURE_KEY");
+  return {
+    ...cache,
+    ...(token !== undefined ? { token } : {}),
+    ...(signatureKey !== undefined ? { signatureKey } : {}),
+  };
+}
+
+/**
  * Resolve Turborepo remote cache environment variables from config.
  * When `token` is unset and `allowAnonymous` is false, logs a notice to stderr and returns `{}`
  * so forks and unauthenticated checkouts continue to work without failing. Never logs secrets.
@@ -133,9 +156,10 @@ export function resolveCacheEnv(
 ): Record<string, string> {
   if (!cache) return {};
 
-  const url = normalizeCacheUrl(cache.url);
-  const token = cache.token?.trim();
-  if (!token && !cache.allowAnonymous) {
+  const resolved = resolveCacheConfig(cache, options.env);
+  const url = normalizeCacheUrl(resolved.url);
+  const token = resolved.token?.trim();
+  if (!token && !resolved.allowAnonymous) {
     if (!options.silent) {
       const write = options.log ?? log;
       write(
@@ -147,19 +171,19 @@ export function resolveCacheEnv(
 
   const env: Record<string, string> = {
     TURBO_API: url,
-    TURBO_TEAM: resolveTeam(cache.team),
+    TURBO_TEAM: resolveTeam(resolved.team),
   };
 
   if (token) env.TURBO_TOKEN = token;
 
-  const signatureKey = cache.signatureKey?.trim();
+  const signatureKey = resolved.signatureKey?.trim();
   if (signatureKey) env.TURBO_REMOTE_CACHE_SIGNATURE_KEY = signatureKey;
 
-  if (cache.timeoutSeconds !== undefined) {
-    env.TURBO_REMOTE_CACHE_TIMEOUT = String(cache.timeoutSeconds);
+  if (resolved.timeoutSeconds !== undefined) {
+    env.TURBO_REMOTE_CACHE_TIMEOUT = String(resolved.timeoutSeconds);
   }
-  if (cache.uploadTimeoutSeconds !== undefined) {
-    env.TURBO_REMOTE_CACHE_UPLOAD_TIMEOUT = String(cache.uploadTimeoutSeconds);
+  if (resolved.uploadTimeoutSeconds !== undefined) {
+    env.TURBO_REMOTE_CACHE_UPLOAD_TIMEOUT = String(resolved.uploadTimeoutSeconds);
   }
 
   return env;
@@ -394,7 +418,7 @@ export async function probeCache(
   }
 }
 
-function validateCloudflareName(value: string, label: string): string {
+export function validateCloudflareName(value: string, label: string): string {
   const trimmed = value.trim();
   if (!CLOUDFLARE_NAME_RE.test(trimmed)) {
     throw new Error(`Invalid ${label} "${value}": must be 1–63 lowercase letters, digits, or hyphens (starting with a letter or digit).`);

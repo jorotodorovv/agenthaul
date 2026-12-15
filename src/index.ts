@@ -89,7 +89,7 @@ export type { SecretFinding, SecretScanOptions, SecretScanConfig } from "./core/
 export { uploadTree } from "./core/workspace.js";
 export { localEnv, fromEnv } from "./core/env.js";
 export { quote } from "./core/shell.js";
-export { normalizeCacheUrl, resolveCacheEnv, probeCache, scaffoldCloudflareCache } from "./core/cache.js";
+export { normalizeCacheUrl, resolveCacheConfig, resolveCacheEnv, probeCache, scaffoldCloudflareCache } from "./core/cache.js";
 export type {
   TurboCacheConfig,
   ResolveCacheEnvOptions,
@@ -99,6 +99,20 @@ export type {
   ScaffoldCloudflareCacheOptions,
   ScaffoldResult,
 } from "./core/cache.js";
+export {
+  deployCloudflareCache,
+  inferWorkerNameFromUrl,
+  loadBundledWorkerScript,
+  parseTeamsList,
+  writeTokenToEnvLocal,
+} from "./core/cache-deploy.js";
+export type {
+  CacheDeployMethod,
+  CacheDeployTokenAction,
+  DeployCloudflareCacheOptions,
+  DeployCloudflareCacheResult,
+  WranglerRunner,
+} from "./core/cache-deploy.js";
 
 export { runCheck, type CheckResult } from "./presets/check.js";
 export { runRemote, type RunOptions } from "./presets/run.js";

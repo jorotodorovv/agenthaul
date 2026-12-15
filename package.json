@@ -78,7 +78,7 @@
     "node": ">=22"
   },
   "scripts": {
-    "build": "rm -rf dist && tsc -p tsconfig.build.json && chmod +x dist/cli.js",
+    "build": "rm -rf dist && tsc -p tsconfig.build.json && tsc -p tsconfig.worker.json && mv dist/workers/index.js dist/workers/cloudflare-turbo-cache.mjs && chmod +x dist/cli.js",
     "typecheck": "tsc --noEmit",
     "lint": "oxlint",
     "knip": "knip",

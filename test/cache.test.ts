@@ -15,6 +15,7 @@ import { makeCtx, validateConfig, type CheckConfig } from "../src/config.js";
 import {
   normalizeCacheUrl,
   probeCache,
+  resolveCacheConfig,
   resolveCacheEnv,
   scaffoldCloudflareCache,
   type TurboCacheConfig,
@@ -210,6 +211,40 @@ describe("resolveCacheEnv", () => {
       TURBO_REMOTE_CACHE_UPLOAD_TIMEOUT: "90",
     });
   });
+
+  test("defaults omitted token and signatureKey from env lookup while preserving explicit properties", () => {
+    const fakeEnv = (name: string) =>
+      ({
+        TURBO_TOKEN: "env-default-token",
+        TURBO_REMOTE_CACHE_SIGNATURE_KEY: "env-default-sig",
+      })[name];
+
+    // Omitted keys pick up TURBO_TOKEN and TURBO_REMOTE_CACHE_SIGNATURE_KEY.
+    const defaulted = resolveCacheEnv({ url: "https://turbo.example.workers.dev", team: "acme" }, { env: fakeEnv });
+    expect(defaulted).toEqual({
+      TURBO_API: "https://turbo.example.workers.dev",
+      TURBO_TEAM: "acme",
+      TURBO_TOKEN: "env-default-token",
+      TURBO_REMOTE_CACHE_SIGNATURE_KEY: "env-default-sig",
+    });
+
+    // Explicit `token: undefined` (e.g. `token: fromEnv("CUSTOM_VAR")` when unset) does NOT fall back.
+    const notices: string[] = [];
+    const explicitUnset = resolveCacheEnv(
+      { url: "https://turbo.example.workers.dev", token: undefined },
+      { env: fakeEnv, log: (m) => notices.push(m) },
+    );
+    expect(explicitUnset).toEqual({});
+    expect(notices.length).toBe(1);
+
+    // resolveCacheConfig preserves explicit values verbatim.
+    const resolved = resolveCacheConfig(
+      { url: "https://turbo.example.workers.dev", token: "explicit-token" },
+      fakeEnv,
+    );
+    expect(resolved.token).toBe("explicit-token");
+    expect(resolved.signatureKey).toBe("env-default-sig");
+  });
 });
 
 describe("config validation for cache", () => {
@@ -305,6 +340,31 @@ describe("presets cache env injection", () => {
     );
     expect(code).toBe(0);
     expect(readFileSync(outFile, "utf8").trim()).toBe("https://turbo.example.workers.dev|custom-run-team|run-token-123");
+  });
+
+  test("runCheck automatically defaults omitted cache token and signatureKey from .env.local", async () => {
+    const root = gitRepo(
+      { "a.txt": "1" },
+      { ".env.local": "TURBO_TOKEN=dotenv-token-42\nTURBO_REMOTE_CACHE_SIGNATURE_KEY=dotenv-sig-99\n" },
+    );
+    const home = tempDir();
+    const provider = localProvider(home);
+    const logsDir = tempDir();
+    const outFile = join(home, "auto-cache-env.txt");
+    const config: CheckConfig = {
+      machine: { provider, persistent: { name: "local" }, queue: false },
+      steps: {
+        inspect: `printf '%s|%s|%s|%s\n' "$TURBO_API" "$TURBO_TEAM" "$TURBO_TOKEN" "$TURBO_REMOTE_CACHE_SIGNATURE_KEY" > ${outFile}`,
+      },
+    };
+    const res = await runCheck(config, makeCtx(root), [], {
+      logsDir,
+      cache: { url: "https://turbo.example.workers.dev/", team: "acme" },
+    });
+    expect(res.ok).toBe(true);
+    expect(readFileSync(outFile, "utf8").trim()).toBe(
+      "https://turbo.example.workers.dev|acme|dotenv-token-42|dotenv-sig-99",
+    );
   });
 });
 

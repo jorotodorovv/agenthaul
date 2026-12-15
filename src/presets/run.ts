@@ -30,7 +30,7 @@ export interface RunOptions {
 export async function runRemote(spec: MachineSpec, ctx: Ctx, options: RunOptions): Promise<number> {
   const started = Date.now();
   const timeoutMinutes = options.timeoutMinutes ?? 30;
-  const cacheEnv = resolveCacheEnv(options.cache);
+  const cacheEnv = resolveCacheEnv(options.cache, { env: ctx.env });
   const machine = await acquire(spec, "run");
   const lease = isPersistent(spec) && spec.queue !== false
     ? await takeLease(machine, MACHINE_QUEUE, { leaseMinutes: timeoutMinutes + 5 })
