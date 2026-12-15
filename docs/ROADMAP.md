@@ -70,7 +70,8 @@ Status: **v0.1** shipped, **next** (v0.2), **later**, **no** (non-goal). "Plugs 
 | Phone images on other KVM hosts (SSH, Instabox snapshots) and a docker-android image option | later | budtmo/docker-android, redroid |
 | Expo Simulators as an optional phone backend | later | EAS Simulators REST API |
 | Real devices | no | BrowserStack, Sauce Labs, AWS Device Farm, Mobile Next Cloud (escalation path) |
-| iOS Simulator via batch CI runners (`ios init`/`run`/`check`/`exec` on GitHub Actions & Codemagic; interactive macOS VMs remain out of scope) | v0.2 | Expo Simulators, Limrun, Codemagic, GitHub Actions |
+| iOS Simulator via batch CI runners (`ios init`/`run`/`check`/`exec` on GitHub Actions & Codemagic) | v0.2 | Expo Simulators, Limrun, Codemagic, GitHub Actions |
+| Interactive iOS phone: macOS provider + simulator primitives (boot, install `.app`, deep link, `ui`/`tap`, `simctl io screenshot`, Maestro, publish) at parity with Android `phone verify` | later | Mobilebox, Bitrise RDE, Namespace, Scaleway/owned Mac mini + Tart |
 
 ### Artifacts, sinks and reporters
 
@@ -126,7 +127,36 @@ agenthaul talks to each machine provider through a small interface of its own (`
 
 The cost: every new provider is a file agenthaul maintains, so additional clouds (E2B, Daytona, etc.) are added only as someone writes and tests them against `conformance/suite.ts`.
 
+## iOS-capable machines (researched 2026-12-16)
+
+The phone leg is Android-only today. iOS needs a macOS machine, and Apple licensing governs the options: macOS only on Apple hardware, at most 2 macOS VMs per host, and leasing macOS to third parties has a 24-hour minimum. There is no cheap-Linux path to iOS simulators (exe.dev, boat.dev, Agent 37, zipbox, shellbox, Hetzner have no macOS) and no free interactive iOS phone — free means CI minutes or trial credit. Everything below is a simulator, not a real device.
+
+Free / trial:
+
+| Option | What you get | Catch |
+|---|---|---|
+| GitHub macOS runners | Unlimited minutes on public repos; ~193 min/mo private free, then $0.062/min; Xcode + Simulator | CI-only, no SSH machine; tmate-style remote access breaches GitHub Terms |
+| Codemagic / Bitrise Hobby / Blacksmith free tiers | 500 / 500 / ~150 macOS min/mo | CI-only pipelines |
+| Daytona $200 credit | macOS VM, Xcode + simulator, SDK/SSH | ~$60/day after credit (24h reservation); good for prototyping the provider interface |
+| Mobilebox free | 15 iOS simulator minutes + $2 credit, no card | Tiny; enough to spike a wrapper |
+
+Paid, ranked by fit for the `Provider` interface (vendor prices checked 2026-12-16; verify live before implementing):
+
+| Option | Price | Shape |
+|---|---|---|
+| Mobilebox | iOS simulator $0.03/min, per-second, $10/mo plan floor | REST + hosted MCP, park/clone, same API for Android and iOS. Their Maestro runner is Android-only, so Maestro-on-iOS is agenthaul's value-add. Assert returned platform: `device:"real"` on iOS silently runs a simulator |
+| Bitrise RDE | From $20/mo incl. 480 min/OS; macOS overage $0.0288/min | SSH/API/CLI/MCP, persistent disk, bootable simulator with browser preview; purpose-built interactive Mac |
+| Namespace | macOS $0.04-0.06/min | SDK/CLI/MCP, SSH, snapshots, suspend/wake, newer silicon, Xcode selectors |
+| Scaleway Mac mini + Tart | M4 16GB EUR0.22/h, 24h minimum (EUR5.28/day), Paris | Dedicated Apple silicon, REST + SSH; Tart inside for OCI golden image and clone-per-job (max 2 VMs) |
+| Owned Mac mini + Tart/Orchard | ~$599 hardware, ~$17/mo amortized | Cheapest steady-state, best persistence; you own uptime, network and updates |
+| Expo Simulators | $0.10/min iOS and Android, paid plan required | No park/clone/persistence; only compelling if already paying for EAS |
+
+CI-only, not phone primitives: GitHub/Blacksmith/Namespace/Bitrise/Codemagic runners and Maestro Cloud ($250/device/mo batch runs). Keep them as `check` backends; do not build interactive access on Actions.
+
+Proposed shape: a generic macOS machine provider first (Bitrise RDE or Namespace) so `check`/`run`/`phone` share one API, simulator primitives mirroring the Android phone (boot, install simulator `.app`, open deep link, `ui`/`tap` by label, `simctl io screenshot`, Maestro with Java 17 + Xcode + simulator runtime prebaked, publish to existing sinks), a Mobilebox wrapper as the cheapest phone-only leg, and a Tart golden-image recipe (Xcode + runtime + JDK 17 + Maestro) that maps identically onto Scaleway, MacStadium, AWS EC2 Mac and an owned mini.
+
 ## Risks seen in the market
 
 - Cloud vendors shut down or change free tiers without notice. Keep providers and sinks pluggable and local-first.
 - Expo Simulators targets the same Expo teams with a hosted phone. agenthaul's answer is cost, ownership and the combined check, phone and evidence pipeline.
+
