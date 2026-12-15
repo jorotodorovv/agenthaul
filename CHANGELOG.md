@@ -1,5 +1,43 @@
 # Changelog
 
+## [0.3.0](https://github.com/jorotodorovv/agenthaul/compare/v0.2.6...v0.3.0) (2026-12-15)
+
+
+### ⚠ BREAKING CHANGES
+
+* import providers from agenthaul/freestyle, agenthaul/instabox and agenthaul/ssh; persistent specs take id or name (no key).
+
+### Features
+
+* add Zod boundary validation, strict quality gates, incremental sync, and parallel checks ([6231b51](https://github.com/jorotodorovv/agenthaul/commit/6231b51a6dc1a2289ebf693c16cfa446c7672a79))
+* add Zod validation, strict lint/knip/TS guardrails, incremental sync, and parallel checks ([aa6357b](https://github.com/jorotodorovv/agenthaul/commit/aa6357b88b333ca7119f3d3e952cb552a899ce81))
+* agenthaul v0.1 - remote checks, cloud phone and artifact publishing ([7557212](https://github.com/jorotodorovv/agenthaul/commit/75572122550b0e310e4438eb0da2aa3d1be3fa5f))
+* **cache:** add Turborepo remote cache and Cloudflare R2 template ([#12](https://github.com/jorotodorovv/agenthaul/issues/12)) ([03b625e](https://github.com/jorotodorovv/agenthaul/commit/03b625e19d72282c32bf32b54590f7a1e8651c37))
+* **codespaces:** add GitHub Codespaces provider ([dfae291](https://github.com/jorotodorovv/agenthaul/commit/dfae291c04ae3f4d2e0fb6f4bd088131f5a88a5d))
+* **codespaces:** add GitHub Codespaces provider ([31526d1](https://github.com/jorotodorovv/agenthaul/commit/31526d1e54510940063f5fda53b60c6f0240ae2a))
+* **ios:** add batch CI runner contract and iOS simulator preset ([#8](https://github.com/jorotodorovv/agenthaul/issues/8)) ([39d98ec](https://github.com/jorotodorovv/agenthaul/commit/39d98ec0d492d71366f6c2b169d4997ba1803da1))
+* **mcp:** add MCP stdio server, phone.prepare, phone verify, and custom tools ([#13](https://github.com/jorotodorovv/agenthaul/issues/13)) ([9b9aee3](https://github.com/jorotodorovv/agenthaul/commit/9b9aee37e7f0d88e78c74566520f79e2117507d8))
+* **modal:** add Modal sandbox provider ([b7a40e1](https://github.com/jorotodorovv/agenthaul/commit/b7a40e1b1fcc934171a242349a799e1815028bc9))
+* **modal:** add Modal sandbox provider ([3904e5d](https://github.com/jorotodorovv/agenthaul/commit/3904e5db2ce09cc1b444e1586e7feef3d3798d52))
+* **reaper:** list and delete expired agenthaul-labelled machines ([6a7d661](https://github.com/jorotodorovv/agenthaul/commit/6a7d661d68d74350324b90544b03539efe70bc8e))
+* **reaper:** list and delete expired agenthaul-labelled machines ([e9af095](https://github.com/jorotodorovv/agenthaul/commit/e9af095f29d7d85fa42577d3ad5a852c061640d4))
+* **release:** mirror releases to GitHub Packages ([de73eb7](https://github.com/jorotodorovv/agenthaul/commit/de73eb7f52e25e882b9e05d4d3a92e0dfd447a99))
+* **release:** mirror releases to GitHub Packages ([e7ddc33](https://github.com/jorotodorovv/agenthaul/commit/e7ddc3356e51ae8050a99e7278333b1ebccb6732))
+* **sync:** add pre-upload secret scan before syncing working trees ([#25](https://github.com/jorotodorovv/agenthaul/issues/25)) ([a24aa91](https://github.com/jorotodorovv/agenthaul/commit/a24aa91d5fc5c6bf556eef15f5790386454816cc))
+* **usage:** add local usage ledger and free-tier budget summary ([#19](https://github.com/jorotodorovv/agenthaul/issues/19)) ([050240e](https://github.com/jorotodorovv/agenthaul/commit/050240ee9df5cc7b077afeb659986d02156f3af0))
+
+
+### Bug Fixes
+
+* build dist on prepublish, bump 0.2.6 ([#9](https://github.com/jorotodorovv/agenthaul/issues/9)) ([0d6fd64](https://github.com/jorotodorovv/agenthaul/commit/0d6fd6479f49ce3ac2362489dcc601f04823c704))
+* **instabox:** accept null operation error in API responses ([dc143e7](https://github.com/jorotodorovv/agenthaul/commit/dc143e785b531cea5cb2a0a65caede1357bc5dfb))
+* **phone:** pass adb and type arguments through untouched; detect flows Maestro runs ([14f3598](https://github.com/jorotodorovv/agenthaul/commit/14f3598a098deec58dbe3021ddc8d4e2bac1db82))
+
+
+### Code Refactoring
+
+* own direct provider layer ([73752d6](https://github.com/jorotodorovv/agenthaul/commit/73752d6bd0248c0e3a41fd1b98fcfd564d45afbd))
+
 ## [0.2.5](https://github.com/jorotodorovv/agenthaul/compare/v0.2.4...v0.2.5) (2026-12-13)
 
 
