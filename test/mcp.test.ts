@@ -356,6 +356,43 @@ describe("MCP tools/call execution, images, validation, and auto-cleanup", () =>
     expect(fake.destroyed).toEqual(["phone-vm-1", "phone-vm-2"]);
   });
 
+  test("agenthaul_phone_verify supports keepOnFailure and returns kept machineId on failure", async () => {
+    const root = tempDir();
+    const fake = fakePhoneProvider({
+      uiXml: '<hierarchy><node text="Home" bounds="[0,0][100,100]" /></hierarchy>',
+    });
+    const config: AgenthaulConfig = {
+      phone: { machine: { provider: fake.provider, from: "snap", lifetimeMinutes: 15 } },
+    };
+
+    const { responses } = await runStdioSession(config, root, [
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "agenthaul_phone_verify",
+          arguments: {
+            steps: [{ action: "tap", label: "MissingButton", retries: 1, delayMs: 1 }],
+            keepOnFailure: true,
+          },
+        },
+      }),
+    ]);
+
+    const res = responses[0]!.result as McpToolResult;
+    expect(res.isError).toBe(true);
+    const body = JSON.parse((res.content[0] as { type: "text"; text: string }).text) as {
+      ok: boolean;
+      kept?: boolean;
+      machineId?: string;
+    };
+    expect(body.ok).toBe(false);
+    expect(body.kept).toBe(true);
+    expect(body.machineId).toBe("phone-vm-1");
+    expect(fake.destroyed).toEqual([]);
+  });
+
   test("tracks interactive phone sessions and auto-destroys leaked open phones when stdin closes", async () => {
     const root = tempDir();
     const fake = fakePhoneProvider({

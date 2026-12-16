@@ -21,7 +21,7 @@ Flags for agenthaul itself go before `--`. Everything after `--` belongs to the 
 | --- | --- |
 | `phone up [--no-prepare] [--arg k=v]` | Boots a phone (Quick Boot snapshot, cold boot fallback, then optional `phone.prepare`) and prints its id. |
 | `phone down <id>` | Deletes the phone. |
-| `phone verify [flow] [--pr n] [--sink name] [--title text] [--prefix path] [--fail-on text]... [--out dir] [--no-prepare] [--arg k=v]...` | Atomic verification: `phone up` (with `prepare`), Maestro, `logcat --fail-on`, `publish` (when `--pr` or `--sink` is set and screenshots exist), and a guaranteed `phone down` on every path. |
+| `phone verify [flow] [--pr n] [--sink name] [--title text] [--prefix path] [--fail-on text]... [--out dir] [--no-prepare] [--keep-on-failure] [--arg k=v]...` | Atomic verification: `phone up` (with `prepare`), Maestro, `logcat --fail-on`, `publish` (when `--pr` or `--sink` is set and screenshots exist), and a guaranteed `phone down` on every path (unless `--keep-on-failure` keeps the VM running on failure for debugging). |
 | `phone open <id> <url>` | Opens an `exp://` or deep link in Expo Go (`--browser` for the default handler). |
 | `phone ui <id>` | Lists labels with tap points. Password fields read `[password]`. |
 | `phone tap <id> <label> [n] [--retries n] [--retry-delay-ms ms]` | Taps the nth exact match, waiting for it and dismissing "isn't responding" dialogs. Retries 5 times, 1000 ms apart, by default. |

@@ -24,7 +24,7 @@ Progress goes to stderr and results to stdout, so `vm=$(agenthaul phone up)` wor
 bunx agenthaul phone verify .maestro/smoke.yaml --arg url=exp://... --fail-on "Error" --pr 123
 ```
 
-`phone verify` is atomic: boot (with optional `phone.prepare` setup), run Maestro flows, check `logcat` for failure text, publish screenshots to the PR, and guarantee `phone down` on every path.
+`phone verify` is atomic: boot (with optional `phone.prepare` setup), run Maestro flows, check `logcat` for failure text, publish screenshots to the PR, and guarantee `phone down` on every path. Pass `--keep-on-failure` when debugging a failing Maestro selector to keep the booted VM running after a failure until you call `phone down <id>`.
 
 ## Publish evidence
 

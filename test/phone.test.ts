@@ -2,10 +2,11 @@ import { describe, expect, test } from "bun:test";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
+import { makeCtx, validateConfig } from "../src/config.js";
 import { Machine } from "../src/core/machine.js";
 import { anrButton, decode, findNode, formatNodes, parseUiDump, splitAt } from "../src/presets/phone/ui.js";
-import { asUser, packFlows, Phone } from "../src/presets/phone/index.js";
-import { localProvider, tempDir } from "./helpers.js";
+import { asUser, packFlows, Phone, phoneDefaults } from "../src/presets/phone/index.js";
+import { fakePhoneProvider, localProvider, tempDir } from "./helpers.js";
 
 const node = (attrs: string) => `<node index="0" ${attrs} class="x" />`;
 
@@ -38,11 +39,19 @@ describe("ui dump", () => {
     expect(findNode(nodes, "Discover", 2)).toEqual({ x: 100, y: 2050, label: "Discover" });
     expect(findNode(nodes, "Discover", 3)).toBeUndefined();
   });
-  test("ANR dialog: Wait before Close app", () => {
+  test("ANR dialog: Wait before Close app, curly apostrophe, and keeps stopping", () => {
     const anr = parseUiDump(
       [node('text="App isn&apos;t responding" bounds="[0,0][10,10]"'), node('text="Close app" bounds="[0,20][10,30]"'), node('text="Wait" bounds="[0,40][10,50]"')].join(""),
     );
     expect(anrButton(anr)?.label).toBe("Wait");
+    const curly = parseUiDump(
+      [node('text="System UI isn\u2019t responding" bounds="[0,0][10,10]"'), node('text="Wait" bounds="[0,40][10,50]"')].join(""),
+    );
+    expect(anrButton(curly)?.label).toBe("Wait");
+    const crash = parseUiDump(
+      [node('text="System UI keeps stopping" bounds="[0,0][10,10]"'), node('text="Close app" bounds="[0,20][10,30]"')].join(""),
+    );
+    expect(anrButton(crash)?.label).toBe("Close app");
     expect(anrButton(nodes)).toBeUndefined();
     expect(decode("a&quot;b&apos;c&lt;d&gt;")).toBe(`a"b'c<d>`);
   });
@@ -125,5 +134,195 @@ describe("Phone.tap", () => {
     expect(taps).toEqual([[20, 30]]);
 
     await expect(phone.tap("Missing", 1, { retries: 2, delayMs: 1 })).rejects.toThrow(/No element labelled "Missing"/);
+  });
+});
+
+describe("Phone.boot and Quick Boot", () => {
+  test("phoneDefaults and validateConfig support quickBoot: false and boot timeouts", () => {
+    const fake = fakePhoneProvider();
+    expect(phoneDefaults({ machine: { provider: fake.provider } })).toMatchObject({
+      quickBoot: "ready",
+      quickBootTimeoutSeconds: 45,
+      bootTimeoutSeconds: 300,
+    });
+    expect(
+      phoneDefaults({
+        machine: { provider: fake.provider },
+        quickBoot: false,
+        quickBootTimeoutSeconds: 30,
+        bootTimeoutSeconds: 420,
+      }),
+    ).toMatchObject({
+      quickBoot: false,
+      quickBootTimeoutSeconds: 30,
+      bootTimeoutSeconds: 420,
+    });
+
+    expect(() =>
+      validateConfig(
+        {
+          phone: {
+            machine: { provider: fake.provider, from: "snap", lifetimeMinutes: 30 },
+            quickBoot: false,
+            quickBootTimeoutSeconds: 30,
+            bootTimeoutSeconds: 420,
+          },
+        },
+        "test.ts",
+      ),
+    ).not.toThrow();
+
+    expect(() =>
+      validateConfig(
+        {
+          phone: {
+            machine: { provider: fake.provider, from: "snap", lifetimeMinutes: 30 },
+            quickBoot: true,
+          },
+        },
+        "test.ts",
+      ),
+    ).toThrow(/Invalid test\.ts: phone\.quickBoot/);
+
+    expect(() =>
+      validateConfig(
+        {
+          phone: {
+            machine: { provider: fake.provider, from: "snap", lifetimeMinutes: 30 },
+            bootTimeoutSeconds: 0,
+          },
+        },
+        "test.ts",
+      ),
+    ).toThrow(/Invalid test\.ts: phone\.bootTimeoutSeconds/);
+  });
+
+  test("quickBoot: false skips snapshot check and cold boots directly with lock cleanup and configured timeout", async () => {
+    const root = tempDir();
+    const fake = fakePhoneProvider();
+    const machine = new Machine(fake.provider, "phone-vm-1", true);
+    const phone = new Phone(
+      machine,
+      {
+        machine: { provider: fake.provider, from: "snap", lifetimeMinutes: 15 },
+        quickBoot: false,
+        bootTimeoutSeconds: 420,
+      },
+      makeCtx(root),
+    );
+
+    await phone.boot();
+
+    expect(fake.scripts.some((s) => s.includes("snapshot.pb"))).toBe(false);
+    expect(fake.scripts.some((s) => s.includes("-snapshot ready"))).toBe(false);
+    expect(fake.scripts.some((s) => s.includes("*.lock"))).toBe(true);
+    expect(fake.scripts.some((s) => s.includes("-no-snapshot"))).toBe(true);
+    expect(fake.scripts.some((s) => s.includes("SECONDS + 420"))).toBe(true);
+  });
+
+  test("Quick Boot fallback waits for qemu-system exit, kills adb server, and clears AVD *.lock files before cold boot", async () => {
+    const root = tempDir();
+    let waitCalls = 0;
+    const fake = fakePhoneProvider({
+      onExec: (_id, script) => {
+        if (script.includes("sys.boot_completed")) {
+          waitCalls += 1;
+          if (waitCalls === 1) {
+            return { code: 1, stdout: "", stderr: "Not booted and online after 35s.\n", timedOut: false };
+          }
+          return { code: 0, stdout: "", stderr: "", timedOut: false };
+        }
+        return undefined;
+      },
+    });
+    const machine = new Machine(fake.provider, "phone-vm-1", true);
+    const phone = new Phone(
+      machine,
+      {
+        machine: { provider: fake.provider, from: "snap", lifetimeMinutes: 15 },
+        quickBootTimeoutSeconds: 35,
+        bootTimeoutSeconds: 240,
+      },
+      makeCtx(root),
+    );
+
+    await phone.boot();
+
+    expect(waitCalls).toBe(2);
+    const qbWaitIdx = fake.scripts.findIndex((s) => s.includes("SECONDS + 35"));
+    const stopIdx = fake.scripts.findIndex(
+      (s) => s.includes("systemctl stop agenthaul-emulator") && s.includes("while pgrep -f '[q]emu-system'") && s.includes("*.lock") && s.includes("kill-server"),
+    );
+    const coldStartIdx = fake.scripts.findIndex((s) => s.includes("-no-snapshot ") && !s.includes("-no-snapshot-save") && s.includes("systemd-run"));
+    const coldWaitIdx = fake.scripts.findIndex((s) => s.includes("SECONDS + 240"));
+    expect(qbWaitIdx).toBeGreaterThanOrEqual(0);
+    expect(stopIdx).toBeGreaterThan(qbWaitIdx);
+    expect(coldStartIdx).toBeGreaterThan(stopIdx);
+    expect(coldWaitIdx).toBeGreaterThan(coldStartIdx);
+  });
+
+  test("boot failure includes adb devices and journalctl / emulator log tail in the thrown error", async () => {
+    const root = tempDir();
+    const fake = fakePhoneProvider({
+      onExec: (_id, script) => {
+        if (script.includes("sys.boot_completed")) {
+          return { code: 2, stdout: "", stderr: "The emulator stopped before it finished booting.\n", timedOut: false };
+        }
+        if (script.includes("journalctl -u agenthaul-emulator")) {
+          return {
+            code: 0,
+            stdout: "=== adb devices ===\nemulator-5554\toffline\n=== emulator log ===\nERROR | Running multiple emulators with the same AVD\n",
+            stderr: "",
+            timedOut: false,
+          };
+        }
+        return undefined;
+      },
+    });
+    const machine = new Machine(fake.provider, "phone-vm-1", true);
+    const phone = new Phone(
+      machine,
+      { machine: { provider: fake.provider, from: "snap", lifetimeMinutes: 15 }, quickBoot: false },
+      makeCtx(root),
+    );
+
+    const err = await phone.boot().catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).toContain("Phone did not boot:");
+    expect((err as Error).message).toContain("emulator-5554\toffline");
+    expect((err as Error).message).toContain("Running multiple emulators with the same AVD");
+  });
+
+  test("Phone.boot() and Phone.maestro() dismiss System UI ANR dialogs automatically", async () => {
+    const root = tempDir();
+    mkdirSync(join(root, ".maestro"), { recursive: true });
+    writeFileSync(join(root, ".maestro/smoke.yaml"), "appId: ${APP_ID}\n");
+
+    let uiCall = 0;
+    const fake = fakePhoneProvider({
+      uiXml: () => {
+        uiCall += 1;
+        if (uiCall === 1 || uiCall === 3) {
+          return '<hierarchy><node text="System UI isn&apos;t responding" bounds="[0,0][100,50]" /><node text="Wait" bounds="[100,200][300,260]" /></hierarchy>';
+        }
+        return '<hierarchy><node text="Home" bounds="[0,0][100,100]" /></hierarchy>';
+      },
+    });
+    const machine = new Machine(fake.provider, "phone-vm-1", true);
+    const phone = new Phone(
+      machine,
+      { machine: { provider: fake.provider, from: "snap", lifetimeMinutes: 15 }, quickBoot: false },
+      makeCtx(root),
+    );
+
+    await phone.boot();
+    expect(fake.events.filter((e) => e === "adb:tap")).toHaveLength(1);
+    expect(fake.scripts.some((s) => s.includes("input tap 200 230"))).toBe(true);
+
+    await phone.maestro(".maestro/smoke.yaml");
+    expect(fake.events.filter((e) => e === "adb:tap")).toHaveLength(2);
+    const secondTapIdx = fake.events.lastIndexOf("adb:tap");
+    const jobStartIdx = fake.events.indexOf("job:start");
+    expect(secondTapIdx).toBeLessThan(jobStartIdx);
   });
 });

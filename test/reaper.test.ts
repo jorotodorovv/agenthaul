@@ -11,9 +11,10 @@ import {
 } from "../src/core/machine.js";
 import { ProviderError, type CreateInput, type ListedMachine, type Provider } from "../src/core/provider.js";
 import { formatDuration, formatReapTable, reap, reapSpecs, resolveExpiry, specsFromConfig } from "../src/core/reaper.js";
+import { listActiveSessions, registerActiveSession } from "../src/core/usage.js";
 import { main, parseArgs } from "../src/cli.js";
 import type { AgenthaulConfig } from "../src/config.js";
-import { gitRepo } from "./helpers.js";
+import { gitRepo, tempDir } from "./helpers.js";
 
 function mockProvider(options: {
   name: string;
@@ -516,5 +517,75 @@ export default {
     const parsedAll = JSON.parse(allRes.stdout) as { deleted: { id: string }[]; machines: { id: string; persistent: boolean }[] };
     expect(parsedAll.deleted.map((m) => m.id)).toEqual(["vm-live"]);
     expect(parsedAll.machines.find((m) => m.id === "vm-persist")?.persistent).toBe(true);
+  });
+
+  test("CLI reap --list reports stale local session markers and reap prunes them", async () => {
+    const dir = gitRepo({ "README.md": "x" });
+    const ledgerPath = join(tempDir(), "usage.jsonl");
+    const cfgPath = join(dir, "agenthaul.config.mjs");
+    writeFileSync(
+      cfgPath,
+      `
+const provider = {
+  name: "fake",
+  maxExecMs: 60000,
+  async create() { return "x"; },
+  async lookup() { return { id: "x", state: "running" }; },
+  async wake() {},
+  async exec() { return { code: 0, stdout: "", stderr: "", timedOut: false }; },
+  async write() {},
+  async read() { return new Uint8Array(); },
+  async list() { return []; },
+  async destroy() {},
+};
+export default {
+  phone: { machine: { provider, lifetimeMinutes: 60 } },
+  usage: { ledgerPath: ${JSON.stringify(ledgerPath)} },
+};
+`,
+    );
+
+    registerActiveSession({
+      sessionId: "stale-cli-1",
+      provider: "fake",
+      machineId: "vm-vanished",
+      purpose: "phone",
+      mode: "ephemeral",
+      startedAt: "2026-12-10T10:00:00.000Z",
+      expiresAt: "2026-12-10T11:00:00.000Z",
+      ledgerPath,
+    });
+
+    const runCli = async (argv: string[]) => {
+      let stdout = "";
+      let stderr = "";
+      const origOut = process.stdout.write.bind(process.stdout);
+      const origErr = process.stderr.write.bind(process.stderr);
+      process.stdout.write = ((chunk: string | Uint8Array) => {
+        stdout += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+        return true;
+      }) as typeof process.stdout.write;
+      process.stderr.write = ((chunk: string | Uint8Array) => {
+        stderr += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+        return true;
+      }) as typeof process.stderr.write;
+      try {
+        const code = await main(["--config", cfgPath, ...argv]);
+        return { code, stdout, stderr };
+      } finally {
+        process.stdout.write = origOut;
+        process.stderr.write = origErr;
+      }
+    };
+
+    const listRes = await runCli(["reap", "--list"]);
+    expect(listRes.code).toBe(0);
+    expect(listRes.stderr).toContain("Found 1 stale local session marker(s)");
+    expect(listActiveSessions(ledgerPath)).toHaveLength(1);
+
+    const pruneRes = await runCli(["reap"]);
+    expect(pruneRes.code).toBe(0);
+    expect(pruneRes.stderr).toContain("Pruned 1 stale local session marker(s)");
+    expect(listActiveSessions(ledgerPath)).toHaveLength(0);
   });
 });

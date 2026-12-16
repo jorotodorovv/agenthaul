@@ -52,4 +52,4 @@ bunx agenthaul reap --all    # delete all agenthaul-labelled ephemeral machines
 bunx agenthaul reap --dry-run  # same as --list
 ```
 
-`reap` never touches persistent or unlabelled machines. Add `--json` for machine-readable output.
+`reap` never touches persistent or unlabelled machines, and also prunes stale local session markers in `~/.agenthaul/sessions/` once the provider confirms a VM no longer exists. Add `--json` for machine-readable output.

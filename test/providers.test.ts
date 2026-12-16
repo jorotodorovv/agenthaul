@@ -274,7 +274,7 @@ function fakeFreestyle(
       },
     },
   };
-  return { log, files, provider: freestyle({ client }) };
+  return { log, files, provider: freestyle({ client, retryDelayMs: 0 }) };
 }
 
 describe("freestyle provider", () => {
@@ -403,6 +403,153 @@ describe("freestyle provider", () => {
       createdAt: "2026-12-07T09:00:00.000Z",
       expiresAt: "2026-12-07T09:30:00.000Z",
     });
+  });
+
+  test("retries transient 500/503/timeout/transport errors on destroy, lookup, list, read, and exec", async () => {
+    let deleteAttempts = 0;
+    let lookupAttempts = 0;
+    let listAttempts = 0;
+    let readAttempts = 0;
+    let execAttempts = 0;
+    let createAttempts = 0;
+    const httpErr = (msg: string, status: number) => Object.assign(new Error(msg), { status });
+
+    const client: FreestyleClient = {
+      vms: {
+        async create() {
+          createAttempts += 1;
+          if (createAttempts === 1) throw httpErr("rate limited", 429);
+          return { vmId: "vm-retry" };
+        },
+        async get() {
+          lookupAttempts += 1;
+          if (lookupAttempts < 3) throw Object.assign(new Error("Request timed out"), { name: "TimeoutError" });
+          return { id: "vm-retry", state: "running" };
+        },
+        async list() {
+          listAttempts += 1;
+          if (listAttempts === 1) throw httpErr("Bad gateway", 502);
+          return { vms: [{ id: "vm-retry", state: "running" }], totalCount: 1 };
+        },
+        ref: () => ({
+          async exec() {
+            execAttempts += 1;
+            if (execAttempts === 1) throw httpErr("Service unavailable", 503);
+            if (execAttempts === 2) throw Object.assign(new TypeError("fetch failed (ECONNRESET)"), { name: "FreestyleTransportError" });
+            return { stdout: "ok", stderr: "", statusCode: 0 };
+          },
+          async start() {},
+          async delete() {
+            deleteAttempts += 1;
+            if (deleteAttempts < 3) throw httpErr("Internal server error", 500);
+            // Third attempt returns 404 (earlier attempt actually deleted it): destroy treats as success.
+            throw httpErr("not found", 404);
+          },
+          async snapshot() {},
+          fs: {
+            async writeFile() {},
+            async readFile() {
+              readAttempts += 1;
+              if (readAttempts === 1) throw httpErr("Gateway timeout", 504);
+              return new Uint8Array([42]);
+            },
+          },
+        }),
+        snapshots: {
+          async get() {
+            return { id: "s1", displayName: "d" };
+          },
+          async update() {},
+          async delete() {},
+        },
+      },
+    };
+
+    const provider = freestyle({ client, retryDelayMs: 0 });
+    expect(await provider.create({ labels: {} })).toBe("vm-retry");
+    expect(createAttempts).toBe(2);
+
+    expect(await provider.lookup({ id: "vm-retry" })).toEqual({ id: "vm-retry", state: "running" });
+    expect(lookupAttempts).toBe(3);
+
+    expect((await provider.list!()).map((m) => m.id)).toEqual(["vm-retry"]);
+    expect(listAttempts).toBe(2);
+
+    expect([...(await provider.read("vm-retry", "/tmp/x"))]).toEqual([42]);
+    expect(readAttempts).toBe(2);
+
+    expect(await provider.exec("vm-retry", "echo ok", { timeoutMs: 5_000 })).toEqual({
+      code: 0,
+      stdout: "ok",
+      stderr: "",
+      timedOut: false,
+    });
+    expect(execAttempts).toBe(3);
+
+    await provider.destroy("vm-retry");
+    expect(deleteAttempts).toBe(3);
+  });
+
+  test("bounds retries on persistent 500 and does not retry non-idempotent create 500 or exec timeout", async () => {
+    let deleteAttempts = 0;
+    let createAttempts = 0;
+    let execAttempts = 0;
+    const httpErr = (msg: string, status: number) => Object.assign(new Error(msg), { status });
+
+    const client: FreestyleClient = {
+      vms: {
+        async create() {
+          createAttempts += 1;
+          throw httpErr("Internal server error", 500);
+        },
+        async get() {
+          return { id: "vm1", state: "running" };
+        },
+        async list() {
+          return { vms: [], totalCount: 0 };
+        },
+        ref: () => ({
+          async exec() {
+            execAttempts += 1;
+            throw Object.assign(new Error("command timed out"), { name: "TimeoutError" });
+          },
+          async start() {},
+          async delete() {
+            deleteAttempts += 1;
+            throw httpErr("Internal server error", 500);
+          },
+          async snapshot() {},
+          fs: {
+            async writeFile() {},
+            async readFile() {
+              return new Uint8Array();
+            },
+          },
+        }),
+        snapshots: {
+          async get() {
+            return { id: "s1", displayName: "d" };
+          },
+          async update() {},
+          async delete() {},
+        },
+      },
+    };
+
+    const provider = freestyle({ client, retryDelayMs: 0 });
+    const delErr = await provider.destroy("vm1").catch((e: unknown) => e);
+    expect(delErr).toBeInstanceOf(ProviderError);
+    expect((delErr as ProviderError).code).toBe("unavailable");
+    expect(deleteAttempts).toBe(5); // 1 initial + 4 retries
+
+    const createErr = await provider.create({ labels: {} }).catch((e: unknown) => e);
+    expect(createErr).toBeInstanceOf(ProviderError);
+    expect(createAttempts).toBe(1); // never retries 500 on create
+
+    const execErr = await provider.exec("vm1", "sleep 9", { timeoutMs: 1_000 }).catch((e: unknown) => e);
+    expect(execErr).toBeInstanceOf(ProviderError);
+    expect((execErr as ProviderError).code).toBe("timeout");
+    expect(execAttempts).toBe(1); // never retries TimeoutError on exec
   });
 });
 

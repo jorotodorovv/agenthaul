@@ -414,4 +414,145 @@ export default {
     expect(stdoutChunks.join("").trim()).toContain("screen.png");
     expect(existsSync(join(outDir, "screen.png"))).toBe(true);
   });
+
+  test("logs loudly when destroy() fails in phoneUp and phoneVerify cleanup paths", async () => {
+    const root = tempDir();
+    const fake1 = fakePhoneProvider();
+    fake1.provider.destroy = async () => {
+      throw new Error("Freestyle VM delete failed: Internal server error");
+    };
+
+    const stderrChunks: string[] = [];
+    const origErr = process.stderr.write.bind(process.stderr);
+    process.stderr.write = ((chunk: string | Uint8Array) => {
+      stderrChunks.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
+      return true;
+    }) as typeof process.stderr.write;
+
+    try {
+      await expect(
+        phoneUp(
+          {
+            machine: { provider: fake1.provider, from: "snap-1", lifetimeMinutes: 15 },
+            prepare: () => {
+              throw new Error("prepare boom");
+            },
+          },
+          makeCtx(root),
+        ),
+      ).rejects.toThrow(/prepare boom/);
+      expect(stderrChunks.join("")).toContain("WARNING: Failed to destroy phone VM phone-vm-1");
+      expect(stderrChunks.join("")).toContain("Internal server error");
+
+      stderrChunks.length = 0;
+      const fake2 = fakePhoneProvider();
+      fake2.provider.destroy = async () => {
+        throw new Error("delete still 500");
+      };
+      const r = await phoneVerify(
+        { machine: { provider: fake2.provider, from: "snap-1", lifetimeMinutes: 15 } },
+        makeCtx(root),
+        { steps: [{ action: "ui" }] },
+      );
+      expect(r.ok).toBe(true);
+      expect(stderrChunks.join("")).toContain("WARNING: Failed to destroy phone VM phone-vm-1");
+      expect(stderrChunks.join("")).toContain("delete still 500");
+    } finally {
+      process.stderr.write = origErr;
+    }
+  });
+
+  test("keepOnFailure preserves VM on verification failure and destroys VM on success", async () => {
+    const root = tempDir();
+    mkdirSync(join(root, ".maestro"), { recursive: true });
+    writeFileSync(join(root, ".maestro/fail.yaml"), "appId: ${APP_ID}\n");
+
+    const stderrChunks: string[] = [];
+    const origErr = process.stderr.write.bind(process.stderr);
+    process.stderr.write = ((chunk: string | Uint8Array) => {
+      stderrChunks.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
+      return true;
+    }) as typeof process.stderr.write;
+
+    try {
+      const failing = fakePhoneProvider({ maestroExitCode: 1 });
+      const failed = await phoneVerify(
+        { machine: { provider: failing.provider, from: "snap-1", lifetimeMinutes: 15 } },
+        makeCtx(root),
+        { flow: ".maestro/fail.yaml", keepOnFailure: true },
+      );
+      expect(failed.ok).toBe(false);
+      expect(failed.kept).toBe(true);
+      expect(failed.machineId).toBe("phone-vm-1");
+      expect(failing.destroyed).toEqual([]);
+      expect(stderrChunks.join("")).toContain("Keeping phone VM phone-vm-1 running (--keep-on-failure)");
+
+      const passing = fakePhoneProvider({ maestroExitCode: 0 });
+      const ok = await phoneVerify(
+        { machine: { provider: passing.provider, from: "snap-1", lifetimeMinutes: 15 } },
+        makeCtx(root),
+        { flow: ".maestro/fail.yaml", keepOnFailure: true },
+      );
+      expect(ok.ok).toBe(true);
+      expect(ok.kept).toBeUndefined();
+      expect(ok.machineId).toBeUndefined();
+      expect(passing.destroyed).toEqual(["phone-vm-1"]);
+    } finally {
+      process.stderr.write = origErr;
+    }
+  });
+
+  test("CLI `agenthaul phone verify --keep-on-failure` keeps VM on failure and exits 1", async () => {
+    const root = tempDir("agenthaul-cli-keep-");
+    mkdirSync(join(root, ".maestro"), { recursive: true });
+    writeFileSync(join(root, ".maestro/fail.yaml"), "appId: ${APP_ID}\n");
+    const helpersUrl = pathToFileURL(join(process.cwd(), "test/helpers.ts")).href;
+    const configPath = join(root, "agenthaul.config.ts");
+    const statePath = join(root, "destroyed.json");
+
+    writeFileSync(
+      configPath,
+      `
+import { writeFileSync } from "node:fs";
+import { fakePhoneProvider } from ${JSON.stringify(helpersUrl)};
+
+const fake = fakePhoneProvider({ maestroExitCode: 1 });
+const origDestroy = fake.provider.destroy.bind(fake.provider);
+fake.provider.destroy = async (id) => {
+  await origDestroy(id);
+  writeFileSync(${JSON.stringify(statePath)}, JSON.stringify(fake.destroyed));
+};
+
+export default {
+  phone: {
+    machine: { provider: fake.provider, from: "snap", lifetimeMinutes: 15 },
+  },
+};
+`,
+    );
+
+    const stderrChunks: string[] = [];
+    const origErr = process.stderr.write.bind(process.stderr);
+    process.stderr.write = ((chunk: string | Uint8Array) => {
+      stderrChunks.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
+      return true;
+    }) as typeof process.stderr.write;
+
+    try {
+      const code = await main([
+        "--config",
+        configPath,
+        "phone",
+        "verify",
+        join(root, ".maestro/fail.yaml"),
+        "--keep-on-failure",
+      ]);
+      expect(code).toBe(1);
+    } finally {
+      process.stderr.write = origErr;
+    }
+
+    expect(existsSync(statePath)).toBe(false);
+    expect(stderrChunks.join("")).toContain("Keeping phone VM phone-vm-1 running (--keep-on-failure)");
+  });
 });

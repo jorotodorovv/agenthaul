@@ -50,9 +50,9 @@ export function findNode(nodes: readonly UiNode[], label: string, nth = 1): UiNo
   return nodes.filter((n) => n.label === label)[nth - 1];
 }
 
-/** When an "isn't responding" dialog shows, the button to press: Wait, else Close app. */
+/** When an "isn't responding" or "keeps stopping" dialog shows, the button to press: Wait, else Close app. */
 export function anrButton(nodes: readonly UiNode[]): UiNode | undefined {
-  if (!nodes.some((n) => n.label.includes("isn't responding"))) return undefined;
+  if (!nodes.some((n) => /isn['\u2019]t responding|keeps stopping/i.test(n.label))) return undefined;
   return nodes.find((n) => n.label === "Wait") ?? nodes.find((n) => n.label === "Close app");
 }
 

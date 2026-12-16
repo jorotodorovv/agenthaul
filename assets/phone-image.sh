@@ -12,6 +12,8 @@ MAESTRO_VERSION="${MAESTRO_VERSION:-2.13.0}"
 SDK="${HOME}/Android/Sdk"
 IMAGE="${ANDROID_SYSTEM_IMAGE:-system-images;android-35;google_apis;x86_64}"
 DEVICE="${ANDROID_DEVICE:-pixel_7}"
+ANDROID_RAM_MB="${ANDROID_RAM_MB:-3072}"
+ANDROID_CORES="${ANDROID_CORES:-2}"
 CMDLINE_TOOLS_URL="${CMDLINE_TOOLS_URL:-https://dl.google.com/android/repository/commandlinetools-linux-13114758_latest.zip}"
 
 if [ ! -e /dev/kvm ]; then
@@ -42,20 +44,26 @@ if ! "${SDK}/cmdline-tools/latest/bin/avdmanager" list avd -c | grep -Fx "${AVD}
   echo no | "${SDK}/cmdline-tools/latest/bin/avdmanager" create avd -n "${AVD}" -k "${IMAGE}" -d "${DEVICE}"
 fi
 config="${HOME}/.android/avd/${AVD}.avd/config.ini"
-sed -i -E '/^hw\.(ramSize|keyboard|gpu\.enabled|gpu\.mode) ?=/d' "${config}"
+sed -i -E '/^hw\.(ramSize|cpu\.ncore|keyboard|gpu\.enabled|gpu\.mode|camera\.back|camera\.front) ?=/d' "${config}"
 # swangle renders on the CPU and, unlike swiftshader_indirect, gives non-black screenshots in VMs.
-printf 'hw.ramSize = 4096\nhw.keyboard = yes\nhw.gpu.enabled = yes\nhw.gpu.mode = swangle_indirect\n' >> "${config}"
+# Keep guest cores/RAM below host totals (4 vCPU / 8 GiB on Freestyle) to avoid nested-KVM CPU starvation.
+printf 'hw.ramSize = %s\nhw.cpu.ncore = %s\nhw.keyboard = yes\nhw.gpu.enabled = yes\nhw.gpu.mode = swangle_indirect\nhw.camera.back = none\nhw.camera.front = none\n' \
+  "${ANDROID_RAM_MB}" "${ANDROID_CORES}" >> "${config}"
 
 adb="${SDK}/platform-tools/adb"
+rm -f "${HOME}/.android/avd/${AVD}.avd/"*.lock
 # Boot cold without overwriting default_boot, keeping `adb emu avd snapshot save` available.
 sg kvm -c "nohup ${SDK}/emulator/emulator -avd ${AVD} -no-window -no-audio -no-boot-anim -no-snapshot-load -no-snapshot-save -gpu swangle_indirect >/tmp/emulator.log 2>&1 &"
 timeout 300 "${adb}" wait-for-device
-until [ "$("${adb}" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ]; do sleep 2; done
+until [ "$(timeout 10 "${adb}" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ]; do sleep 2; done
+until timeout 10 "${adb}" shell pm path android >/dev/null 2>&1; do sleep 2; done
 "${adb}" shell settings put global window_animation_scale 0
 "${adb}" shell settings put global transition_animation_scale 0
 "${adb}" shell settings put global animator_duration_scale 0
 "${adb}" shell input keyevent KEYCODE_WAKEUP
 "${adb}" shell wm dismiss-keyguard
+# Let System UI finish initial startup before saving the Quick Boot snapshot.
+sleep 5
 
 if [ -n "${EXPO_SDK}" ]; then
   apk_url="$(curl -fsSL https://api.expo.dev/v2/versions/latest | python3 -c \
@@ -74,8 +82,18 @@ if [ "${snap_rc}" -ne 0 ] || ! printf '%s\n' "${snap_out}" | tr -d '\r' | grep -
   "${adb}" emu kill || true
   exit 1
 fi
-"${adb}" emu kill
+"${adb}" emu kill || true
+end=$((SECONDS + 30))
+while pgrep -f '[q]emu-system' >/dev/null; do
+  if [ "$SECONDS" -ge "$end" ]; then
+    pkill -9 -f '[q]emu-system' || true
+    break
+  fi
+  sleep 1
+done
 while pgrep -f '[q]emu-system' >/dev/null; do sleep 1; done
+"${adb}" kill-server >/dev/null 2>&1 || true
+rm -f "${HOME}/.android/avd/${AVD}.avd/"*.lock
 
 if [ ! -x "${HOME}/.maestro/bin/maestro" ]; then
   curl -fsSL "https://get.maestro.mobile.dev" | MAESTRO_VERSION="${MAESTRO_VERSION}" bash

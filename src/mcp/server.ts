@@ -246,12 +246,13 @@ export class McpServer {
         failOn: z.array(z.string().min(1)).optional(),
         out: z.string().min(1).optional(),
         skipPrepare: z.boolean().optional(),
+        keepOnFailure: z.boolean().optional(),
         args: z.record(z.string(), z.string()).optional(),
         includeImages: z.boolean().optional(),
       });
       this.#register(
         "agenthaul_phone_verify",
-        "Atomically boot a cloud Android phone, run prepare/act/Maestro/logcat checks, optionally publish screenshots, and destroy the VM.",
+        "Atomically boot a cloud Android phone, run prepare/act/Maestro/logcat checks, optionally publish screenshots, and destroy the VM (unless `keepOnFailure` is true and verification fails).",
         phoneVerifySchema,
         async (args) => {
           const r = await phoneVerify(config, ctx, {
@@ -264,11 +265,13 @@ export class McpServer {
             ...(args.failOn !== undefined ? { failOn: args.failOn } : {}),
             ...(args.out !== undefined ? { out: args.out } : {}),
             ...(args.skipPrepare !== undefined ? { skipPrepare: args.skipPrepare } : {}),
+            ...(args.keepOnFailure !== undefined ? { keepOnFailure: args.keepOnFailure } : {}),
             ...(args.args !== undefined ? { args: args.args } : {}),
           });
           const summary = {
             ok: r.ok,
             outDir: r.outDir,
+            ...(r.kept && r.machineId !== undefined ? { kept: true, machineId: r.machineId } : {}),
             ...(r.act !== undefined
               ? {
                   act: {

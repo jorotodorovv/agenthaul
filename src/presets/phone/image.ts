@@ -2,6 +2,7 @@ import { mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:f
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Ctx, PhoneConfig } from "../../config.js";
+import { errorMessage } from "../../core/json.js";
 import { acquire } from "../../core/machine.js";
 import type { ImageStore } from "../../core/provider.js";
 import { exportsFor, quote } from "../../core/shell.js";
@@ -131,6 +132,12 @@ async function buildImage(config: PhoneConfig, ctx: Ctx, label: string, old: Sna
     }
     log(`Phone image ${image.snapshot} ready ("${label}").`);
   } finally {
-    await machine.destroy().catch(() => undefined);
+    try {
+      await machine.destroy();
+    } catch (destroyError) {
+      log(
+        `WARNING: Failed to destroy phone image builder VM ${machine.id}: ${errorMessage(destroyError)}. Run \`agenthaul reap\` to clean up.`,
+      );
+    }
   }
 }

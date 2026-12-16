@@ -67,7 +67,8 @@ See [Providers](/docs/providers) for the `provider` value.
 | `expoGo` | `{ sdk: () => "58" }` selects the Expo Go version. |
 | `prepare` | Async hook run after boot, for example to open an app URL or sign in. See [MCP server and tools](/docs/mcp#phone-prepare-and-phone-act). |
 | `maestro` | `dir`, `version`, `appId`, and `env` for Maestro flows. |
-| `avd`, `sdkDir`, `user`, `quickBoot` | Emulator location overrides. Defaults: `agenthaul_pixel`, `/home/ubuntu/Android/Sdk`, `ubuntu`, `ready`. |
+| `avd`, `sdkDir`, `user`, `quickBoot` | Emulator location overrides. Defaults: `agenthaul_pixel`, `/home/ubuntu/Android/Sdk`, `ubuntu`, `ready`. Set `quickBoot: false` to skip Quick Boot and cold boot directly. |
+| `quickBootTimeoutSeconds`, `bootTimeoutSeconds` | Boot wait limits in seconds. Defaults: `45` (Quick Boot before cold-boot fallback) and `300` (cold boot). |
 
 ## ios
 
