@@ -1,0 +1,41 @@
+---
+title: "Cloud Android phone"
+description: "Boot an Android emulator on a KVM machine, drive it by label, run Maestro, publish screenshots."
+---
+
+The Android emulator needs hardware virtualization inside the machine (`/dev/kvm`). Freestyle VMs have it, and so does any Linux host with `/dev/kvm` reachable over SSH. `agenthaul probe phone` tells you. Rendering is software (`-gpu swangle_indirect`), which is plenty for UI checks and screenshots.
+
+## Boot and drive
+
+```sh
+vm=$(bunx agenthaul phone up)              # prints the phone id
+bunx agenthaul phone open "$vm" exp://u.expo.dev/...
+bunx agenthaul phone ui "$vm"              # labels with tap points
+bunx agenthaul phone tap "$vm" "Sign in"   # tap by label
+bunx agenthaul phone shot "$vm" home.png
+bunx agenthaul phone down "$vm"
+```
+
+Progress goes to stderr and results to stdout, so `vm=$(agenthaul phone up)` works. Phones have a provider-enforced hard lifetime, so a crashed run still cleans up.
+
+## Verify in one command
+
+```sh
+bunx agenthaul phone verify .maestro/smoke.yaml --arg url=exp://... --fail-on "Error" --pr 123
+```
+
+`phone verify` is atomic: boot (with optional `phone.prepare` setup), run Maestro flows, check `logcat` for failure text, publish screenshots to the PR, and guarantee `phone down` on every path.
+
+## Publish evidence
+
+```sh
+bunx agenthaul publish --pr 123 home.png::"Home, dark mode"
+```
+
+Screenshots upload to a GitHub orphan branch (`githubBranchSink`), any S3-compatible bucket (`s3Sink` — objects are never made public automatically), or a local folder (`localSink`, the default), and comment on the PR as a table.
+
+## Images
+
+`bunx agenthaul phone image` builds the phone image (Android SDK, AVD, Expo Go, Maestro, Quick Boot snapshot) on Freestyle. On an SSH host, set up the Android SDK and AVD once and leave `image` out of the config.
+
+Screen recordings and a remote adb bridge are next on the [roadmap](/docs/roadmap).

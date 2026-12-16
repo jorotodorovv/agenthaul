@@ -1,0 +1,46 @@
+---
+title: "Introduction"
+description: "Haul heavy dev work off your laptop: remote checks, a cloud Android phone, and PR screenshot evidence."
+---
+
+agenthaul uploads your working tree to a cloud machine, runs your checks there, boots a cloud Android phone for UI checks, and posts screenshots to your pull request. It is built for coding agents running in parallel, and works the same for people and CI.
+
+```sh
+bunx agenthaul check typecheck test        # your repo's checks, on a remote machine
+bunx agenthaul run -- ./gradlew assembleDebug --artifact 'app/build/outputs/**/*.apk'
+vm=$(bunx agenthaul phone up)              # a cloud Android phone, in about 30 seconds
+bunx agenthaul phone shot "$vm" home.png
+bunx agenthaul publish --pr 123 home.png::"Home, dark mode"
+bunx agenthaul phone down "$vm"
+```
+
+## Why
+
+- **Your laptop stays usable.** Five agents running `turbo test` at once will melt a laptop. On a remote machine they queue fairly and reuse a warm cache.
+- **Agents get a real phone.** `phone ui` lists on-screen labels with tap points, `phone tap` taps by label, and `phone shot` saves a PNG the agent can look at. Maestro flows run on the same phone.
+- **Results land where reviewers look.** `publish` uploads screenshots to a GitHub branch or any S3-compatible bucket and comments them on the PR as a table.
+
+Machines come from five built-in providers: [Freestyle](https://freestyle.sh) VMs, [Instabox](https://instabox.sh) machines, [GitHub Codespaces](https://github.com/features/codespaces), [Modal](https://modal.com) Sandboxes, and any Linux host you can `ssh` into. iOS Simulator runs go through batch CI runners (GitHub Actions and Codemagic). See [Providers](/docs/providers).
+
+## Install
+
+Run directly with `bunx` or `npx`, or add it to a repository as a dev dependency:
+
+```sh
+bunx agenthaul --help
+# or
+npx agenthaul --help
+```
+
+```sh
+bun add -d agenthaul
+# or: npm install -D agenthaul
+
+# Optional provider SDKs (install only what you use):
+bun add -d freestyle    # Freestyle VMs
+bun add -d modal        # Modal sandboxes
+```
+
+It needs Node 22+ or Bun. A TypeScript config file (`agenthaul.config.ts`) needs Bun or Node 23.6+; `agenthaul.config.mjs` works everywhere.
+
+Next: [Quickstart](/docs/quickstart).

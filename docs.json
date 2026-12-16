@@ -1,0 +1,39 @@
+{
+  "$schema": "https://mintlify.com/docs.json",
+  "theme": "mint",
+  "name": "agenthaul",
+  "colors": {
+    "primary": "#0F766E",
+    "light": "#2DD4BF",
+    "dark": "#115E59"
+  },
+  "navbar": {
+    "links": [
+      {
+        "label": "GitHub",
+        "href": "https://github.com/jorotodorovv/agenthaul"
+      }
+    ]
+  },
+  "footer": {
+    "socials": {
+      "github": "https://github.com/jorotodorovv/agenthaul"
+    }
+  },
+  "navigation": {
+    "groups": [
+      {
+        "group": "Get started",
+        "pages": ["docs/index", "docs/quickstart"]
+      },
+      {
+        "group": "Machines",
+        "pages": ["docs/providers", "docs/phone", "docs/ios"]
+      },
+      {
+        "group": "Project",
+        "pages": ["docs/roadmap"]
+      }
+    ]
+  }
+}

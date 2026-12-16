@@ -1,0 +1,31 @@
+---
+title: "Roadmap"
+description: "Where agenthaul fits, what is shipped, and what is next."
+---
+
+The full roadmap and landscape analysis lives in the repo: [`docs/ROADMAP.md`](https://github.com/jorotodorovv/agenthaul/blob/main/docs/ROADMAP.md). This page is the short version.
+
+## Shipped
+
+- Remote `check` and `run` on five machine providers (Freestyle, Instabox, Codespaces, Modal, SSH), with a fair on-machine queue for parallel agents
+- Cloud Android `phone` on any KVM host: Quick Boot, Expo Go, Maestro, tap by label, hard lifetime, atomic `phone verify`
+- iOS Simulator via batch CI runners (`ios init` / `run` / `check` / `exec` on GitHub Actions and Codemagic)
+- PR screenshot evidence (`publish`) to GitHub branch, S3-compatible, or local sinks
+- `probe` for measured machine capabilities, `usage` ledger against free-tier budgets, `reap` for expired machines
+- Built-in MCP server (`agenthaul mcp`) and an agent skill shipped in the package
+- GPU batch jobs through the Modal provider's `gpu` option
+
+## Next
+
+- Screen recordings (adb screenrecord to GIF/MP4) in PRs
+- Remote adb bridge, so mobile-mcp, Maestro Studio, and Android Studio can drive the cloud phone
+- Visual diff against baselines from main
+- Publish the agent skill on skills.sh
+
+## Later
+
+- Capability routing and provider fallback ("needs KVM", "needs GPU", "needs persistence"), with a published probe-backed capability matrix
+- Interactive iOS phone at parity with Android `phone verify`
+- Phone images on other KVM hosts, Expo Simulators as an optional phone backend
+
+Open issues and discussion: [github.com/jorotodorovv/agenthaul/issues](https://github.com/jorotodorovv/agenthaul/issues).

@@ -1,0 +1,37 @@
+---
+title: "Providers"
+description: "Machine providers and batch CI runners: KVM, GPU, macOS, persistence, and free tiers."
+---
+
+Each job (`check`, `run`, `phone`) binds to one machine spec in your config. You pick the provider; `agenthaul probe <check|run|phone>` measures what the machine actually offers (KVM, CPUs, memory, disk, sudo, tools). Capability-based routing with automatic fallback is on the [roadmap](/docs/roadmap), not shipped yet.
+
+## Machine providers
+
+| Provider | KVM | GPU | macOS | Persistence | Free tier |
+|---|---|---|---|---|---|
+| Freestyle | Yes | No | No | Snapshots; persistent VMs on paid plans | 200 vCPU-h/mo, fixed 4 vCPU / 8 GiB |
+| Instabox | No | No | Paid plans | Persistent named machine, warm disk cache | 1 machine, 4 vCPU / 8 GiB / 20 GiB |
+| GitHub Codespaces | No | No | No | Persistent codespace, woken when stopped | 120 core-h/mo (personal Free) |
+| Modal | No | Yes (`gpu` option) | No | Ephemeral sandboxes; persistent Volumes for caches | $30/mo recurring credits (Starter) |
+| SSH | If the host has `/dev/kvm` | If the host has one | No (Linux hosts) | Host disk and caches stay | $0 on your own or always-free hosts |
+
+Notes:
+
+- **Freestyle** (`agenthaul/freestyle`, needs the `freestyle` package) is the phone provider: its VMs have KVM and named snapshots.
+- **Instabox** (`agenthaul/instabox`, no extra package) makes a good shared check machine: one persistent machine, an on-machine FIFO queue shared by parallel agents and CI, auto-wake when suspended.
+- **Codespaces** (`agenthaul/codespaces`) uses your `gh` CLI login, no API key. Stopped codespaces still bill storage, so ephemeral runs default to immediate deletion.
+- **Modal** (`agenthaul/modal`, needs the `modal` package) is serverless containers, not VMs: no KVM, so no Android emulator. It is the GPU option — set `gpu: "A10G"` (or a ranked list like `["H100", "A100", "A10G"]`) on a `check`/`run` machine for GPU batch jobs, billed per second with persistent Volumes for caches.
+- **SSH** (`agenthaul/ssh`) reaches any Linux host: Oracle Cloud Always Free, a Google Cloud VM, a home server, exe.dev. A persistent spec names one host; an ephemeral spec claims any free host in the pool.
+
+API keys default to `FREESTYLE_API_KEY`, `INSTABOX_API_KEY`, and `MODAL_TOKEN_ID` / `MODAL_TOKEN_SECRET` in the environment; pass `fromEnv(...)` to read them from `.env.local` too.
+
+## Batch CI runners (iOS)
+
+iOS Simulator runs do not use a machine provider. They dispatch to batch CI runners — see [iOS](/docs/ios).
+
+| Runner | macOS | Free tier |
+|---|---|---|
+| GitHub Actions | Apple Silicon (`macos-latest`) | Unlimited on public repos; ~200 macOS min/mo on private Free (10x multiplier) |
+| Codemagic | Apple Silicon Mac mini M2 | 500 min/mo, 1 concurrent build |
+
+Full tier limits, billing traps, and the workarounds agenthaul applies per provider are documented in [`docs/providers-and-runners.md`](https://github.com/jorotodorovv/agenthaul/blob/main/docs/providers-and-runners.md) in the repo. Vendor limits change frequently; verify current terms on each vendor's pricing page.
