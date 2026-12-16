@@ -13,7 +13,7 @@ agenthaul ships a built-in zero-dependency MCP stdio server so coding agents can
     bunx agenthaul mcp init
     ```
 
-    Writes or merges an `agenthaul` server entry into `.mcp.json`. Pass `--path -` to print the JSON snippet instead, `--path <file>` to write elsewhere, or `--command <cmd>` to change the launch command. Works before `agenthaul.config.ts` exists.
+    Writes or merges an `agenthaul` server entry into `.mcp.json`. Pass `--path -` to print the JSON snippet instead, `--path <file>` to write elsewhere, or `--command <cmd>` to change the launch command (default `bunx agenthaul mcp`), `--config <file>` to add a `--config` argument to the launch command, or `--force` to overwrite an existing `agenthaul` entry. Works before `agenthaul.config.ts` exists.
   </Step>
   <Step title="Start your agent">
     Your agent launches `agenthaul mcp`, which runs a newline-delimited JSON-RPC 2.0 server over stdio.

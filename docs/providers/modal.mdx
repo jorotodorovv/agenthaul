@@ -47,13 +47,14 @@ export default defineConfig({
 | Option | Description |
 | --- | --- |
 | `tokenId`, `tokenSecret` | Default to `MODAL_TOKEN_ID` / `MODAL_TOKEN_SECRET` in the environment, or `~/.modal.toml`. |
-| `app` | Modal app name. |
-| `image` | Container image, such as `oven/bun:1-debian`. |
+| `app` | Modal app name that owns the sandboxes (created if missing). Defaults to `agenthaul`. |
+| `environment` | Modal environment name. Falls back to `MODAL_ENVIRONMENT` or your Modal profile. |
+| `image` | Container image, such as `oven/bun:1-debian`. Defaults to `ubuntu:24.04`. |
 | `dockerfileCommands` | Extra Dockerfile commands for the image. |
 | `cpu`, `memoryMiB` | Sandbox size. |
 | `gpu` | A GPU type such as `"A10G"`, or a ranked list like `["H100", "A100", "A10G"]`. |
-| `idleTimeoutMinutes` | Idle timeout. |
-| `volumes` | Map of mount path to Modal Volume name. |
+| `idleTimeoutMinutes` | Terminate a sandbox after this many idle minutes. |
+| `volumes` | Map of mount path to Modal Volume name (volumes are created if missing). |
 
 ## GPU jobs
 
@@ -65,7 +66,7 @@ modal({ gpu: ["H100", "A100", "A10G"] })
 
 ## Limits
 
-- **Starter ($0):** $30 a month of recurring credits, 250 concurrent sandboxes, 10 GPUs, 24-hour max lifetime.
+- **Starter (\$0):** \$30 a month of recurring credits, 250 concurrent sandboxes, 10 GPUs, 24-hour max lifetime.
 - **Team ($250/mo with $100 credits):** 10k sandboxes, 50 GPUs. Enterprise: 100k+ sandboxes.
 - Billing is per active second, with $0 idle cost.
 

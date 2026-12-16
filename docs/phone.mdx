@@ -16,7 +16,7 @@ bunx agenthaul phone shot "$vm" home.png
 bunx agenthaul phone down "$vm"
 ```
 
-Progress goes to stderr and results to stdout, so `vm=$(agenthaul phone up)` works. Phones have a provider-enforced hard lifetime, so a crashed run still cleans up.
+Progress goes to stderr and results to stdout, so `vm=$(agenthaul phone up)` works. Phones have a provider-enforced hard lifetime (`machine.lifetimeMinutes`, 60 by default), so a crashed run still cleans up.
 
 ## Verify in one command
 

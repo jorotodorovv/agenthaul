@@ -66,7 +66,7 @@ When `token` is unset and `allowAnonymous` is false (the default), agenthaul log
 | Field | Description |
 | --- | --- |
 | `url` | Worker URL (required). Must be `http://` or `https://`, without query or fragment. |
-| `team` | Turborepo team slug. |
+| `team` | Turborepo team slug. Defaults to `default`. |
 | `token` | Defaults to `TURBO_TOKEN`. |
 | `signatureKey` | Defaults to `TURBO_REMOTE_CACHE_SIGNATURE_KEY`. |
 | `timeoutSeconds`, `uploadTimeoutSeconds` | Cache request timeouts. |
@@ -82,4 +82,4 @@ To use the same cache with local `turbo` runs and GitHub Actions, export `TURBO_
 bunx agenthaul cache init [dir]
 ```
 
-Scaffolds the full standalone Cloudflare Workers project (`src/index.ts`, `wrangler.toml`, `package.json`, `tsconfig.json`, `README.md`) so you can change the Worker code yourself.
+Writes into `dir` (default `turbo-cache`) and skips existing files unless you pass `--force`. It scaffolds the full standalone Cloudflare Workers project (`src/index.ts`, `wrangler.toml`, `package.json`, `tsconfig.json`, `README.md`) so you can change the Worker code yourself.

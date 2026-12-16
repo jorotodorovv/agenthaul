@@ -75,10 +75,10 @@ A complete example config (bun and Turbo monorepo with an Expo app and Maestro f
 ## Run anything else
 
 ```sh
-bunx agenthaul run -- ./gradlew assembleDebug --artifact 'app/build/outputs/**/*.apk'
+bunx agenthaul run --artifact 'app/build/outputs/**/*.apk' -- ./gradlew assembleDebug
 ```
 
-`run` executes any command in the uploaded tree and copies matching artifact files back, even when the command fails.
+`run` executes any command in the uploaded tree and copies matching artifact files back, even when the command fails. Put agenthaul flags such as `--artifact` before `--`: everything after it is the command.
 
 ## Check what a machine offers
 

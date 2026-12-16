@@ -1,0 +1,67 @@
+---
+title: "GitHub Actions"
+description: "Batch iOS Simulator and Linux check runs on GitHub-hosted runners through workflow_dispatch."
+---
+
+The GitHub Actions runner (`agenthaul/github-actions`) dispatches a `workflow_dispatch` workflow, polls the run, and downloads its artifacts. It defaults to Apple Silicon `macos-latest` for iOS Simulator and Maestro work, and can switch to `ubuntu-latest` for Linux checks. It powers `ios run`, `ios check`, and `ios exec`. See [iOS Simulator](/docs/ios).
+
+## Configure
+
+```ts agenthaul.config.ts
+import { githubActions } from "agenthaul/github-actions";
+import { defineConfig } from "agenthaul";
+
+export default defineConfig({
+  ios: {
+    runners: {
+      gha: githubActions({ machine: "macos-latest" }),
+    },
+    defaultRunner: "gha",
+  },
+});
+```
+
+| Option | Description |
+| --- | --- |
+| `repo` | `owner/name`. Defaults to `GITHUB_REPOSITORY`, else the `origin` remote of the current repository. |
+| `token` | Defaults to `GITHUB_TOKEN`, else `GH_TOKEN`, else `gh auth token`. |
+| `workflow` | Workflow filename or id in `.github/workflows/`. Defaults to `agenthaul-ios.yml`. |
+| `machine` | Default GitHub-hosted runner label, such as `macos-latest`, `macos-15`, or `ubuntu-latest`. Defaults to `macos-latest`. |
+| `apiUrl` | Defaults to `GITHUB_API_URL`, else `https://api.github.com`. |
+| `pollIntervalMs` | Poll interval while finding a newly dispatched run. Defaults to 1500. |
+| `discoverTimeoutMs` | How long to wait for a dispatched run to appear. Defaults to 60000. |
+
+## Generate the workflow
+
+```sh
+bunx agenthaul ios init --runner gha
+```
+
+This writes `.github/workflows/agenthaul-ios.yml`. Commit it to your default branch so `workflow_dispatch` can find it. Existing files are skipped unless you pass `--force`.
+
+The starter workflow:
+
+- Takes a `machine` input (so `--machine` can switch runners per run) and a `payload` input carrying forwarded environment variables as base64 JSON.
+- Runs with `permissions: contents: read` and `timeout-minutes: 45`.
+- Runs `assets/ios-sim.sh` from your repo or from the installed `agenthaul` package.
+- Uploads `agenthaul-artifacts/` with `retention-days: 7`.
+
+## Save macOS minutes
+
+Private-repo macOS minutes count 10x against your quota. Run checks on Linux and keep macOS for simulator and Xcode work:
+
+```sh
+bunx agenthaul ios check --machine ubuntu-latest typecheck lint test
+```
+
+## Limits
+
+- **Public repos:** standard runners are free and unmetered.
+- **Private repos (Free):** 2,000 Linux minutes a month, about 200 macOS minutes with the 10x multiplier, 500 MB artifact storage, 5 concurrent macOS jobs.
+- Max 6 hours per job. Dispatch inputs are capped at 65,535 bytes; agenthaul keeps its payload under 48 KiB.
+
+Full tiers and workarounds are on [Tier limits and optimizations](/docs/limits).
+
+<Note>
+  Vendor limits change frequently. Verify current terms on GitHub's pricing page.
+</Note>

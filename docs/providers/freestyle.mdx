@@ -37,9 +37,10 @@ export default defineConfig({
 | Option | Description |
 | --- | --- |
 | `apiKey` | Defaults to `FREESTYLE_API_KEY` in the environment. |
-| `snapshot` | Named snapshot to boot from. |
+| `baseUrl` | Override the Freestyle API base URL. |
+| `snapshot` | Snapshot new machines boot from when a spec gives no `from`. Defaults to Freestyle's `freestyle/ubuntu`. |
 | `user` | User to run commands as. Commands run as `root` unless set. |
-| `idleTimeoutMinutes` | Idle timeout for the VM. |
+| `idleTimeoutMinutes` | Pause the VM after this long without network activity. Defaults to never. |
 
 ## Limits
 

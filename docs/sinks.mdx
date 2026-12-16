@@ -9,7 +9,7 @@ description: "Where publish uploads screenshots: a GitHub branch, an S3-compatib
 bunx agenthaul publish --pr 123 home.png::"Home, dark mode" settings.png::"Settings"
 ```
 
-Each argument is `file` or `file::caption`. `phone verify --pr` and `phone verify --sink` publish automatically.
+Each argument is `file` or `file::caption`. Files are stored under the prefix `pr-<n>` with `--pr`, otherwise `uploads`; override it with `--prefix <path>`. `--title <text>` sets the table heading (default `Screenshots`). `phone verify --pr` and `phone verify --sink` publish automatically.
 
 ## Configure
 
@@ -36,6 +36,6 @@ export default defineConfig({
 
 | Sink | Notes |
 | --- | --- |
-| `githubBranchSink({ branch })` | A branch with no shared history, so images never bloat `main`. On a private repository only people with access see them. |
-| `s3Sink({ endpoint, bucket, accessKeyId, secretAccessKey, publicUrl? })` | Cloudflare R2, AWS S3, Backblaze B2, Tigris, Supabase Storage, MinIO. agenthaul never makes objects public; set `publicUrl` to a domain you control. |
-| `localSink({ dir })` | A folder. The default when no sink is configured. |
+| `githubBranchSink({ branch?, repo?, token?, apiUrl? })` | A branch with no shared history, so images never bloat `main`. `branch` defaults to `agenthaul-artifacts`. `repo` defaults to `GITHUB_REPOSITORY` or the `origin` remote, and `token` to `GITHUB_TOKEN`, then `GH_TOKEN`, then `gh auth token`. On a private repository only people with access see them. |
+| `s3Sink({ endpoint, bucket, accessKeyId, secretAccessKey, region?, prefix?, publicUrl? })` | Cloudflare R2, AWS S3, Backblaze B2, Tigris, Supabase Storage, MinIO. `region` defaults to `auto` (R2), so set the bucket's region elsewhere. `prefix` is a key prefix inside the bucket. agenthaul never makes objects public; set `publicUrl` to a domain you control. |
+| `localSink({ dir })` | A folder. When no `default` sink is configured, `publish` uses a `localSink` writing to `agenthaul-published` at the repository root. |

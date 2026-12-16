@@ -41,7 +41,9 @@
               "docs/providers/instabox",
               "docs/providers/codespaces",
               "docs/providers/modal",
-              "docs/providers/ssh"
+              "docs/providers/ssh",
+              "docs/providers/github-actions",
+              "docs/providers/codemagic"
             ]
           },
           "docs/limits"

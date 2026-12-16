@@ -62,16 +62,16 @@ See [Providers](/docs/providers) for the `provider` value.
 
 | Field | Description |
 | --- | --- |
-| `machine` | Machine spec on a KVM host (required). See [Cloud Android phone](/docs/phone). |
+| `machine` | Ephemeral machine spec on a KVM host (required; a `persistent` spec is rejected). `lifetimeMinutes` defaults to 60. See [Cloud Android phone](/docs/phone). |
 | `image` | Phone image: `snapshot` name, `label` function, and optional `autoRebuild`, `expoSdk`, `warm`, `reuse`. Leave it out on an SSH host. |
 | `expoGo` | `{ sdk: () => "58" }` selects the Expo Go version. |
 | `prepare` | Async hook run after boot, for example to open an app URL or sign in. See [MCP server and tools](/docs/mcp#phone-prepare-and-phone-act). |
 | `maestro` | `dir`, `version`, `appId`, and `env` for Maestro flows. |
-| `avd`, `sdkDir`, `user`, `quickBoot` | Emulator location overrides. |
+| `avd`, `sdkDir`, `user`, `quickBoot` | Emulator location overrides. Defaults: `agenthaul_pixel`, `/home/ubuntu/Android/Sdk`, `ubuntu`, `ready`. |
 
 ## ios
 
-Takes a single `runner` or named `runners` (with `defaultRunner`), plus `device`, `machine`, `setup`, `buildCommand`, `appPath`, `appUrl`, `expoGo`, `prepare`, `maestro`, `checks`, `forwardEnv`, `env`, and `timeoutMinutes`. See [iOS Simulator](/docs/ios).
+Takes a single `runner` or named `runners` (with `defaultRunner`), plus `workflow`, `device` (default `iPhone 16`), `machine`, `setup`, `buildCommand`, `appPath`, `appUrl`, `expoGo`, `prepare`, `maestro`, `checks`, `forwardEnv`, `env`, and `timeoutMinutes` (default 45). See [iOS Simulator](/docs/ios).
 
 ## sinks
 
@@ -89,7 +89,7 @@ Controls which files are uploaded. By default agenthaul uploads tracked and untr
 | --- | --- |
 | `exclude` | Extra glob patterns to leave out, on top of the secret defaults. |
 | `allow` | Patterns to keep even when a secret pattern matches. |
-| `secretScan` | `false` to disable the pre-upload secret scan, or an object (below). |
+| `secretScan` | `false` to disable the pre-upload secret scan, or an object (below) with `enabled`, `allowPaths`, `allowPatterns`, `allowRules`, `gitleaks`, and `gitleaksPath`. |
 
 ### Secret scanning
 

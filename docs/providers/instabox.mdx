@@ -23,7 +23,8 @@ export default defineConfig({
 | Option | Description |
 | --- | --- |
 | `apiKey` | Defaults to `INSTABOX_API_KEY` in the environment. |
-| `template` | Machine template. |
+| `baseUrl` | API base URL. Defaults to `INSTABOX_API_URL`, else `https://api.instabox.sh`. |
+| `template` | Template for new machines when a spec gives no `from`: a snapshot id (`sn_...`) or a template id. |
 
 ## Limits
 
@@ -31,7 +32,7 @@ export default defineConfig({
 - **Paid tiers:** Pro ($20/mo with credits) to Team ($500/mo), with 100 to 500 concurrent machines, up to 32 vCPU / 64 GiB / 1 TiB disk, configurable idle pause, and unlimited runtime.
 - `exec` is capped at 10 minutes. agenthaul runs longer work as a detached job.
 
-agenthaul shares the single free machine with an on-machine `flock` queue, wakes it automatically, retries idempotent `429` and `5xx` responses, and uses incremental sync with lockfile-cached `setup`.
+agenthaul shares the single free machine with an on-machine `flock` queue, wakes it automatically, retries `429` responses (honoring `Retry-After`) and replay-safe `502` to `504` responses or dropped connections, and uses incremental sync with lockfile-cached `setup`.
 
 <Note>
   Vendor limits change frequently. Verify current terms on Instabox's pricing page.

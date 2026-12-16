@@ -1,0 +1,82 @@
+---
+title: "Codemagic"
+description: "Batch iOS Simulator runs on Codemagic Apple Silicon machines, with 500 free Mac mini M2 minutes a month."
+---
+
+The Codemagic runner (`agenthaul/codemagic`) triggers builds through the Codemagic REST API v3, polls them, and downloads their artifacts. It targets Apple Silicon `mac_mini_m2` for iOS Simulator runs and can use Linux `linux_x2` for checks. It powers `ios run`, `ios check`, and `ios exec`. See [iOS Simulator](/docs/ios).
+
+## Configure
+
+```ts agenthaul.config.ts
+import { codemagic } from "agenthaul/codemagic";
+import { defineConfig, fromEnv } from "agenthaul";
+
+export default defineConfig({
+  ios: {
+    runners: {
+      codemagic: codemagic({
+        appId: fromEnv("CODEMAGIC_APP_ID"),
+        apiToken: fromEnv("CODEMAGIC_API_TOKEN"),
+      }),
+    },
+    defaultRunner: "codemagic",
+  },
+});
+```
+
+| Option | Description |
+| --- | --- |
+| `appId` | Codemagic application id. Defaults to `CODEMAGIC_APP_ID`. |
+| `apiToken` | Codemagic API token. Defaults to `CODEMAGIC_API_TOKEN`. |
+| `workflow` | Workflow id in `codemagic.yaml`. Defaults to `agenthaul-ios`. |
+| `instanceType` | Machine type, such as `mac_mini_m2` or `linux_x2`. Defaults to `mac_mini_m2`. |
+| `apiUrl` | Defaults to `https://api.codemagic.io`. |
+
+## Generate the workflow
+
+```sh
+bunx agenthaul ios init --runner codemagic
+```
+
+This writes `codemagic.yaml` at your repo root. Commit and push it. Existing files are skipped unless you pass `--force`.
+
+The starter workflow:
+
+- Sets `max_build_duration: 60`, half the free tier's 120-minute ceiling.
+- Uses `xcode: latest` on macOS instance types.
+- Runs `assets/ios-sim.sh` from your repo or from the installed `agenthaul` package.
+- Collects `agenthaul-artifacts/**` as build artifacts.
+
+Ctrl-C or a timeout cancels the build immediately, freeing the single free concurrency slot. The API token is never sent to signed download URLs and is redacted from error messages.
+
+## Pool with GitHub Actions
+
+Configure both runners and pick one per run with `--runner` to stack about 700 free Apple Silicon minutes a month on private repos:
+
+```ts
+import { githubActions } from "agenthaul/github-actions";
+import { codemagic } from "agenthaul/codemagic";
+
+ios: {
+  runners: {
+    gha: githubActions(),
+    codemagic: codemagic({ appId: fromEnv("CODEMAGIC_APP_ID"), apiToken: fromEnv("CODEMAGIC_API_TOKEN") }),
+  },
+  defaultRunner: "gha",
+}
+```
+
+```sh
+bunx agenthaul ios run --runner codemagic --url exp://u.expo.dev/...
+```
+
+## Limits
+
+- **Free:** 500 build minutes a month on Mac mini M2, 1 concurrent build, solo user, 120-minute max build. Linux X2 is not in the free pool.
+- **Pay-as-you-go:** \$0.095/min Mac mini M2, \$0.045/min Linux X2; +\$49/mo per extra concurrency slot.
+
+Full tiers and workarounds are on [Tier limits and optimizations](/docs/limits).
+
+<Note>
+  Vendor limits change frequently. Verify current terms on Codemagic's pricing page.
+</Note>

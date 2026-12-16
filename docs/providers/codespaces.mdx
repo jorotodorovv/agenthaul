@@ -25,9 +25,13 @@ const cs = codespaces({ repo: "owner/repo", machine: "basicLinux32gb" });
 | `machine` | Machine type, such as `basicLinux32gb`. |
 | `devcontainerPath` | Path to a devcontainer config. |
 | `location` | Codespace region. |
-| `idleTimeoutMinutes` | Defaults to 15 for ephemeral codespaces. |
-| `retentionPeriodHours` | Defaults to 0 (immediate deletion on stop) for ephemeral codespaces. |
+| `idleTimeoutMinutes` | Defaults to 15 for ephemeral codespaces. Capped at the machine's `lifetimeMinutes` when set, then clamped to 5 to 240. |
+| `retentionPeriodHours` | Defaults to 0 (immediate deletion on stop) for ephemeral codespaces. Must be between 0 and 720. |
 | `sshArgs` | Extra SSH arguments. |
+| `ghBin`, `sshBin` | Paths to the `gh` and `ssh` binaries. Default to `gh` and `ssh`. |
+| `pollIntervalMs` | How often to poll while waiting for the codespace to become available and SSH-ready. Defaults to 3000. |
+| `readyTimeoutMs` | Readiness timeout for create and wake. Defaults to 10 minutes. |
+| `controlDir` | Directory for SSH ControlMaster sockets and per-codespace SSH configs. |
 
 The devcontainer image must include an SSH server. GitHub's default universal image does; custom containers can enable `ghcr.io/devcontainers/features/sshd:1`.
 

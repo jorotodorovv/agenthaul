@@ -18,9 +18,10 @@ const pool = ssh({ hosts: [{ host: "oci-box.example.com", user: "ubuntu" }] });
 
 | Option | Description |
 | --- | --- |
-| `hosts` | List of `{ host, user }` entries in the pool. |
-| `hostKeyChecking` | Host key checking behaviour. |
-| `sshArgs` | Extra SSH arguments. |
+| `hosts` | List of `{ host, port?, user?, identityFile? }` entries in the pool. At least one is required. `port` defaults to 22. |
+| `hostKeyChecking` | `"accept-new"` (default) trusts a host on first contact and refuses a changed key, `"yes"` needs the key in `known_hosts` already, `"no"` checks nothing (test hosts only). |
+| `stateDir` | Absolute directory for claim state on each host. Defaults to `$HOME/.agenthaul/ssh`. |
+| `sshArgs` | Extra SSH arguments, for example `["-o", "ProxyJump=bastion"]`. |
 
 ## How the pool works
 

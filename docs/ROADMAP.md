@@ -9,7 +9,7 @@ agenthaul keeps the agent on the developer's machine and moves the **work** to c
 The research found seven gaps nobody fills. agenthaul v0.1 already covers three and is set up for the rest:
 
 | Gap | Status |
-|---|---|
+| --- | --- |
 | An SSH provider in any sandbox abstraction layer, so Oracle, GCP, home servers and exe.dev are reachable | **Shipped** (`agenthaul/ssh`, passes agenthaul's provider suite) |
 | Local working tree → remote checks, with a fair queue for parallel agents on one free machine | **Shipped** (`check`, `run`, on-machine FIFO queue) |
 | Open-source, agent-ready cloud Android phone on any KVM host (Quick Boot, Expo Go, Maestro, tap by label, hard lifetime) | **Shipped** (`phone`) |
@@ -21,7 +21,7 @@ The research found seven gaps nobody fills. agenthaul v0.1 already covers three 
 ## Closest competitors
 
 | Product | Overlap | Their edge | agenthaul's edge |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | **Expo Simulators** (EAS) | `phone`, for Expo apps | iOS too, live preview, recordings, polished agent skill | Free-tier VMs or your own host, any provider, Maestro and logcat in one pipeline, no Expo plan |
 | **Depot Managed Agents and Sandboxes** | `run`, `check` | One compute pool for CI, sandboxes and agents; MCP | Open source, free tiers and your own machines, works with the agent you already run locally |
 | Appetize AI, Genymotion SaaS, Limrun, Mobilebox | `phone` | Hosted, no setup, some real devices | Open source, self-hostable, no per-minute bill |
@@ -35,7 +35,7 @@ Status: **v0.1** shipped, **next** (v0.2), **later**, **no** (non-goal). "Plugs 
 ### Running work remotely
 
 | Idea | Status | Plugs into / compared with |
-|---|---|---|
+| --- | --- | --- |
 | `run -- <cmd>`: any command in the uploaded tree, artifacts copied back | v0.1 | nektos/act (`run -- act`), Playwright (`run -- npx playwright test`) |
 | `check`: setup plus named steps, one line per step, failing tail, warm caches | v0.1 | Turborepo, Nx |
 | Persistent machine with a fair on-machine queue shared by laptops and CI | v0.1 | vmbridge capacity rules (turns per vCPU, memory, disk) as a model for scale-out |
@@ -57,7 +57,7 @@ Status: **v0.1** shipped, **next** (v0.2), **later**, **no** (non-goal). "Plugs 
 ### The phone
 
 | Idea | Status | Plugs into / compared with |
-|---|---|---|
+| --- | --- | --- |
 | Emulator on any KVM machine, Quick Boot with cold-boot fallback, Expo Go kept on the app's SDK | v0.1 | Expo Simulators, Genymotion, budtmo/docker-android |
 | `ui` / `tap` by label / `type` / `type-env` / `shot`, password fields masked | v0.1 | mobile-mcp's accessibility-tree tools |
 | Maestro flows with env forwarding and artifacts | v0.1 | Maestro CLI and MCP, Maestro Cloud |
@@ -76,7 +76,7 @@ Status: **v0.1** shipped, **next** (v0.2), **later**, **no** (non-goal). "Plugs 
 ### Artifacts, sinks and reporters
 
 | Idea | Status | Plugs into / compared with |
-|---|---|---|
+| --- | --- | --- |
 | GitHub orphan-branch sink, S3-compatible sink (R2, S3, B2, Tigris, Supabase, MinIO), local sink | v0.1 | Cloudflare R2, Backblaze B2 |
 | PR comment table, GitHub job summary, terminal URLs | v0.1 | Cursor's "post artifacts to GitHub" |
 | Visual diff against baselines from main, posting only changed screens | next | reg-suit design; odiff or pixelmatch; Argos as an optional upload target |
@@ -90,7 +90,7 @@ Status: **v0.1** shipped, **next** (v0.2), **later**, **no** (non-goal). "Plugs 
 ### Agent surface
 
 | Idea | Status | Plugs into / compared with |
-|---|---|---|
+| --- | --- | --- |
 | Agent skill shipped in the package (`skills/agenthaul/SKILL.md`) | v0.1 | skills.sh (`npx skills add`, 20 agents) |
 | Built-in zero-dependency MCP stdio server (`agenthaul mcp`, `agenthaul mcp init`), batched `phone.act`, inline PNGs, custom `config.tools`, auto session cleanup (bearer-token HTTP mode later) | v0.2 | mobile-mcp tool names, Depot's `depot-mcp`, BrowserStack MCP |
 | Publish the skill on skills.sh | next | skills.sh |
@@ -98,7 +98,7 @@ Status: **v0.1** shipped, **next** (v0.2), **later**, **no** (non-goal). "Plugs 
 ### Operations
 
 | Idea | Status | Plugs into / compared with |
-|---|---|---|
+| --- | --- | --- |
 | Reaper: list and delete agenthaul-labelled machines that outlived their lifetime | v0.2 | Provider labels (Freestyle metadata, Instabox metadata, Modal tags, SSH claims) |
 | Usage ledger: phone-hours and machine minutes against each provider's free tier (`~/.agenthaul/usage.jsonl`, `agenthaul usage`) | v0.2 | Expo's visible free allowance, Depot's per-second pool |
 | Public capability matrix kept fresh by nightly live probes | later | Every comparison site disagrees; this is a differentiator |
@@ -106,11 +106,11 @@ Status: **v0.1** shipped, **next** (v0.2), **later**, **no** (non-goal). "Plugs 
 ### Providers
 
 | Idea | Status | Plugs into / compared with |
-|---|---|---|
+| --- | --- | --- |
 | Freestyle through its own SDK, Instabox through its REST API (agenthaul's own `Provider` interface) | v0.2 | `freestyle` npm package, Instabox OpenAPI |
 | Modal Sandboxes through its TypeScript SDK (with persistent Modal Volumes for warm caches) | v0.2 | `modal` npm package |
 | SSH driver for static hosts | v0.1 | DevPod and Coder (`coder ssh`) as other SSH-shaped targets |
-| GitHub Codespaces provider (`gh codespace` + multiplexed OpenSSH) | v0.2 | GitHub Codespaces free tier (limits in [providers-and-runners.md](providers-and-runners.md)) |
+| GitHub Codespaces provider (`gh codespace` + multiplexed OpenSSH) | v0.2 | GitHub Codespaces free tier (limits in [Tier limits and optimizations](https://agenthaul.mintlify.app/docs/limits)) |
 | SSH lifecycle plugins: exe.dev, GCP and OCI start/stop | later | Cloud VM start/stop |
 | Providers for Sprites (Fly.io), Sandbox0, CreateOS, Cloudflare Sandboxes (bridge Worker), each through its own SDK or API | later | ComputeSDK's adapters as reference |
 | Depot Sandboxes and Namespace providers | later | Depot Sandbox SDK |
@@ -129,10 +129,9 @@ The cost: every new provider is a file agenthaul maintains, so additional clouds
 
 ## iOS machines
 
-Interactive iOS phone is **later** (see phone table above). Batch iOS via GitHub Actions and Codemagic runners shipped in v0.2. Provider research for interactive macOS machines (licensing, free/trial options, paid candidates ranked by `Provider` fit, proposed shape) lives in [providers-and-runners.md](providers-and-runners.md#4-ios-capable-machines-researched-2026-12-16).
+Interactive iOS phone is **later** (see phone table above). Batch iOS via GitHub Actions and Codemagic runners shipped in v0.2. Provider research for interactive macOS machines (licensing, free/trial options, paid candidates ranked by `Provider` fit, proposed shape) lives on the [Roadmap page](https://agenthaul.mintlify.app/docs/roadmap#ios-capable-machines-researched-2026-12-16).
 
 ## Risks seen in the market
 
 - Cloud vendors shut down or change free tiers without notice. Keep providers and sinks pluggable and local-first.
 - Expo Simulators targets the same Expo teams with a hosted phone. agenthaul's answer is cost, ownership and the combined check, phone and evidence pipeline.
-

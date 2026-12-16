@@ -3,14 +3,16 @@ title: "Commands"
 description: "Every agenthaul CLI command and flag."
 ---
 
-Run commands with `bunx agenthaul <command>` or `npx agenthaul <command>`. Progress goes to stderr and results to stdout, so `vm=$(agenthaul phone up)` works.
+Run commands with `bunx agenthaul <command>` or `npx agenthaul <command>`. Progress goes to stderr and results to stdout, so `vm=$(agenthaul phone up)` works. Pass `--config <file>` before or after any command to use a config other than the `agenthaul.config.*` at the repository root. `agenthaul help` prints the usage text and `agenthaul version` (or `--version`) prints the installed version.
+
+Flags for agenthaul itself go before `--`. Everything after `--` belongs to the command you are running.
 
 ## Checks and commands
 
 | Command | What it does |
 | --- | --- |
 | `check [--skip-secret-scan] [step...]` | Uploads the tree (tracked and untracked files, nothing gitignored, never `.env*`, keys or local settings, after scanning changed files for hardcoded secrets), runs `setup`, then each step. Prints one line per step and the failing log's tail; exits non-zero when any step fails. |
-| `run [--skip-secret-scan] [--artifact glob]... [--out dir] -- <cmd>` | Scans changed files for secrets, runs any command in the uploaded tree, and copies matching files back, even when the command fails. |
+| `run [--skip-secret-scan] [--artifact glob]... [--out dir] [--timeout min] -- <cmd>` | Scans changed files for secrets, runs any command in the uploaded tree, and copies matching files back (to `./agenthaul-artifacts` unless `--out` is set), even when the command fails. `--timeout` is in minutes and defaults to `run.timeoutMinutes`, else 30. |
 | `probe <check\|run\|phone>` | Reports what the machine actually offers: KVM, CPUs, memory, free disk, sudo, tools. |
 
 ## Android phone
@@ -22,12 +24,14 @@ Run commands with `bunx agenthaul <command>` or `npx agenthaul <command>`. Progr
 | `phone verify [flow] [--pr n] [--sink name] [--title text] [--prefix path] [--fail-on text]... [--out dir] [--no-prepare] [--arg k=v]...` | Atomic verification: `phone up` (with `prepare`), Maestro, `logcat --fail-on`, `publish` (when `--pr` or `--sink` is set and screenshots exist), and a guaranteed `phone down` on every path. |
 | `phone open <id> <url>` | Opens an `exp://` or deep link in Expo Go (`--browser` for the default handler). |
 | `phone ui <id>` | Lists labels with tap points. Password fields read `[password]`. |
-| `phone tap <id> <label> [n]` | Taps the nth exact match, waiting for it and dismissing "isn't responding" dialogs. |
+| `phone tap <id> <label> [n] [--retries n] [--retry-delay-ms ms]` | Taps the nth exact match, waiting for it and dismissing "isn't responding" dialogs. Retries 5 times, 1000 ms apart, by default. |
 | `phone type <id> <text>` | Types text. |
-| `phone type-env <id> <VAR>` | Types a secret from `.env.local` without printing it. |
+| `phone type-env <id> <VAR>` | Types a secret from your environment or `.env.local` without printing it. |
+| `phone adb <id> <args...>` | Runs `adb` on the phone; arguments (including `--flags`) are passed through as given. |
+| `phone expo-go <id>` | Installs the Expo Go that matches the app's Expo SDK. |
 | `phone shot <id> <file>` | Saves a screenshot locally. |
 | `phone maestro <id> [flow] [dir]` | Runs Maestro flows on the phone and copies screenshots and reports back. |
-| `phone logcat <id> [--fail-on text]` | Prints the React Native log; exits 1 when a `--fail-on` text appears. |
+| `phone logcat <id> [--fail-on text]...` | Prints the React Native log; exits 1 when a `--fail-on` text appears. |
 | `phone image [--full]` | Builds the phone image (Android SDK, AVD, Expo Go, Maestro, Quick Boot snapshot). |
 
 ## iOS
@@ -35,15 +39,15 @@ Run commands with `bunx agenthaul <command>` or `npx agenthaul <command>`. Progr
 | Command | What it does |
 | --- | --- |
 | `ios init [--runner name] [--force]` | Writes starter CI workflow file(s) (for example `.github/workflows/agenthaul-ios.yml`, `codemagic.yaml`) for the configured batch runner(s). |
-| `ios run [--runner name] [--ref branch] [--device name] [--machine label] [--url url] [--flow path] [--out dir]` | Boots an Apple Silicon iOS Simulator on a batch CI runner, runs Expo Go or your app plus Maestro flows, and downloads screenshots and JUnit reports. |
-| `ios check [--runner name] [--ref branch] [--machine label] [--out dir] [step...]` | Runs configured `ios.checks` on a batch CI runner (for example `--machine ubuntu-latest` or `linux_x2` for Linux checks) and downloads logs. |
-| `ios exec [--runner name] [--ref branch] [--machine label] [--artifact glob]... [--out dir] -- <cmd>` | Runs any command on a batch CI runner and downloads matching artifacts. |
+| `ios run [--runner name] [--ref branch] [--device name] [--machine label] [--workflow id] [--url url] [--flow path] [--out dir] [--timeout min]` | Boots an Apple Silicon iOS Simulator on a batch CI runner, runs Expo Go or your app plus Maestro flows, and downloads screenshots and JUnit reports. |
+| `ios check [--runner name] [--ref branch] [--machine label] [--workflow id] [--out dir] [--timeout min] [step...]` | Runs configured `ios.checks` on a batch CI runner (for example `--machine ubuntu-latest` or `linux_x2` for Linux checks) and downloads logs. |
+| `ios exec [--runner name] [--ref branch] [--machine label] [--workflow id] [--artifact glob]... [--out dir] [--timeout min] -- <cmd>` | Runs any command on a batch CI runner and downloads matching artifacts. |
 
 ## Publishing
 
 | Command | What it does |
 | --- | --- |
-| `publish [--pr n] [--sink name] <file[::caption]>...` | Uploads files and, with `--pr`, comments them on the PR as a table. In GitHub Actions it also writes the job summary. See [Sinks](/docs/sinks). |
+| `publish [--pr n] [--sink name] [--title text] [--prefix path] <file[::caption]>...` | Uploads files (sink `default`, prefix `pr-<n>` with `--pr` else `uploads`, table title `Screenshots` unless overridden) and, with `--pr`, comments them on the PR as a table. In GitHub Actions it also writes the job summary. See [Sinks](/docs/sinks). |
 
 ## Remote cache
 

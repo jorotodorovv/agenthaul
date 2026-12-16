@@ -7,7 +7,7 @@ description: "Track monthly machine-minutes and phone-hours against free-tier bu
 
 Every machine lifecycle, including cross-process `phone up` and `phone down` sessions and crashed VMs cleaned up by `reap`, appends a session record to `~/.agenthaul/usage.jsonl`. A record holds the provider, purpose, start and end timestamps, duration, and estimated resource units. It never holds secrets, env values, commands, or custom labels.
 
-Override the ledger path with `AGENTHAUL_USAGE_LEDGER` or `usage.ledgerPath`.
+Override the ledger path with `AGENTHAUL_USAGE_LEDGER` or `usage.ledgerPath`; the config value wins when both are set. Set `AGENTHAUL_USAGE_LEDGER` to `off`, `none`, `0`, or `false` to stop recording.
 
 ## Check usage
 
@@ -41,7 +41,7 @@ export default defineConfig({
 });
 ```
 
-`unit` is one of `vcpuHours`, `machineMinutes`, `phoneHours`, or `usd`. A custom provider budget with a `limit` needs a `unit`. `warnAt` is a fraction between 0 and 1.
+`unit` is one of `vcpuHours`, `machineMinutes`, `phoneHours`, or `usd`. A custom provider budget with a `limit` needs a `unit`. `warnAt` is a fraction above 0 and up to 1, and defaults to `0.8`. It can also be set per provider inside a budget.
 
 ## Clean up expired machines
 
@@ -49,6 +49,7 @@ export default defineConfig({
 bunx agenthaul reap --list   # provider, id, purpose, state, age, expiry
 bunx agenthaul reap          # delete expired agenthaul-labelled machines
 bunx agenthaul reap --all    # delete all agenthaul-labelled ephemeral machines
+bunx agenthaul reap --dry-run  # same as --list
 ```
 
 `reap` never touches persistent or unlabelled machines. Add `--json` for machine-readable output.
