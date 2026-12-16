@@ -1,0 +1,51 @@
+---
+title: "iOS Simulator"
+description: "Batch iOS Simulator runs on GitHub Actions and Codemagic: Maestro flows and screenshots without owning a Mac."
+---
+
+iOS work runs on batch CI runners, not on a machine provider. Configure an `ios` section backed by GitHub Actions, Codemagic, or both pooled together:
+
+```ts
+import { githubActions } from "agenthaul/github-actions";
+import { codemagic } from "agenthaul/codemagic";
+import { defineConfig, fromEnv, githubBranchSink } from "agenthaul";
+
+export default defineConfig({
+  ios: {
+    runners: {
+      gha: githubActions({ machine: "macos-latest" }),
+      codemagic: codemagic({
+        appId: fromEnv("CODEMAGIC_APP_ID"),
+        apiToken: fromEnv("CODEMAGIC_API_TOKEN"),
+      }),
+    },
+    defaultRunner: "gha",
+    device: "iPhone 16",
+    setup: "bun install --frozen-lockfile",
+    expoGo: { sdk: () => "58" },
+    maestro: { dir: ".maestro", appId: "host.exp.Exponent" },
+    checks: {
+      typecheck: "bun run typecheck",
+      lint: "bun run lint",
+      test: "bun test",
+    },
+  },
+  sinks: { default: githubBranchSink({ branch: "pr-screenshots" }) },
+});
+```
+
+Generate and commit the starter workflow file(s) once, then trigger runs from your local working tree. Clean pushed branches run directly; dirty working trees are snapshotted to a temporary remote branch (gitignored files and `.env*` secrets never leave your laptop) and deleted when the build finishes.
+
+```sh
+bunx agenthaul ios init                                              # writes workflow file(s)
+bunx agenthaul ios run --url exp://u.expo.dev/... --out ios-shots    # simulator + Maestro + screenshots
+bunx agenthaul publish --pr 123 ios-shots/final.png::"iOS Simulator"
+bunx agenthaul ios check --machine ubuntu-latest typecheck lint test # Linux, preserves macOS minutes
+bunx agenthaul ios exec --artifact 'build/**/*.app' -- xcodebuild -scheme MyApp -sdk iphonesimulator
+```
+
+## Limits
+
+- This is batch CI, not an interactive phone: no live `ui`/`tap` session like Android `phone`. An interactive iOS phone (macOS provider plus simulator primitives) is on the [roadmap](/docs/roadmap).
+- Free minutes: GitHub Actions is unlimited on public repos and ~200 macOS min/mo on private Free; Codemagic adds 500 free Mac mini M2 min/mo. Pooling both gives roughly 700 free private Apple Silicon minutes a month.
+- Route lint, typecheck, and unit tests to Linux (`--machine ubuntu-latest` or `linux_x2`) and spend macOS minutes only on simulator and Xcode work.
