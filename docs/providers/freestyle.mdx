@@ -1,0 +1,54 @@
+---
+title: "Freestyle"
+description: "Freestyle VMs with KVM and named snapshots: the phone provider."
+---
+
+[Freestyle](https://freestyle.sh) VMs have KVM and named snapshots, so this is the provider for the [cloud Android phone](/docs/phone).
+
+## Install
+
+<CodeGroup>
+
+```sh bun
+bun add -d freestyle
+```
+
+```sh npm
+npm install -D freestyle
+```
+
+</CodeGroup>
+
+## Configure
+
+```ts agenthaul.config.ts
+import { freestyle } from "agenthaul/freestyle";
+import { defineConfig, fromEnv } from "agenthaul";
+
+export default defineConfig({
+  phone: {
+    machine: { provider: freestyle({ apiKey: fromEnv("FREESTYLE_API_KEY") }), lifetimeMinutes: 60 },
+    image: { snapshot: "my-android", label: () => "Expo SDK 58" },
+    expoGo: { sdk: () => "58" },
+  },
+});
+```
+
+| Option | Description |
+| --- | --- |
+| `apiKey` | Defaults to `FREESTYLE_API_KEY` in the environment. |
+| `snapshot` | Named snapshot to boot from. |
+| `user` | User to run commands as. Commands run as `root` unless set. |
+| `idleTimeoutMinutes` | Idle timeout for the VM. |
+
+## Limits
+
+- **Free tier:** 200 vCPU-h, 400 GiB RAM-h, 60k GiB storage-h, and 50 GB egress a month; fixed 4 vCPU / 8 GiB / 32 GiB; 10 concurrent VMs and 10 snapshots; ephemeral only.
+- **Paid tiers:** Hobby ($50/mo minimum) to Pro ($500/mo minimum), with up to 32 vCPU / 64 GiB / 256 GiB, 40 to 400 concurrent VMs, persistent VMs, and custom sizing.
+- `exec` is capped at 5 minutes. agenthaul runs longer work as a detached job and polls for output.
+
+agenthaul also enforces a hard lifetime with cleanup in `phone verify`, uses Quick Boot snapshots with automatic old-snapshot deletion, and tracks the 4-vCPU budget in `agenthaul usage`.
+
+<Note>
+  Vendor limits change frequently. Verify current terms on Freestyle's pricing page.
+</Note>

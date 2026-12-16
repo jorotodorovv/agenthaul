@@ -1,0 +1,54 @@
+---
+title: "Usage and budgets"
+description: "Track monthly machine-minutes and phone-hours against free-tier budgets, and clean up expired machines."
+---
+
+## Usage ledger
+
+Every machine lifecycle, including cross-process `phone up` and `phone down` sessions and crashed VMs cleaned up by `reap`, appends a session record to `~/.agenthaul/usage.jsonl`. A record holds the provider, purpose, start and end timestamps, duration, and estimated resource units. It never holds secrets, env values, commands, or custom labels.
+
+Override the ledger path with `AGENTHAUL_USAGE_LEDGER` or `usage.ledgerPath`.
+
+## Check usage
+
+```sh
+bunx agenthaul usage
+bunx agenthaul usage --month 2026-11 --provider freestyle --json
+```
+
+`usage` works even outside a repo. It compares monthly consumption against built-in free-tier defaults (Freestyle 200 vCPU-h, GitHub Codespaces 120 core-h, Modal $30/mo credits) or your own budgets, and warns on stderr when you approach a limit.
+
+| Flag | Description |
+| --- | --- |
+| `--month YYYY-MM` | Month to summarize. |
+| `--provider name` | Only one provider. |
+| `--all` | All months. |
+| `--ledger path` | Read a different ledger. |
+| `--json` | Machine-readable output. |
+
+## Custom budgets
+
+```ts agenthaul.config.ts
+export default defineConfig({
+  usage: {
+    warnAt: 0.8,
+    budgets: {
+      freestyle: { limit: 200, unit: "vcpuHours", vcpus: 4 },
+      modal: { limit: 30, unit: "usd", usdPerHour: 0.063 },
+      instabox: { limit: 600, unit: "machineMinutes" },
+    },
+  },
+});
+```
+
+`unit` is one of `vcpuHours`, `machineMinutes`, `phoneHours`, or `usd`. A custom provider budget with a `limit` needs a `unit`. `warnAt` is a fraction between 0 and 1.
+
+## Clean up expired machines
+
+```sh
+bunx agenthaul reap --list   # provider, id, purpose, state, age, expiry
+bunx agenthaul reap          # delete expired agenthaul-labelled machines
+bunx agenthaul reap --all    # delete all agenthaul-labelled ephemeral machines
+```
+
+`reap` never touches persistent or unlabelled machines. Add `--json` for machine-readable output.

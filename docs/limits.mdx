@@ -1,0 +1,230 @@
+---
+title: "Tier limits and optimizations"
+description: "Free and paid tier limits for every provider and batch CI runner, and the workarounds agenthaul applies to stretch each plan."
+---
+
+This page lists the free and paid tier limits of every built-in machine provider and batch CI runner, along with the workarounds and optimizations agenthaul uses to get the most out of every plan.
+
+<Note>
+  Cloud pricing, monthly quotas, and concurrency caps change frequently. Figures below reflect published vendor plans as of late 2026. Verify current terms on each vendor's pricing page, run `agenthaul probe <check|run|phone>` to measure real host capabilities, and run `agenthaul usage` to track consumption against your monthly budgets.
+</Note>
+
+## Machine providers
+
+<Tabs>
+  <Tab title="Freestyle">
+    `agenthaul/freestyle`: KVM VMs, best for the Android `phone`.
+
+    **Free tier**
+    - 200 vCPU-h, 400 GiB RAM-h, 60k GiB storage-h, and 50 GB egress a month (hard stop, no surprise overages; \$1 refundable card check).
+    - Max 4 vCPU / 8 GiB RAM / 32 GiB disk per VM (fixed default), 10 concurrent VMs, 10 saved VMs, 10 snapshots.
+    - No persistent VMs or custom sizing.
+
+    **Paid tiers**
+    - **Hobby** (\$50/mo minimum, credited 1:1): up to 8 vCPU / 16 GiB / 64 GiB per VM, 40 concurrent VMs, 1,000 snapshots, 500 GB egress, persistent VMs and custom sizing.
+    - **Pro** (\$500/mo minimum): up to 32 vCPU / 64 GiB / 256 GiB, 400 concurrent VMs, 12k snapshots.
+    - Metered rates: about \$0.0403/vCPU-h, \$0.0129/GiB-RAM-h, \$0.000086/GiB-disk-h, \$0.02/GB egress.
+
+    **Constraints**
+    - 5-minute hard cap per single `exec` (without the native guest agent).
+    - Snapshot slugs cannot collide; metadata keys and values are capped at 63 characters.
+    - `fs.writeFile` fails if parent directories are missing; uploads over 8 MiB need chunking.
+
+    **What agenthaul does**
+    - Sets `maxExecMs: 280s`, so longer work automatically runs as a detached job that survives the 5-minute cap and disconnects.
+    - Enforces a provider-side TTL (`lifetimeMinutes`, default 60 minutes on `phone up`) and optional idle timeout, so crashed runs never drain the 200 vCPU-h pool.
+    - `phone image` uses a local PID lock (no duplicate billed builds), swaps slugs and deletes replaced snapshots automatically, and supports fast incremental `reuse` rebuilds.
+    - `phone up` uses Quick Boot snapshots (with cold-boot fallback) and disables Android animations; `phone verify` guarantees VM deletion.
+    - Creates missing parent directories on write, truncates labels to 63 characters, paginates listings for `reap`, and tracks 4-vCPU usage in `agenthaul usage`.
+  </Tab>
+  <Tab title="Instabox">
+    `agenthaul/instabox`: persistent Firecracker microVMs, best for a shared `check` machine.
+
+    **Free tier**
+    - 1 machine total and 1 running, 4 vCPU / 8 GiB RAM / 20 GiB fixed disk, 5 snapshots, 100 GiB egress a month.
+    - 3 wakes a minute, 32 concurrent `exec` calls.
+    - Fixed 30-minute idle auto-pause; 120-minute base runtime that auto-extends to 480 minutes (8 hours) while active, then forces a cooldown.
+
+    **Paid tiers**
+    - **Pro** (\$20/mo with \$20 credits): up to 500 machines and 100 concurrent, 8 vCPU / 16 GiB, 200 GiB disk, 1 TiB egress, 30 wakes a minute, macOS sandboxes.
+    - **Builder** (\$100/mo): 200 concurrent, 16 vCPU / 32 GiB.
+    - **Team** (\$500/mo): 500 concurrent, 32 vCPU / 64 GiB.
+    - Configurable or disabled idle pause, unlimited runtime and snapshots. Metered beyond credits (about \$0.004/vCPU-h, \$0.00225/GiB-RAM-h, \$0.08/GiB-month disk).
+
+    **Constraints**
+    - 10-minute (600s) hard cap per single `exec`.
+    - Ephemeral `deleteAfterSeconds` is clamped to 60 to 86,400 seconds (1 minute to 24 hours).
+    - Async lifecycle operations, rate limits (`429` / `no_capacity`), and a required `X-Confirm-Delete` header.
+    - No `/dev/kvm`.
+
+    **What agenthaul does**
+    - An on-machine FIFO queue lets parallel agents and CI share the single free-tier machine while keeping disk, `node_modules`, and Turbo/Bun caches warm across idle pauses.
+    - Auto-wakes suspended or stopped machines with long-polled operations.
+    - Sets `maxExecMs: 590s` with streaming output, promoting longer scripts to detached jobs.
+    - Retries `429` (respecting `Retry-After`) and transient `502` to `504` errors or dropped connections with an idempotency key and exponential backoff; cleans up failed creates.
+    - Clamps `deleteAfterSeconds`, paginates listings for `reap`, and uses incremental sync plus cached `setup` to stay inside the 20 GiB disk and runtime limits.
+  </Tab>
+  <Tab title="GitHub Codespaces">
+    `agenthaul/codespaces`: zero-key cloud devcontainers through the `gh` CLI.
+
+    **Free tier**
+    - **GitHub Free (personal):** 120 core-hours a month (60 hours on a 2-core `basicLinux32gb`) and 15 GB-month of storage. The \$0 default spending limit hard-stops at the cap.
+    - **GitHub Pro (personal):** 180 core-hours a month and 20 GB-month of storage.
+    - Organizations receive no free quota.
+
+    **Paid**
+    - Pay-as-you-go (and all organization usage): \$0.09 per core-hour (\$0.18/h for 2-core, \$0.36/h for 4-core, \$0.72/h for 8-core, up to \$2.88/h for 32-core) plus \$0.07 per GB-month of storage.
+
+    **Constraints**
+    - Storage bills continuously, even while stopped, until the codespace is deleted.
+    - Idle timeout is clamped to 5 to 240 minutes and retention to 0 to 720 hours.
+    - No custom metadata or labels API (`displayName` is at most 48 characters).
+    - Slow per-command `gh codespace ssh` handshakes; needs `sshd` in the devcontainer; no `/dev/kvm`.
+
+    **What agenthaul does**
+    - Quota-saving defaults on ephemeral codespaces: `idleTimeoutMinutes: 15` (clamped to the lifetime) and `retentionPeriodHours: 0`, so stopped codespaces delete immediately instead of using up storage.
+    - Multiplexed OpenSSH reuses one connection for fast, binary-safe commands and file transfers.
+    - Encodes purpose and lifetime into the 48-character `displayName` (`agenthaul-<purpose>-<N>m-<hex>`) so `reap` can detect and sweep expired codespaces.
+    - Sets `maxExecMs: 10m` (below the 15-minute idle cutoff), so detached job polling keeps long runs alive and survives relay blips.
+    - Waits out `ShuttingDown` states before starting, verifies SSH readiness, kills full process groups on timeout, and tracks 2-core usage against 120 core-hours in `agenthaul usage`.
+  </Tab>
+  <Tab title="Modal">
+    `agenthaul/modal`: per-second ephemeral sandboxes plus persistent Volumes.
+
+    **Free tier (Starter, \$0/mo)**
+    - \$30 a month of recurring compute credits, up to 3 seats.
+    - 250 concurrent sandboxes (about 25 to 50 created a second), 100 containers, 10 concurrent GPUs.
+    - Default sandbox timeout of 5 minutes, up to 24 hours.
+
+    **Paid tiers**
+    - **Team** (\$250/mo): \$100 a month of credits, unlimited seats, 10,000 concurrent sandboxes (500 created a second), 5,000 containers, 50 GPUs, custom domains, RBAC, 30-day logs.
+    - **Enterprise:** custom credits, 100,000+ sandboxes, custom GPU caps, SSO, HIPAA, SLA.
+    - Per-second active billing at non-preemptible CPU and RAM rates (about \$0.063/h estimated for 1 vCPU / 2 GiB).
+
+    **Constraints**
+    - Terminated sandboxes cannot be restarted or woken (no persistent root disk); max 24-hour session; no `/dev/kvm`.
+    - `timeoutMs` must be a positive multiple of 1,000 ms; timed-out commands may exit `137` or `124`.
+    - Writing bytes can fail if the parent directory is absent.
+
+    **What agenthaul does**
+    - Persistent Modal Volumes (`volumes: { "/cache": "agenthaul-cache" }`) are auto-created and mounted across sandboxes, so Bun, npm, Turbo, and Gradle caches stay warm at \$0 idle cost.
+    - Forwards both `lifetimeMinutes` and `idleTimeoutMinutes`, rounded to 1,000 ms, and explicitly terminates sandboxes on destroy or failed startup.
+    - Tags sandboxes with creation and expiry times so `reap` sweeps leaked ones.
+    - Sets `maxExecMs: 10m` with incremental stream reading, so partial output survives timeouts and `137` / `124` kills are reported accurately.
+    - Creates parent directories on write and tracks estimated USD spend against the \$30 Starter credit in `agenthaul usage`.
+  </Tab>
+  <Tab title="SSH">
+    `agenthaul/ssh`: any Linux host, such as Oracle Cloud Always Free, GCP, a home server, or exe.dev.
+
+    **Free**
+    - \$0 a month on self-hosted hardware or always-free cloud tiers (for example Oracle Cloud Always Free ARM with up to 4 OCPU / 24 GB RAM, GCP `e2-micro`, a home server, exe.dev).
+    - Limited only by the host's CPU, RAM, disk, network, and KVM availability.
+
+    **Paid**
+    - Any paid VPS, cloud VM, or bare-metal box (Hetzner, AWS, GCP, OCI, Coder), with flat server billing and full control over CPU, RAM, disk, GPU, concurrency, and `/dev/kvm`.
+
+    **Constraints**
+    - No cloud control plane for creating and destroying machines, enforcing TTLs, or isolating parallel runs.
+    - SSH disconnects can leave orphan processes; repeated connections add latency; host keys or reachability can fail.
+
+    **What agenthaul does**
+    - **Atomic host-pool claiming:** ephemeral runs claim any free, reachable host with an atomic `mkdir` and store claim metadata (token, labels, expiry) so `reap` can free stale claims. No external coordinator is needed.
+    - **Claim-scoped process cleanup:** every command is tagged with `AGENTHAUL_SANDBOX=<token>` inside `setsid`. Timeouts kill the process group, and releasing a host terminates only that claim's processes while keeping disk and caches warm.
+    - A persistent FIFO queue serializes parallel laptops and CI onto a single host.
+    - Multiplexed OpenSSH with trust-on-first-use host keys keeps round trips fast.
+    - `maxExecMs: 24h` (no artificial cap) and full Android emulator support on any host with `/dev/kvm`.
+  </Tab>
+</Tabs>
+
+<Tip>
+  **Matching workloads to free tiers.** Freestyle is the only built-in cloud provider with `/dev/kvm` out of the box, making it the go-to free tier for `phone` (about 50 phone-hours a month at 4 vCPU, if Quick Boot and `phone verify` keep each VM to a few minutes). Instabox's persistent disk plus the FIFO queue make its 1-machine free tier ideal for shared `check` work. Modal with mounted Volumes suits high burst concurrency with zero idle cost. Codespaces works with no API keys through `gh auth login`. SSH lets you pool always-free VPSes or spare hardware with no vendor metering.
+</Tip>
+
+<Warning>
+  **Storage still bills when compute stops.** On Freestyle and Instabox, paused VMs stop using compute but still consume storage allowance (and persistent VMs on Freestyle need Hobby, so keep VMs ephemeral and store only your compact phone snapshot). Stopped GitHub Codespaces accrue GB-month storage until deleted, which is why agenthaul defaults ephemeral codespaces to `retentionPeriodHours: 0`.
+</Warning>
+
+## Batch CI runners
+
+Batch runners power `ios init`, `ios run`, `ios check`, and `ios exec` for Apple Silicon iOS Simulators, Maestro UI flows, `xcodebuild`, and offloaded CI checks, without owning or renting an always-on Mac. See [iOS Simulator](/docs/ios).
+
+<Tabs>
+  <Tab title="GitHub Actions">
+    `agenthaul/github-actions`: Apple Silicon `macos-latest` and Linux `ubuntu-latest`.
+
+    **Free tier**
+    - **Public repos:** unlimited free standard runner minutes.
+    - **Private repos (GitHub Free):** 2,000 Linux minutes a month and 500 MB of artifact storage; 20 concurrent jobs (5 max on macOS). macOS has a 10x multiplier (Windows 2x, Linux 1x), so Free yields about 200 macOS minutes a month.
+
+    **Paid tiers**
+    - **Pro / Team:** 3,000 Linux minutes a month (about 300 macOS), 1 GB (Pro) or 2 GB (Team) of storage, 40 (Pro) or 60 (Team) concurrent jobs, still 5 max on macOS.
+    - **Enterprise Cloud:** 50,000 minutes a month, 50 GB of storage, 500 concurrent jobs (50 on macOS).
+    - Overages: about \$0.008/min Linux, \$0.016/min Windows, \$0.08/min macOS. Max 6 hours a job; 1,000 API requests an hour per repo.
+
+    **Constraints**
+    - `workflow_dispatch` returns HTTP 204 with no run ID.
+    - Dispatch inputs are capped at 65,535 bytes total and 10 inputs.
+    - Private macOS runs use 10x quota.
+    - Artifact downloads redirect to external storage, where forwarding `Authorization` fails.
+    - CI only runs on pushed git refs.
+
+    **What agenthaul does**
+    - **Per-run machine switching:** `--machine ubuntu-latest` runs `ios check` and `ios exec` on 1x Linux runners, saving 10x macOS minutes for simulator and Xcode work.
+    - **Single-payload packing:** forwarded env and commands go into one base64 JSON input, with a 48 KiB safety guard under GitHub's limit.
+    - **Deterministic run correlation:** a UUID in `run-name` lets agenthaul find its run, so parallel dispatches never collide.
+    - **Cost-safe defaults:** the starter workflow sets `timeout-minutes: 45` and `retention-days: 7`, protecting the 500 MB artifact cap.
+    - **Safe artifact downloads:** strips GitHub auth headers on redirect, paginates artifact listings, and validates archive extraction against path traversal.
+  </Tab>
+  <Tab title="Codemagic">
+    `agenthaul/codemagic`: Apple Silicon `mac_mini_m2` and Linux `linux_x2`.
+
+    **Free tier**
+    - 500 build minutes a month on Apple Silicon Mac mini M2, 1 concurrent build (no extra concurrency), 1 solo user (no team invites), 120-minute max build.
+    - Linux X2 is not part of the free minute pool.
+
+    **Paid tiers**
+    - **Pay-as-you-go:** \$0 base; \$0.095/min Mac mini M2, \$0.114/min Mac mini M4, \$0.045/min Linux X2 or Windows; unlimited team members and apps; +\$49/mo per extra concurrency slot.
+    - **Fixed Annual:** unlimited minutes and 3 concurrent builds from \$3,990/yr (M2 + Linux X2), \$5,400/yr (M4 + Linux X4), or \$9,000/yr (M4 Max).
+    - **Enterprise:** \$12k+/yr with custom timeouts and SSO.
+
+    **Constraints**
+    - Strictly 1 concurrent build and solo-only on Free; 120-minute build cap.
+    - Artifacts require fetching temporary signed download URLs, which must not receive the auth token.
+    - Runs only against pushed branches.
+
+    **What agenthaul does**
+    - **Runner pooling:** combine Codemagic and GitHub Actions under `ios.runners` and switch with `--runner <name>` to stack about 700 free Apple Silicon minutes a month on private repos.
+    - **Instance-type override:** on paid plans, `--machine linux_x2` offloads non-macOS checks at less than half the per-minute cost of a Mac mini M2.
+    - **Cost-safe timeout and fast cancellation:** the starter `codemagic.yaml` caps `max_build_duration: 60`, and Ctrl-C or a timeout cancels the build immediately, freeing the single concurrency slot.
+    - **Token safety:** drops the auth token when fetching signed URLs and scrubs the API token from every error message.
+  </Tab>
+</Tabs>
+
+<Tip>
+  **Stretching free iOS Simulator minutes.** On private repos, configure both `gha` and `codemagic` under `ios.runners` to pool about 700 free Apple Silicon minutes a month, route lint, typecheck, and unit tests to Linux (`ios check --machine ubuntu-latest`, or a machine provider like Instabox or Modal), and use `ios run` only when you need real simulator or Maestro iOS verification. On public repos, GitHub Actions standard macOS runners are free and unmetered.
+</Tip>
+
+### Dirty working trees on batch runners
+
+If your current `HEAD` is clean and already pushed, agenthaul triggers the run on that branch with no extra commits. If you have uncommitted edits, it builds an isolated snapshot commit with a temporary git index (never touching your real index or working tree), filters out gitignored files and `.env*` or key files, scans for hardcoded secrets, pushes a temporary `agenthaul/tmp/<id>` branch, and deletes it when the run finishes.
+
+## Cross-provider optimizations
+
+Beyond the provider drivers, the core library applies these optimizations to every tier:
+
+| Optimization | Limitation it solves | How it works |
+| --- | --- | --- |
+| **Detached job polling** | Short per-command timeouts (Freestyle 5m, Instabox 10m), idle timeouts (Codespaces 15m), flaky SSH or API relays | Promotes any command exceeding the provider's `maxExecMs` into a background job, streams output in chunks of up to 2 MiB, retries up to 5 transient transport errors without losing the job, kills the whole process group on timeout, and sweeps job directories older than 24 hours. |
+| **Incremental sync** | Egress limits, slow uploads, wiping `node_modules` between runs, disk pressure | Hashes every uploadable file, diffs against the remote manifest, uploads only changed or new files in one gzipped tarball, deletes removed tracked files, excludes gitignored paths and `.env*` or keys, runs a pre-upload secret scan, and maps linked git worktrees to one shared remote directory. |
+| **Lockfile-hashed setup caching** | Paying compute minutes to re-run `bun install` or `npm ci` on every check | Hashes `setup` plus `package.json` and lockfiles (`bun.lock`, `bun.lockb`, `package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`). When unchanged on a persistent machine with `node_modules` present, setup is skipped (`setup ok 0s (cached)`). |
+| **On-machine FIFO queue** | 1-machine free tiers (Instabox, a single codespace, a single SSH VPS) under parallel agents | Serializes runs from any laptop or CI job with `flock` on the machine itself. Waiter tickets expire after 90 seconds if a client crashes, and leases self-expire after `timeoutMinutes + 5`. |
+| **Hard lifetimes and `reap`** | Crashed or forgotten ephemeral machines draining free quotas or running up overages | Sets provider-native TTLs and idle timeouts on creation, stamps standard expiry metadata across all 5 providers, and lets `agenthaul reap` sweep expired machines while never touching persistent or unlabelled ones. |
+| **Usage ledger and budget warnings** | Surprise hard stops or overage bills across providers | Logs every machine lifecycle to `~/.agenthaul/usage.jsonl` with no secrets, compares against built-in or custom budgets, and warns at 80% (`warnAt`). See [Usage and budgets](/docs/usage). |
+| **Turborepo remote cache** | Cold build caches on ephemeral sandboxes and batch CI runners | Injects `TURBO_API`, `TURBO_TEAM`, and `TURBO_TOKEN` into `check` and `run`. `cache deploy` provisions R2 and deploys the bundled Worker, streaming directly to and from R2 (100 MiB guard). See [Remote cache](/docs/cache). |
+| **Signal-driven CI cancellation** | Ctrl-C'd or timed-out CI runs still burning macOS minutes and concurrency slots | Traps `SIGINT` and `SIGTERM` and enforces a client-side deadline, cancelling the run immediately so abandoned runs stop billing. |
+
+## A \$0/month setup
+
+<Tip>
+  Run `check` on a persistent Instabox free machine (or an Oracle Cloud Always Free SSH host) with the FIFO queue and cached setup. Back your monorepo with the Cloudflare Workers + R2 [remote cache](/docs/cache). Burst heavy or parallel `run` jobs onto Modal Starter (\$30/mo credits plus Volumes) or GitHub Codespaces (120 core-hours a month). Run Android UI checks with `phone verify` on Freestyle Free (200 vCPU-h a month), and iOS Simulator checks across GitHub Actions and Codemagic (about 700 free private Apple Silicon minutes a month).
+</Tip>

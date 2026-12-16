@@ -1,0 +1,45 @@
+---
+title: "GitHub Codespaces"
+description: "Run checks on a persistent or ephemeral GitHub Codespace using your gh CLI login."
+---
+
+The Codespaces provider uses your existing `gh auth login` and multiplexed OpenSSH. No API key or extra package is needed.
+
+## Configure
+
+```ts agenthaul.config.ts
+import { codespaces } from "agenthaul/codespaces";
+
+const cs = codespaces({ repo: "owner/repo", machine: "basicLinux32gb" });
+
+// One persistent codespace (woken automatically when stopped):
+//   check: { machine: { provider: cs, persistent: { name: "my-ci-codespace" } }, ... }
+// Ephemeral codespace (deleted when done; repo defaults to git origin):
+//   run:   { machine: { provider: cs } }
+```
+
+| Option | Description |
+| --- | --- |
+| `repo` | Repository for the codespace. Defaults to git `origin`. |
+| `branch` | Branch to create the codespace from. |
+| `machine` | Machine type, such as `basicLinux32gb`. |
+| `devcontainerPath` | Path to a devcontainer config. |
+| `location` | Codespace region. |
+| `idleTimeoutMinutes` | Defaults to 15 for ephemeral codespaces. |
+| `retentionPeriodHours` | Defaults to 0 (immediate deletion on stop) for ephemeral codespaces. |
+| `sshArgs` | Extra SSH arguments. |
+
+The devcontainer image must include an SSH server. GitHub's default universal image does; custom containers can enable `ghcr.io/devcontainers/features/sshd:1`.
+
+## Limits
+
+- **Personal Free:** 120 core-hours a month (60 hours on a 2-core `basicLinux32gb` machine) and 15 GB-month of storage. Pro gets 180 core-hours and 20 GB-month. Organizations have no free quota.
+- **Pay-as-you-go:** $0.09 per core-hour (2 to 32 cores) plus $0.07 per GB-month of storage.
+
+<Warning>
+  Stopped codespaces still bill storage. That is why ephemeral codespaces default to a 15-minute idle timeout and immediate deletion.
+</Warning>
+
+<Note>
+  Vendor limits change frequently. Verify current terms on GitHub's pricing page.
+</Note>

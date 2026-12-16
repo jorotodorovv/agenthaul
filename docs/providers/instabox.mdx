@@ -1,0 +1,38 @@
+---
+title: "Instabox"
+description: "A persistent Instabox machine as a shared check machine with an on-machine queue."
+---
+
+[Instabox](https://instabox.sh) makes a good shared check machine: one persistent machine, an on-machine FIFO queue shared by parallel agents and CI, and auto-wake when it is suspended. No extra package is needed.
+
+## Configure
+
+```ts agenthaul.config.ts
+import { instabox } from "agenthaul/instabox";
+import { defineConfig, fromEnv } from "agenthaul";
+
+export default defineConfig({
+  check: {
+    machine: { provider: instabox({ apiKey: fromEnv("INSTABOX_API_KEY") }), persistent: { name: "ci-box" } },
+    setup: "bun install --frozen-lockfile",
+    steps: { typecheck: "bun x turbo run typecheck", test: "bun x turbo run test" },
+  },
+});
+```
+
+| Option | Description |
+| --- | --- |
+| `apiKey` | Defaults to `INSTABOX_API_KEY` in the environment. |
+| `template` | Machine template. |
+
+## Limits
+
+- **Free tier:** 1 machine (4 vCPU / 8 GiB / 20 GiB disk), 5 snapshots, 100 GiB egress a month; fixed 30-minute idle pause; 120 to 480 minutes max runtime with cooldown.
+- **Paid tiers:** Pro ($20/mo with credits) to Team ($500/mo), with 100 to 500 concurrent machines, up to 32 vCPU / 64 GiB / 1 TiB disk, configurable idle pause, and unlimited runtime.
+- `exec` is capped at 10 minutes. agenthaul runs longer work as a detached job.
+
+agenthaul shares the single free machine with an on-machine `flock` queue, wakes it automatically, retries idempotent `429` and `5xx` responses, and uses incremental sync with lockfile-cached `setup`.
+
+<Note>
+  Vendor limits change frequently. Verify current terms on Instabox's pricing page.
+</Note>

@@ -1,0 +1,45 @@
+---
+title: "Troubleshooting"
+description: "Fixes for common agenthaul problems: missing KVM, secret-scan aborts, queues, timeouts, and leftover machines."
+---
+
+<AccordionGroup>
+  <Accordion title="No agenthaul config found">
+    agenthaul looks for `agenthaul.config.ts`, `.mts`, `.js`, or `.mjs` at the repository root. Create one, or pass `--config <file>`. The file must use `export default defineConfig({...})`.
+
+    A `.ts` config needs Bun or Node 23.6+. On older Node, use `agenthaul.config.mjs`.
+  </Accordion>
+  <Accordion title="The phone will not boot">
+    The Android emulator needs hardware virtualization inside the machine (`/dev/kvm`). Most sandbox services run Firecracker microVMs or containers without it, including Modal, Instabox, and Codespaces. Freestyle VMs have it, and so does any Linux host with `/dev/kvm` reachable over SSH.
+
+    Run `bunx agenthaul probe phone` to check.
+  </Accordion>
+  <Accordion title="The upload aborted because of a secret">
+    agenthaul scans changed files before uploading and aborts on hardcoded keys or private key blocks. Move the value into `.env.local` and read it with `fromEnv`, or list it in `forwardEnv`.
+
+    For false positives, annotate the line with `agenthaul:allow-secret`, or add `allowPaths`, `allowPatterns`, or `allowRules` under `sync.secretScan`. `--skip-secret-scan` disables the scan for one run. See [Secret scanning](/docs/configuration#secret-scanning).
+  </Accordion>
+  <Accordion title="Waiting for machine: N run(s) ahead">
+    This is normal. A persistent machine runs one job at a time, and parallel runs from agents, laptops, and CI queue first-come, first-served. Do not retry or cancel.
+  </Accordion>
+  <Accordion title="A command timed out">
+    `check` and `run` time out after 30 minutes by default. Raise `timeoutMinutes` in the `check` or `run` section. Provider per-command limits (Freestyle 5 minutes, Instabox 10) do not apply: long work runs as a detached job.
+  </Accordion>
+  <Accordion title="Machines left running after a crash">
+    Ephemeral machines have a provider-enforced `lifetimeMinutes`, so they delete themselves. To clean up sooner, run `bunx agenthaul reap --list`, then `bunx agenthaul reap`. Persistent and unlabelled machines are never touched.
+  </Accordion>
+  <Accordion title="Unexpected Codespaces storage charges">
+    Stopped codespaces still bill storage. Ephemeral codespaces default to `retentionPeriodHours: 0` and `idleTimeoutMinutes: 15`; keep those defaults unless you need a persistent codespace. See [GitHub Codespaces](/docs/providers/codespaces).
+  </Accordion>
+  <Accordion title="Codespaces cannot connect over SSH">
+    The devcontainer image must include an SSH server. GitHub's default universal image does; custom containers can enable `ghcr.io/devcontainers/features/sshd:1`.
+  </Accordion>
+  <Accordion title="The remote cache is not used">
+    When `cache.token` (or `TURBO_TOKEN`) is unset, agenthaul logs a notice and skips cache injection. Set the token, then run `bunx agenthaul cache status --probe`. See [Remote cache](/docs/cache).
+  </Accordion>
+  <Accordion title="Running out of free minutes">
+    Run `bunx agenthaul usage` to see consumption against free-tier budgets. For iOS, route lint, typecheck, and unit tests to Linux with `--machine ubuntu-latest` or `linux_x2`. See [Usage and budgets](/docs/usage).
+  </Accordion>
+</AccordionGroup>
+
+Still stuck? [Open an issue](https://github.com/jorotodorovv/agenthaul/issues).

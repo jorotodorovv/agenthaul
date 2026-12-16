@@ -24,16 +24,61 @@
     "groups": [
       {
         "group": "Get started",
-        "pages": ["docs/index", "docs/quickstart"]
+        "pages": [
+          "docs/index",
+          "docs/quickstart",
+          "docs/configuration"
+        ]
       },
       {
         "group": "Machines",
-        "pages": ["docs/providers", "docs/phone", "docs/ios"]
+        "pages": [
+          "docs/providers",
+          {
+            "group": "Provider setup",
+            "pages": [
+              "docs/providers/freestyle",
+              "docs/providers/instabox",
+              "docs/providers/codespaces",
+              "docs/providers/modal",
+              "docs/providers/ssh"
+            ]
+          },
+          "docs/limits"
+        ]
+      },
+      {
+        "group": "Mobile",
+        "pages": [
+          "docs/phone",
+          "docs/ios"
+        ]
+      },
+      {
+        "group": "Features",
+        "pages": [
+          "docs/sinks",
+          "docs/cache",
+          "docs/usage",
+          "docs/mcp"
+        ]
+      },
+      {
+        "group": "Reference",
+        "pages": [
+          "docs/commands",
+          "docs/troubleshooting"
+        ]
       },
       {
         "group": "Project",
         "pages": ["docs/roadmap"]
       }
     ]
-  }
+  },
+  "logo": {
+    "light": "/images/logo-light.svg",
+    "dark": "/images/logo-dark.svg"
+  },
+  "favicon": "/images/favicon.svg"
 }

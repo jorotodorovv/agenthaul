@@ -1,0 +1,74 @@
+---
+title: "Modal"
+description: "Ephemeral Modal Sandboxes with persistent cache Volumes and optional GPUs."
+---
+
+[Modal](https://modal.com) runs fast-booting ephemeral sandboxes billed per second. They are serverless containers, not VMs: no KVM, so no Android emulator. Mount persistent Modal Volumes to keep package and build caches warm with zero idle cost. Modal is also the GPU option.
+
+## Install
+
+<CodeGroup>
+
+```sh bun
+bun add -d modal
+```
+
+```sh npm
+npm install -D modal
+```
+
+</CodeGroup>
+
+## Configure
+
+```ts agenthaul.config.ts
+import { modal } from "agenthaul/modal";
+import { defineConfig, fromEnv } from "agenthaul";
+
+export default defineConfig({
+  check: {
+    machine: {
+      provider: modal({
+        tokenId: fromEnv("MODAL_TOKEN_ID"),
+        tokenSecret: fromEnv("MODAL_TOKEN_SECRET"),
+        image: "oven/bun:1-debian",
+        idleTimeoutMinutes: 5,
+        volumes: { "/cache": "agenthaul-cache" },
+      }),
+      lifetimeMinutes: 30,
+    },
+    setup: "bun install --frozen-lockfile",
+    steps: { typecheck: "bun x turbo run typecheck", test: "bun x turbo run test" },
+    env: { BUN_INSTALL_CACHE_DIR: "/cache/bun", TURBO_CACHE_DIR: "/cache/turbo" },
+  },
+});
+```
+
+| Option | Description |
+| --- | --- |
+| `tokenId`, `tokenSecret` | Default to `MODAL_TOKEN_ID` / `MODAL_TOKEN_SECRET` in the environment, or `~/.modal.toml`. |
+| `app` | Modal app name. |
+| `image` | Container image, such as `oven/bun:1-debian`. |
+| `dockerfileCommands` | Extra Dockerfile commands for the image. |
+| `cpu`, `memoryMiB` | Sandbox size. |
+| `gpu` | A GPU type such as `"A10G"`, or a ranked list like `["H100", "A100", "A10G"]`. |
+| `idleTimeoutMinutes` | Idle timeout. |
+| `volumes` | Map of mount path to Modal Volume name. |
+
+## GPU jobs
+
+Set `gpu` on a `check` or `run` machine for GPU batch jobs, billed per second:
+
+```ts
+modal({ gpu: ["H100", "A100", "A10G"] })
+```
+
+## Limits
+
+- **Starter ($0):** $30 a month of recurring credits, 250 concurrent sandboxes, 10 GPUs, 24-hour max lifetime.
+- **Team ($250/mo with $100 credits):** 10k sandboxes, 50 GPUs. Enterprise: 100k+ sandboxes.
+- Billing is per active second, with $0 idle cost.
+
+<Note>
+  Vendor limits change frequently. Verify current terms on Modal's pricing page.
+</Note>

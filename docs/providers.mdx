@@ -15,6 +15,8 @@ Each job (`check`, `run`, `phone`) binds to one machine spec in your config. You
 | Modal | No | Yes (`gpu` option) | No | Ephemeral sandboxes; persistent Volumes for caches | $30/mo recurring credits (Starter) |
 | SSH | If the host has `/dev/kvm` | If the host has one | No (Linux hosts) | Host disk and caches stay | $0 on your own or always-free hosts |
 
+Setup guides: [Freestyle](/docs/providers/freestyle), [Instabox](/docs/providers/instabox), [GitHub Codespaces](/docs/providers/codespaces), [Modal](/docs/providers/modal), [SSH](/docs/providers/ssh).
+
 Notes:
 
 - **Freestyle** (`agenthaul/freestyle`, needs the `freestyle` package) is the phone provider: its VMs have KVM and named snapshots.
@@ -34,4 +36,14 @@ iOS Simulator runs do not use a machine provider. They dispatch to batch CI runn
 | GitHub Actions | Apple Silicon (`macos-latest`) | Unlimited on public repos; ~200 macOS min/mo on private Free (10x multiplier) |
 | Codemagic | Apple Silicon Mac mini M2 | 500 min/mo, 1 concurrent build |
 
-Full tier limits, billing traps, and the workarounds agenthaul applies per provider are documented in [`docs/providers-and-runners.md`](https://github.com/jorotodorovv/agenthaul/blob/main/docs/providers-and-runners.md) in the repo. Vendor limits change frequently; verify current terms on each vendor's pricing page.
+## Built into every provider
+
+Every provider and runner also gets content-manifest incremental sync, pre-upload secret scanning, lockfile-hashed `setup` caching, cross-provider `agenthaul reap`, local free-tier tracking with `agenthaul usage`, and optional [Turborepo remote caching](/docs/cache).
+
+## Custom providers
+
+A provider is an object with `name`, `maxExecMs`, `create`, `lookup`, `wake`, `exec`, `write`, `read`, and `destroy`, plus optional `list` for reaping and `images` for named snapshots. See [`src/core/provider.ts`](https://github.com/jorotodorovv/agenthaul/blob/main/src/core/provider.ts). Every provider must pass the conformance suite in [`conformance/suite.ts`](https://github.com/jorotodorovv/agenthaul/blob/main/conformance/suite.ts).
+
+## More detail
+
+Full tier limits, billing traps, and the workarounds agenthaul applies per provider are documented in [Tier limits and optimizations](/docs/limits). Vendor limits change frequently; verify current terms on each vendor's pricing page.

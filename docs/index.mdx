@@ -22,25 +22,96 @@ bunx agenthaul phone down "$vm"
 
 Machines come from five built-in providers: [Freestyle](https://freestyle.sh) VMs, [Instabox](https://instabox.sh) machines, [GitHub Codespaces](https://github.com/features/codespaces), [Modal](https://modal.com) Sandboxes, and any Linux host you can `ssh` into. iOS Simulator runs go through batch CI runners (GitHub Actions and Codemagic). See [Providers](/docs/providers).
 
+## Explore
+
+<CardGroup cols={2}>
+  <Card title="Quickstart" icon="rocket" href="/docs/quickstart">
+    Configure a machine and run your first remote check.
+  </Card>
+
+  <Card title="Cloud Android phone" icon="mobile" href="/docs/phone">
+    Boot an emulator, drive it by label, and publish screenshots.
+  </Card>
+
+  <Card title="iOS Simulator" icon="apple" href="/docs/ios">
+    Maestro flows and screenshots on batch CI runners.
+  </Card>
+
+  <Card title="MCP server" icon="robot" href="/docs/mcp">
+    Give coding agents agenthaul as native tools.
+  </Card>
+
+  <Card title="Providers" icon="server" href="/docs/providers">
+    Compare Freestyle, Instabox, Codespaces, Modal, and SSH.
+  </Card>
+
+  <Card title="Commands" icon="terminal" href="/docs/commands">
+    Every command and flag.
+  </Card>
+</CardGroup>
+
 ## Install
 
-Run directly with `bunx` or `npx`, or add it to a repository as a dev dependency:
+Run directly with `bunx` or `npx`:
 
-```sh
+<CodeGroup>
+
+```sh bun
 bunx agenthaul --help
-# or
+```
+
+```sh npm
 npx agenthaul --help
 ```
 
-```sh
-bun add -d agenthaul
-# or: npm install -D agenthaul
+</CodeGroup>
 
-# Optional provider SDKs (install only what you use):
+Or add it to a repository as a dev dependency:
+
+<CodeGroup>
+
+```sh bun
+bun add -d agenthaul
+```
+
+```sh npm
+npm install -D agenthaul
+```
+
+</CodeGroup>
+
+Install provider SDKs only for the providers you use:
+
+<CodeGroup>
+
+```sh bun
 bun add -d freestyle    # Freestyle VMs
 bun add -d modal        # Modal sandboxes
 ```
 
+```sh npm
+npm install -D freestyle    # Freestyle VMs
+npm install -D modal        # Modal sandboxes
+```
+
+</CodeGroup>
+
 It needs Node 22+ or Bun. A TypeScript config file (`agenthaul.config.ts`) needs Bun or Node 23.6+; `agenthaul.config.mjs` works everywhere.
+
+<Accordion title="Install from GitHub Packages">
+  agenthaul is also mirrored to [GitHub Packages](https://github.com/jorotodorovv/agenthaul/packages) as `@jorotodorovv/agenthaul`. GitHub Packages requires a token with `read:packages` even for public packages. Add this to `.npmrc`:
+
+  ```ini
+  @jorotodorovv:registry=https://npm.pkg.github.com
+  //npm.pkg.github.com/:_authToken=${NODE_AUTH_TOKEN}
+  ```
+
+  Then install:
+
+  ```sh
+  bun add -d @jorotodorovv/agenthaul
+  # or: npm install -D @jorotodorovv/agenthaul
+  ```
+</Accordion>
 
 Next: [Quickstart](/docs/quickstart).

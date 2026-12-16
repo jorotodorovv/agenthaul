@@ -3,48 +3,74 @@ title: "Quickstart"
 description: "Configure a check machine and a phone, then run your first remote check."
 ---
 
-## Configure
+<Steps>
+  <Step title="Install agenthaul">
+    Add agenthaul to your repository, plus the SDK for any provider that needs one (Freestyle and Modal do):
 
-`agenthaul.config.ts` at the repository root:
+    <CodeGroup>
 
-```ts
-import { instabox } from "agenthaul/instabox";
-import { freestyle } from "agenthaul/freestyle";
-import { defineConfig, fromEnv, githubBranchSink } from "agenthaul";
+    ```sh bun
+    bun add -d agenthaul freestyle
+    ```
 
-export default defineConfig({
-  check: {
-    // One persistent machine keeps caches warm; parallel runs queue for it.
-    machine: { provider: instabox({ apiKey: fromEnv("INSTABOX_API_KEY") }), persistent: { name: "ci-box" } },
-    setup: "bun install --frozen-lockfile",
-    steps: {
-      typecheck: "bun x turbo run typecheck",
-      test: "bun x turbo run test",
-    },
-    forwardEnv: ["CONVEX_DEPLOYMENT"],
-    env: { TURBO_CACHE_DIR: "~/.cache/turbo" },
-  },
-  phone: {
-    // A fresh machine per phone, deleted after an hour even if nobody calls `phone down`.
-    machine: { provider: freestyle({ apiKey: fromEnv("FREESTYLE_API_KEY") }), lifetimeMinutes: 60 },
-    image: { snapshot: "my-android", label: () => "Expo SDK 58" },
-    expoGo: { sdk: () => "58" },
-  },
-  sinks: { default: githubBranchSink({ branch: "pr-screenshots" }) },
-});
-```
+    ```sh npm
+    npm install -D agenthaul freestyle
+    ```
 
-`fromEnv` reads the environment, then `.env.local` in this checkout, then the main checkout's `.env.local`, so linked git worktrees work without copying secrets. Keys stay on your machine: only the variables you list in `forwardEnv` reach the remote one. Before uploading changed files, agenthaul also runs a built-in secret scanner and aborts on hardcoded keys or private key blocks.
+    </CodeGroup>
+  </Step>
+  <Step title="Add provider API keys">
+    Put your keys in `.env.local` at the repository root (or export them in your shell). This example uses Instabox for checks and Freestyle for the phone:
+
+    ```sh .env.local
+    INSTABOX_API_KEY=...
+    FREESTYLE_API_KEY=...
+    ```
+
+    `fromEnv` reads the environment, then `.env.local` in this checkout, then the main checkout's `.env.local`, so linked git worktrees work without copying secrets. See [Providers](/docs/providers) for each provider's key.
+  </Step>
+  <Step title="Write the config">
+    Create `agenthaul.config.ts` at the repository root:
+
+    ```ts agenthaul.config.ts
+    import { instabox } from "agenthaul/instabox";
+    import { freestyle } from "agenthaul/freestyle";
+    import { defineConfig, fromEnv, githubBranchSink } from "agenthaul";
+    
+    export default defineConfig({
+      check: {
+        // One persistent machine keeps caches warm; parallel runs queue for it.
+        machine: { provider: instabox({ apiKey: fromEnv("INSTABOX_API_KEY") }), persistent: { name: "ci-box" } },
+        setup: "bun install --frozen-lockfile",
+        steps: {
+          typecheck: "bun x turbo run typecheck",
+          test: "bun x turbo run test",
+        },
+        forwardEnv: ["CONVEX_DEPLOYMENT"],
+        env: { TURBO_CACHE_DIR: "~/.cache/turbo" },
+      },
+      phone: {
+        // A fresh machine per phone, deleted after an hour even if nobody calls `phone down`.
+        machine: { provider: freestyle({ apiKey: fromEnv("FREESTYLE_API_KEY") }), lifetimeMinutes: 60 },
+        image: { snapshot: "my-android", label: () => "Expo SDK 58" },
+        expoGo: { sdk: () => "58" },
+      },
+      sinks: { default: githubBranchSink({ branch: "pr-screenshots" }) },
+    });
+    ```
+
+    Keys stay on your machine: only the variables you list in `forwardEnv` reach the remote one. Before uploading changed files, agenthaul also runs a built-in secret scanner and aborts on hardcoded keys or private key blocks. See [Configuration](/docs/configuration) for every option.
+  </Step>
+  <Step title="Run a check">
+    ```sh
+    bunx agenthaul check typecheck test
+    ```
+
+    This uploads the tree (tracked and untracked files, nothing gitignored, never `.env*` or keys), runs `setup`, then each step. It prints one line per step and the failing log's tail, and exits non-zero when any step fails.
+  </Step>
+</Steps>
 
 A complete example config (bun and Turbo monorepo with an Expo app and Maestro flows) lives in [`examples/expo-monorepo.config.ts`](https://github.com/jorotodorovv/agenthaul/blob/main/examples/expo-monorepo.config.ts).
-
-## Run a check
-
-```sh
-bunx agenthaul check typecheck test
-```
-
-This uploads the tree (tracked and untracked files, nothing gitignored, never `.env*` or keys), runs `setup`, then each step. It prints one line per step and the failing log's tail, and exits non-zero when any step fails.
 
 ## Run anything else
 
@@ -68,4 +94,16 @@ bunx agenthaul probe check   # or: run, phone
 bunx agenthaul usage
 ```
 
-Summarizes monthly machine-minutes and phone-hours per provider against free-tier budgets, warning when you approach a limit.
+Summarizes monthly machine-minutes and phone-hours per provider against free-tier budgets, warning when you approach a limit. See [Usage and budgets](/docs/usage).
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Cloud Android phone" icon="mobile" href="/docs/phone">
+    Boot a phone and publish screenshots to a PR.
+  </Card>
+
+  <Card title="MCP server" icon="robot" href="/docs/mcp">
+    Connect agenthaul to your coding agent.
+  </Card>
+</CardGroup>

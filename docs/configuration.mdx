@@ -1,0 +1,124 @@
+---
+title: "Configuration"
+description: "Every section of agenthaul.config: machines, check, run, phone, ios, sinks, cache, sync, usage, and tools."
+---
+
+agenthaul reads `agenthaul.config.ts`, `agenthaul.config.mts`, `agenthaul.config.js`, or `agenthaul.config.mjs` at the repository root, or the file you pass with `--config <file>`. The file must `export default defineConfig({...})`. The config is validated when it loads, and errors name the failing field path.
+
+```ts agenthaul.config.ts
+import { defineConfig } from "agenthaul";
+
+export default defineConfig({
+  check: { /* remote checks */ },
+  run: { /* remote commands */ },
+  phone: { /* cloud Android phone */ },
+  ios: { /* iOS Simulator on batch CI runners */ },
+  sinks: { /* where screenshots go */ },
+  cache: { /* Turborepo remote cache */ },
+  sync: { /* what gets uploaded */ },
+  usage: { /* free-tier budgets */ },
+  tools: { /* custom CLI and MCP tools */ },
+});
+```
+
+Every section is optional. Commands only work for the sections you configure.
+
+## Machines
+
+`check`, `run`, and `phone` each take a `machine` spec in one of two shapes:
+
+| Spec | Behaviour |
+| --- | --- |
+| `{ provider, from?, lifetimeMinutes?, labels? }` | A fresh machine per run, deleted at the end. `lifetimeMinutes` is enforced by the provider, so a crashed run still cleans up. |
+| `{ provider, persistent: { id \| name }, queue? }` | One long-lived machine, woken if it is paused. Its disk keeps package and build caches. Runs queue first-come, first-served; the queue lives on the machine, so every laptop and CI job shares it. |
+
+Work that outlasts a provider's per-command limit (Freestyle allows 5 minutes, Instabox 10) runs as a detached job on the machine: agenthaul starts it, then polls for its output, so a 40-minute build or a dropped connection does not kill it.
+
+See [Providers](/docs/providers) for the `provider` value.
+
+## check
+
+| Field | Description |
+| --- | --- |
+| `machine` | Machine spec (required). |
+| `steps` | Map of step name to shell command (required). |
+| `setup` | Command run before the steps, such as `bun install --frozen-lockfile`. It is cached by lockfile hash. |
+| `defaultSteps` | Steps to run when `check` gets no step names. Defaults to all steps. |
+| `parallel` | Run requested steps concurrently. |
+| `forwardEnv` | Local environment variable names to pass to the remote machine. Nothing else is forwarded. |
+| `env` | Extra environment variables set on the remote machine. |
+| `timeoutMinutes` | Run timeout. Defaults to 30. |
+| `tailLines` | Lines of a failing step's log to print. Defaults to 30. |
+
+## run
+
+| Field | Description |
+| --- | --- |
+| `machine` | Machine spec (required). If `run` is not configured, `run` uses the `check` machine. |
+| `forwardEnv` | Local environment variable names to pass through. |
+| `timeoutMinutes` | Run timeout. Defaults to 30. |
+
+## phone
+
+| Field | Description |
+| --- | --- |
+| `machine` | Machine spec on a KVM host (required). See [Cloud Android phone](/docs/phone). |
+| `image` | Phone image: `snapshot` name, `label` function, and optional `autoRebuild`, `expoSdk`, `warm`, `reuse`. Leave it out on an SSH host. |
+| `expoGo` | `{ sdk: () => "58" }` selects the Expo Go version. |
+| `prepare` | Async hook run after boot, for example to open an app URL or sign in. See [MCP server and tools](/docs/mcp#phone-prepare-and-phone-act). |
+| `maestro` | `dir`, `version`, `appId`, and `env` for Maestro flows. |
+| `avd`, `sdkDir`, `user`, `quickBoot` | Emulator location overrides. |
+
+## ios
+
+Takes a single `runner` or named `runners` (with `defaultRunner`), plus `device`, `machine`, `setup`, `buildCommand`, `appPath`, `appUrl`, `expoGo`, `prepare`, `maestro`, `checks`, `forwardEnv`, `env`, and `timeoutMinutes`. See [iOS Simulator](/docs/ios).
+
+## sinks
+
+Named sinks for `publish`. The one named `default` is used unless you pass `--sink <name>`. See [Sinks](/docs/sinks).
+
+## cache
+
+Turborepo remote cache settings: `url`, `team`, `token`, `signatureKey`, `timeoutSeconds`, `uploadTimeoutSeconds`, and `allowAnonymous`. See [Remote cache](/docs/cache).
+
+## sync
+
+Controls which files are uploaded. By default agenthaul uploads tracked and untracked files, nothing gitignored, and never local env or key files.
+
+| Field | Description |
+| --- | --- |
+| `exclude` | Extra glob patterns to leave out, on top of the secret defaults. |
+| `allow` | Patterns to keep even when a secret pattern matches. |
+| `secretScan` | `false` to disable the pre-upload secret scan, or an object (below). |
+
+### Secret scanning
+
+Before uploading changed files, agenthaul runs a built-in zero-dependency secret scanner (plus optional `gitleaks` when installed). It aborts on hardcoded keys or private key blocks without printing the matched values.
+
+```ts
+export default defineConfig({
+  sync: {
+    secretScan: {
+      allowPaths: ["test/fixtures/**"],
+      allowPatterns: ["EXAMPLE_[A-Z]+"],
+      allowRules: [],
+      gitleaks: "auto", // "auto" | "always" | "never"
+    },
+  },
+});
+```
+
+- Annotate a safe fixture line with `agenthaul:allow-secret` (or `gitleaks:allow`) to skip it.
+- Pass `--skip-secret-scan` to `check` or `run` as an explicit escape hatch.
+
+## usage
+
+`ledgerPath`, `warnAt`, and per-provider `budgets`. See [Usage and budgets](/docs/usage).
+
+## tools
+
+Custom tools defined with `defineTool`, available as `agenthaul tool <name>` and through the MCP server. See [MCP server and tools](/docs/mcp#custom-tools).
+
+## Example
+
+[`examples/expo-monorepo.config.ts`](https://github.com/jorotodorovv/agenthaul/blob/main/examples/expo-monorepo.config.ts) is a complete config: a bun and Turbo monorepo with an Expo app, Maestro flows, and an image that follows `main`.

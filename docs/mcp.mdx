@@ -1,0 +1,93 @@
+---
+title: "MCP server and tools"
+description: "Give coding agents agenthaul as native MCP tools, add repo-specific tools, and install the agent skill."
+---
+
+agenthaul ships a built-in zero-dependency MCP stdio server so coding agents can run checks, remote commands, atomic phone verification, interactive phone sessions, and repo-specific tools natively. PNG screenshots come back inline in tool responses, and VMs are cleaned up automatically when the MCP session closes.
+
+## Set up
+
+<Steps>
+  <Step title="Register the server">
+    ```sh
+    bunx agenthaul mcp init
+    ```
+
+    Writes or merges an `agenthaul` server entry into `.mcp.json`. Pass `--path -` to print the JSON snippet instead, `--path <file>` to write elsewhere, or `--command <cmd>` to change the launch command. Works before `agenthaul.config.ts` exists.
+  </Step>
+  <Step title="Start your agent">
+    Your agent launches `agenthaul mcp`, which runs a newline-delimited JSON-RPC 2.0 server over stdio.
+  </Step>
+</Steps>
+
+## Tools
+
+To avoid schema bloat, the server only registers tools backed by your config:
+
+| Tool | Registered when |
+| --- | --- |
+| `agenthaul_check` | `check` is configured |
+| `agenthaul_run` | `run` or `check` is configured |
+| `agenthaul_phone_verify`, `agenthaul_phone_session`, `agenthaul_phone_act` | `phone` is configured |
+| `agenthaul_reap`, `agenthaul_probe` | any machine is configured |
+| `agenthaul_tool_<name>` | for every custom tool under `tools` |
+
+## phone.prepare and phone.act
+
+Use `phone.prepare` for repo-specific phone setup, such as opening an app URL, dismissing onboarding, or signing in with `typeEnv`. It runs after `phone up` and `phone verify` boot the phone (skip it with `--no-prepare`). `phone.act` runs a batch of actions in one call:
+
+```ts agenthaul.config.ts
+import { defineConfig } from "agenthaul";
+
+export default defineConfig({
+  phone: {
+    // ...machine, image, expoGo
+    prepare: async (phone, { args, env }) => {
+      const url = args?.url ?? env("APP_URL");
+      if (!url) return;
+      const res = await phone.act([
+        { action: "open", url },
+        { action: "wait", ms: 2_000 },
+        { action: "ui" },
+      ]);
+      if (!res.ok) throw new Error(res.error ?? "prepare failed");
+    },
+  },
+});
+```
+
+Pass values to `prepare` with `--arg k=v`, for example `phone verify .maestro/smoke.yaml --arg url=exp://...`.
+
+## Custom tools
+
+Expose repo-specific helpers under `tools`. They are available as `agenthaul tool <name>` and as `agenthaul_tool_<name>` in the MCP server. Inputs are validated with Zod.
+
+```ts agenthaul.config.ts
+import { z } from "zod";
+import { defineConfig, defineTool } from "agenthaul";
+
+export default defineConfig({
+  tools: {
+    greet: defineTool({
+      description: "Example custom tool exposed via CLI and MCP",
+      input: z.object({ name: z.string().min(1) }),
+      run: ({ name }) => ({ greeting: `hello ${name}` }),
+    }),
+  },
+});
+```
+
+```sh
+bunx agenthaul tool greet --json '{"name":"world"}'
+```
+
+Tool names must start with a letter or digit and contain only letters, digits, `_`, or `-`.
+
+## Agent skill
+
+The npm package ships an agent skill at [`skills/agenthaul/SKILL.md`](https://github.com/jorotodorovv/agenthaul/blob/main/skills/agenthaul/SKILL.md). It tells agents to use agenthaul for typechecking, tests, builds, app screenshots, Maestro flows, and PR screenshots, along with best practices such as:
+
+- Batch related edits before running `agenthaul check` rather than after every single-file edit.
+- "Waiting for machine ...: N run(s) ahead" is normal; do not retry or cancel.
+- Prefer `phone verify` for boot, test, publish, and cleanup in one command.
+- Always run `phone down` on every exit path, and type secrets with `phone type-env`.

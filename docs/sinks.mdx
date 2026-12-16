@@ -1,0 +1,41 @@
+---
+title: "Sinks"
+description: "Where publish uploads screenshots: a GitHub branch, an S3-compatible bucket, or a local folder."
+---
+
+`publish` uploads files to a sink and, with `--pr`, comments them on the pull request as a table. In GitHub Actions it also writes the job summary.
+
+```sh
+bunx agenthaul publish --pr 123 home.png::"Home, dark mode" settings.png::"Settings"
+```
+
+Each argument is `file` or `file::caption`. `phone verify --pr` and `phone verify --sink` publish automatically.
+
+## Configure
+
+Define named sinks in the config. The one named `default` is used unless you pass `--sink <name>`:
+
+```ts agenthaul.config.ts
+import { defineConfig, fromEnv, githubBranchSink, s3Sink } from "agenthaul";
+
+export default defineConfig({
+  sinks: {
+    default: githubBranchSink({ branch: "pr-screenshots" }),
+    r2: s3Sink({
+      endpoint: "https://<account>.r2.cloudflarestorage.com",
+      bucket: "screenshots",
+      accessKeyId: fromEnv("R2_ACCESS_KEY_ID")!,
+      secretAccessKey: fromEnv("R2_SECRET_ACCESS_KEY")!,
+      publicUrl: "https://shots.example.com",
+    }),
+  },
+});
+```
+
+## Available sinks
+
+| Sink | Notes |
+| --- | --- |
+| `githubBranchSink({ branch })` | A branch with no shared history, so images never bloat `main`. On a private repository only people with access see them. |
+| `s3Sink({ endpoint, bucket, accessKeyId, secretAccessKey, publicUrl? })` | Cloudflare R2, AWS S3, Backblaze B2, Tigris, Supabase Storage, MinIO. agenthaul never makes objects public; set `publicUrl` to a domain you control. |
+| `localSink({ dir })` | A folder. The default when no sink is configured. |

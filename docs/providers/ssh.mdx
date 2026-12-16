@@ -1,0 +1,34 @@
+---
+title: "SSH"
+description: "Use any Linux host you can ssh into: Oracle Cloud, a Google Cloud VM, a home server, or exe.dev."
+---
+
+The SSH provider reaches any Linux host with bash and `setsid`: Oracle Cloud Always Free, a Google Cloud VM, a home server, exe.dev. It costs $0 on your own hardware or always-free hosts, and supports the Android phone when the host has `/dev/kvm`.
+
+## Configure
+
+```ts agenthaul.config.ts
+import { ssh } from "agenthaul/ssh";
+
+const pool = ssh({ hosts: [{ host: "oci-box.example.com", user: "ubuntu" }] });
+
+// One shared host:   check: { machine: { provider: pool, persistent: { name: "ubuntu@oci-box.example.com" } }, ... }
+// Any free host:     run:   { machine: { provider: pool } }
+```
+
+| Option | Description |
+| --- | --- |
+| `hosts` | List of `{ host, user }` entries in the pool. |
+| `hostKeyChecking` | Host key checking behaviour. |
+| `sshArgs` | Extra SSH arguments. |
+
+## How the pool works
+
+- A **persistent** spec names one host, and the on-machine queue shares it.
+- An **ephemeral** spec claims any free host in the pool with an atomic `mkdir` on the host, so laptops and CI never claim the same one. At the end it kills the processes it started and frees the host. The host's disk and caches stay.
+
+The driver uses your SSH config and agent, and reuses one connection per host. It trusts a host key on first contact and refuses a changed one.
+
+## Phones on SSH hosts
+
+`phone image` builds images only on Freestyle for now. On an SSH host with `/dev/kvm`, set up the Android SDK and AVD once ([`assets/phone-image.sh`](https://github.com/jorotodorovv/agenthaul/blob/main/assets/phone-image.sh) does it) and leave `image` out of the config. See [Cloud Android phone](/docs/phone).
