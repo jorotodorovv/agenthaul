@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.3.1](https://github.com/jorotodorovv/agenthaul/compare/v0.3.0...v0.3.1) (2026-12-16)
+
+
+### Features
+
+* **cache:** add cache deploy command for Cloudflare Workers and R2 ([d2c8b5b](https://github.com/jorotodorovv/agenthaul/commit/d2c8b5b3f25cb3b48feea5515958610f8f39f1f5))
+* **mcp:** add concurrent RPC dispatch, progress notifications, and publish/maestro/usage/cache tools ([c3b5055](https://github.com/jorotodorovv/agenthaul/commit/c3b50553a047762bfb3acdf4396f8180fb76c2bf))
+* **mcp:** concurrent RPC dispatch, progress streaming, and publish/maestro/usage/cache tools ([2541f81](https://github.com/jorotodorovv/agenthaul/commit/2541f8109049315245f8c9977b1c5c0faf7e3991))
+
+
+### Bug Fixes
+
+* **phone:** harden cloud Android boot, Freestyle retries, and session tracking ([239664d](https://github.com/jorotodorovv/agenthaul/commit/239664dacf4c8224aa61d1581b0bd333f19e60a7))
+* **phone:** harden cloud Android boot, Freestyle retries, and session tracking ([4acc410](https://github.com/jorotodorovv/agenthaul/commit/4acc4109d9d74f5805d078589e0c8f9412376335))
+
 ## [0.3.0](https://github.com/jorotodorovv/agenthaul/compare/v0.2.6...v0.3.0) (2026-12-15)
 
 
