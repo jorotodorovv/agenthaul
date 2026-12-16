@@ -217,7 +217,7 @@ bunx agenthaul ios exec --artifact 'build/**/*.app' -- xcodebuild -scheme MyApp 
 
 ### Tier Limits & Built-in Optimizations
 
-Every provider and batch CI runner has different free/paid caps, timeouts, and billing traps. agenthaul works around them automatically so both free tiers and paid plans go much further—see [`docs/providers-and-runners.md`](docs/providers-and-runners.md) for the full free vs. paid comparison, runtime constraints, and cross-provider optimizations.
+Every provider and batch CI runner has different free/paid caps, timeouts, and billing traps. agenthaul works around them automatically so both free tiers and paid plans go much further—see [Tier limits and optimizations](https://agenthaul.mintlify.site/docs/limits) for the full free vs. paid comparison, runtime constraints, and cross-provider optimizations.
 
 | Target | Free Tier (Summary) | Paid Tiers (Summary) | Key `agenthaul` Workarounds & Optimizations |
 |---|---|---|---|
@@ -229,7 +229,7 @@ Every provider and batch CI runner has different free/paid caps, timeouts, and b
 | **GitHub Actions** *(CI)* | Public repos: unlimited. Private Free: 2,000 Linux min/mo (~200 macOS min at 10x multiplier), 500 MB storage, 20 concurrent (5 macOS). | Pro/Team: 3,000 Linux min/mo (~300 macOS), 1–2 GB storage; Enterprise: 50,000 min/mo, 50 GB, 50 macOS. Overages ~$0.008/m Linux, ~$0.08/m macOS. | `--machine ubuntu-latest` keeps non-iOS checks off 10x macOS; packs env into one base64 payload (<48 KiB vs 65 KB cap); UUID `run-name` correlation; 45m timeout + 7d artifact retention; dirty-tree temp branch snapshots & Ctrl-C run cancellation. |
 | **Codemagic** *(CI)* | 500 free Apple Silicon Mac mini M2 min/mo, 1 concurrent build, 1 solo user, 120m build cap. | PAYG: $0.095/m M2, $0.114/m M4, $0.045/m Linux X2 (+$49/mo per concurrency). Fixed Annual: unlimited minutes + 3 concurrency from $3,990/yr. | Pools with GitHub Actions (`ios.runners`) for ~700 free private Apple Silicon min/mo; `--machine linux_x2` cuts paid check costs >50%; 60m default cap + immediate API cancel on interrupt; dirty-tree temp branches & safe signed-URL downloads. |
 
-*Every provider also inherits content-manifest incremental sync, pre-upload secret scanning, lockfile-hashed `setup` caching, cross-provider `agenthaul reap`, local free-tier tracking (`agenthaul usage`), and optional Cloudflare Workers + R2 Turborepo remote caching. Vendor limits change frequently—see [`docs/providers-and-runners.md`](docs/providers-and-runners.md) for the full breakdown and tips on combining tiers.*
+*Every provider also inherits content-manifest incremental sync, pre-upload secret scanning, lockfile-hashed `setup` caching, cross-provider `agenthaul reap`, local free-tier tracking (`agenthaul usage`), and optional Cloudflare Workers + R2 Turborepo remote caching. Vendor limits change frequently—see [Tier limits and optimizations](https://agenthaul.mintlify.site/docs/limits) for the full breakdown and tips on combining tiers.*
 
 ### Turborepo Remote Cache (Cloudflare Workers + R2)
 
