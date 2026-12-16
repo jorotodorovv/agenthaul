@@ -4,6 +4,7 @@
 import { Freestyle } from "freestyle";
 import { z } from "zod";
 import { errorMessage } from "../core/json.js";
+import { log, sleep } from "../core/log.js";
 import { ProviderError, type ExecResult, type ImageStore, type ListedMachine, type MachineInfo, type MachineState, type Provider } from "../core/provider.js";
 import { bash, quote } from "../core/shell.js";
 
@@ -17,6 +18,8 @@ export interface FreestyleOptions {
   user?: string;
   /** Pause a machine after this long without network activity. Default: never. */
   idleTimeoutMinutes?: number;
+  /** Base backoff delay in ms for transient retries. Default 500. */
+  retryDelayMs?: number;
   /** For tests: a client with the parts of the Freestyle SDK this provider uses. */
   client?: FreestyleClient;
 }
@@ -68,20 +71,84 @@ export interface FreestyleVm {
 }
 
 const NAME = "freestyle";
+const DEFAULT_RETRY_DELAY_MS = 500;
+const MAX_RETRY_DELAY_MS = 8_000;
 const fail = (message: string, code: ProviderError["code"], cause?: unknown) => new ProviderError(message, code, NAME, { cause });
 const HttpStatusSchema = z.object({ status: z.number() });
 
-/** Freestyle errors as ProviderErrors; a 404 becomes `not_found`. */
-async function call<T>(what: string, fn: () => Promise<T>): Promise<T> {
-  try {
-    return await fn();
-  } catch (error) {
-    if (error instanceof ProviderError) throw error;
-    const parsed = HttpStatusSchema.safeParse(error);
-    const s = parsed.success ? parsed.data.status : undefined;
-    const code: ProviderError["code"] =
-      s === 404 ? "not_found" : s === 429 ? "quota" : s !== undefined && s >= 500 ? "unavailable" : s !== undefined ? "provider" : "unavailable";
-    throw fail(`Freestyle ${what} failed: ${errorMessage(error)}`, code, error);
+type RetryPolicy = "idempotent" | "exec" | "rate_limit";
+
+function httpStatus(error: unknown): number | undefined {
+  const parsed = HttpStatusSchema.safeParse(error);
+  return parsed.success ? parsed.data.status : undefined;
+}
+
+function isTimeoutError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  if (error.name === "TimeoutError" || error.name === "AbortError") return true;
+  if (/timed?\s*out|timeout|ETIMEDOUT|UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT/i.test(error.message)) return true;
+  if ("cause" in error && error.cause && error.cause !== error) return isTimeoutError(error.cause);
+  return false;
+}
+
+function isTransportError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  if (error.name === "FreestyleTransportError") return true;
+  if (/fetch failed|ECONNRESET|ECONNREFUSED|EPIPE|EAI_AGAIN|ENOTFOUND|socket hang up|network|connection/i.test(error.message)) return true;
+  if ("cause" in error && error.cause && error.cause !== error) return isTransportError(error.cause);
+  return false;
+}
+
+function classifyError(error: unknown): { status: number | undefined; code: ProviderError["code"] } {
+  const s = httpStatus(error);
+  const code: ProviderError["code"] =
+    s === 404
+      ? "not_found"
+      : s === 429
+        ? "quota"
+        : s === 408 || (s === undefined && isTimeoutError(error))
+          ? "timeout"
+          : s !== undefined && s >= 500
+            ? "unavailable"
+            : s === 400 || s === 422
+              ? "invalid"
+              : s !== undefined
+                ? "provider"
+                : "unavailable";
+  return { status: s, code };
+}
+
+function maxRetriesFor(policy: RetryPolicy, status: number | undefined, error: unknown): number {
+  if (status === 429) return 4;
+  if (policy === "idempotent") {
+    if (status === 408 || (status !== undefined && status >= 500) || status === undefined) return 4;
+    return 0;
+  }
+  if (policy === "exec") {
+    if (status === 502 || status === 503 || status === 504) return 2;
+    if (status === undefined && !isTimeoutError(error) && isTransportError(error)) return 2;
+    return 0;
+  }
+  return 0;
+}
+
+/** Freestyle errors as ProviderErrors with bounded exponential backoff retries on transient failures. */
+async function call<T>(what: string, fn: () => Promise<T>, policy: RetryPolicy, baseDelayMs: number): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await fn();
+    } catch (error) {
+      if (error instanceof ProviderError) throw error;
+      const { status, code } = classifyError(error);
+      const maxRetries = maxRetriesFor(policy, status, error);
+      if (attempt < maxRetries) {
+        const delayMs = baseDelayMs > 0 ? Math.min(MAX_RETRY_DELAY_MS, baseDelayMs * 2 ** attempt) : 0;
+        log(`Freestyle ${what} failed (${status !== undefined ? `HTTP ${status}` : code}); retrying (${attempt + 1}/${maxRetries})...`);
+        if (delayMs > 0) await sleep(delayMs);
+        continue;
+      }
+      throw fail(`Freestyle ${what} failed: ${errorMessage(error)}`, code, error);
+    }
   }
 }
 
@@ -94,6 +161,8 @@ export function stateOf(state: string): MachineState {
 
 export function freestyle(options: FreestyleOptions = {}): Provider & { images: ImageStore } {
   let client = options.client;
+  const retryDelayMs = options.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS;
+  const run = <T>(what: string, fn: () => Promise<T>, policy: RetryPolicy = "idempotent") => call(what, fn, policy, retryDelayMs);
   const sdk = (): FreestyleClient => {
     if (client) return client;
     const apiKey = (options.apiKey ?? process.env.FREESTYLE_API_KEY)?.trim();
@@ -109,7 +178,7 @@ export function freestyle(options: FreestyleOptions = {}): Provider & { images: 
   const images: ImageStore = {
     async get(name) {
       try {
-        const s = await call("snapshot lookup", () => sdk().vms.snapshots.get(name));
+        const s = await run("snapshot lookup", () => sdk().vms.snapshots.get(name));
         return { id: s.id, label: s.displayName ?? "" };
       } catch (error) {
         if (error instanceof ProviderError && error.code === "not_found") return undefined;
@@ -117,18 +186,18 @@ export function freestyle(options: FreestyleOptions = {}): Provider & { images: 
       }
     },
     async save(machineId, name, label, replacing) {
-      const take = () => call("snapshot", () => vm(machineId).snapshot({ slug: name, displayName: label }));
+      const take = () => run("snapshot", () => vm(machineId).snapshot({ slug: name, displayName: label }), "rate_limit");
       try {
         await take();
       } catch (error) {
         if (!replacing) throw error;
         // A snapshot cannot take a slug another one holds: free it (the old one keeps its id), then retry.
-        await call("snapshot rename", () => sdk().vms.snapshots.update(replacing.id, { slug: "" }));
+        await run("snapshot rename", () => sdk().vms.snapshots.update(replacing.id, { slug: "" }));
         await take();
       }
     },
     async remove(id) {
-      await call("snapshot delete", () => sdk().vms.snapshots.delete(id));
+      await run("snapshot delete", () => sdk().vms.snapshots.delete(id));
     },
   };
 
@@ -139,29 +208,36 @@ export function freestyle(options: FreestyleOptions = {}): Provider & { images: 
     images,
 
     async create(input) {
-      const created = await call("VM create", () =>
-        sdk().vms.create({
-          snapshotId: input.from ?? options.snapshot ?? null,
-          ttlSeconds: input.lifetimeMinutes ? Math.round(input.lifetimeMinutes * 60) : null,
-          idleTimeoutSeconds: options.idleTimeoutMinutes ? Math.round(options.idleTimeoutMinutes * 60) : -1,
-          metadata: Object.fromEntries(Object.entries(input.labels).map(([k, v]) => [k.slice(0, 63), v.slice(0, 63)])),
-          firewall: { rules: [{ action: "allow", source: {}, destination: { public: true } }] },
-        }),
+      const created = await run(
+        "VM create",
+        () =>
+          sdk().vms.create({
+            snapshotId: input.from ?? options.snapshot ?? null,
+            ttlSeconds: input.lifetimeMinutes ? Math.round(input.lifetimeMinutes * 60) : null,
+            idleTimeoutSeconds: options.idleTimeoutMinutes ? Math.round(options.idleTimeoutMinutes * 60) : -1,
+            metadata: Object.fromEntries(Object.entries(input.labels).map(([k, v]) => [k.slice(0, 63), v.slice(0, 63)])),
+            firewall: { rules: [{ action: "allow", source: {}, destination: { public: true } }] },
+          }),
+        "rate_limit",
       );
       return created.vmId;
     },
 
     async lookup({ id, name }): Promise<MachineInfo> {
-      const data = await call("VM lookup", () => sdk().vms.get(id ?? name ?? ""));
+      const data = await run("VM lookup", () => sdk().vms.get(id ?? name ?? ""));
       return { id: data.id, state: stateOf(data.state) };
     },
 
     async wake(id) {
-      await call("VM start", () => vm(id).start());
+      await run("VM start", () => vm(id).start());
     },
 
     async exec(id, script, { timeoutMs }): Promise<ExecResult> {
-      const r = await call("exec", () => vm(id).exec({ command: bash(script), linuxUser: options.user ?? "root", timeoutMs }));
+      const r = await run(
+        "exec",
+        () => vm(id).exec({ command: bash(script), linuxUser: options.user ?? "root", timeoutMs }),
+        "exec",
+      );
       const code = r.statusCode ?? null;
       return { code, stdout: r.stdout ?? "", stderr: r.stderr ?? "", timedOut: code === null };
     },
@@ -169,24 +245,24 @@ export function freestyle(options: FreestyleOptions = {}): Provider & { images: 
     async write(id, path, data) {
       // Large files go up in resumable chunks (the SDK switches over above 8 MiB).
       try {
-        await call(`write ${path}`, () => vm(id).fs.writeFile(path, data));
+        await run(`write ${path}`, () => vm(id).fs.writeFile(path, data));
       } catch (error) {
         // Most likely a missing parent directory: create it and try once more.
         const dir = path.slice(0, path.lastIndexOf("/"));
         if (!dir) throw error;
         const r = await provider.exec(id, `mkdir -p -- ${quote(dir)}`, { timeoutMs: 30_000 });
         if (r.code !== 0) throw error;
-        await call(`write ${path}`, () => vm(id).fs.writeFile(path, data));
+        await run(`write ${path}`, () => vm(id).fs.writeFile(path, data));
       }
     },
 
     async read(id, path) {
-      return call(`read ${path}`, () => vm(id).fs.readFile(path));
+      return run(`read ${path}`, () => vm(id).fs.readFile(path));
     },
 
     async destroy(id) {
       try {
-        await call("VM delete", () => vm(id).delete());
+        await run("VM delete", () => vm(id).delete());
       } catch (error) {
         if (error instanceof ProviderError && error.code === "not_found") return;
         throw error;
@@ -197,7 +273,7 @@ export function freestyle(options: FreestyleOptions = {}): Provider & { images: 
       const all: ListedMachine[] = [];
       const limit = 100;
       for (let offset = 0; ; ) {
-        const page = await call("VM list", () => sdk().vms.list({ limit, offset }));
+        const page = await run("VM list", () => sdk().vms.list({ limit, offset }));
         for (const item of page.vms) {
           const createdMs = item.createdAt ? Date.parse(item.createdAt) : Number.NaN;
           const expiresAt =

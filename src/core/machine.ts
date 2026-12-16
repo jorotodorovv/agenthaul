@@ -256,9 +256,12 @@ export class Machine {
   /** Let go of the machine without deleting it (it keeps running). */
   async close(): Promise<void> {
     if (this.#ended) return;
-    this.#ended = true;
     // Attached sessions (e.g. `phone ui` / `phone shot`) leave the VM running under its original acquire() session.
     if (this.#attached) return;
+    // Ephemeral machines stay alive until `destroy()` or `reap()`; their active session marker preserves
+    // the original start time and sessionId so only a single terminal record is written to the ledger.
+    if (this.#mode === "ephemeral") return;
+    this.#ended = true;
     recordUsageSession({
       sessionId: this.#sessionId,
       provider: this.provider.name,

@@ -48,8 +48,12 @@ export interface PhoneConfig {
   sdkDir?: string;
   /** Linux user the emulator runs as. Default `ubuntu`. */
   user?: string;
-  /** Quick Boot snapshot saved in the image. Default `ready`. */
-  quickBoot?: string;
+  /** Quick Boot snapshot saved in the image, or `false` to skip Quick Boot and cold boot directly. Default `ready`. */
+  quickBoot?: string | false;
+  /** Seconds to wait for Quick Boot before falling back to cold boot. Default `45`. */
+  quickBootTimeoutSeconds?: number;
+  /** Seconds to wait for a cold boot before failing. Default `300`. */
+  bootTimeoutSeconds?: number;
   /** Expo Go: keep the phone's Expo Go on the app's Expo SDK major version. */
   expoGo?: { sdk: (ctx: Ctx) => string | undefined };
   /**
@@ -339,7 +343,9 @@ const AgenthaulConfigSchema = z.object({
       avd: z.string().optional(),
       sdkDir: z.string().optional(),
       user: z.string().optional(),
-      quickBoot: z.string().optional(),
+      quickBoot: z.union([z.string().min(1), z.literal(false)]).optional(),
+      quickBootTimeoutSeconds: z.number().int().positive().optional(),
+      bootTimeoutSeconds: z.number().int().positive().optional(),
       expoGo: z.object({ sdk: FnSchema }).optional(),
       prepare: FnSchema.optional(),
       maestro: z

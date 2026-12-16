@@ -45,6 +45,7 @@ export {
   withUsageLedger,
   estimateUnits,
   registerActiveSession,
+  listActiveSessions,
   consumeActiveSession,
   recordUsageSession,
   readUsageLedger,

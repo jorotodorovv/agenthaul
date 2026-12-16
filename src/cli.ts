@@ -40,8 +40,8 @@ Usage: agenthaul [--config <file>] <command> [args]
 
   phone up [--no-prepare] [--arg key=value]...
                                    boot a cloud phone (running phone.prepare unless --no-prepare); prints its id
-  phone verify [flow] [--pr <n>] [--sink <name>] [--title <text>] [--prefix <path>] [--fail-on <text>]... [--out <dir>] [--no-prepare] [--arg key=value]...
-                                   atomic flow: boot, prepare, Maestro, logcat, publish, and always destroy the phone
+  phone verify [flow] [--pr <n>] [--sink <name>] [--title <text>] [--prefix <path>] [--fail-on <text>]... [--out <dir>] [--no-prepare] [--keep-on-failure] [--arg key=value]...
+                                   atomic flow: boot, prepare, Maestro, logcat, publish, and destroy the phone (unless --keep-on-failure on fail)
   phone open <id> <url>            open an exp:// or https:// URL in Expo Go (--browser: default handler)
   phone ui <id>                    on-screen labels with tap points ("x y label")
   phone tap <id> <label> [n] [--retries <n>] [--retry-delay-ms <ms>]
@@ -183,6 +183,7 @@ async function phone(config: AgenthaulConfig, ctx: Ctx, args: Parsed, argv: read
     const failOn = args.flags.get("fail-on");
     const out = one(args, "out");
     const skipPrepare = one(args, "no-prepare") === "true";
+    const keepOnFailure = one(args, "keep-on-failure") === "true";
     const prepArgs = parseKeyValueArgs(args.flags.get("arg"));
     const r = await phoneVerify(config, ctx, {
       ...(flow !== undefined ? { flow } : {}),
@@ -193,6 +194,7 @@ async function phone(config: AgenthaulConfig, ctx: Ctx, args: Parsed, argv: read
       ...(failOn !== undefined ? { failOn } : {}),
       ...(out !== undefined ? { out } : {}),
       ...(skipPrepare ? { skipPrepare: true } : {}),
+      ...(keepOnFailure ? { keepOnFailure: true } : {}),
       ...(prepArgs !== undefined ? { args: prepArgs } : {}),
     });
     if (r.published?.length) {
@@ -561,6 +563,7 @@ export async function main(argv: readonly string[]): Promise<number> {
     "read-only",
     "write-env",
     "no-prepare",
+    "keep-on-failure",
     "skip-secret-scan",
   ];
   if (firstCommand(argv) !== "tool") booleans.push("json");
@@ -701,6 +704,9 @@ export async function main(argv: readonly string[]): Promise<number> {
             ? `Found ${result.machines.length} agenthaul machine(s) (${expired} expired, ${eligible} eligible to reap).`
             : "No agenthaul machines found.",
         );
+        if (result.staleSessions.length) {
+          log(`Found ${result.staleSessions.length} stale local session marker(s) (run \`agenthaul reap\` to prune).`);
+        }
       } else {
         if (result.deleted.length) process.stdout.write(`${formatReapTable(result.deleted, { deleted: true })}\n`);
         log(
@@ -710,6 +716,9 @@ export async function main(argv: readonly string[]): Promise<number> {
               ? "No agenthaul machines to reap."
               : "No expired agenthaul machines to reap.",
         );
+        if (result.prunedSessions.length) {
+          log(`Pruned ${result.prunedSessions.length} stale local session marker(s).`);
+        }
       }
       return result.errors.length ? 1 : 0;
     }

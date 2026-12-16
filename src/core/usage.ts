@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { z } from "zod";
@@ -300,6 +300,32 @@ export function registerActiveSession(input: RegisterActiveSessionInput): void {
   } catch {
     // Best-effort only: never block acquire() on local ledger storage errors.
   }
+}
+
+/** List all valid active ephemeral session markers stored next to the usage ledger. Best-effort. */
+export function listActiveSessions(ledgerPath?: string): ActiveSession[] {
+  const resolved = resolveLedgerPath(ledgerPath);
+  if (!resolved) return [];
+  const dir = join(dirname(resolved), "sessions");
+  if (!existsSync(dir)) return [];
+  let entries: string[];
+  try {
+    entries = readdirSync(dir);
+  } catch {
+    return [];
+  }
+  const sessions: ActiveSession[] = [];
+  for (const name of entries) {
+    if (!name.endsWith(".json")) continue;
+    try {
+      const raw = readFileSync(join(dir, name), "utf8");
+      const parsed = ActiveSessionSchema.safeParse(JSON.parse(raw));
+      if (parsed.success) sessions.push(parsed.data);
+    } catch {
+      // Ignore unreadable or malformed marker files.
+    }
+  }
+  return sessions;
 }
 
 /** Read and remove an active session marker if one exists for `(provider, machineId)`. Best-effort. */

@@ -22,7 +22,7 @@ Prefer the atomic `phone verify` flow whenever you want to boot a phone, run `ph
 agenthaul phone verify .maestro/smoke.yaml --fail-on "Font loading failed" --pr 123 --arg url=exp://...
 ```
 
-Pass `--no-prepare` to skip a configured `phone.prepare` hook, or `--out <dir>` to keep screenshots locally.
+Pass `--no-prepare` to skip a configured `phone.prepare` hook, `--out <dir>` to keep screenshots locally, or `--keep-on-failure` to leave the phone VM running on a failed verification so you can inspect selectors with `phone ui` / `phone maestro` before running `phone down <id>`.
 
 For interactive exploration:
 
@@ -54,7 +54,7 @@ agenthaul phone logcat "$vm" --fail-on "Font loading failed"
 ## Cleanup & Usage
 
 - `agenthaul reap --list` lists agenthaul-labelled ephemeral machines (provider, id, purpose, state, age, expiry).
-- `agenthaul reap` deletes expired agenthaul-labelled machines; `agenthaul reap --all` deletes all agenthaul-labelled ephemeral machines (never touching configured persistent or unrelated machines). Add `--json` for machine-readable output.
+- `agenthaul reap` deletes expired agenthaul-labelled machines and prunes stale local session markers whose VMs are already gone; `agenthaul reap --all` deletes all agenthaul-labelled ephemeral machines (never touching configured persistent or unrelated machines). Add `--json` for machine-readable output.
 - `agenthaul usage [--month YYYY-MM] [--all] [--provider <name>] [--json]` summarizes monthly machine-minutes and phone-hours per provider from `~/.agenthaul/usage.jsonl` against default or configured free-tier budgets, warning on stderr when approaching limits.
 
 ## Publishing

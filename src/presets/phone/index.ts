@@ -94,7 +94,9 @@ export function phoneDefaults(config: PhoneConfig) {
     avd: config.avd ?? "agenthaul_pixel",
     sdk: config.sdkDir ?? "/home/ubuntu/Android/Sdk",
     user: config.user ?? "ubuntu",
-    quickBoot: config.quickBoot ?? "ready",
+    quickBoot: config.quickBoot === false ? (false as const) : (config.quickBoot ?? "ready"),
+    quickBootTimeoutSeconds: config.quickBootTimeoutSeconds ?? 45,
+    bootTimeoutSeconds: config.bootTimeoutSeconds ?? 300,
   };
 }
 
@@ -129,14 +131,89 @@ export class Phone {
     return { ok: r.ok, code: r.code, stdout: r.stdout, stderr: r.stderr, output: r.output };
   }
 
-  /** Start the emulator (Quick Boot snapshot first) and wait until it is booted and online. */
+  /** Collect `adb devices` and emulator log tail for boot failure diagnostics. */
+  async #bootDiagnostics(): Promise<string> {
+    const script = `a=${quote(this.adb)}
+printf '=== adb devices ===\\n'
+timeout 10 "$a" devices -l 2>&1 || true
+printf '=== emulator log ===\\n'
+log_out=""
+if command -v journalctl >/dev/null && [ -d /run/systemd/system ]; then
+  log_out="$(sudo -n journalctl -u agenthaul-emulator -n 40 --no-pager 2>&1 || journalctl -u agenthaul-emulator -n 40 --no-pager 2>&1 || true)"
+fi
+if [ -n "$log_out" ]; then
+  printf '%s\\n' "$log_out"
+elif [ -f /tmp/agenthaul-emulator.log ]; then
+  tail -n 40 /tmp/agenthaul-emulator.log 2>&1 || true
+else
+  printf '(no emulator log found)\\n'
+fi`;
+    try {
+      const r = await this.machine.sh(script, { timeoutMs: 20_000 });
+      return r.output.trim();
+    } catch (error) {
+      return `(could not collect boot diagnostics: ${errorMessage(error)})`;
+    }
+  }
+
+  /** Dismiss any visible Android ANR ("isn't responding" / "keeps stopping") dialog(s). Returns how many were dismissed. */
+  async dismissAnr(options: { attempts?: number; delayMs?: number } = {}): Promise<number> {
+    const attempts = options.attempts ?? 3;
+    const delayMs = options.delayMs ?? 1_000;
+    let dismissed = 0;
+    for (let i = 0; i < attempts; i++) {
+      let nodes: UiNode[];
+      try {
+        nodes = await this.nodes();
+      } catch {
+        break;
+      }
+      const anr = anrButton(nodes);
+      if (!anr) break;
+      log(`Dismissing Android ANR dialog ("${anr.label}").`);
+      await this.adbRun(["shell", "input", "tap", String(anr.x), String(anr.y)]);
+      dismissed += 1;
+      if (i + 1 < attempts) await sleep(delayMs);
+    }
+    return dismissed;
+  }
+
+  /** Start the emulator (Quick Boot snapshot first unless `quickBoot: false`) and wait until it is booted and online. */
   async boot(): Promise<void> {
-    const { avd, sdk, user, quickBoot } = this.d;
+    const { avd, sdk, user, quickBoot, quickBootTimeoutSeconds, bootTimeoutSeconds } = this.d;
     await this.machine.must(
       "test -e /dev/kvm || { echo 'No /dev/kvm on this machine: the emulator needs KVM (nested virtualization).' >&2; exit 1; }",
     );
-    const snapshot = `$(getent passwd ${quote(user)} | cut -d: -f6)/.android/avd/${avd}.avd/snapshots/${quickBoot}/snapshot.pb`;
-    const hasQuickBoot = (await this.machine.sh(`test -f "${snapshot}"`)).ok;
+    const avdDirExpr = `"$(getent passwd ${quote(user)} | cut -d: -f6)/.android/avd/"${quote(`${avd}.avd`)}`;
+    const clearLocks = async () => {
+      await this.machine.sh(
+        `avd_dir=${avdDirExpr}; if ! pgrep -f '[q]emu-system' >/dev/null 2>&1; then sudo -n rm -f "$avd_dir"/*.lock >/dev/null 2>&1 || rm -f "$avd_dir"/*.lock >/dev/null 2>&1 || true; fi`,
+      );
+    };
+    const stopEmulatorAndCleanLocks = async () => {
+      await this.machine.sh(
+        `a=${quote(this.adb)}
+avd_dir=${avdDirExpr}
+sudo -n systemctl stop agenthaul-emulator >/dev/null 2>&1 || true
+sudo -n pkill -TERM -f '[q]emu-system' >/dev/null 2>&1 || pkill -TERM -f '[q]emu-system' >/dev/null 2>&1 || true
+end=$((SECONDS + 15))
+while pgrep -f '[q]emu-system' >/dev/null 2>&1; do
+  [ "$SECONDS" -lt "$end" ] || break
+  sleep 1
+done
+if pgrep -f '[q]emu-system' >/dev/null 2>&1; then
+  sudo -n pkill -9 -f '[q]emu-system' >/dev/null 2>&1 || pkill -9 -f '[q]emu-system' >/dev/null 2>&1 || true
+  end=$((SECONDS + 15))
+  while pgrep -f '[q]emu-system' >/dev/null 2>&1; do
+    [ "$SECONDS" -lt "$end" ] || break
+    sleep 1
+  done
+fi
+timeout 10 "$a" kill-server >/dev/null 2>&1 || true
+sudo -n rm -f "$avd_dir"/*.lock >/dev/null 2>&1 || rm -f "$avd_dir"/*.lock >/dev/null 2>&1 || true`,
+        { timeoutMs: 60_000 },
+      );
+    };
     const start = async (flags: string[]) => {
       const cmd = `${quote(`${sdk}/emulator/emulator`)} -avd ${quote(avd)} -no-window -no-audio -no-boot-anim ${joinArgv(flags)} -gpu swangle_indirect`;
       await this.machine.must(
@@ -149,29 +226,48 @@ export class Phone {
     const wait = (limit: number) =>
       this.machine.sh(
         `end=$((SECONDS + ${limit})); a=${quote(this.adb)}
-until [ "$("$a" shell getprop sys.boot_completed 2>/dev/null | tr -d '\\r')" = 1 ] && "$a" shell timeout 5 ping -c 1 -W 2 dns.google >/dev/null 2>&1; do
-  pgrep -f '[q]emu-system' >/dev/null || { echo 'The emulator stopped before it finished booting.' >&2; exit 2; }
+until [ "$(timeout 10 "$a" shell getprop sys.boot_completed 2>/dev/null | tr -d '\\r')" = 1 ] && timeout 10 "$a" shell timeout 5 ping -c 1 -W 2 dns.google >/dev/null 2>&1; do
+  pgrep -f '[q]emu-system' >/dev/null || pgrep -f '[e]mulator -avd' >/dev/null || { echo 'The emulator stopped before it finished booting.' >&2; exit 2; }
   [ "$SECONDS" -lt "$end" ] || { echo "Not booted and online after ${limit}s." >&2; exit 1; }
   sleep 2
 done
-"$a" shell settings put global window_animation_scale 0
-"$a" shell settings put global transition_animation_scale 0
-"$a" shell settings put global animator_duration_scale 0
-"$a" shell input keyevent KEYCODE_WAKEUP
-"$a" shell wm dismiss-keyguard`,
+timeout 15 "$a" shell settings put global window_animation_scale 0 || true
+timeout 15 "$a" shell settings put global transition_animation_scale 0 || true
+timeout 15 "$a" shell settings put global animator_duration_scale 0 || true
+timeout 15 "$a" shell input keyevent KEYCODE_WAKEUP || true
+timeout 15 "$a" shell wm dismiss-keyguard || true`,
         { timeoutMs: (limit + 30) * 1000 },
       );
-    if (hasQuickBoot) {
-      await start(["-snapshot", quickBoot, "-no-snapshot-save"]);
-      if ((await wait(120)).ok) return;
-      log(`Quick Boot from snapshot '${quickBoot}' failed; cold booting.`);
-      await this.machine.sh("sudo -n systemctl stop agenthaul-emulator 2>/dev/null; sudo -n pkill -9 -f '[q]emu-system'; true");
+    if (quickBoot === false) {
+      log("Quick Boot disabled; cold booting.");
+      await clearLocks();
     } else {
-      log(`No Quick Boot snapshot '${quickBoot}'; cold booting.`);
+      const snapshot = `${avdDirExpr}/snapshots/${quote(quickBoot)}/snapshot.pb`;
+      const hasQuickBoot = (await this.machine.sh(`test -f ${snapshot}`)).ok;
+      if (hasQuickBoot) {
+        await clearLocks();
+        await start(["-snapshot", quickBoot, "-no-snapshot-save"]);
+        const qb = await wait(quickBootTimeoutSeconds);
+        if (qb.ok) {
+          await this.dismissAnr();
+          return;
+        }
+        const why = qb.output.trim() || (qb.timedOut ? `timed out after ${quickBootTimeoutSeconds}s` : `exit ${qb.code}`);
+        log(`Quick Boot from snapshot '${quickBoot}' failed (${why}); cold booting.`);
+        await stopEmulatorAndCleanLocks();
+      } else {
+        log(`No Quick Boot snapshot '${quickBoot}'; cold booting.`);
+        await clearLocks();
+      }
     }
     await start(["-no-snapshot"]);
-    const cold = await wait(300);
-    if (!cold.ok) throw new Error(`Phone did not boot: ${cold.output.trim()}`);
+    const cold = await wait(bootTimeoutSeconds);
+    if (!cold.ok) {
+      const why = cold.output.trim() || (cold.timedOut ? `timed out after ${bootTimeoutSeconds}s` : `exit ${cold.code}`);
+      const diag = await this.#bootDiagnostics();
+      throw new Error(diag ? `Phone did not boot: ${why}\n${diag}` : `Phone did not boot: ${why}`);
+    }
+    await this.dismissAnr();
   }
 
   /** Install the Expo Go that matches the app's Expo SDK when the phone has another one. */
@@ -359,6 +455,7 @@ rm -f /tmp/expo-go.apk`,
     const root = resolve(this.ctx.root, m.dir ?? ".maestro");
     const local = resolve(this.ctx.root, target ?? m.dir ?? ".maestro");
     const flows = packFlows(local, root);
+    await this.dismissAnr();
     await this.machine.write("/tmp/agenthaul-flows.tgz", flows.tar);
     const env: Record<string, string> = { APP_ID: m.appId ?? EXPO_GO };
     Object.assign(env, await m.env?.({ ...this.ctx, flows: flows.text }));
@@ -466,7 +563,13 @@ export async function phoneUp(config: PhoneConfig, ctx: Ctx, options: PhoneUpOpt
     }
     return phone;
   } catch (error) {
-    await machine.destroy().catch(() => undefined);
+    try {
+      await machine.destroy();
+    } catch (destroyError) {
+      log(
+        `WARNING: Failed to destroy phone VM ${machine.id} after startup failure: ${errorMessage(destroyError)}. Run \`agenthaul phone down ${machine.id}\` or \`agenthaul reap\`.`,
+      );
+    }
     throw error;
   }
 }

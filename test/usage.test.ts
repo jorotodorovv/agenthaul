@@ -12,9 +12,11 @@ import {
   estimateUnits,
   formatUsageReport,
   formatUsageTable,
+  listActiveSessions,
   parseMonth,
   readUsageLedger,
   recordUsageSession,
+  registerActiveSession,
   resolveLedgerPath,
   summarizeUsage,
   withUsageLedger,
@@ -159,7 +161,7 @@ describe("usage ledger recording & lifecycle", () => {
     ]);
   });
 
-  test("tracks cross-process phone up -> phone shot -> phone down as a single full-duration session", async () => {
+  test("tracks cross-process phone up -> phone shot -> phone down as a single ledger row with no duplicate closed entry", async () => {
     const ledgerPath = join(tempDir(), "usage.jsonl");
     const { provider } = makeFakeProvider({ name: "freestyle" });
     let clockMs = Date.parse("2026-12-10T12:00:00.000Z");
@@ -170,11 +172,16 @@ describe("usage ledger recording & lifecycle", () => {
     clockMs += 30_000;
     await up.close();
 
-    // Process 2: `phone shot` attaches and closes without destroying — must not add a duplicate session.
+    // No premature `closed` row should be written while the ephemeral VM is still running.
+    expect(readUsageLedger(ledgerPath).records).toHaveLength(0);
+    expect(listActiveSessions(ledgerPath)).toHaveLength(1);
+
+    // Process 2: `phone shot` attaches and closes without destroying — must not write any row.
     clockMs += 5 * 60_000;
     const attached = await attach(provider, up.id, { purpose: "phone", ledgerPath, now });
     clockMs += 5_000;
     await attached.close();
+    expect(readUsageLedger(ledgerPath).records).toHaveLength(0);
 
     // Process 3: `phone down` attaches, destroys, and then finally calls close().
     clockMs += 10 * 60_000;
@@ -183,13 +190,10 @@ describe("usage ledger recording & lifecycle", () => {
     await down.close();
 
     const { records } = readUsageLedger(ledgerPath);
-    // Raw ledger has interim `closed` + terminal `destroyed` sharing the same sessionId.
-    expect(records).toHaveLength(2);
-    expect(records[0]!.sessionId).toBe(records[1]!.sessionId);
-
-    const collapsed = collapseSessions(records);
-    expect(collapsed).toHaveLength(1);
-    expect(collapsed[0]).toMatchObject({
+    // Raw ledger has exactly ONE terminal `destroyed` row covering the full VM lifetime.
+    expect(records).toHaveLength(1);
+    expect(listActiveSessions(ledgerPath)).toHaveLength(0);
+    expect(records[0]).toMatchObject({
       provider: "freestyle",
       machineId: up.id,
       purpose: "phone",
@@ -197,6 +201,39 @@ describe("usage ledger recording & lifecycle", () => {
       outcome: "destroyed",
       startedAt: "2026-12-10T12:00:00.000Z",
       durationMs: 15 * 60_000 + 35_000,
+    });
+  });
+
+  test("collapseSessions still deduplicates legacy closed + destroyed entries for the same sessionId", () => {
+    const ledgerPath = join(tempDir(), "usage.jsonl");
+    recordUsageSession({
+      sessionId: "legacy-1",
+      provider: "freestyle",
+      machineId: "vm-legacy",
+      purpose: "phone",
+      mode: "ephemeral",
+      outcome: "closed",
+      startedAt: "2026-12-10T12:00:00.000Z",
+      endedAt: "2026-12-10T12:01:00.000Z",
+      ledgerPath,
+    });
+    recordUsageSession({
+      sessionId: "legacy-1",
+      provider: "freestyle",
+      machineId: "vm-legacy",
+      purpose: "phone",
+      mode: "ephemeral",
+      outcome: "destroyed",
+      startedAt: "2026-12-10T12:00:00.000Z",
+      endedAt: "2026-12-10T12:15:00.000Z",
+      ledgerPath,
+    });
+    const collapsed = collapseSessions(readUsageLedger(ledgerPath).records);
+    expect(collapsed).toHaveLength(1);
+    expect(collapsed[0]).toMatchObject({
+      sessionId: "legacy-1",
+      outcome: "destroyed",
+      durationMs: 15 * 60_000,
     });
   });
 
@@ -265,6 +302,7 @@ describe("usage ledger recording & lifecycle", () => {
     expect(res.deleted.map((m) => m.id)).toEqual([phone.id]);
 
     const summary = summarizeUsage({ ledgerPath, month: "2026-12" });
+    expect(readUsageLedger(ledgerPath).records).toHaveLength(1);
     expect(summary.totalSessions).toBe(1);
     expect(summary.providers[0]).toMatchObject({
       provider: "freestyle",
@@ -272,6 +310,136 @@ describe("usage ledger recording & lifecycle", () => {
       reapedSessions: 1,
       machineMinutes: 70,
     });
+  });
+
+  test("reap prunes stale session markers when provider confirms VM is gone, backfills capped usage, and respects dryRun/errors", async () => {
+    const ledgerPath = join(tempDir(), "usage.jsonl");
+    const startedAt = "2026-12-10T10:00:00.000Z";
+    const expiresAt = "2026-12-10T11:00:00.000Z";
+
+    // Marker 1: VM expired and was auto-deleted by provider TTL (no ledger record yet).
+    registerActiveSession({
+      sessionId: "sess-expired-gone",
+      provider: "freestyle",
+      machineId: "vm-gone-1",
+      purpose: "phone",
+      mode: "ephemeral",
+      startedAt,
+      lifetimeMinutes: 60,
+      expiresAt,
+      ledgerPath,
+    });
+    // Marker 2: VM already has a terminal destroyed record in usage.jsonl, only the marker file lingered.
+    registerActiveSession({
+      sessionId: "sess-already-logged",
+      provider: "freestyle",
+      machineId: "vm-gone-2",
+      purpose: "phone",
+      mode: "ephemeral",
+      startedAt,
+      lifetimeMinutes: 60,
+      expiresAt,
+      ledgerPath,
+    });
+    recordUsageSession({
+      sessionId: "sess-already-logged",
+      provider: "freestyle",
+      machineId: "vm-gone-2",
+      purpose: "phone",
+      mode: "ephemeral",
+      outcome: "destroyed",
+      startedAt,
+      endedAt: "2026-12-10T10:12:00.000Z",
+      ledgerPath,
+    });
+    // Marker 3: Still live on provider — must NOT be pruned.
+    registerActiveSession({
+      sessionId: "sess-still-live",
+      provider: "freestyle",
+      machineId: "vm-live",
+      purpose: "phone",
+      mode: "ephemeral",
+      startedAt: "2026-12-12T09:50:00.000Z",
+      lifetimeMinutes: 60,
+      expiresAt: "2026-12-12T10:50:00.000Z",
+      ledgerPath,
+    });
+    // Marker 4: Different provider not included in this reap — must NOT be pruned.
+    registerActiveSession({
+      sessionId: "sess-other-provider",
+      provider: "modal",
+      machineId: "sb-other",
+      purpose: "check",
+      mode: "ephemeral",
+      startedAt,
+      ledgerPath,
+    });
+
+    const { provider } = makeFakeProvider({
+      name: "freestyle",
+      machines: [
+        {
+          id: "vm-live",
+          state: "running",
+          labels: { agenthaul: "phone" },
+          createdAt: "2026-12-12T09:50:00.000Z",
+          expiresAt: "2026-12-12T10:50:00.000Z",
+        },
+      ],
+    });
+
+    const reapNow = new Date("2026-12-12T10:00:00.000Z"); // 2 days later!
+
+    // Dry run reports stale markers without deleting them or writing to the ledger.
+    const dry = await reapSpecs([{ provider }], { dryRun: true, now: reapNow, ledgerPath });
+    expect(dry.staleSessions.map((s) => s.machineId).sort()).toEqual(["vm-gone-1", "vm-gone-2"]);
+    expect(dry.prunedSessions).toEqual([]);
+    expect(listActiveSessions(ledgerPath)).toHaveLength(4);
+    expect(readUsageLedger(ledgerPath).records).toHaveLength(1);
+
+    // Real reap prunes both stale freestyle markers, backfills vm-gone-1 capped at expiresAt (60m, not 48h!),
+    // and avoids duplicating vm-gone-2 which already has a terminal record.
+    const res = await reapSpecs([{ provider }], { now: reapNow, ledgerPath });
+    expect(res.prunedSessions.map((s) => s.machineId).sort()).toEqual(["vm-gone-1", "vm-gone-2"]);
+    expect(listActiveSessions(ledgerPath).map((s) => s.machineId).sort()).toEqual(["sb-other", "vm-live"]);
+
+    const records = readUsageLedger(ledgerPath).records;
+    expect(records).toHaveLength(2);
+    const backfilled = records.find((r) => r.sessionId === "sess-expired-gone");
+    expect(backfilled).toMatchObject({
+      provider: "freestyle",
+      machineId: "vm-gone-1",
+      purpose: "phone",
+      mode: "ephemeral",
+      outcome: "reaped",
+      startedAt,
+      endedAt: expiresAt,
+      durationMs: 60 * 60_000,
+    });
+  });
+
+  test("reap does not prune session markers when provider.list fails", async () => {
+    const ledgerPath = join(tempDir(), "usage.jsonl");
+    registerActiveSession({
+      sessionId: "sess-1",
+      provider: "freestyle",
+      machineId: "vm-1",
+      purpose: "phone",
+      mode: "ephemeral",
+      startedAt: "2026-12-10T10:00:00.000Z",
+      ledgerPath,
+    });
+    const broken: Provider = {
+      ...makeFakeProvider({ name: "freestyle" }).provider,
+      async list() {
+        throw new Error("freestyle API 500");
+      },
+    };
+    const res = await reapSpecs([{ provider: broken }], { ledgerPath });
+    expect(res.errors).toHaveLength(1);
+    expect(res.staleSessions).toEqual([]);
+    expect(res.prunedSessions).toEqual([]);
+    expect(listActiveSessions(ledgerPath)).toHaveLength(1);
   });
 
   test("does not record destroyed session if provider.destroy throws, and never throws on unwritable ledger", async () => {

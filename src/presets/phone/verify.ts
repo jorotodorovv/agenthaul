@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { AgenthaulConfig, Ctx, PhoneConfig } from "../../config.js";
+import { errorMessage } from "../../core/json.js";
 import { log } from "../../core/log.js";
 import { commentOnPr, jobSummary, markdownTable, upload, type Artifact, type Published } from "../../reporters/index.js";
 import { localSink, type Sink } from "../../sinks/index.js";
@@ -26,6 +27,8 @@ export interface PhoneVerifyOptions {
   out?: string;
   /** Skip `phone.prepare` hook even when configured. Default false. */
   skipPrepare?: boolean;
+  /** Keep the phone VM running when verification fails instead of destroying it (useful for debugging selectors). Default false. */
+  keepOnFailure?: boolean;
   /** Optional key-value arguments forwarded to `phone.prepare(phone, { ...ctx, args })`. */
   args?: Record<string, string>;
   /** Sinks map used when `config` is a `PhoneConfig` instead of an `AgenthaulConfig`. */
@@ -35,6 +38,10 @@ export interface PhoneVerifyOptions {
 export interface PhoneVerifyResult {
   ok: boolean;
   outDir: string;
+  /** Set when `keepOnFailure` kept the phone VM alive after a failed verification. */
+  machineId?: string;
+  /** True when the phone VM was kept running because verification failed with `keepOnFailure`. */
+  kept?: boolean;
   act?: PhoneActResult;
   maestro?: { code: number | null; files: string[] };
   logcat?: { text: string; hits: string[] };
@@ -85,6 +92,7 @@ export async function phoneVerify(
     ...(options.args !== undefined ? { args: options.args } : {}),
   });
 
+  let verified = false;
   try {
     let ok = true;
     const errors: string[] = [];
@@ -152,9 +160,12 @@ export async function phoneVerify(
       if (jobSummary(table)) log("Added to the GitHub job summary.");
     }
 
+    verified = ok;
+    const kept = Boolean(options.keepOnFailure && !ok);
     return {
       ok,
       outDir,
+      ...(kept ? { kept: true, machineId: phone.machine.id } : {}),
       ...(act !== undefined ? { act } : {}),
       ...(maestro !== undefined ? { maestro } : {}),
       ...(logcat !== undefined ? { logcat } : {}),
@@ -164,6 +175,19 @@ export async function phoneVerify(
       ...(errors.length ? { error: errors.join(" ") } : {}),
     };
   } finally {
-    await phone.machine.destroy().catch(() => undefined);
+    if (options.keepOnFailure && !verified) {
+      await phone.machine.close();
+      log(
+        `Keeping phone VM ${phone.machine.id} running (--keep-on-failure). Inspect with \`agenthaul phone ui ${phone.machine.id}\` and delete with \`agenthaul phone down ${phone.machine.id}\`.`,
+      );
+    } else {
+      try {
+        await phone.machine.destroy();
+      } catch (destroyError) {
+        log(
+          `WARNING: Failed to destroy phone VM ${phone.machine.id}: ${errorMessage(destroyError)}. Run \`agenthaul phone down ${phone.machine.id}\` or \`agenthaul reap\`.`,
+        );
+      }
+    }
   }
 }

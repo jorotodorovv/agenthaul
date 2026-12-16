@@ -10,7 +10,14 @@ import {
   type PersistentSpec,
 } from "./machine.js";
 import type { ListedMachine, MachineState, Provider } from "./provider.js";
-import { consumeActiveSession, recordUsageSession, scopedLedgerPath } from "./usage.js";
+import {
+  consumeActiveSession,
+  listActiveSessions,
+  readUsageLedger,
+  recordUsageSession,
+  scopedLedgerPath,
+  type ActiveSession,
+} from "./usage.js";
 
 export interface ReapOptions {
   /** List matching machines without deleting them. Default false. */
@@ -51,6 +58,10 @@ export interface ReapResult {
   machines: ReapMachine[];
   /** Machines actually deleted (always empty when `dryRun` is true). */
   deleted: ReapMachine[];
+  /** Local active session markers whose VM is confirmed absent from its provider listing. */
+  staleSessions: ActiveSession[];
+  /** Stale local session markers removed during this run (always empty when `dryRun` is true). */
+  prunedSessions: ActiveSession[];
   /** Configured providers that do not implement `list()`. */
   unsupported: string[];
   /** Non-fatal listing or deletion failures encountered during the sweep. */
@@ -140,9 +151,11 @@ export async function reapSpecs(specs: readonly MachineSpec[], options: ReapOpti
   const errors: ReapError[] = [];
   const providerListings: { provider: Provider; listed: ListedMachine[] }[] = [];
   const listedByProviderName = new Map<string, ListedMachine[]>();
+  const incompleteProviderNames = new Set<string>();
 
   for (const provider of providers) {
     if (!provider.list) {
+      incompleteProviderNames.add(provider.name);
       if (!unsupported.includes(provider.name)) unsupported.push(provider.name);
       continue;
     }
@@ -153,6 +166,7 @@ export async function reapSpecs(specs: readonly MachineSpec[], options: ReapOpti
       existing.push(...listed);
       listedByProviderName.set(provider.name, existing);
     } catch (error) {
+      incompleteProviderNames.add(provider.name);
       errors.push({ provider: provider.name, message: error instanceof Error ? error.message : String(error) });
     }
   }
@@ -242,7 +256,53 @@ export async function reapSpecs(specs: readonly MachineSpec[], options: ReapOpti
     }
   }
 
-  return { machines, deleted, unsupported, errors, dryRun };
+  // Only prune markers for providers where every configured instance was listed without errors.
+  const liveIdsByProvider = new Map<string, Set<string>>();
+  for (const [providerName, listed] of listedByProviderName) {
+    if (incompleteProviderNames.has(providerName)) continue;
+    liveIdsByProvider.set(providerName, new Set(listed.map((m) => m.id)));
+  }
+
+  const staleSessions = listActiveSessions(options.ledgerPath).filter((session) => {
+    const liveIds = liveIdsByProvider.get(session.provider);
+    return liveIds !== undefined && !liveIds.has(session.machineId);
+  });
+
+  const prunedSessions: ActiveSession[] = [];
+  if (!dryRun && staleSessions.length > 0) {
+    const existingRecords = readUsageLedger(options.ledgerPath).records;
+    const terminalSessionIds = new Set(
+      existingRecords.filter((r) => r.outcome === "destroyed" || r.outcome === "reaped").map((r) => r.sessionId),
+    );
+    for (const stale of staleSessions) {
+      const consumed = consumeActiveSession(stale.provider, stale.machineId, options.ledgerPath) ?? stale;
+      prunedSessions.push(consumed);
+      if (!terminalSessionIds.has(consumed.sessionId)) {
+        const startMs = parseIso(consumed.startedAt);
+        const expiresMs =
+          parseIso(consumed.expiresAt) ??
+          (startMs !== undefined && consumed.lifetimeMinutes !== undefined && consumed.lifetimeMinutes > 0
+            ? startMs + Math.round(consumed.lifetimeMinutes * 60_000)
+            : undefined);
+        const rawEndMs = expiresMs !== undefined ? Math.min(nowMs, expiresMs) : nowMs;
+        const endMs = startMs !== undefined ? Math.max(startMs, rawEndMs) : rawEndMs;
+        recordUsageSession({
+          sessionId: consumed.sessionId,
+          provider: consumed.provider,
+          machineId: consumed.machineId,
+          purpose: consumed.purpose,
+          mode: consumed.mode,
+          outcome: "reaped",
+          startedAt: consumed.startedAt,
+          endedAt: new Date(endMs),
+          ...(options.ledgerPath !== undefined ? { ledgerPath: options.ledgerPath } : {}),
+        });
+        terminalSessionIds.add(consumed.sessionId);
+      }
+    }
+  }
+
+  return { machines, deleted, staleSessions, prunedSessions, unsupported, errors, dryRun };
 }
 
 /** Reap expired (or with `all: true`, all non-persistent) agenthaul machines across a config. */
