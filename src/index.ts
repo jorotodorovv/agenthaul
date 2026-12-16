@@ -132,13 +132,14 @@ export type {
   McpToolResult,
   McpContentBlock,
   JsonRpcResponse,
+  JsonRpcNotification,
   JsonRpcError,
 } from "./mcp/server.js";
 export { buildMcpEntry, initMcpConfig } from "./mcp/init.js";
 export type { McpInitOptions, McpInitResult, McpServerEntry } from "./mcp/init.js";
 
 export { localSink, githubBranchSink, s3Sink, type Sink, type S3Options } from "./sinks/index.js";
-export { upload, markdownTable, commentOnPr, jobSummary, parseArtifactArg, type Artifact, type Published } from "./reporters/index.js";
+export { upload, markdownTable, commentOnPr, jobSummary, parseArtifactArg, type Artifact, type Published, type CommentOnPrOptions } from "./reporters/index.js";
 export { GitHub } from "./core/github.js";
 
 // Providers live in their own entry points: agenthaul/ssh, agenthaul/instabox, agenthaul/freestyle, agenthaul/codespaces, agenthaul/modal.

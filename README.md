@@ -333,12 +333,15 @@ bunx agenthaul mcp init                   # writes/merges .mcp.json (or pass --p
 bunx agenthaul mcp                        # starts newline-delimited JSON-RPC 2.0 stdio server
 ```
 
-To avoid schema bloat, `agenthaul mcp` only registers tools backed by your `agenthaul.config.*`:
+To avoid schema bloat, `agenthaul mcp` only registers tools backed by your `agenthaul.config.*`. Requests run concurrently (with per-phone serialization for shared phone IDs) and stream MCP `notifications/progress` updates + keepalives when `_meta.progressToken` is supplied:
 
 - `agenthaul_check` (when `check` is configured)
 - `agenthaul_run` (when `run` or `check` is configured)
-- `agenthaul_phone_verify`, `agenthaul_phone_session`, `agenthaul_phone_act` (when `phone` is configured)
+- `agenthaul_phone_verify`, `agenthaul_phone_session`, `agenthaul_phone_act`, `agenthaul_phone_maestro` (when `phone` is configured)
+- `agenthaul_publish` (when `sinks`, `phone`, or `ios` is configured)
 - `agenthaul_reap`, `agenthaul_probe` (when any machine is configured)
+- `agenthaul_usage` (when any machine or `usage` is configured)
+- `agenthaul_cache_status` (when `cache` is configured)
 - `agenthaul_tool_<name>` for every custom tool defined under `tools`
 
 ### Phone `prepare`, batched `phone.act`, and `tools`

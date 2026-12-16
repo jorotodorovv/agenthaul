@@ -3,7 +3,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { githubBranchSink, localSink, s3Sink } from "../src/sinks/index.js";
 import { contentTypeOf, safePath, type Sink } from "../src/sinks/types.js";
-import { markdownTable, parseArtifactArg, upload } from "../src/reporters/index.js";
+import { commentOnPr, markdownTable, parseArtifactArg, upload } from "../src/reporters/index.js";
 import { repoFromRemote } from "../src/core/github.js";
 import { tempDir } from "./helpers.js";
 
@@ -64,6 +64,37 @@ describe("reporters", () => {
     const out = await upload(sink, [{ file: join(dir, "a.png"), description: "d" }], "pr-7");
     expect(puts[0]).toMatch(/^pr-7\/\d{8}-\d{6}-a\.png image\/png$/);
     expect(out[0]!.url).toStartWith("u/pr-7/");
+  });
+  test("commentOnPr creates or updates a tagged PR comment when update is true", async () => {
+    const comments: Array<{ id: number; body: string }> = [];
+    const { fetch, calls } = fakeFetch((c) => {
+      if (c.method === "GET" && c.url.includes("/issues/9/comments")) {
+        return { status: 200, body: comments };
+      }
+      if (c.method === "POST" && c.url.endsWith("/issues/9/comments")) {
+        const id = comments.length + 100;
+        const body = (c.body as { body: string }).body;
+        comments.push({ id, body });
+        return { status: 201, body: { html_url: `https://github.com/me/app/pull/9#issuecomment-${id}` } };
+      }
+      if (c.method === "PATCH" && c.url.includes("/issues/comments/")) {
+        const id = Number(c.url.split("/").at(-1));
+        const target = comments.find((item) => item.id === id);
+        if (target) target.body = (c.body as { body: string }).body;
+        return { status: 200, body: { html_url: `https://github.com/me/app/pull/9#issuecomment-${id}` } };
+      }
+      return { status: 500 };
+    });
+
+    const first = await commentOnPr(9, "### Shots\nv1", { repo: "me/app", token: "t", fetch, update: true, marker: "<!-- tag -->" });
+    expect(first).toBe("https://github.com/me/app/pull/9#issuecomment-100");
+    expect(comments[0]!.body).toContain("<!-- tag -->");
+
+    const second = await commentOnPr(9, "### Shots\nv2", { repo: "me/app", token: "t", fetch, update: true, marker: "<!-- tag -->" });
+    expect(second).toBe("https://github.com/me/app/pull/9#issuecomment-100");
+    expect(comments).toHaveLength(1);
+    expect(comments[0]!.body).toContain("v2");
+    expect(calls.some((c) => c.method === "PATCH" && c.url.endsWith("/issues/comments/100"))).toBe(true);
   });
 });
 
