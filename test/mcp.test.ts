@@ -1,37 +1,176 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { pathToFileURL } from "node:url";
 import { z } from "zod";
 import { main } from "../src/cli.js";
 import { defineConfig, defineTool, makeCtx, validateConfig, type AgenthaulConfig } from "../src/config.js";
+import { recordUsageSession } from "../src/core/usage.js";
 import { buildMcpEntry, initMcpConfig } from "../src/mcp/init.js";
-import { createMcpServer, type JsonRpcResponse, type McpToolResult } from "../src/mcp/server.js";
+import {
+  createMcpServer,
+  type JsonRpcNotification,
+  type JsonRpcResponse,
+  type McpServerOptions,
+  type McpToolResult,
+} from "../src/mcp/server.js";
+import { localSink } from "../src/sinks/index.js";
 import { FAKE_PNG, fakePhoneProvider, gitRepo, localProvider, tempDir } from "./helpers.js";
+
+type StdioMessage = JsonRpcResponse | JsonRpcNotification;
+
+function isNotification(msg: StdioMessage): msg is JsonRpcNotification {
+  return !("id" in msg);
+}
+
+function isResponse(msg: StdioMessage): msg is JsonRpcResponse {
+  return "id" in msg;
+}
+
+function responseById(responses: readonly JsonRpcResponse[], id: string | number | null): JsonRpcResponse {
+  const found = responses.find((r) => r.id === id);
+  if (!found) throw new Error(`Missing JSON-RPC response for id=${String(id)}`);
+  return found;
+}
 
 function runStdioSession(
   config: AgenthaulConfig,
   root: string,
   lines: readonly string[],
-): Promise<{ responses: JsonRpcResponse[]; rawOutput: string; server: ReturnType<typeof createMcpServer> }> {
+  options: Omit<McpServerOptions, "input" | "output" | "handleSignals"> = {},
+): Promise<{
+  responses: JsonRpcResponse[];
+  notifications: JsonRpcNotification[];
+  messages: StdioMessage[];
+  rawOutput: string;
+  server: ReturnType<typeof createMcpServer>;
+}> {
   const input = new PassThrough();
   const output = new PassThrough();
   let rawOutput = "";
   output.on("data", (chunk: Buffer | string) => {
     rawOutput += typeof chunk === "string" ? chunk : chunk.toString("utf8");
   });
-  const server = createMcpServer(config, makeCtx(root), { input, output, handleSignals: false });
+  const server = createMcpServer(config, makeCtx(root), { ...options, input, output, handleSignals: false });
   const done = server.start();
   for (const line of lines) input.write(`${line}\n`);
   input.end();
   return done.then(() => {
-    const responses = rawOutput
+    const messages = rawOutput
       .split("\n")
       .filter((l) => l.trim().length > 0)
-      .map((l) => JSON.parse(l) as JsonRpcResponse);
-    return { responses, rawOutput, server };
+      .map((l) => JSON.parse(l) as StdioMessage);
+    return {
+      responses: messages.filter(isResponse),
+      notifications: messages.filter(isNotification),
+      messages,
+      rawOutput,
+      server,
+    };
   });
+}
+
+interface InteractiveMcpClient {
+  send(message: Record<string, unknown>): void;
+  waitResponse(id: string | number, timeoutMs?: number): Promise<JsonRpcResponse>;
+  waitNotifications(count: number, timeoutMs?: number): Promise<JsonRpcNotification[]>;
+  close(): Promise<void>;
+  readonly messages: StdioMessage[];
+  readonly responses: JsonRpcResponse[];
+  readonly notifications: JsonRpcNotification[];
+  readonly rawOutput: () => string;
+  readonly server: ReturnType<typeof createMcpServer>;
+}
+
+function startStdioClient(
+  config: AgenthaulConfig,
+  root: string,
+  options: Omit<McpServerOptions, "input" | "output" | "handleSignals"> = {},
+): InteractiveMcpClient {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  let rawOutput = "";
+  let lineBuf = "";
+  const messages: StdioMessage[] = [];
+  const responses: JsonRpcResponse[] = [];
+  const notifications: JsonRpcNotification[] = [];
+  const waiters: Array<() => void> = [];
+
+  const notifyWaiters = (): void => {
+    for (const w of waiters.splice(0)) w();
+  };
+
+  output.on("data", (chunk: Buffer | string) => {
+    const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+    rawOutput += text;
+    lineBuf += text;
+    let nl = lineBuf.indexOf("\n");
+    while (nl >= 0) {
+      const line = lineBuf.slice(0, nl).trim();
+      lineBuf = lineBuf.slice(nl + 1);
+      if (line) {
+        const parsed = JSON.parse(line) as StdioMessage;
+        messages.push(parsed);
+        if (isResponse(parsed)) responses.push(parsed);
+        else notifications.push(parsed);
+        notifyWaiters();
+      }
+      nl = lineBuf.indexOf("\n");
+    }
+  });
+
+  const server = createMcpServer(config, makeCtx(root), { ...options, input, output, handleSignals: false });
+  const done = server.start();
+
+  const waitUntil = async (predicate: () => boolean, timeoutMs: number, label: string): Promise<void> => {
+    if (predicate()) return;
+    const deadline = Date.now() + timeoutMs;
+    while (!predicate()) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw new Error(`Timed out waiting for ${label}`);
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, Math.min(remaining, 50));
+        waiters.push(() => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+    }
+  };
+
+  return {
+    send(message) {
+      input.write(`${JSON.stringify(message)}\n`);
+    },
+    async waitResponse(id, timeoutMs = 5_000) {
+      await waitUntil(() => responses.some((r) => r.id === id), timeoutMs, `response id=${String(id)}`);
+      return responseById(responses, id);
+    },
+    async waitNotifications(count, timeoutMs = 5_000) {
+      await waitUntil(() => notifications.length >= count, timeoutMs, `${count} notification(s)`);
+      return [...notifications];
+    },
+    async close() {
+      input.end();
+      await done;
+    },
+    messages,
+    responses,
+    notifications,
+    rawOutput: () => rawOutput,
+    server,
+  };
+}
+
+function deferred<T = void>(): { promise: Promise<T>; resolve: (value: T) => void; reject: (err: unknown) => void } {
+  let resolve!: (value: T) => void;
+  let reject!: (err: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
 }
 
 describe("config.tools validation & CLI tool command", () => {
@@ -128,7 +267,7 @@ describe("MCP protocol & dynamic tool registration", () => {
     ]);
 
     expect(responses).toHaveLength(4);
-    expect(responses[0]).toMatchObject({
+    expect(responseById(responses, 1)).toMatchObject({
       jsonrpc: "2.0",
       id: 1,
       result: {
@@ -137,9 +276,9 @@ describe("MCP protocol & dynamic tool registration", () => {
         serverInfo: { name: "agenthaul" },
       },
     });
-    expect(responses[1]).toEqual({ jsonrpc: "2.0", id: 2, result: {} });
-    expect(responses[2]).toMatchObject({ jsonrpc: "2.0", id: 3, error: { code: -32601 } });
-    expect(responses[3]).toMatchObject({ jsonrpc: "2.0", id: null, error: { code: -32700 } });
+    expect(responseById(responses, 2)).toEqual({ jsonrpc: "2.0", id: 2, result: {} });
+    expect(responseById(responses, 3)).toMatchObject({ jsonrpc: "2.0", id: 3, error: { code: -32601 } });
+    expect(responseById(responses, null)).toMatchObject({ jsonrpc: "2.0", id: null, error: { code: -32700 } });
   });
 
   test("dynamically registers only tools backed by the repo config", async () => {
@@ -158,6 +297,7 @@ describe("MCP protocol & dynamic tool registration", () => {
       "agenthaul_run",
       "agenthaul_reap",
       "agenthaul_probe",
+      "agenthaul_usage",
     ]);
 
     // 2. Phone-only config
@@ -170,11 +310,38 @@ describe("MCP protocol & dynamic tool registration", () => {
       "agenthaul_phone_verify",
       "agenthaul_phone_session",
       "agenthaul_phone_act",
+      "agenthaul_phone_maestro",
+      "agenthaul_publish",
       "agenthaul_reap",
       "agenthaul_probe",
+      "agenthaul_usage",
     ]);
 
-    // 3. Custom-tools-only config (no machines)
+    // 3. Sinks-only config
+    const sinksOnly = createMcpServer(
+      { sinks: { default: localSink({ dir: tempDir() }) } },
+      makeCtx(root),
+      { handleSignals: false },
+    );
+    expect(sinksOnly.listTools().map((t) => t.name)).toEqual(["agenthaul_publish"]);
+
+    // 4. Cache-only config
+    const cacheOnly = createMcpServer(
+      { cache: { url: "https://cache.example.test", allowAnonymous: true } },
+      makeCtx(root),
+      { handleSignals: false },
+    );
+    expect(cacheOnly.listTools().map((t) => t.name)).toEqual(["agenthaul_cache_status"]);
+
+    // 5. Usage-only config
+    const usageOnly = createMcpServer(
+      { usage: { warnAt: 0.75 } },
+      makeCtx(root),
+      { handleSignals: false },
+    );
+    expect(usageOnly.listTools().map((t) => t.name)).toEqual(["agenthaul_usage"]);
+
+    // 6. Custom-tools-only config (no machines/sinks/cache/usage)
     const customOnly = createMcpServer(
       {
         tools: {
@@ -198,6 +365,351 @@ describe("MCP protocol & dynamic tool registration", () => {
   });
 });
 
+describe("MCP concurrency, progress streaming, and cancellation", () => {
+  test("ping, tools/list, and fast tools/call respond immediately while slow tools are in flight", async () => {
+    const root = tempDir();
+    const slowGate = deferred<void>();
+    const slowStarted = deferred<void>();
+
+    const config: AgenthaulConfig = {
+      tools: {
+        slow_job: defineTool({
+          description: "Blocks until released",
+          run: async () => {
+            slowStarted.resolve();
+            await slowGate.promise;
+            return { done: "slow" };
+          },
+        }),
+        fast_job: defineTool({
+          description: "Resolves immediately",
+          run: () => ({ done: "fast" }),
+        }),
+      },
+    };
+
+    const client = startStdioClient(config, root);
+    try {
+      client.send({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "agenthaul_tool_slow_job", arguments: {} } });
+      await slowStarted.promise;
+
+      // While id=1 is blocked, ping, tools/list, and fast_job must complete right away.
+      client.send({ jsonrpc: "2.0", id: 2, method: "ping" });
+      client.send({ jsonrpc: "2.0", id: 3, method: "tools/list" });
+      client.send({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "agenthaul_tool_fast_job", arguments: {} } });
+
+      const [pingRes, listRes, fastRes] = await Promise.all([
+        client.waitResponse(2),
+        client.waitResponse(3),
+        client.waitResponse(4),
+      ]);
+
+      expect(pingRes).toEqual({ jsonrpc: "2.0", id: 2, result: {} });
+      expect((listRes.result as { tools: unknown[] }).tools).toHaveLength(2);
+      expect(JSON.parse(((fastRes.result as McpToolResult).content[0] as { text: string }).text)).toEqual({ done: "fast" });
+      // Slow tool must still be in-flight at this point!
+      expect(client.responses.some((r) => r.id === 1)).toBe(false);
+
+      slowGate.resolve();
+      const slowRes = await client.waitResponse(1);
+      expect(JSON.parse(((slowRes.result as McpToolResult).content[0] as { text: string }).text)).toEqual({ done: "slow" });
+    } finally {
+      slowGate.resolve();
+      await client.close();
+    }
+  });
+
+  test("serializes concurrent calls on the same phone id while running different phones concurrently", async () => {
+    const root = tempDir();
+    const fake = fakePhoneProvider({
+      uiXml: '<hierarchy><node text="Home" bounds="[0,0][100,100]" /></hierarchy>',
+    });
+
+    const ui1Started = deferred<void>();
+    const ui1Release = deferred<void>();
+    const ui2Started = deferred<void>();
+    const ui2Release = deferred<void>();
+    const callOrder: string[] = [];
+    let interceptUi = false;
+    let vm1UiCalls = 0;
+
+    const origExec = fake.provider.exec.bind(fake.provider);
+    fake.provider.exec = async (id, script, opts) => {
+      if (interceptUi && script.includes("uiautomator") && script.includes("dump")) {
+        if (id === "phone-vm-1") {
+          vm1UiCalls += 1;
+          const seq = vm1UiCalls;
+          callOrder.push(`vm1-start-${seq}`);
+          if (seq === 1) {
+            ui1Started.resolve();
+            await ui1Release.promise;
+          }
+          callOrder.push(`vm1-end-${seq}`);
+        } else if (id === "phone-vm-2") {
+          callOrder.push("vm2-start");
+          ui2Started.resolve();
+          await ui2Release.promise;
+          callOrder.push("vm2-end");
+        }
+      }
+      return origExec(id, script, opts);
+    };
+
+    const config: AgenthaulConfig = {
+      phone: { machine: { provider: fake.provider, from: "snap", lifetimeMinutes: 15 } },
+    };
+
+    const client = startStdioClient(config, root);
+    try {
+      // Open two phones.
+      client.send({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "agenthaul_phone_session", arguments: { action: "up" } } });
+      await client.waitResponse(1);
+      client.send({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "agenthaul_phone_session", arguments: { action: "up" } } });
+      await client.waitResponse(2);
+
+      // Boot also dumps the UI to check for ANR dialogs. Only block the acts below.
+      interceptUi = true;
+      client.send({
+        jsonrpc: "2.0",
+        id: 10,
+        method: "tools/call",
+        params: { name: "agenthaul_phone_act", arguments: { id: "phone-vm-1", steps: [{ action: "ui" }] } },
+      });
+      await ui1Started.promise;
+
+      client.send({
+        jsonrpc: "2.0",
+        id: 11,
+        method: "tools/call",
+        params: { name: "agenthaul_phone_act", arguments: { id: "phone-vm-1", steps: [{ action: "ui" }] } },
+      });
+      client.send({
+        jsonrpc: "2.0",
+        id: 12,
+        method: "tools/call",
+        params: { name: "agenthaul_phone_act", arguments: { id: "phone-vm-2", steps: [{ action: "ui" }] } },
+      });
+
+      // phone-vm-2 MUST start while phone-vm-1 #1 is still blocked!
+      await ui2Started.promise;
+      expect(callOrder).toEqual(["vm1-start-1", "vm2-start"]);
+
+      // Finish vm2 while vm1 #1 is still running; vm1 #2 must NOT have started yet!
+      ui2Release.resolve();
+      const res12 = await client.waitResponse(12);
+      expect((res12.result as McpToolResult).isError).toBeUndefined();
+      expect(callOrder).toEqual(["vm1-start-1", "vm2-start", "vm2-end"]);
+
+      // Now release vm1 #1 -> vm1 #2 runs strictly after vm1 #1 ends.
+      ui1Release.resolve();
+      const [res10, res11] = await Promise.all([client.waitResponse(10), client.waitResponse(11)]);
+      expect((res10.result as McpToolResult).isError).toBeUndefined();
+      expect((res11.result as McpToolResult).isError).toBeUndefined();
+      expect(callOrder).toEqual(["vm1-start-1", "vm2-start", "vm2-end", "vm1-end-1", "vm1-start-2", "vm1-end-2"]);
+    } finally {
+      ui1Release.resolve();
+      ui2Release.resolve();
+      await client.close();
+    }
+  });
+
+  test("streams monotonic notifications/progress stage + heartbeat updates for phone_verify and stops before response", async () => {
+    const root = tempDir("agenthaul-mcp-progress-");
+    mkdirSync(join(root, ".maestro"), { recursive: true });
+    writeFileSync(join(root, ".maestro/smoke.yaml"), "appId: ${APP_ID}\n");
+
+    const maestroGate = deferred<void>();
+    const fake = fakePhoneProvider({
+      maestroExitCode: 0,
+      maestroShots: ["home.png"],
+      logcat: "ReactNativeJS: OK\n",
+    });
+    const origExec = fake.provider.exec.bind(fake.provider);
+    fake.provider.exec = async (id, script, opts) => {
+      if (script.includes('echo "AGENTHAUL-JOB')) {
+        await maestroGate.promise;
+      }
+      return origExec(id, script, opts);
+    };
+
+    const config: AgenthaulConfig = {
+      phone: { machine: { provider: fake.provider, from: "snap", lifetimeMinutes: 15 } },
+    };
+
+    const client = startStdioClient(config, root, { progressHeartbeatMs: 25, progressThrottleMs: 10 });
+    try {
+      client.send({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "agenthaul_phone_verify",
+          arguments: { flow: ".maestro/smoke.yaml", failOn: ["FATAL"] },
+          _meta: { progressToken: "verify-tok-1" },
+        },
+      });
+
+      // Wait until stage notifications + at least one heartbeat have arrived while Maestro is running.
+      await client.waitNotifications(5, 3_000);
+
+      // Ping must still succeed concurrently during the blocked Maestro run!
+      client.send({ jsonrpc: "2.0", id: 2, method: "ping" });
+      expect(await client.waitResponse(2)).toEqual({ jsonrpc: "2.0", id: 2, result: {} });
+
+      maestroGate.resolve();
+      const verifyRes = await client.waitResponse(1);
+      expect((verifyRes.result as McpToolResult).isError).toBeUndefined();
+
+      // Wait longer than heartbeat interval to confirm NO notifications arrive after the response!
+      const countAtResponse = client.notifications.length;
+      await new Promise((r) => setTimeout(r, 70));
+      expect(client.notifications.length).toBe(countAtResponse);
+
+      // Check progress notification format, monotonicity, stages, and heartbeat.
+      const progressMsgs = client.notifications.filter((n) => n.method === "notifications/progress");
+      expect(progressMsgs.length).toBeGreaterThanOrEqual(5);
+
+      let prevProgress = 0;
+      const texts: string[] = [];
+      for (const n of progressMsgs) {
+        expect(n.params?.progressToken).toBe("verify-tok-1");
+        const p = n.params?.progress as number;
+        expect(p).toBeGreaterThan(prevProgress);
+        prevProgress = p;
+        texts.push(String(n.params?.message ?? ""));
+      }
+      expect(texts.some((t) => t.includes("Booting cloud phone"))).toBe(true);
+      expect(texts.some((t) => t.includes("Phone ready"))).toBe(true);
+      expect(texts.some((t) => t.includes("Running Maestro flows"))).toBe(true);
+      expect(texts.some((t) => t.includes("elapsed)"))).toBe(true);
+      expect(texts.some((t) => t.includes("Destroying cloud phone"))).toBe(true);
+
+      // Every notification for verify-tok-1 must appear BEFORE the id=1 response on stdout.
+      const respIdx = client.messages.findIndex((m) => isResponse(m) && m.id === 1);
+      const lastProgIdx = client.messages.findLastIndex((m) => isNotification(m) && m.method === "notifications/progress");
+      expect(lastProgIdx).toBeLessThan(respIdx);
+    } finally {
+      maestroGate.resolve();
+      await client.close();
+    }
+  });
+
+  test("emits notifications/progress for check, run, and phone_session(up) only when progressToken is provided", async () => {
+    const root = gitRepo({ "hello.txt": "world" });
+    const home = tempDir();
+    const provider = localProvider(home);
+    const fakePhone = fakePhoneProvider();
+
+    const config: AgenthaulConfig = {
+      check: {
+        machine: { provider, persistent: { name: "local" }, queue: false },
+        steps: { lint: "echo lint-ok" },
+      },
+      run: {
+        machine: { provider: localProvider(tempDir()), persistent: { name: "local" }, queue: false },
+      },
+      phone: {
+        machine: { provider: fakePhone.provider, from: "snap", lifetimeMinutes: 10 },
+      },
+    };
+
+    // With progressToken -> notifications emitted for each tool
+    const withTokens = await runStdioSession(
+      config,
+      root,
+      [
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "agenthaul_check", arguments: {}, _meta: { progressToken: "tok-check" } },
+        }),
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: { name: "agenthaul_run", arguments: { command: "echo run-line" }, _meta: { progressToken: "tok-run" } },
+        }),
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 3,
+          method: "tools/call",
+          params: { name: "agenthaul_phone_session", arguments: { action: "up" }, _meta: { progressToken: 42 } },
+        }),
+      ],
+      { progressThrottleMs: 0 },
+    );
+
+    const byToken = (tok: string | number) =>
+      withTokens.notifications.filter((n) => n.method === "notifications/progress" && n.params?.progressToken === tok);
+    expect(byToken("tok-check").length).toBeGreaterThanOrEqual(2);
+    expect(byToken("tok-run").length).toBeGreaterThanOrEqual(2);
+    expect(byToken(42).length).toBeGreaterThanOrEqual(2);
+
+    // Without progressToken -> zero progress notifications emitted
+    const withoutTokens = await runStdioSession(config, root, [
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "agenthaul_phone_session", arguments: { action: "up" } },
+      }),
+    ]);
+    expect(withoutTokens.notifications).toHaveLength(0);
+  });
+
+  test("notifications/cancelled stops progress and suppresses response for the cancelled request", async () => {
+    const root = tempDir();
+    const started = deferred<void>();
+    const gate = deferred<void>();
+
+    const config: AgenthaulConfig = {
+      tools: {
+        cancellable: defineTool({
+          description: "Slow tool",
+          run: async () => {
+            started.resolve();
+            await gate.promise;
+            return { finished: true };
+          },
+        }),
+      },
+    };
+
+    const client = startStdioClient(config, root, { progressHeartbeatMs: 20 });
+    try {
+      client.send({
+        jsonrpc: "2.0",
+        id: 99,
+        method: "tools/call",
+        params: { name: "agenthaul_tool_cancellable", arguments: {}, _meta: { progressToken: "cancel-tok" } },
+      });
+      await started.promise;
+      await client.waitNotifications(1, 2_000);
+
+      client.send({
+        jsonrpc: "2.0",
+        method: "notifications/cancelled",
+        params: { requestId: 99, reason: "user aborted" },
+      });
+      // Give the notification a turn to process, then verify no further heartbeats arrive.
+      client.send({ jsonrpc: "2.0", id: 100, method: "ping" });
+      await client.waitResponse(100);
+      const countAfterCancel = client.notifications.length;
+
+      await new Promise((r) => setTimeout(r, 60));
+      expect(client.notifications.length).toBe(countAfterCancel);
+
+      // Even after the underlying handler resolves, no response is emitted for id=99.
+      gate.resolve();
+      await client.close();
+      expect(client.responses.some((r) => r.id === 99)).toBe(false);
+    } finally {
+      gate.resolve();
+    }
+  });
+});
+
 describe("MCP tools/call execution, images, validation, and auto-cleanup", () => {
   test("executes built-in check, run, probe, reap and custom tools without polluting stdout", async () => {
     const root = gitRepo({ "hello.txt": "world" });
@@ -208,6 +720,9 @@ describe("MCP tools/call execution, images, validation, and auto-cleanup", () =>
       check: {
         machine: { provider, persistent: { name: "local" }, queue: false },
         steps: { lint: "echo lint-ok" },
+      },
+      run: {
+        machine: { provider: localProvider(tempDir()), persistent: { name: "local" }, queue: false },
       },
       tools: {
         greet: defineTool({
@@ -241,7 +756,7 @@ describe("MCP tools/call execution, images, validation, and auto-cleanup", () =>
       expect(() => JSON.parse(line)).not.toThrow();
     }
 
-    const checkRes = responses[0]!.result as McpToolResult;
+    const checkRes = responseById(responses, 1).result as McpToolResult;
     expect(checkRes.isError).toBeUndefined();
     const checkBody = JSON.parse((checkRes.content[0] as { type: "text"; text: string }).text) as {
       ok: boolean;
@@ -252,7 +767,7 @@ describe("MCP tools/call execution, images, validation, and auto-cleanup", () =>
     expect(checkBody.steps[0]!.name).toBe("lint");
     expect(checkBody.logsDir).toBeTruthy();
 
-    const runRes = responses[1]!.result as McpToolResult;
+    const runRes = responseById(responses, 2).result as McpToolResult;
     const runBody = JSON.parse((runRes.content[0] as { type: "text"; text: string }).text) as {
       ok: boolean;
       code: number;
@@ -262,16 +777,16 @@ describe("MCP tools/call execution, images, validation, and auto-cleanup", () =>
     expect(runBody.code).toBe(0);
     expect(runBody.output).toContain("remote-run-output");
 
-    const probeRes = responses[2]!.result as McpToolResult;
+    const probeRes = responseById(responses, 3).result as McpToolResult;
     const probeBody = JSON.parse((probeRes.content[0] as { type: "text"; text: string }).text) as { provider: string; cpus: number };
     expect(probeBody.provider).toBe("local");
     expect(probeBody.cpus).toBeGreaterThan(0);
 
-    const reapRes = responses[3]!.result as McpToolResult;
+    const reapRes = responseById(responses, 4).result as McpToolResult;
     const reapBody = JSON.parse((reapRes.content[0] as { type: "text"; text: string }).text) as { dryRun: boolean };
     expect(reapBody.dryRun).toBe(true);
 
-    const customRes = responses[4]!.result as McpToolResult;
+    const customRes = responseById(responses, 5).result as McpToolResult;
     expect(JSON.parse((customRes.content[0] as { type: "text"; text: string }).text)).toEqual({ message: "hello agent" });
   });
 
@@ -302,12 +817,13 @@ describe("MCP tools/call execution, images, validation, and auto-cleanup", () =>
       }),
     ]);
 
-    const invalidRes = responses[0]!.result as McpToolResult;
+    const invalidRes = responseById(responses, 1).result as McpToolResult;
     expect(invalidRes.isError).toBe(true);
     expect((invalidRes.content[0] as { type: "text"; text: string }).text).toContain("count");
 
-    expect(responses[1]!.error).toMatchObject({ code: -32602 });
-    expect(responses[1]!.error?.message).toContain("Unknown tool");
+    const unknownRes = responseById(responses, 2);
+    expect(unknownRes.error).toMatchObject({ code: -32602 });
+    expect(unknownRes.error?.message).toContain("Unknown tool");
   });
 
   test("returns inline base64 PNG image blocks from agenthaul_phone_verify and agenthaul_phone_act", async () => {
@@ -340,7 +856,7 @@ describe("MCP tools/call execution, images, validation, and auto-cleanup", () =>
       }),
     ]);
 
-    const withImg = responses[0]!.result as McpToolResult;
+    const withImg = responseById(responses, 1).result as McpToolResult;
     expect(withImg.isError).toBeUndefined();
     expect(withImg.content).toHaveLength(2);
     expect(withImg.content[0]!.type).toBe("text");
@@ -350,10 +866,10 @@ describe("MCP tools/call execution, images, validation, and auto-cleanup", () =>
       mimeType: "image/png",
     });
 
-    const withoutImg = responses[1]!.result as McpToolResult;
+    const withoutImg = responseById(responses, 2).result as McpToolResult;
     expect(withoutImg.content).toHaveLength(1);
     expect(withoutImg.content[0]!.type).toBe("text");
-    expect(fake.destroyed).toEqual(["phone-vm-1", "phone-vm-2"]);
+    expect([...fake.destroyed].sort()).toEqual(["phone-vm-1", "phone-vm-2"]);
   });
 
   test("agenthaul_phone_verify supports keepOnFailure and returns kept machineId on failure", async () => {
@@ -365,13 +881,14 @@ describe("MCP tools/call execution, images, validation, and auto-cleanup", () =>
       phone: { machine: { provider: fake.provider, from: "snap", lifetimeMinutes: 15 } },
     };
 
-    const { responses } = await runStdioSession(config, root, [
+    const { responses, notifications } = await runStdioSession(config, root, [
       JSON.stringify({
         jsonrpc: "2.0",
         id: 1,
         method: "tools/call",
         params: {
           name: "agenthaul_phone_verify",
+          _meta: { progressToken: "keep-phone" },
           arguments: {
             steps: [{ action: "tap", label: "MissingButton", retries: 1, delayMs: 1 }],
             keepOnFailure: true,
@@ -391,6 +908,9 @@ describe("MCP tools/call execution, images, validation, and auto-cleanup", () =>
     expect(body.kept).toBe(true);
     expect(body.machineId).toBe("phone-vm-1");
     expect(fake.destroyed).toEqual([]);
+    const progressMessages = notifications.map((notification) => notification.params?.message);
+    expect(progressMessages).toContain("Keeping cloud phone (phone-vm-1) running after verification failure.");
+    expect(progressMessages).not.toContain("Destroying cloud phone (phone-vm-1)...");
   });
 
   test("tracks interactive phone sessions and auto-destroys leaked open phones when stdin closes", async () => {
@@ -402,31 +922,41 @@ describe("MCP tools/call execution, images, validation, and auto-cleanup", () =>
       phone: { machine: { provider: fake.provider, from: "snap", lifetimeMinutes: 15 } },
     };
 
-    const { responses, server } = await runStdioSession(config, root, [
-      // Open phone 1 and act on it (leave it open!)
-      JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "agenthaul_phone_session", arguments: { action: "up" } } }),
-      JSON.stringify({
-        jsonrpc: "2.0",
-        id: 2,
-        method: "tools/call",
-        params: {
-          name: "agenthaul_phone_act",
-          arguments: { id: "phone-vm-1", steps: [{ action: "ui" }, { action: "shot" }] },
-        },
-      }),
-      // Open phone 2 and explicitly close it via `down`
-      JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "agenthaul_phone_session", arguments: { action: "up" } } }),
-      JSON.stringify({
-        jsonrpc: "2.0",
-        id: 4,
-        method: "tools/call",
-        params: { name: "agenthaul_phone_session", arguments: { action: "down", id: "phone-vm-2" } },
-      }),
-      // Open phone 3 and also leave it open -> stdin closes right after!
-      JSON.stringify({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "agenthaul_phone_session", arguments: { action: "up" } } }),
-    ]);
+    const client = startStdioClient(config, root);
+    // Open phone 1 and act on it (leave it open!)
+    client.send({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "agenthaul_phone_session", arguments: { action: "up" } } });
+    const up1 = JSON.parse(((await client.waitResponse(1)).result as McpToolResult & { content: [{ text: string }] }).content[0].text) as {
+      id: string;
+    };
+    client.send({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: {
+        name: "agenthaul_phone_act",
+        arguments: { id: up1.id, steps: [{ action: "ui" }, { action: "shot" }] },
+      },
+    });
+    const actRes = (await client.waitResponse(2)).result as McpToolResult;
 
-    const actRes = responses[1]!.result as McpToolResult;
+    // Open phone 2 and explicitly close it via `down`
+    client.send({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "agenthaul_phone_session", arguments: { action: "up" } } });
+    const up2 = JSON.parse(((await client.waitResponse(3)).result as McpToolResult & { content: [{ text: string }] }).content[0].text) as {
+      id: string;
+    };
+    client.send({
+      jsonrpc: "2.0",
+      id: 4,
+      method: "tools/call",
+      params: { name: "agenthaul_phone_session", arguments: { action: "down", id: up2.id } },
+    });
+    await client.waitResponse(4);
+
+    // Open phone 3 and also leave it open -> stdin closes right after!
+    client.send({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "agenthaul_phone_session", arguments: { action: "up" } } });
+    await client.waitResponse(5);
+    await client.close();
+
     expect(actRes.isError).toBeUndefined();
     expect(actRes.content).toHaveLength(2);
     expect(actRes.content[1]).toEqual({
@@ -441,7 +971,507 @@ describe("MCP tools/call execution, images, validation, and auto-cleanup", () =>
     // phone-vm-2 was destroyed explicitly; phone-vm-1 and phone-vm-3 were auto-destroyed on session close!
     expect(fake.created).toEqual(["phone-vm-1", "phone-vm-2", "phone-vm-3"]);
     expect([...fake.destroyed].sort()).toEqual(["phone-vm-1", "phone-vm-2", "phone-vm-3"]);
-    expect(server.activePhoneIds()).toEqual([]);
+    expect(client.server.activePhoneIds()).toEqual([]);
+  });
+
+  test("phone_session(down) waits for an in-flight act on the same phone id before destroying it", async () => {
+    const root = tempDir();
+    const fake = fakePhoneProvider({
+      uiXml: '<hierarchy><node text="Ready" bounds="[0,0][100,100]" /></hierarchy>',
+    });
+    const actStarted = deferred<void>();
+    const actRelease = deferred<void>();
+    const order: string[] = [];
+    let interceptUi = false;
+
+    const origExec = fake.provider.exec.bind(fake.provider);
+    fake.provider.exec = async (id, script, opts) => {
+      if (interceptUi && script.includes("uiautomator") && script.includes("dump")) {
+        order.push("act:start");
+        actStarted.resolve();
+        await actRelease.promise;
+        order.push("act:end");
+      }
+      return origExec(id, script, opts);
+    };
+    const origDestroy = fake.provider.destroy.bind(fake.provider);
+    fake.provider.destroy = async (id) => {
+      order.push(`destroy:${id}`);
+      return origDestroy(id);
+    };
+
+    const config: AgenthaulConfig = {
+      phone: { machine: { provider: fake.provider, from: "snap", lifetimeMinutes: 15 } },
+    };
+
+    const client = startStdioClient(config, root);
+    try {
+      client.send({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "agenthaul_phone_session", arguments: { action: "up" } } });
+      await client.waitResponse(1);
+
+      interceptUi = true;
+      client.send({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: { name: "agenthaul_phone_act", arguments: { id: "phone-vm-1", steps: [{ action: "ui" }] } },
+      });
+      await actStarted.promise;
+
+      client.send({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: { name: "agenthaul_phone_session", arguments: { action: "down", id: "phone-vm-1" } },
+      });
+
+      // Give down a tick; it must not destroy while act is still running.
+      await new Promise((r) => setTimeout(r, 20));
+      expect(order).toEqual(["act:start"]);
+
+      actRelease.resolve();
+      const [actRes, downRes] = await Promise.all([client.waitResponse(2), client.waitResponse(3)]);
+      expect((actRes.result as McpToolResult).isError).toBeUndefined();
+      expect((downRes.result as McpToolResult).isError).toBeUndefined();
+      expect(order).toEqual(["act:start", "act:end", "destroy:phone-vm-1"]);
+    } finally {
+      actRelease.resolve();
+      await client.close();
+    }
+  });
+});
+
+describe("MCP new tools: agenthaul_phone_maestro, agenthaul_publish, agenthaul_usage, agenthaul_cache_status", () => {
+  test("agenthaul_phone_maestro runs Maestro on an open session, returns inline PNGs, and enforces logcatFailOn", async () => {
+    const root = tempDir("agenthaul-mcp-maestro-");
+    mkdirSync(join(root, ".maestro"), { recursive: true });
+    writeFileSync(join(root, ".maestro/smoke.yaml"), "appId: ${APP_ID}\n");
+
+    let logcatLine = "ReactNativeJS: OK\n";
+    const fake = fakePhoneProvider({
+      maestroExitCode: 0,
+      maestroShots: ["01-home.png", "02-detail.png"],
+      logcat: () => logcatLine,
+    });
+    const config: AgenthaulConfig = {
+      phone: { machine: { provider: fake.provider, from: "snap", lifetimeMinutes: 15 } },
+    };
+
+    const client = startStdioClient(config, root);
+    try {
+      client.send({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "agenthaul_phone_session", arguments: { action: "up" } } });
+      const up = JSON.parse(((await client.waitResponse(1)).result as McpToolResult & { content: [{ text: string }] }).content[0].text) as {
+        id: string;
+      };
+
+      const outDir = join(root, "maestro-out");
+      client.send({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "agenthaul_phone_maestro",
+          arguments: { id: up.id, flow: ".maestro/smoke.yaml", out: outDir, logcatFailOn: ["Font loading failed"] },
+          _meta: { progressToken: "maestro-tok" },
+        },
+      });
+      const okRes = (await client.waitResponse(2)).result as McpToolResult;
+      expect(okRes.isError).toBeUndefined();
+      // 1 JSON summary block + 2 inline PNG blocks
+      expect(okRes.content).toHaveLength(3);
+      expect(okRes.content[1]).toEqual({ type: "image", data: Buffer.from(FAKE_PNG).toString("base64"), mimeType: "image/png" });
+      expect(okRes.content[2]).toEqual({ type: "image", data: Buffer.from(FAKE_PNG).toString("base64"), mimeType: "image/png" });
+      const summary = JSON.parse((okRes.content[0] as { text: string }).text) as {
+        ok: boolean;
+        id: string;
+        outDir: string;
+        maestro: { code: number; files: string[] };
+        screenshots: { path: string }[];
+        logcat: { hits: string[] };
+      };
+      expect(summary.ok).toBe(true);
+      expect(summary.id).toBe(up.id);
+      expect(summary.outDir).toBe(outDir);
+      expect(summary.maestro.code).toBe(0);
+      expect(summary.screenshots).toHaveLength(2);
+      expect(summary.logcat.hits).toEqual([]);
+      expect(existsSync(join(outDir, "01-home.png"))).toBe(true);
+      // Session remains open (not destroyed by phone_maestro)!
+      expect(fake.destroyed).toEqual([]);
+      expect(client.notifications.some((n) => n.params?.progressToken === "maestro-tok")).toBe(true);
+
+      // Now trigger a logcatFailOn match and omit images.
+      logcatLine = "ReactNativeJS: Font loading failed for Inter\n";
+      client.send({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: {
+          name: "agenthaul_phone_maestro",
+          arguments: { id: up.id, flow: ".maestro/smoke.yaml", includeImages: false, logcatFailOn: ["Font loading failed"] },
+        },
+      });
+      const failRes = (await client.waitResponse(3)).result as McpToolResult;
+      expect(failRes.isError).toBe(true);
+      expect(failRes.content).toHaveLength(1);
+      const failBody = JSON.parse((failRes.content[0] as { text: string }).text) as {
+        ok: boolean;
+        logcat: { hits: string[] };
+        error: string;
+      };
+      expect(failBody.ok).toBe(false);
+      expect(failBody.logcat.hits).toEqual(["ReactNativeJS: Font loading failed for Inter"]);
+      expect(failBody.error).toContain("logcatFailOn");
+    } finally {
+      await client.close();
+    }
+    expect(fake.destroyed).toEqual(["phone-vm-1"]);
+  });
+
+  test("agenthaul_phone_maestro reports non-zero Maestro exit as isError while still returning captured PNGs", async () => {
+    const root = tempDir("agenthaul-mcp-maestro-fail-");
+    mkdirSync(join(root, ".maestro"), { recursive: true });
+    writeFileSync(join(root, ".maestro/fail.yaml"), "appId: ${APP_ID}\n");
+
+    const fake = fakePhoneProvider({ maestroExitCode: 1, maestroShots: ["crash.png"] });
+    const config: AgenthaulConfig = {
+      phone: { machine: { provider: fake.provider, from: "snap", lifetimeMinutes: 15 } },
+    };
+
+    const client = startStdioClient(config, root);
+    try {
+      client.send({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "agenthaul_phone_session", arguments: { action: "up" } } });
+      const up = JSON.parse(((await client.waitResponse(1)).result as McpToolResult & { content: [{ text: string }] }).content[0].text) as {
+        id: string;
+      };
+      client.send({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: { name: "agenthaul_phone_maestro", arguments: { id: up.id, flow: ".maestro/fail.yaml" } },
+      });
+      const res = (await client.waitResponse(2)).result as McpToolResult;
+      expect(res.isError).toBe(true);
+      expect(res.content).toHaveLength(2);
+      const body = JSON.parse((res.content[0] as { text: string }).text) as { ok: boolean; error: string; maestro: { code: number } };
+      expect(body.ok).toBe(false);
+      expect(body.maestro.code).toBe(1);
+      expect(body.error).toContain("Maestro exited with code 1");
+    } finally {
+      await client.close();
+    }
+  });
+
+  test("agenthaul_phone_maestro attaches to an untracked phone id without destroying it on session close", async () => {
+    const root = tempDir("agenthaul-mcp-maestro-attach-");
+    mkdirSync(join(root, ".maestro"), { recursive: true });
+    writeFileSync(join(root, ".maestro/smoke.yaml"), "appId: ${APP_ID}\n");
+
+    const fake = fakePhoneProvider({ maestroExitCode: 0, maestroShots: ["attached.png"] });
+    // Pre-create a phone outside this MCP server session.
+    const externalId = await fake.provider.create({ from: "snap", lifetimeMinutes: 15, labels: { "agenthaul.purpose": "phone" } });
+    const config: AgenthaulConfig = {
+      phone: { machine: { provider: fake.provider, from: "snap", lifetimeMinutes: 15 } },
+    };
+
+    const { responses } = await runStdioSession(config, root, [
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "agenthaul_phone_maestro", arguments: { id: externalId, flow: ".maestro/smoke.yaml" } },
+      }),
+    ]);
+
+    const res = responseById(responses, 1).result as McpToolResult;
+    expect(res.isError).toBeUndefined();
+    expect(res.content).toHaveLength(2);
+    // Untracked phone must NOT be destroyed when the MCP session closes!
+    expect(fake.destroyed).toEqual([]);
+  });
+
+  test("agenthaul_publish uploads files and directories and posts or updates PR comments", async () => {
+    const root = tempDir("agenthaul-mcp-publish-");
+    const pubDir = tempDir("agenthaul-mcp-publish-sink-");
+    const shotsDir = join(root, "shots");
+    mkdirSync(shotsDir, { recursive: true });
+    writeFileSync(join(shotsDir, "01-home.png"), FAKE_PNG);
+    writeFileSync(join(shotsDir, "02-settings.png"), FAKE_PNG);
+    writeFileSync(join(shotsDir, ".DS_Store"), "ignore");
+    writeFileSync(join(root, "extra.png"), FAKE_PNG);
+
+    const prComments: Array<{ id: number; body: string }> = [];
+    const githubCalls: Array<{ method: string; url: string }> = [];
+    const fakeGitHubFetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      const req = input instanceof Request ? input : new Request(String(input), init);
+      githubCalls.push({ method: req.method, url: req.url });
+      if (req.method === "GET" && req.url.includes("/issues/42/comments")) {
+        return new Response(JSON.stringify(prComments), { status: 200 });
+      }
+      if (req.method === "POST" && req.url.endsWith("/issues/42/comments")) {
+        const parsed = (await req.json()) as { body: string };
+        const id = prComments.length + 1;
+        prComments.push({ id, body: parsed.body });
+        return new Response(JSON.stringify({ html_url: `https://github.com/acme/app/pull/42#issuecomment-${id}` }), { status: 201 });
+      }
+      if (req.method === "PATCH" && req.url.includes("/issues/comments/")) {
+        const id = Number(req.url.split("/").at(-1));
+        const parsed = (await req.json()) as { body: string };
+        const hit = prComments.find((c) => c.id === id);
+        if (hit) hit.body = parsed.body;
+        return new Response(JSON.stringify({ html_url: `https://github.com/acme/app/pull/42#issuecomment-${id}` }), { status: 200 });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const config: AgenthaulConfig = {
+      sinks: {
+        default: localSink({ dir: pubDir }),
+      },
+    };
+
+    const client = startStdioClient(config, root, {
+      github: { repo: "acme/app", token: "gh-test-token", fetch: fakeGitHubFetch },
+    });
+    try {
+      // 1. Upload directory + explicit captioned file + create PR comment with updateComment: true
+      client.send({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "agenthaul_publish",
+          arguments: {
+            dir: "shots",
+            files: [{ file: "extra.png", caption: "Extra screen" }],
+            pr: 42,
+            title: "Android Shots",
+            updateComment: true,
+          },
+          _meta: { progressToken: "pub-tok" },
+        },
+      });
+      const firstRes = (await client.waitResponse(1)).result as McpToolResult;
+      expect(firstRes.isError).toBeUndefined();
+      const firstBody = JSON.parse((firstRes.content[0] as { text: string }).text) as {
+        ok: boolean;
+        sink: string;
+        prefix: string;
+        published: Array<{ file: string; description?: string; url: string }>;
+        markdown: string;
+        prCommentUrl: string;
+      };
+      expect(firstBody.ok).toBe(true);
+      expect(firstBody.sink).toBe("default");
+      expect(firstBody.prefix).toBe("pr-42");
+      expect(firstBody.published).toHaveLength(3);
+      expect(firstBody.published.map((p) => p.file)).not.toContain(join(shotsDir, ".DS_Store"));
+      expect(firstBody.published[0]!.description).toBe("Extra screen");
+      expect(firstBody.prCommentUrl).toBe("https://github.com/acme/app/pull/42#issuecomment-1");
+      expect(firstBody.markdown).toContain("### Android Shots");
+      expect(firstBody.markdown).toContain("Extra screen");
+      expect(existsSync(firstBody.published[0]!.url)).toBe(true);
+      expect(client.notifications.some((n) => n.params?.progressToken === "pub-tok")).toBe(true);
+
+      // 2. Re-publish with updateComment: true + string `file::caption` -> updates existing PR comment via PATCH!
+      client.send({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "agenthaul_publish",
+          arguments: {
+            files: ["extra.png::Updated caption"],
+            pr: 42,
+            title: "Android Shots",
+            updateComment: true,
+          },
+        },
+      });
+      const secondRes = (await client.waitResponse(2)).result as McpToolResult;
+      expect(secondRes.isError).toBeUndefined();
+      const secondBody = JSON.parse((secondRes.content[0] as { text: string }).text) as { prCommentUrl: string };
+      expect(secondBody.prCommentUrl).toBe("https://github.com/acme/app/pull/42#issuecomment-1");
+      expect(prComments).toHaveLength(1);
+      expect(prComments[0]!.body).toContain("Updated caption");
+      expect(githubCalls.some((c) => c.method === "PATCH")).toBe(true);
+
+      // 3. Error cases: missing both files & dir, unknown sink
+      client.send({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: { name: "agenthaul_publish", arguments: {} },
+      });
+      client.send({
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tools/call",
+        params: { name: "agenthaul_publish", arguments: { files: ["extra.png"], sink: "missing" } },
+      });
+      const [missingArgs, missingSink] = await Promise.all([client.waitResponse(3), client.waitResponse(4)]);
+      expect((missingArgs.result as McpToolResult).isError).toBe(true);
+      expect((missingSink.result as McpToolResult).isError).toBe(true);
+      expect(((missingSink.result as McpToolResult).content[0] as { text: string }).text).toContain("No sink named missing");
+    } finally {
+      await client.close();
+    }
+  });
+
+  test("agenthaul_usage summarizes the usage ledger with month, provider, all, and config overrides", async () => {
+    const root = tempDir("agenthaul-mcp-usage-");
+    const ledgerPath = join(root, "usage.jsonl");
+
+    recordUsageSession({
+      provider: "freestyle",
+      machineId: "vm-1",
+      purpose: "phone",
+      mode: "ephemeral",
+      outcome: "destroyed",
+      startedAt: "2026-11-10T10:00:00.000Z",
+      endedAt: "2026-11-10T10:30:00.000Z",
+      ledgerPath,
+    });
+    recordUsageSession({
+      provider: "modal",
+      machineId: "sb-1",
+      purpose: "check",
+      mode: "ephemeral",
+      outcome: "destroyed",
+      startedAt: "2026-12-01T12:00:00.000Z",
+      endedAt: "2026-12-01T12:15:00.000Z",
+      ledgerPath,
+    });
+
+    const config: AgenthaulConfig = {
+      usage: {
+        ledgerPath: "usage.jsonl",
+        budgets: {
+          freestyle: { limit: 1, unit: "phoneHours", warnAt: 0.4 },
+        },
+      },
+    };
+
+    const { responses } = await runStdioSession(config, root, [
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "agenthaul_usage", arguments: { month: "2026-11" } },
+      }),
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: { name: "agenthaul_usage", arguments: { all: true } },
+      }),
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: { name: "agenthaul_usage", arguments: { all: true, provider: "modal" } },
+      }),
+    ]);
+
+    const novBody = JSON.parse(((responseById(responses, 1).result as McpToolResult).content[0] as { text: string }).text) as {
+      month: string;
+      totalSessions: number;
+      totalPhoneHours: number;
+      warnings: string[];
+      providers: Array<{ provider: string; status: string }>;
+    };
+    expect(novBody.month).toBe("2026-11");
+    expect(novBody.totalSessions).toBe(1);
+    expect(novBody.totalPhoneHours).toBe(0.5);
+    expect(novBody.providers[0]!.provider).toBe("freestyle");
+    expect(novBody.providers[0]!.status).toBe("warning");
+    expect(novBody.warnings).toHaveLength(1);
+
+    const allBody = JSON.parse(((responseById(responses, 2).result as McpToolResult).content[0] as { text: string }).text) as {
+      month: string;
+      totalSessions: number;
+      providers: Array<{ provider: string }>;
+    };
+    expect(allBody.month).toBe("all");
+    expect(allBody.totalSessions).toBe(2);
+    expect(allBody.providers.map((p) => p.provider).sort()).toEqual(["freestyle", "modal"]);
+
+    const modalBody = JSON.parse(((responseById(responses, 3).result as McpToolResult).content[0] as { text: string }).text) as {
+      totalSessions: number;
+      providers: Array<{ provider: string }>;
+    };
+    expect(modalBody.totalSessions).toBe(1);
+    expect(modalBody.providers[0]!.provider).toBe("modal");
+  });
+
+  test("agenthaul_cache_status checks reachability and roundtrip without leaking token", async () => {
+    const root = tempDir("agenthaul-mcp-cache-");
+    const secretToken = "CANARY_TURBO_SECRET_TOKEN_9876";
+    const blobs = new Map<string, Uint8Array>();
+
+    const fakeCacheFetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      const req = input instanceof Request ? input : new Request(String(input), init);
+      const url = new URL(req.url);
+      if (url.pathname === "/v8/artifacts/status") {
+        return new Response(JSON.stringify({ status: "enabled" }), { status: 200 });
+      }
+      if (url.pathname.startsWith("/v8/artifacts/")) {
+        const hash = url.pathname.slice("/v8/artifacts/".length);
+        if (req.method === "PUT") {
+          blobs.set(hash, new Uint8Array(await req.arrayBuffer()));
+          return new Response(null, { status: 200 });
+        }
+        if (req.method === "HEAD") {
+          return new Response(null, { status: blobs.has(hash) ? 200 : 404 });
+        }
+        if (req.method === "GET") {
+          const data = blobs.get(hash);
+          return data ? new Response(Buffer.from(data), { status: 200 }) : new Response(null, { status: 404 });
+        }
+        if (req.method === "DELETE") {
+          blobs.delete(hash);
+          return new Response(null, { status: 204 });
+        }
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const config: AgenthaulConfig = {
+      cache: {
+        url: "https://turbo-cache.example.test",
+        team: "acme",
+        token: secretToken,
+      },
+    };
+
+    const { responses, rawOutput } = await runStdioSession(
+      config,
+      root,
+      [
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "agenthaul_cache_status", arguments: { probe: true } },
+        }),
+      ],
+      { cacheFetch: fakeCacheFetch },
+    );
+
+    expect(rawOutput).not.toContain(secretToken);
+    const res = responseById(responses, 1).result as McpToolResult;
+    expect(res.isError).toBeUndefined();
+    const body = JSON.parse((res.content[0] as { text: string }).text) as {
+      ok: boolean;
+      authenticated: boolean;
+      envEnabled: boolean;
+      roundtrip?: { ok: boolean; deleted?: boolean };
+    };
+    expect(body.ok).toBe(true);
+    expect(body.authenticated).toBe(true);
+    expect(body.envEnabled).toBe(true);
+    expect(body.roundtrip?.ok).toBe(true);
+    expect(body.roundtrip?.deleted).toBe(true);
   });
 });
 

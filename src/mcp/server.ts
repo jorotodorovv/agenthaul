@@ -1,20 +1,28 @@
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { z } from "zod";
 import { runCustomTool, type AgenthaulConfig, type Ctx } from "../config.js";
+import { probeCache, resolveCacheConfig, resolveCacheEnv } from "../core/cache.js";
+import type { GitHubOptions } from "../core/github.js";
 import { errorMessage, parseJson } from "../core/json.js";
 import { log } from "../core/log.js";
 import { acquire } from "../core/machine.js";
 import { probe } from "../core/probe.js";
 import { reap, specsFromConfig } from "../core/reaper.js";
+import { summarizeUsage } from "../core/usage.js";
 import { runCheck } from "../presets/check.js";
 import { Phone, PhoneActStepSchema, phoneAt, phoneUp, type PhoneShot } from "../presets/phone/index.js";
 import { phoneVerify } from "../presets/phone/verify.js";
 import { runRemote } from "../presets/run.js";
+import { commentOnPr, jobSummary, markdownTable, parseArtifactArg, upload, type Artifact } from "../reporters/index.js";
+import { localSink } from "../sinks/index.js";
 
 const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"] as const;
 const DEFAULT_PROTOCOL_VERSION = "2025-03-26";
+const DEFAULT_PROGRESS_HEARTBEAT_MS = 15_000;
+const DEFAULT_PROGRESS_THROTTLE_MS = 2_000;
 
 const PackageVersionSchema = z.object({ version: z.string() });
 
@@ -42,9 +50,23 @@ export interface McpToolDefinition {
   inputSchema: Record<string, unknown>;
 }
 
+interface ProgressReporter {
+  /** Emit an immediate stage progress notification (when `progressToken` was provided). */
+  emit(message: string, opts?: { total?: number }): void;
+  /** Emit a throttled line-level detail progress notification (e.g. streamed command output). */
+  detail(line: string): void;
+  /** Stop the heartbeat timer and prevent any further progress notifications. */
+  stop(): void;
+}
+
+interface ToolCallContext {
+  progress: ProgressReporter;
+  signal: AbortSignal;
+}
+
 interface RegisteredTool extends McpToolDefinition {
   schema: z.ZodType;
-  handler: (args: unknown) => Promise<McpToolResult>;
+  handler: (args: unknown, callCtx: ToolCallContext) => Promise<McpToolResult>;
 }
 
 export interface JsonRpcError {
@@ -60,6 +82,12 @@ export interface JsonRpcResponse {
   error?: JsonRpcError;
 }
 
+export interface JsonRpcNotification {
+  jsonrpc: "2.0";
+  method: string;
+  params?: Record<string, unknown>;
+}
+
 const JsonRpcRequestSchema = z.object({
   jsonrpc: z.literal("2.0"),
   id: z.union([z.string(), z.number(), z.null()]).optional(),
@@ -73,9 +101,21 @@ const InitializeParamsSchema = z
   })
   .optional();
 
+const ProgressTokenSchema = z.union([z.string().min(1), z.number()]);
+
 const ToolsCallParamsSchema = z.object({
   name: z.string().min(1),
   arguments: z.unknown().optional(),
+  _meta: z
+    .object({
+      progressToken: ProgressTokenSchema.optional(),
+    })
+    .optional(),
+});
+
+const CancelledParamsSchema = z.object({
+  requestId: z.union([z.string(), z.number()]),
+  reason: z.string().optional(),
 });
 
 function zodToInputSchema(schema: z.ZodType): Record<string, unknown> {
@@ -109,6 +149,167 @@ function appendShotImages(content: McpContentBlock[], shots: readonly PhoneShot[
   }
 }
 
+function createNoopProgress(): ProgressReporter {
+  return {
+    emit() {},
+    detail() {},
+    stop() {},
+  };
+}
+
+function createProgressReporter(
+  token: string | number | undefined,
+  label: string,
+  send: (notification: JsonRpcNotification) => void,
+  heartbeatMs: number,
+  throttleMs: number,
+): ProgressReporter {
+  if (token === undefined) return createNoopProgress();
+
+  let progress = 0;
+  let stopped = false;
+  let lastEmitAt = 0;
+  let stageMessage = label;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const startedAt = Date.now();
+
+  const clearTimer = (): void => {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+  };
+
+  const emitNow = (message: string, opts?: { total?: number; updateStage?: boolean }): void => {
+    if (stopped) return;
+    progress += 1;
+    lastEmitAt = Date.now();
+    if (opts?.updateStage !== false) stageMessage = message;
+    send({
+      jsonrpc: "2.0",
+      method: "notifications/progress",
+      params: {
+        progressToken: token,
+        progress,
+        ...(opts?.total !== undefined ? { total: opts.total } : {}),
+        message,
+      },
+    });
+    scheduleHeartbeat();
+  };
+
+  const scheduleHeartbeat = (): void => {
+    clearTimer();
+    if (stopped || heartbeatMs <= 0) return;
+    timer = setTimeout(() => {
+      timer = undefined;
+      if (stopped) return;
+      const elapsedSec = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
+      emitNow(`${stageMessage} (${elapsedSec}s elapsed)`, { updateStage: false });
+    }, heartbeatMs);
+    timer.unref?.();
+  };
+
+  scheduleHeartbeat();
+
+  return {
+    emit(message, opts) {
+      const cleaned = message.trim();
+      if (!cleaned) return;
+      emitNow(cleaned, opts);
+    },
+    detail(line) {
+      if (stopped) return;
+      const cleaned = line.trim().slice(0, 200);
+      if (!cleaned) return;
+      stageMessage = cleaned;
+      if (Date.now() - lastEmitAt >= throttleMs) {
+        emitNow(cleaned);
+      }
+    },
+    stop() {
+      stopped = true;
+      clearTimer();
+    },
+  };
+}
+
+function walkRegularFiles(dir: string): string[] {
+  const entries = readdirSync(dir).sort((a, b) => a.localeCompare(b));
+  const out: string[] = [];
+  for (const name of entries) {
+    if (name.startsWith(".")) continue;
+    const full = join(dir, name);
+    const st = statSync(full);
+    if (st.isDirectory()) {
+      out.push(...walkRegularFiles(full));
+    } else if (st.isFile()) {
+      out.push(full);
+    }
+  }
+  return out;
+}
+
+type PublishFileInput = string | { file: string; description?: string | undefined; caption?: string | undefined };
+
+function collectPublishArtifacts(root: string, files?: readonly PublishFileInput[], dir?: string): Artifact[] {
+  const out: Artifact[] = [];
+  const seen = new Set<string>();
+
+  const pushFile = (file: string, description?: string): void => {
+    if (seen.has(file)) return;
+    seen.add(file);
+    out.push({ file, ...(description !== undefined ? { description } : {}) });
+  };
+
+  for (const entry of files ?? []) {
+    const parsed =
+      typeof entry === "string"
+        ? parseArtifactArg(entry)
+        : {
+            file: entry.file,
+            ...((entry.description ?? entry.caption) !== undefined ? { description: entry.description ?? entry.caption } : {}),
+          };
+    const resolved = resolve(root, parsed.file);
+    if (!existsSync(resolved)) {
+      throw new Error(`File or directory not found: ${parsed.file}`);
+    }
+    const st = statSync(resolved);
+    if (st.isDirectory()) {
+      for (const f of walkRegularFiles(resolved)) {
+        pushFile(f, parsed.description);
+      }
+    } else {
+      pushFile(resolved, parsed.description);
+    }
+  }
+
+  if (dir !== undefined) {
+    const resolvedDir = resolve(root, dir);
+    if (!existsSync(resolvedDir)) {
+      throw new Error(`Directory not found: ${dir}`);
+    }
+    if (!statSync(resolvedDir).isDirectory()) {
+      throw new Error(`Not a directory: ${dir}`);
+    }
+    for (const f of walkRegularFiles(resolvedDir)) {
+      pushFile(f);
+    }
+  }
+
+  return out;
+}
+
+function resolveConfiguredPath(value: string, base: string): string {
+  return value === "~" || value.startsWith("~/") ? value : resolve(base, value);
+}
+
+interface ActiveRequestEntry {
+  cancelled: boolean;
+  controller: AbortController;
+  stopProgress: () => void;
+}
+
 export interface McpServerOptions {
   /** Input stream for newline-delimited JSON-RPC requests. Defaults to `process.stdin`. */
   input?: Readable;
@@ -118,9 +319,20 @@ export interface McpServerOptions {
   handleSignals?: boolean;
   /** Server version string reported in `initialize`. Defaults to agenthaul's `package.json` version. */
   version?: string;
+  /**
+   * Interval in ms between keepalive `notifications/progress` heartbeats when a client supplies `_meta.progressToken`.
+   * Set to `0` to disable periodic heartbeats. Default `15000`.
+   */
+  progressHeartbeatMs?: number;
+  /** Minimum interval in ms between throttled line-level progress updates. Default `2000`. */
+  progressThrottleMs?: number;
+  /** Optional GitHub client options forwarded to `commentOnPr` in `agenthaul_publish`. */
+  github?: GitHubOptions;
+  /** Optional `fetch` implementation forwarded to `probeCache` in `agenthaul_cache_status`. */
+  cacheFetch?: typeof fetch;
 }
 
-/** Zero-dependency newline-delimited JSON-RPC 2.0 MCP stdio server backed by `agenthaul.config.*`. */
+/** Zero-dependency concurrent newline-delimited JSON-RPC 2.0 MCP stdio server backed by `agenthaul.config.*`. */
 export class McpServer {
   readonly #config: AgenthaulConfig;
   readonly #ctx: Ctx;
@@ -128,9 +340,16 @@ export class McpServer {
   readonly #output: Writable;
   readonly #handleSignals: boolean;
   readonly #version: string;
+  readonly #progressHeartbeatMs: number;
+  readonly #progressThrottleMs: number;
+  readonly #githubOptions: GitHubOptions | undefined;
+  readonly #cacheFetch: typeof fetch | undefined;
   readonly #tools = new Map<string, RegisteredTool>();
   readonly #activePhones = new Map<string, Phone>();
+  readonly #phoneLocks = new Map<string, Promise<void>>();
+  readonly #activeRequests = new Map<string | number, ActiveRequestEntry>();
   #cleanupPromise: Promise<void> | undefined;
+  #shuttingDown = false;
 
   constructor(config: AgenthaulConfig, ctx: Ctx, options: McpServerOptions = {}) {
     this.#config = config;
@@ -139,21 +358,53 @@ export class McpServer {
     this.#output = options.output ?? process.stdout;
     this.#handleSignals = options.handleSignals ?? true;
     this.#version = options.version ?? packageVersion();
+    this.#progressHeartbeatMs = options.progressHeartbeatMs ?? DEFAULT_PROGRESS_HEARTBEAT_MS;
+    this.#progressThrottleMs = options.progressThrottleMs ?? DEFAULT_PROGRESS_THROTTLE_MS;
+    this.#githubOptions = options.github;
+    this.#cacheFetch = options.cacheFetch;
     this.#registerTools();
+  }
+
+  #writeMessage(message: JsonRpcResponse | JsonRpcNotification): void {
+    if (this.#output.writableEnded || this.#output.destroyed) return;
+    this.#output.write(`${JSON.stringify(message)}\n`);
+  }
+
+  /**
+   * Serialize operations that target the same phone machine id (`phone_act`, `phone_maestro`, `phone_session down`),
+   * while allowing operations on different phones and unrelated tools to run concurrently.
+   */
+  async #withPhoneLock<T>(id: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.#phoneLocks.get(id) ?? Promise.resolve();
+    let release!: () => void;
+    const next = new Promise<void>((r) => {
+      release = r;
+    });
+    const tail = prev.catch(() => undefined).then(() => next);
+    this.#phoneLocks.set(id, tail);
+    await prev.catch(() => undefined);
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.#phoneLocks.get(id) === tail) {
+        this.#phoneLocks.delete(id);
+      }
+    }
   }
 
   #register<S extends z.ZodType>(
     name: string,
     description: string,
     schema: S,
-    handler: (args: z.infer<S>) => Promise<McpToolResult>,
+    handler: (args: z.infer<S>, callCtx: ToolCallContext) => Promise<McpToolResult>,
   ): void {
     this.#tools.set(name, {
       name,
       description,
       inputSchema: zodToInputSchema(schema),
       schema,
-      handler: (args) => handler(args as z.infer<S>),
+      handler: (args, callCtx) => handler(args as z.infer<S>, callCtx),
     });
   }
 
@@ -171,12 +422,21 @@ export class McpServer {
         "agenthaul_check",
         `Run configured repository checks remotely (${Object.keys(checkConfig.steps).join(", ")}).`,
         checkSchema,
-        async (args) => {
+        async (args, { progress }) => {
+          const stepList = (args.steps?.length ? args.steps : (checkConfig.defaultSteps ?? Object.keys(checkConfig.steps))).join(", ");
+          progress.emit(`Starting remote check (${stepList})...`);
           const sync = args.skipSecretScan ? { ...config.sync, secretScan: false } : config.sync;
           const r = await runCheck(checkConfig, ctx, args.steps ?? [], {
             ...(sync !== undefined ? { sync } : {}),
             ...(config.cache !== undefined ? { cache: config.cache } : {}),
-            onOutput: (text) => process.stderr.write(text),
+            onOutput: (text) => {
+              process.stderr.write(text);
+              for (const line of text.split(/\r?\n/)) {
+                const trimmed = line.trim();
+                if (!trimmed || line.startsWith("    ")) continue;
+                progress.emit(trimmed);
+              }
+            },
           });
           return jsonText({ ok: r.ok, steps: r.steps, logsDir: r.logs }, !r.ok);
         },
@@ -197,7 +457,8 @@ export class McpServer {
           "agenthaul_run",
           "Run an arbitrary shell command in the uploaded repository working tree on a remote machine.",
           runSchema,
-          async (args) => {
+          async (args, { progress }) => {
+            progress.emit("Starting remote command...");
             const env: Record<string, string> = {};
             for (const name of config.run?.forwardEnv ?? []) {
               const v = ctx.env(name);
@@ -217,6 +478,7 @@ export class McpServer {
               onLine: (line) => {
                 lines.push(line);
                 process.stderr.write(`${line}\n`);
+                progress.detail(line);
               },
             });
             return jsonText(
@@ -254,7 +516,7 @@ export class McpServer {
         "agenthaul_phone_verify",
         "Atomically boot a cloud Android phone, run prepare/act/Maestro/logcat checks, optionally publish screenshots, and destroy the VM (unless `keepOnFailure` is true and verification fails).",
         phoneVerifySchema,
-        async (args) => {
+        async (args, { progress }) => {
           const r = await phoneVerify(config, ctx, {
             ...(args.flow !== undefined ? { flow: args.flow } : {}),
             ...(args.steps !== undefined ? { steps: args.steps } : {}),
@@ -267,6 +529,7 @@ export class McpServer {
             ...(args.skipPrepare !== undefined ? { skipPrepare: args.skipPrepare } : {}),
             ...(args.keepOnFailure !== undefined ? { keepOnFailure: args.keepOnFailure } : {}),
             ...(args.args !== undefined ? { args: args.args } : {}),
+            onProgress: (message) => progress.emit(message),
           });
           const summary = {
             ok: r.ok,
@@ -308,31 +571,41 @@ export class McpServer {
         "agenthaul_phone_session",
         "Start (`up`) or destroy (`down`) an interactive cloud Android phone session. Open phones are auto-destroyed when the MCP session ends.",
         phoneSessionSchema,
-        async (args) => {
+        async (args, { progress }) => {
           if (args.action === "up") {
+            progress.emit("Booting cloud phone...");
             const phone = await phoneUp(phoneConfig, ctx, {
               ...(args.skipPrepare !== undefined ? { skipPrepare: args.skipPrepare } : {}),
               ...(args.args !== undefined ? { args: args.args } : {}),
             });
+            if (this.#shuttingDown) {
+              await phone.machine.destroy().catch(() => undefined);
+              return jsonText({ ok: false, action: "up", error: "MCP server is shutting down." }, true);
+            }
             this.#activePhones.set(phone.machine.id, phone);
+            progress.emit(`Phone ready (${phone.machine.id})`);
             return jsonText({ ok: true, action: "up", id: phone.machine.id });
           }
           if (!args.id) {
             return jsonText({ ok: false, error: 'Missing required "id" for action "down".' }, true);
           }
-          const tracked = this.#activePhones.get(args.id);
-          if (tracked) {
-            this.#activePhones.delete(args.id);
-            await tracked.machine.destroy();
-          } else {
-            const attached = await phoneAt(phoneConfig, ctx, args.id);
-            try {
-              await attached.machine.destroy();
-            } finally {
-              await attached.machine.close();
+          const phoneId = args.id;
+          return this.#withPhoneLock(phoneId, async () => {
+            progress.emit(`Destroying cloud phone (${phoneId})...`);
+            const tracked = this.#activePhones.get(phoneId);
+            if (tracked) {
+              this.#activePhones.delete(phoneId);
+              await tracked.machine.destroy();
+            } else {
+              const attached = await phoneAt(phoneConfig, ctx, phoneId);
+              try {
+                await attached.machine.destroy();
+              } finally {
+                await attached.machine.close();
+              }
             }
-          }
-          return jsonText({ ok: true, action: "down", id: args.id });
+            return jsonText({ ok: true, action: "down", id: phoneId });
+          });
         },
       );
 
@@ -346,44 +619,171 @@ export class McpServer {
         "agenthaul_phone_act",
         "Run a batch of UI/adb/screenshot steps on an open cloud Android phone, returning the latest UI tree and inline PNG screenshots.",
         phoneActSchema,
-        async (args) => {
-          const tracked = this.#activePhones.get(args.id);
-          const phone = tracked ?? (await phoneAt(phoneConfig, ctx, args.id));
-          try {
-            const act = await phone.act(args.steps);
-            let logcat: { text: string; hits: string[] } | undefined;
-            if (args.logcatFailOn?.length) {
-              logcat = await phone.logcat(args.logcatFailOn);
+        async (args, { progress }) =>
+          this.#withPhoneLock(args.id, async () => {
+            progress.emit(`Running ${args.steps.length} step(s) on phone ${args.id}...`);
+            const tracked = this.#activePhones.get(args.id);
+            const phone = tracked ?? (await phoneAt(phoneConfig, ctx, args.id));
+            try {
+              const act = await phone.act(args.steps);
+              let logcat: { text: string; hits: string[] } | undefined;
+              if (args.logcatFailOn?.length) {
+                progress.emit("Checking React Native logcat...");
+                logcat = await phone.logcat(args.logcatFailOn);
+              }
+              const logcatFailed = Boolean(logcat && logcat.hits.length > 0);
+              const ok = act.ok && !logcatFailed;
+              const errors: string[] = [];
+              if (act.error) errors.push(act.error);
+              if (logcatFailed && logcat) {
+                errors.push(`Found ${logcat.hits.length} logcat line(s) matching logcatFailOn.`);
+              }
+              const summary = {
+                ok,
+                completed: act.completed,
+                ...(act.ui !== undefined ? { ui: act.ui } : {}),
+                shots: act.shots.map((s) => ({
+                  path: s.path,
+                  ...(s.caption !== undefined ? { caption: s.caption } : {}),
+                })),
+                ...(logcat !== undefined ? { logcat } : {}),
+                ...(errors.length ? { error: errors.join(" ") } : {}),
+              };
+              const content: McpContentBlock[] = [{ type: "text", text: JSON.stringify(summary, null, 2) }];
+              appendShotImages(content, act.shots, args.includeImages !== false);
+              return { content, ...(!ok ? { isError: true } : {}) };
+            } finally {
+              if (!tracked) await phone.machine.close();
             }
-            const logcatFailed = Boolean(logcat && logcat.hits.length > 0);
-            const ok = act.ok && !logcatFailed;
-            const errors: string[] = [];
-            if (act.error) errors.push(act.error);
-            if (logcatFailed && logcat) {
-              errors.push(`Found ${logcat.hits.length} logcat line(s) matching logcatFailOn.`);
+          }),
+      );
+
+      const phoneMaestroSchema = z.object({
+        id: z.string().min(1),
+        flow: z.string().min(1).optional(),
+        out: z.string().min(1).optional(),
+        includeImages: z.boolean().optional(),
+        logcatFailOn: z.array(z.string().min(1)).optional(),
+      });
+      this.#register(
+        "agenthaul_phone_maestro",
+        "Run a Maestro flow or suite on an open cloud Android phone session, returning captured screenshots inline and optional logcat checks.",
+        phoneMaestroSchema,
+        async (args, { progress }) =>
+          this.#withPhoneLock(args.id, async () => {
+            progress.emit(`Running Maestro flows${args.flow ? ` (${args.flow})` : ""} on phone ${args.id}...`);
+            const tracked = this.#activePhones.get(args.id);
+            const phone = tracked ?? (await phoneAt(phoneConfig, ctx, args.id));
+            try {
+              const outDir = args.out ? resolve(ctx.root, args.out) : mkdtempSync(join(tmpdir(), "agenthaul-phone-maestro-"));
+              mkdirSync(outDir, { recursive: true });
+              const maestro = await phone.maestro(args.flow, outDir);
+              const shots: PhoneShot[] = maestro.files.map((file) => ({
+                path: file,
+                bytes: new Uint8Array(readFileSync(file)),
+              }));
+              let logcat: { text: string; hits: string[] } | undefined;
+              if (args.logcatFailOn?.length) {
+                progress.emit("Checking React Native logcat...");
+                logcat = await phone.logcat(args.logcatFailOn);
+              }
+              const maestroOk = maestro.code === 0;
+              const logcatFailed = Boolean(logcat && logcat.hits.length > 0);
+              const ok = maestroOk && !logcatFailed;
+              const errors: string[] = [];
+              if (!maestroOk) {
+                errors.push(`Maestro exited with code ${maestro.code ?? "null"}.`);
+              }
+              if (logcatFailed && logcat) {
+                errors.push(`Found ${logcat.hits.length} logcat line(s) matching logcatFailOn.`);
+              }
+              const summary = {
+                ok,
+                id: args.id,
+                outDir,
+                maestro,
+                screenshots: shots.map((s) => ({ path: s.path })),
+                ...(logcat !== undefined ? { logcat } : {}),
+                ...(errors.length ? { error: errors.join(" ") } : {}),
+              };
+              const content: McpContentBlock[] = [{ type: "text", text: JSON.stringify(summary, null, 2) }];
+              appendShotImages(content, shots, args.includeImages !== false);
+              return { content, ...(!ok ? { isError: true } : {}) };
+            } finally {
+              if (!tracked) await phone.machine.close();
             }
-            const summary = {
-              ok,
-              completed: act.completed,
-              ...(act.ui !== undefined ? { ui: act.ui } : {}),
-              shots: act.shots.map((s) => ({
-                path: s.path,
-                ...(s.caption !== undefined ? { caption: s.caption } : {}),
-              })),
-              ...(logcat !== undefined ? { logcat } : {}),
-              ...(errors.length ? { error: errors.join(" ") } : {}),
-            };
-            const content: McpContentBlock[] = [{ type: "text", text: JSON.stringify(summary, null, 2) }];
-            appendShotImages(content, act.shots, args.includeImages !== false);
-            return { content, ...(!ok ? { isError: true } : {}) };
-          } finally {
-            if (!tracked) await phone.machine.close();
+          }),
+      );
+    }
+
+    const hasSinks = Boolean(config.sinks && Object.keys(config.sinks).length > 0);
+    if (hasSinks || config.phone || config.ios) {
+      const publishFileSchema = z.union([
+        z.string().min(1),
+        z.object({
+          file: z.string().min(1),
+          description: z.string().optional(),
+          caption: z.string().optional(),
+        }),
+      ]);
+      const publishSchema = z.object({
+        files: z.array(publishFileSchema).min(1).optional(),
+        dir: z.string().min(1).optional(),
+        sink: z.string().min(1).optional(),
+        pr: z.number().int().positive().optional(),
+        title: z.string().min(1).optional(),
+        prefix: z.string().min(1).optional(),
+        updateComment: z.boolean().optional(),
+      });
+      this.#register(
+        "agenthaul_publish",
+        "Upload local screenshot files or a directory to a configured artifact sink and optionally post or update a pull request Markdown table comment.",
+        publishSchema,
+        async (args, { progress }) => {
+          if (!args.files?.length && !args.dir) {
+            return jsonText({ ok: false, error: 'Provide at least one of "files" or "dir".' }, true);
           }
+          const sinkName = args.sink ?? "default";
+          const sink =
+            config.sinks?.[sinkName] ?? (sinkName === "default" ? localSink({ dir: resolve(ctx.root, "agenthaul-published") }) : undefined);
+          if (!sink) {
+            return jsonText({ ok: false, error: `No sink named ${sinkName} in the config.` }, true);
+          }
+          const items = collectPublishArtifacts(ctx.root, args.files, args.dir);
+          if (!items.length) {
+            return jsonText({ ok: false, error: "No files found to publish." }, true);
+          }
+          const prefix = args.prefix ?? (args.pr !== undefined ? `pr-${args.pr}` : "uploads");
+          const title = args.title ?? "Screenshots";
+          progress.emit(`Uploading ${items.length} file(s) to sink "${sinkName}"...`);
+          const published = await upload(sink, items, prefix);
+          const markdown = markdownTable(published, title);
+          let prCommentUrl: string | undefined;
+          if (args.pr !== undefined) {
+            progress.emit(`${args.updateComment ? "Updating" : "Posting"} comment on PR #${args.pr}...`);
+            prCommentUrl = await commentOnPr(args.pr, markdown, {
+              ...this.#githubOptions,
+              ...(args.updateComment ? { update: true, marker: `<!-- agenthaul:publish:${title} -->` } : {}),
+            });
+            log(`Commented: ${prCommentUrl}`);
+          }
+          const addedJobSummary = jobSummary(markdown);
+          if (addedJobSummary) log("Added to the GitHub job summary.");
+          return jsonText({
+            ok: true,
+            sink: sinkName,
+            prefix,
+            published,
+            markdown,
+            ...(prCommentUrl !== undefined ? { prCommentUrl } : {}),
+            jobSummary: addedJobSummary,
+          });
         },
       );
     }
 
-    if (specsFromConfig(config).length > 0) {
+    const hasMachines = specsFromConfig(config).length > 0;
+    if (hasMachines) {
       const reapSchema = z.object({
         dryRun: z.boolean().optional(),
         all: z.boolean().optional(),
@@ -392,7 +792,8 @@ export class McpServer {
         "agenthaul_reap",
         "List or delete expired (or with `all: true`, all non-persistent) agenthaul-labelled cloud machines.",
         reapSchema,
-        async (args) => {
+        async (args, { progress }) => {
+          progress.emit(args.dryRun ? "Listing agenthaul machines..." : "Reaping agenthaul machines...");
           const r = await reap(config, {
             dryRun: args.dryRun ?? false,
             all: args.all ?? false,
@@ -414,7 +815,7 @@ export class McpServer {
           "agenthaul_probe",
           `Inspect capabilities (KVM, CPUs, memory, disk, tools) of a configured machine (${probeJobs.join(", ")}).`,
           probeSchema,
-          async (args) => {
+          async (args, { progress }) => {
             const spec =
               args.job === "phone"
                 ? config.phone?.machine
@@ -424,6 +825,7 @@ export class McpServer {
             if (!spec) {
               return jsonText({ ok: false, error: `No ${args.job} machine configured.` }, true);
             }
+            progress.emit(`Probing ${args.job} machine...`);
             const machine = await acquire(spec, "probe");
             try {
               const caps = await probe(machine);
@@ -434,6 +836,59 @@ export class McpServer {
           },
         );
       }
+    }
+
+    if (hasMachines || config.usage !== undefined) {
+      const usageSchema = z.object({
+        month: z.string().min(1).optional(),
+        all: z.boolean().optional(),
+        provider: z.string().min(1).optional(),
+        ledger: z.string().min(1).optional(),
+      });
+      this.#register(
+        "agenthaul_usage",
+        "Summarize monthly machine-minutes and phone-hours from the local usage ledger against free-tier budgets.",
+        usageSchema,
+        async (args) => {
+          const ledgerPath = args.ledger
+            ? resolveConfiguredPath(args.ledger, ctx.root)
+            : config.usage?.ledgerPath
+              ? resolveConfiguredPath(config.usage.ledgerPath, ctx.root)
+              : undefined;
+          const summary = summarizeUsage({
+            ...(ledgerPath !== undefined ? { ledgerPath } : {}),
+            ...(args.month !== undefined ? { month: args.month } : {}),
+            ...(args.provider !== undefined ? { provider: args.provider } : {}),
+            ...(args.all !== undefined ? { all: args.all } : {}),
+            ...(config.usage !== undefined ? { config: config.usage } : {}),
+          });
+          return jsonText(summary);
+        },
+      );
+    }
+
+    if (config.cache !== undefined) {
+      const rawCacheConfig = config.cache;
+      const cacheStatusSchema = z.object({
+        probe: z.boolean().optional(),
+      });
+      this.#register(
+        "agenthaul_cache_status",
+        "Verify configured Turborepo remote cache reachability (and optional PUT/HEAD/GET/DELETE roundtrip with `probe: true`).",
+        cacheStatusSchema,
+        async (args, { progress }) => {
+          const cacheConfig = resolveCacheConfig(rawCacheConfig, ctx.env);
+          const signed = Boolean(cacheConfig.signatureKey?.trim());
+          const allowAnonymous = Boolean(cacheConfig.allowAnonymous);
+          const envEnabled = Object.keys(resolveCacheEnv(cacheConfig, { silent: true })).length > 0;
+          progress.emit(`${args.probe ? "Probing" : "Checking"} remote cache...`);
+          const result = await probeCache(cacheConfig, {
+            roundtrip: args.probe ?? false,
+            ...(this.#cacheFetch !== undefined ? { fetch: this.#cacheFetch } : {}),
+          });
+          return jsonText({ ...result, signed, allowAnonymous, envEnabled }, !result.ok);
+        },
+      );
     }
 
     for (const [key, tool] of Object.entries(config.tools ?? {})) {
@@ -521,7 +976,20 @@ export class McpServer {
     const { id, method, params } = req.data;
     const isNotification = id === undefined;
 
-    if (method === "notifications/initialized" || method === "notifications/cancelled") {
+    if (method === "notifications/initialized") {
+      return undefined;
+    }
+
+    if (method === "notifications/cancelled") {
+      const parsedCancel = CancelledParamsSchema.safeParse(params);
+      if (parsedCancel.success) {
+        const entry = this.#activeRequests.get(parsedCancel.data.requestId);
+        if (entry) {
+          entry.cancelled = true;
+          entry.stopProgress();
+          entry.controller.abort(parsedCancel.data.reason);
+        }
+      }
       return undefined;
     }
 
@@ -559,10 +1027,38 @@ export class McpServer {
         if (!validated.success) {
           return reply(jsonText(`Invalid arguments for ${tool.name}: ${formatZodError(validated.error)}`, true));
         }
+        const progressToken = parsed.data["_meta"]?.progressToken;
+        const progress = createProgressReporter(
+          progressToken,
+          `Running ${tool.name}...`,
+          (notification) => this.#writeMessage(notification),
+          this.#progressHeartbeatMs,
+          this.#progressThrottleMs,
+        );
+        const controller = new AbortController();
+        const requestEntry: ActiveRequestEntry = {
+          cancelled: false,
+          controller,
+          stopProgress: () => progress.stop(),
+        };
+        const trackId = id !== undefined && id !== null ? id : undefined;
+        if (trackId !== undefined) {
+          this.#activeRequests.set(trackId, requestEntry);
+        }
         try {
-          return reply(await tool.handler(validated.data));
+          const result = await tool.handler(validated.data, { progress, signal: controller.signal });
+          progress.stop();
+          if (requestEntry.cancelled) return undefined;
+          return reply(result);
         } catch (error) {
+          progress.stop();
+          if (requestEntry.cancelled) return undefined;
           return reply(jsonText(errorMessage(error), true));
+        } finally {
+          progress.stop();
+          if (trackId !== undefined && this.#activeRequests.get(trackId) === requestEntry) {
+            this.#activeRequests.delete(trackId);
+          }
         }
       }
       default:
@@ -570,43 +1066,55 @@ export class McpServer {
     }
   }
 
-  /** Run the stdio transport loop until stdin closes or a termination signal arrives. */
+  /** Run the concurrent stdio transport loop until stdin closes or a termination signal arrives. */
   async start(): Promise<void> {
     let buffer = "";
-    let chain: Promise<void> = Promise.resolve();
-    let shuttingDown = false;
+    const inFlight = new Set<Promise<void>>();
+    let finished = false;
+    this.#shuttingDown = false;
 
-    const writeResponse = (response: JsonRpcResponse): void => {
-      if (this.#output.writableEnded || this.#output.destroyed) return;
-      this.#output.write(`${JSON.stringify(response)}\n`);
-    };
-
-    const enqueueLine = (line: string): void => {
+    const dispatchLine = (line: string): void => {
       const trimmed = line.trim();
       if (!trimmed) return;
-      chain = chain.then(async () => {
+      const task = (async () => {
         try {
           const response = await this.handleLine(trimmed);
-          if (response) writeResponse(response);
+          if (response) this.#writeMessage(response);
         } catch (error) {
           log(`MCP internal error: ${errorMessage(error)}`);
-          writeResponse({
+          this.#writeMessage({
             jsonrpc: "2.0",
             id: null,
             error: { code: -32603, message: `Internal error: ${errorMessage(error)}` },
           });
         }
+      })();
+      inFlight.add(task);
+      void task.finally(() => {
+        inFlight.delete(task);
       });
     };
 
     return new Promise<void>((resolveDone) => {
-      const finish = (): void => {
-        if (shuttingDown) return;
-        shuttingDown = true;
+      const finish = (waitForInFlight: boolean): void => {
+        if (finished) return;
+        finished = true;
         cleanupListeners();
-        void chain
-          .catch(() => undefined)
-          .then(() => this.cleanup())
+        if (!waitForInFlight) {
+          this.#shuttingDown = true;
+          for (const entry of this.#activeRequests.values()) {
+            entry.cancelled = true;
+            entry.stopProgress();
+            entry.controller.abort("server shutting down");
+          }
+          void this.cleanup().finally(() => resolveDone());
+          return;
+        }
+        void Promise.allSettled([...inFlight])
+          .then(() => {
+            this.#shuttingDown = true;
+            return this.cleanup();
+          })
           .finally(() => resolveDone());
       };
 
@@ -616,22 +1124,22 @@ export class McpServer {
         while (newline >= 0) {
           const line = buffer.slice(0, newline);
           buffer = buffer.slice(newline + 1);
-          enqueueLine(line);
+          dispatchLine(line);
           newline = buffer.indexOf("\n");
         }
       };
 
       const onEnd = (): void => {
         if (buffer.trim()) {
-          enqueueLine(buffer);
+          dispatchLine(buffer);
           buffer = "";
         }
-        finish();
+        finish(true);
       };
 
       const onSignal = (signal: NodeJS.Signals): void => {
         log(`Received ${signal}; shutting down agenthaul MCP server.`);
-        finish();
+        finish(false);
       };
 
       const cleanupListeners = (): void => {

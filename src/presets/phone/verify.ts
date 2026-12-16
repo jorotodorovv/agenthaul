@@ -33,6 +33,8 @@ export interface PhoneVerifyOptions {
   args?: Record<string, string>;
   /** Sinks map used when `config` is a `PhoneConfig` instead of an `AgenthaulConfig`. */
   sinks?: Record<string, Sink>;
+  /** Optional stage progress callback (used by MCP `notifications/progress`). */
+  onProgress?: (message: string) => void;
 }
 
 export interface PhoneVerifyResult {
@@ -67,7 +69,7 @@ function resolvePhoneAndSinks(
 /**
  * Atomic phone verification flow:
  * `phoneUp` (including `prepare` unless `skipPrepare`) -> `act` / `maestro` -> `logcat` (`failOn`) ->
- * `publish` (when `pr` or `sink` is set and screenshots exist) -> `machine.destroy()` in `finally` on every path.
+ * `publish` (when `pr` or `sink` is set and screenshots exist) -> cleanup in `finally`, honoring `keepOnFailure`.
  */
 export async function phoneVerify(
   config: PhoneConfig | AgenthaulConfig,
@@ -87,10 +89,12 @@ export async function phoneVerify(
   const outDir = options.out ? resolve(options.out) : mkdtempSync(join(tmpdir(), "agenthaul-phone-verify-"));
   mkdirSync(outDir, { recursive: true });
 
+  options.onProgress?.("Booting cloud phone...");
   const phone = await phoneUp(phoneConfig, ctx, {
     ...(options.skipPrepare !== undefined ? { skipPrepare: options.skipPrepare } : {}),
     ...(options.args !== undefined ? { args: options.args } : {}),
   });
+  options.onProgress?.(`Phone ready (${phone.machine.id})`);
 
   let verified = false;
   try {
@@ -101,6 +105,7 @@ export async function phoneVerify(
 
     let act: PhoneActResult | undefined;
     if (options.steps?.length) {
+      options.onProgress?.(`Running ${options.steps.length} phone act step(s)...`);
       act = await phone.act(options.steps, { outDir });
       for (const shot of act.shots) {
         if (!seenPaths.has(shot.path)) {
@@ -121,6 +126,7 @@ export async function phoneVerify(
       (options.flow !== undefined ||
         (!options.steps?.length && (phoneConfig.maestro !== undefined || existsSync(defaultMaestroPath))));
     if (shouldRunMaestro) {
+      options.onProgress?.(`Running Maestro flows${options.flow ? ` (${options.flow})` : ""}...`);
       maestro = await phone.maestro(options.flow, outDir);
       for (const file of maestro.files) {
         if (!seenPaths.has(file)) {
@@ -136,6 +142,7 @@ export async function phoneVerify(
 
     let logcat: { text: string; hits: string[] } | undefined;
     if (options.failOn?.length) {
+      options.onProgress?.("Checking React Native logcat...");
       logcat = await phone.logcat(options.failOn);
       if (logcat.hits.length) {
         ok = false;
@@ -146,6 +153,7 @@ export async function phoneVerify(
     let published: Published[] | undefined;
     let prCommentUrl: string | undefined;
     if (sink && shots.length > 0) {
+      options.onProgress?.(`Publishing ${shots.length} screenshot(s)...`);
       const artifacts: Artifact[] = shots.map((s) => ({
         file: s.path,
         ...(s.caption !== undefined ? { description: s.caption } : {}),
@@ -177,10 +185,12 @@ export async function phoneVerify(
   } finally {
     if (options.keepOnFailure && !verified) {
       await phone.machine.close();
+      options.onProgress?.(`Keeping cloud phone (${phone.machine.id}) running after verification failure.`);
       log(
         `Keeping phone VM ${phone.machine.id} running (--keep-on-failure). Inspect with \`agenthaul phone ui ${phone.machine.id}\` and delete with \`agenthaul phone down ${phone.machine.id}\`.`,
       );
     } else {
+      options.onProgress?.(`Destroying cloud phone (${phone.machine.id})...`);
       try {
         await phone.machine.destroy();
       } catch (destroyError) {

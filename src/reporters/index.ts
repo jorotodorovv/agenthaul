@@ -51,10 +51,47 @@ export async function upload(sink: Sink, items: readonly Artifact[], prefix: str
 }
 
 const PrCommentResponseSchema = z.object({ html_url: z.string() });
+const PrCommentListSchema = z.array(z.object({ id: z.number(), body: z.string().nullable().optional() }));
 
-/** Comment the table on a pull request. */
-export async function commentOnPr(pr: number, body: string, options: GitHubOptions = {}): Promise<string> {
+export interface CommentOnPrOptions extends GitHubOptions {
+  /** Update an existing PR comment matching `marker` instead of always posting a new comment. */
+  update?: boolean;
+  /** HTML comment marker embedded in the body when `update` is true. Default `<!-- agenthaul:screenshots -->`. */
+  marker?: string;
+}
+
+/** Comment the table on a pull request (or update an existing tagged comment when `options.update` is true). */
+export async function commentOnPr(pr: number, body: string, options: CommentOnPrOptions = {}): Promise<string> {
   const gh = new GitHub(options);
+  if (options.update) {
+    const marker = options.marker ?? "<!-- agenthaul:screenshots -->";
+    const taggedBody = body.includes(marker) ? body : `${body}\n${marker}`;
+    const comments = await gh.request(
+      "GET",
+      `/repos/{repo}/issues/${pr}/comments?per_page=100`,
+      undefined,
+      { schema: PrCommentListSchema },
+    );
+    const existing = comments?.findLast((c) => typeof c.body === "string" && c.body.includes(marker));
+    if (existing) {
+      const updated = await gh.request(
+        "PATCH",
+        `/repos/{repo}/issues/comments/${existing.id}`,
+        { body: taggedBody },
+        { schema: PrCommentResponseSchema },
+      );
+      if (!updated) throw new Error(`GitHub returned no comment payload when updating comment ${existing.id} on PR #${pr}.`);
+      return updated.html_url;
+    }
+    const created = await gh.request(
+      "POST",
+      `/repos/{repo}/issues/${pr}/comments`,
+      { body: taggedBody },
+      { schema: PrCommentResponseSchema },
+    );
+    if (!created) throw new Error(`GitHub returned no comment payload for PR #${pr}.`);
+    return created.html_url;
+  }
   const r = await gh.request("POST", `/repos/{repo}/issues/${pr}/comments`, { body }, { schema: PrCommentResponseSchema });
   if (!r) throw new Error(`GitHub returned no comment payload for PR #${pr}.`);
   return r.html_url;

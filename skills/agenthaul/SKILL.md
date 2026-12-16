@@ -65,4 +65,9 @@ agenthaul phone logcat "$vm" --fail-on "Font loading failed"
 
 - `agenthaul tool <name> [--json '{"key":"value"}']` runs a repo-defined custom tool from `agenthaul.config.*`.
 - `agenthaul mcp init [--path .mcp.json]` writes or merges an `.mcp.json` entry for the built-in stdio MCP server (`agenthaul mcp`).
-- When connected via MCP, prefer `agenthaul_phone_verify` for one-shot verification (returns inline PNGs and always destroys the VM), or `agenthaul_phone_session` + batched `agenthaul_phone_act` for interactive debugging (open phones auto-destroy when the MCP session closes).
+- The MCP server handles JSON-RPC requests concurrently (`ping`, `tools/list`, and independent `tools/call` requests never block behind long-running checks or phone verifications; operations on the same open phone `id` serialize automatically) and streams `notifications/progress` stage updates and keepalive heartbeats whenever the client provides `_meta.progressToken`.
+- When connected via MCP, prefer native MCP tools over shelling out to the CLI:
+  - `agenthaul_check` / `agenthaul_run` for remote repo checks and arbitrary commands.
+  - `agenthaul_phone_verify` for one-shot verification with inline PNGs. The VM is destroyed by default. Set `keepOnFailure: true` to keep a failed VM and receive its `machineId`. For interactive debugging, use `agenthaul_phone_session` with batched `agenthaul_phone_act` and `agenthaul_phone_maestro`. Maestro returns inline PNGs and supports `logcatFailOn`. Open sessions are cleaned up when the MCP server closes.
+  - `agenthaul_publish` to upload local screenshot files or a directory to the configured sink and optionally post or update (`updateComment: true`) a PR Markdown table comment.
+  - `agenthaul_usage` to inspect monthly machine-minutes, phone-hours, and free-tier budgets from the local usage ledger; `agenthaul_reap` / `agenthaul_probe` for machine maintenance; `agenthaul_cache_status` (when `cache` is configured) to verify the remote cache.
