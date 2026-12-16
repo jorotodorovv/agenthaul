@@ -53,3 +53,33 @@ Beyond provider-specific drivers, the core library applies several cross-cutting
 | **CI signal-driven cancellation** | `waitForRun` ([`src/core/runner.ts`](../src/core/runner.ts)) | Ctrl-C'd or timed-out CI runs continuing to burn scarce macOS minutes & concurrency slots | Traps `SIGINT`/`SIGTERM` and enforces a client-side deadline, calling `runner.cancel(id)` immediately so abandoned runs stop billing. |
 
 *Tip — Combining these for a $0/month full-stack agent setup: Run `check` on a persistent Instabox free machine (or Oracle Cloud Always Free SSH host) with the FIFO queue + lockfile-cached setup, back your monorepo with the Cloudflare Workers + R2 Turborepo remote cache, burst heavy/parallel `run` jobs onto Modal Starter ($30/mo credits + persistent Volumes) or GitHub Codespaces (120 core-h/mo), run Android UI checks with `agenthaul phone verify` on Freestyle Free (200 vCPU-h/mo), and run iOS Simulator checks across GitHub Actions + Codemagic (~700 free private Apple Silicon min/mo).*
+
+---
+
+## 4. iOS-capable machines (researched 2026-12-16)
+
+The phone leg is Android-only today. iOS needs a macOS machine, and Apple licensing governs the options: macOS only on Apple hardware, at most 2 macOS VMs per host, and leasing macOS to third parties has a 24-hour minimum. There is no cheap-Linux path to iOS simulators (exe.dev, boat.dev, Agent 37, zipbox, shellbox, Hetzner have no macOS) and no free interactive iOS phone — free means CI minutes or trial credit. Everything below is a simulator, not a real device.
+
+Free / trial:
+
+| Option | What you get | Catch |
+|---|---|---|
+| GitHub macOS runners | Unlimited minutes on public repos; ~193 min/mo private free, then $0.062/min; Xcode + Simulator | CI-only, no SSH machine; tmate-style remote access breaches GitHub Terms |
+| Codemagic / Bitrise Hobby / Blacksmith free tiers | 500 / 500 / ~150 macOS min/mo | CI-only pipelines |
+| Daytona $200 credit | macOS VM, Xcode + simulator, SDK/SSH | ~$60/day after credit (24h reservation); good for prototyping the provider interface |
+| Mobilebox free | 15 iOS simulator minutes + $2 credit, no card | Tiny; enough to spike a wrapper |
+
+Paid, ranked by fit for the `Provider` interface (vendor prices checked 2026-12-16; verify live before implementing):
+
+| Option | Price | Shape |
+|---|---|---|
+| Mobilebox | iOS simulator $0.03/min, per-second, $10/mo plan floor | REST + hosted MCP, park/clone, same API for Android and iOS. Their Maestro runner is Android-only, so Maestro-on-iOS is agenthaul's value-add. Assert returned platform: `device:"real"` on iOS silently runs a simulator |
+| Bitrise RDE | From $20/mo incl. 480 min/OS; macOS overage $0.0288/min | SSH/API/CLI/MCP, persistent disk, bootable simulator with browser preview; purpose-built interactive Mac |
+| Namespace | macOS $0.04-0.06/min | SDK/CLI/MCP, SSH, snapshots, suspend/wake, newer silicon, Xcode selectors |
+| Scaleway Mac mini + Tart | M4 16GB EUR0.22/h, 24h minimum (EUR5.28/day), Paris | Dedicated Apple silicon, REST + SSH; Tart inside for OCI golden image and clone-per-job (max 2 VMs) |
+| Owned Mac mini + Tart/Orchard | ~$599 hardware, ~$17/mo amortized | Cheapest steady-state, best persistence; you own uptime, network and updates |
+| Expo Simulators | $0.10/min iOS and Android, paid plan required | No park/clone/persistence; only compelling if already paying for EAS |
+
+CI-only, not phone primitives: GitHub/Blacksmith/Namespace/Bitrise/Codemagic runners and Maestro Cloud ($250/device/mo batch runs). Keep them as `check` backends; do not build interactive access on Actions.
+
+Proposed shape: a generic macOS machine provider first (Bitrise RDE or Namespace) so `check`/`run`/`phone` share one API, simulator primitives mirroring the Android phone (boot, install simulator `.app`, open deep link, `ui`/`tap` by label, `simctl io screenshot`, Maestro with Java 17 + Xcode + simulator runtime prebaked, publish to existing sinks), a Mobilebox wrapper as the cheapest phone-only leg, and a Tart golden-image recipe (Xcode + runtime + JDK 17 + Maestro) that maps identically onto Scaleway, MacStadium, AWS EC2 Mac and an owned mini.
