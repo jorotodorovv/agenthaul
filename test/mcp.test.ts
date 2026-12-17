@@ -518,6 +518,7 @@ describe("MCP concurrency, progress streaming, and cancellation", () => {
     mkdirSync(join(root, ".maestro"), { recursive: true });
     writeFileSync(join(root, ".maestro/smoke.yaml"), "appId: ${APP_ID}\n");
 
+    const polling = deferred<void>();
     const maestroGate = deferred<void>();
     const fake = fakePhoneProvider({
       maestroExitCode: 0,
@@ -527,6 +528,7 @@ describe("MCP concurrency, progress streaming, and cancellation", () => {
     const origExec = fake.provider.exec.bind(fake.provider);
     fake.provider.exec = async (id, script, opts) => {
       if (script.includes('echo "AGENTHAUL-JOB')) {
+        polling.resolve();
         await maestroGate.promise;
       }
       return origExec(id, script, opts);
@@ -550,7 +552,8 @@ describe("MCP concurrency, progress streaming, and cancellation", () => {
       });
 
       // Wait until stage notifications + at least one heartbeat have arrived while Maestro is running.
-      await client.waitNotifications(5, 3_000);
+      await polling.promise;
+      await client.waitNotifications(client.notifications.length + 1, 3_000);
 
       // Ping must still succeed concurrently during the blocked Maestro run!
       client.send({ jsonrpc: "2.0", id: 2, method: "ping" });
@@ -581,7 +584,10 @@ describe("MCP concurrency, progress streaming, and cancellation", () => {
       expect(texts.some((t) => t.includes("Booting cloud phone"))).toBe(true);
       expect(texts.some((t) => t.includes("Phone ready"))).toBe(true);
       expect(texts.some((t) => t.includes("Running Maestro flows"))).toBe(true);
-      expect(texts.some((t) => t.includes("elapsed)"))).toBe(true);
+      expect(texts.some((t) => t.includes("Maestro startup... ("))).toBe(true);
+      expect(texts.some((t) => t.startsWith("VM create ok "))).toBe(true);
+      expect(texts.some((t) => t.startsWith("Quick Boot ok "))).toBe(true);
+      expect(texts.some((t) => t.startsWith("cleanup ok "))).toBe(true);
       expect(texts.some((t) => t.includes("Destroying cloud phone"))).toBe(true);
 
       // Every notification for verify-tok-1 must appear BEFORE the id=1 response on stdout.

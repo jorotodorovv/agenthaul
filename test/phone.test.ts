@@ -142,7 +142,7 @@ describe("Phone.boot and Quick Boot", () => {
     const fake = fakePhoneProvider();
     expect(phoneDefaults({ machine: { provider: fake.provider } })).toMatchObject({
       quickBoot: "ready",
-      quickBootTimeoutSeconds: 45,
+      quickBootTimeoutSeconds: 90,
       bootTimeoutSeconds: 300,
     });
     expect(

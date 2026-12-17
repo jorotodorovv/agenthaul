@@ -50,7 +50,7 @@ export interface PhoneConfig {
   user?: string;
   /** Quick Boot snapshot saved in the image, or `false` to skip Quick Boot and cold boot directly. Default `ready`. */
   quickBoot?: string | false;
-  /** Seconds to wait for Quick Boot before falling back to cold boot. Default `45`. */
+  /** Seconds to wait for Quick Boot before falling back to cold boot. Default `90`. */
   quickBootTimeoutSeconds?: number;
   /** Seconds to wait for a cold boot before failing. Default `300`. */
   bootTimeoutSeconds?: number;

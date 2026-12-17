@@ -171,7 +171,7 @@ function createProgressReporter(
   let lastEmitAt = 0;
   let stageMessage = label;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const startedAt = Date.now();
+  const startedAt = performance.now();
 
   const clearTimer = (): void => {
     if (timer !== undefined) {
@@ -183,7 +183,7 @@ function createProgressReporter(
   const emitNow = (message: string, opts?: { total?: number; updateStage?: boolean }): void => {
     if (stopped) return;
     progress += 1;
-    lastEmitAt = Date.now();
+    lastEmitAt = performance.now();
     if (opts?.updateStage !== false) stageMessage = message;
     send({
       jsonrpc: "2.0",
@@ -204,7 +204,7 @@ function createProgressReporter(
     timer = setTimeout(() => {
       timer = undefined;
       if (stopped) return;
-      const elapsedSec = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
+      const elapsedSec = Math.max(1, Math.round((performance.now() - startedAt) / 1000));
       emitNow(`${stageMessage} (${elapsedSec}s elapsed)`, { updateStage: false });
     }, heartbeatMs);
     timer.unref?.();
@@ -223,7 +223,7 @@ function createProgressReporter(
       const cleaned = line.trim().slice(0, 200);
       if (!cleaned) return;
       stageMessage = cleaned;
-      if (Date.now() - lastEmitAt >= throttleMs) {
+      if (performance.now() - lastEmitAt >= throttleMs) {
         emitNow(cleaned);
       }
     },
@@ -534,6 +534,7 @@ export class McpServer {
           const summary = {
             ok: r.ok,
             outDir: r.outDir,
+            runId: r.runId,
             ...(r.kept && r.machineId !== undefined ? { kept: true, machineId: r.machineId } : {}),
             ...(r.act !== undefined
               ? {

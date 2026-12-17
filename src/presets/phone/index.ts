@@ -1,6 +1,7 @@
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { stripVTControlCharacters } from "node:util";
 import { z } from "zod";
 import type { Ctx, PhoneConfig } from "../../config.js";
 import { errorMessage } from "../../core/json.js";
@@ -9,6 +10,8 @@ import { runLocal } from "../../core/proc.js";
 import { join as joinArgv, quote } from "../../core/shell.js";
 import { log, sleep } from "../../core/log.js";
 import { anrButton, findNode, formatNodes, parseUiDump, splitAt, type UiNode } from "./ui.js";
+import { bootOutcome, waitScript } from "./boot.js";
+import { startStage, timed } from "./timing.js";
 import { ensureImage } from "./image.js";
 
 const EXPO_GO = "host.exp.exponent";
@@ -95,7 +98,7 @@ export function phoneDefaults(config: PhoneConfig) {
     sdk: config.sdkDir ?? "/home/ubuntu/Android/Sdk",
     user: config.user ?? "ubuntu",
     quickBoot: config.quickBoot === false ? (false as const) : (config.quickBoot ?? "ready"),
-    quickBootTimeoutSeconds: config.quickBootTimeoutSeconds ?? 45,
+    quickBootTimeoutSeconds: config.quickBootTimeoutSeconds ?? 90,
     bootTimeoutSeconds: config.bootTimeoutSeconds ?? 300,
   };
 }
@@ -181,9 +184,9 @@ fi`;
   /** Start the emulator (Quick Boot snapshot first unless `quickBoot: false`) and wait until it is booted and online. */
   async boot(): Promise<void> {
     const { avd, sdk, user, quickBoot, quickBootTimeoutSeconds, bootTimeoutSeconds } = this.d;
-    await this.machine.must(
+    await timed("first exec (KVM)", () => this.machine.must(
       "test -e /dev/kvm || { echo 'No /dev/kvm on this machine: the emulator needs KVM (nested virtualization).' >&2; exit 1; }",
-    );
+    ));
     const avdDirExpr = `"$(getent passwd ${quote(user)} | cut -d: -f6)/.android/avd/"${quote(`${avd}.avd`)}`;
     const clearLocks = async () => {
       await this.machine.sh(
@@ -223,69 +226,54 @@ sudo -n rm -f "$avd_dir"/*.lock >/dev/null 2>&1 || rm -f "$avd_dir"/*.lock >/dev
           `else ${asUser(user, `nohup ${cmd} >/tmp/agenthaul-emulator.log 2>&1 &`)}; fi`,
       );
     };
-    const wait = (limit: number) =>
-      this.machine.sh(
-        `end=$((SECONDS + ${limit})); a=${quote(this.adb)}
-until [ "$(timeout 10 "$a" shell getprop sys.boot_completed 2>/dev/null | tr -d '\\r')" = 1 ] && timeout 10 "$a" shell timeout 5 ping -c 1 -W 2 dns.google >/dev/null 2>&1; do
-  pgrep -f '[q]emu-system' >/dev/null || pgrep -f '[e]mulator -avd' >/dev/null || { echo 'The emulator stopped before it finished booting.' >&2; exit 2; }
-  [ "$SECONDS" -lt "$end" ] || { echo "Not booted and online after ${limit}s." >&2; exit 1; }
-  sleep 2
-done
-timeout 15 "$a" shell settings put global window_animation_scale 0 || true
-timeout 15 "$a" shell settings put global transition_animation_scale 0 || true
-timeout 15 "$a" shell settings put global animator_duration_scale 0 || true
-timeout 15 "$a" shell input keyevent KEYCODE_WAKEUP || true
-timeout 15 "$a" shell wm dismiss-keyguard || true`,
-        { timeoutMs: (limit + 30) * 1000 },
-      );
-    if (quickBoot === false) {
-      log("Quick Boot disabled; cold booting.");
-      await clearLocks();
-    } else {
+    const attempt = async (flags: string[], limit: number) => {
+      await start(flags);
+      return this.machine.sh(waitScript(this.adb, limit), { timeoutMs: (limit + 30) * 1000 });
+    };
+    const hasSnapshot = await timed("snapshot lookup", async () => {
+      if (quickBoot === false) return false;
       const snapshot = `${avdDirExpr}/snapshots/${quote(quickBoot)}/snapshot.pb`;
-      const hasQuickBoot = (await this.machine.sh(`test -f ${snapshot}`)).ok;
-      if (hasQuickBoot) {
-        await clearLocks();
-        await start(["-snapshot", quickBoot, "-no-snapshot-save"]);
-        const qb = await wait(quickBootTimeoutSeconds);
-        if (qb.ok) {
-          await this.dismissAnr();
-          return;
-        }
-        const why = qb.output.trim() || (qb.timedOut ? `timed out after ${quickBootTimeoutSeconds}s` : `exit ${qb.code}`);
-        log(`Quick Boot from snapshot '${quickBoot}' failed (${why}); cold booting.`);
-        await stopEmulatorAndCleanLocks();
-      } else {
-        log(`No Quick Boot snapshot '${quickBoot}'; cold booting.`);
-        await clearLocks();
+      return (await this.machine.sh(`test -f ${snapshot}`)).ok;
+    }, (found) => found ? {} : { reason: quickBoot === false ? "disabled" : "missing" });
+
+    await timed("AVD locks", clearLocks);
+    if (quickBoot !== false && hasSnapshot) {
+      const qb = await timed("Quick Boot", () =>
+        attempt(["-snapshot", quickBoot, "-no-snapshot-save"], quickBootTimeoutSeconds), bootOutcome);
+      if (qb.ok) {
+        await timed("boot UI", () => this.dismissAnr());
+        return;
       }
+      log(`Quick Boot failed (${bootOutcome(qb).reason}). Cold booting.`);
+      await timed("emulator stop", stopEmulatorAndCleanLocks);
+    } else {
+      log(quickBoot === false ? "Quick Boot disabled. Cold booting." : "No Quick Boot snapshot. Cold booting.");
     }
-    await start(["-no-snapshot"]);
-    const cold = await wait(bootTimeoutSeconds);
+    const cold = await timed("cold boot", () => attempt(["-no-snapshot"], bootTimeoutSeconds), bootOutcome);
     if (!cold.ok) {
-      const why = cold.output.trim() || (cold.timedOut ? `timed out after ${bootTimeoutSeconds}s` : `exit ${cold.code}`);
+      const why = cold.stderr.trim() || (cold.timedOut ? `timed out after ${bootTimeoutSeconds}s` : `exit ${cold.code}`);
       const diag = await this.#bootDiagnostics();
       throw new Error(diag ? `Phone did not boot: ${why}\n${diag}` : `Phone did not boot: ${why}`);
     }
-    await this.dismissAnr();
+    await timed("boot UI", () => this.dismissAnr());
   }
 
   /** Install the Expo Go that matches the app's Expo SDK when the phone has another one. */
   async ensureExpoGo(): Promise<void> {
     const want = this.config.expoGo?.sdk(this.ctx);
     if (!want) return;
-    const dump = await this.adbRun(["shell", "dumpsys", "package", EXPO_GO]);
+    const dump = await timed("Expo Go check", () => this.adbRun(["shell", "dumpsys", "package", EXPO_GO]));
     const have = dump.stdout.match(/versionName=(\d+)/)?.[1];
     if (have === want) return;
     log(`Installing Expo Go for SDK ${want} (the phone has ${have ?? "none"}).`);
-    await this.machine.must(
+    await timed("Expo Go install", () => this.machine.must(
       `set -e; a=${quote(this.adb)}
 url="$(curl -fsSL https://api.expo.dev/v2/versions/latest | python3 -c "import json,sys; print(json.load(sys.stdin)['data']['sdkVersions']['${want}.0.0']['androidClientUrl'])")"
 curl -fsSL -o /tmp/expo-go.apk "$url"
 "$a" install -r -d /tmp/expo-go.apk >/dev/null || { "$a" uninstall ${EXPO_GO} >/dev/null; "$a" install /tmp/expo-go.apk >/dev/null; }
 rm -f /tmp/expo-go.apk`,
       { timeoutMs: 600_000 },
-    );
+    ));
   }
 
   /** Open a URL (exp://, https://, deep link) in Expo Go, or in the default handler when `pkg` is empty. */
@@ -451,21 +439,22 @@ rm -f /tmp/expo-go.apk`,
 
   /** Run Maestro flows (a file or directory) and copy reports and screenshots back. */
   async maestro(target: string | undefined, artifacts?: string): Promise<{ code: number | null; files: string[] }> {
-    const m = this.config.maestro ?? {};
-    const root = resolve(this.ctx.root, m.dir ?? ".maestro");
-    const local = resolve(this.ctx.root, target ?? m.dir ?? ".maestro");
-    const flows = packFlows(local, root);
-    await this.dismissAnr();
-    await this.machine.write("/tmp/agenthaul-flows.tgz", flows.tar);
-    const env: Record<string, string> = { APP_ID: m.appId ?? EXPO_GO };
-    Object.assign(env, await m.env?.({ ...this.ctx, flows: flows.text }));
-    const vars = Object.entries(env)
-      .filter(([, v]) => v !== "")
-      .map(([k, v]) => `-e ${quote(`${k}=${v}`)}`)
-      .join(" ");
-    const { user, sdk } = this.d;
-    const version = m.version ?? "2.13.0";
-    const script = `set -e
+    const command = await timed("Maestro setup", async () => {
+      const m = this.config.maestro ?? {};
+      const root = resolve(this.ctx.root, m.dir ?? ".maestro");
+      const local = resolve(this.ctx.root, target ?? m.dir ?? ".maestro");
+      const flows = packFlows(local, root);
+      await this.dismissAnr();
+      await this.machine.write("/tmp/agenthaul-flows.tgz", flows.tar);
+      const env: Record<string, string> = { APP_ID: m.appId ?? EXPO_GO };
+      Object.assign(env, await m.env?.({ ...this.ctx, flows: flows.text }));
+      const vars = Object.entries(env)
+        .filter(([, v]) => v !== "")
+        .map(([k, v]) => `-e ${quote(`${k}=${v}`)}`)
+        .join(" ");
+      const { user, sdk } = this.d;
+      const version = m.version ?? "2.13.0";
+      const script = `set -e
 export ANDROID_HOME=${quote(sdk)} ANDROID_SDK_ROOT=${quote(sdk)} MAESTRO_CLI_NO_ANALYTICS=1 MAESTRO_CLI_ANALYSIS_NOTIFICATION_DISABLED=true
 export PATH="$HOME/.maestro/bin:$ANDROID_HOME/platform-tools:$PATH"
 if [ ! -x "$HOME/.maestro/bin/maestro" ]; then curl -fsSL https://get.maestro.mobile.dev | MAESTRO_VERSION=${quote(version)} bash >&2; fi
@@ -473,23 +462,42 @@ rm -rf /tmp/agenthaul-flows /tmp/agenthaul-maestro-out && mkdir -p /tmp/agenthau
 tar -xzf /tmp/agenthaul-flows.tgz -C /tmp/agenthaul-flows
 cd /tmp/agenthaul-maestro-out
 maestro test --test-output-dir /tmp/agenthaul-maestro-out ${vars} /tmp/agenthaul-flows/${quote(flows.entry)}`;
-    await this.machine.must("chmod 0644 /tmp/agenthaul-flows.tgz");
-    const r = await this.machine.job(asUser(user, script), {
+      await this.machine.must("chmod 0644 /tmp/agenthaul-flows.tgz");
+      return asUser(user, script);
+    });
+    let end = startStage("Maestro startup");
+    let running = false;
+    const r = await this.machine.job(command, {
       name: "maestro",
       timeoutMs: 20 * 60_000,
-      onLine: (line) => process.stderr.write(`${line}\n`),
+      onLine: (line) => {
+        // Maestro 2.13 emits " > Flow <name>" just before command output.
+        if (!running && /^\s*(?:>\s*)?Flow[ :]/.test(stripVTControlCharacters(line))) {
+          end();
+          running = true;
+          end = startStage("Maestro flow");
+        }
+        process.stderr.write(`${line}\n`);
+      },
+    }).catch((error: unknown) => {
+      end({ failed: true });
+      throw error;
     });
+    end({ failed: r.code !== 0, ...(!running ? { reason: "no flow marker" as const } : {}) });
     const files: string[] = [];
     if (artifacts) {
-      const out = resolve(artifacts);
-      mkdirSync(out, { recursive: true });
-      const tar = await this.machine.sh("tar -czf /tmp/agenthaul-maestro-out.tgz -C /tmp/agenthaul-maestro-out .");
-      if (tar.ok) {
-        const bytes = await this.machine.read("/tmp/agenthaul-maestro-out.tgz");
-        const x = runLocal("tar", ["-xzf", "-", "-C", out], { input: Buffer.from(bytes) });
-        if (x.code !== 0) throw new Error(`Could not unpack Maestro artifacts: ${x.stderr}`);
-        files.push(...walk(out).filter((f) => f.endsWith(".png")));
-      }
+      await timed("download", async () => {
+        const out = resolve(artifacts);
+        mkdirSync(out, { recursive: true });
+        const tar = await this.machine.sh("tar -czf /tmp/agenthaul-maestro-out.tgz -C /tmp/agenthaul-maestro-out .");
+        if (tar.ok) {
+          const bytes = await this.machine.read("/tmp/agenthaul-maestro-out.tgz");
+          const x = runLocal("tar", ["-xzf", "-", "-C", out], { input: Buffer.from(bytes) });
+          if (x.code !== 0) throw new Error(`Could not unpack Maestro artifacts: ${x.stderr}`);
+          files.push(...walk(out).filter((f) => f.endsWith(".png")));
+        }
+        return tar;
+      }, (tar) => ({ failed: !tar.ok }));
     }
     return { code: r.code, files };
   }
@@ -549,22 +557,23 @@ export async function phoneUp(config: PhoneConfig, ctx: Ctx, options: PhoneUpOpt
     ...(from !== undefined ? { from } : {}),
     lifetimeMinutes: config.machine.lifetimeMinutes ?? 60,
   };
-  const machine = await acquire(spec, "phone");
+  const machine = await timed("VM create", () => acquire(spec, "phone"));
   try {
     const phone = new Phone(machine, config, ctx);
     await phone.boot();
     await phone.ensureExpoGo();
-    if (config.prepare && !options.skipPrepare) {
+    const prepare = config.prepare;
+    if (prepare && !options.skipPrepare) {
       log("Running phone.prepare...");
-      await config.prepare(phone, {
+      await timed("prepare", () => prepare(phone, {
         ...ctx,
         ...(options.args !== undefined ? { args: options.args } : {}),
-      });
+      }));
     }
     return phone;
   } catch (error) {
     try {
-      await machine.destroy();
+      await timed("cleanup", () => machine.destroy());
     } catch (destroyError) {
       log(
         `WARNING: Failed to destroy phone VM ${machine.id} after startup failure: ${errorMessage(destroyError)}. Run \`agenthaul phone down ${machine.id}\` or \`agenthaul reap\`.`,

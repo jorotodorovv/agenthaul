@@ -7,6 +7,7 @@ import { acquire } from "../../core/machine.js";
 import type { ImageStore } from "../../core/provider.js";
 import { exportsFor, quote } from "../../core/shell.js";
 import { log, sleep } from "../../core/log.js";
+import { startStage, timed } from "./timing.js";
 import { asUser, phoneDefaults } from "./index.js";
 
 /** The phone image setup script shipped with the package. */
@@ -32,6 +33,7 @@ export async function currentSnapshot(config: PhoneConfig): Promise<SnapshotInfo
 /** A lock on this machine so parallel threads never build two images (each one is billed monthly). */
 async function withLocalLock<T>(name: string, fn: () => Promise<T>): Promise<T> {
   const dir = join(tmpdir(), `agenthaul-${name}.lock`);
+  const acquired = startStage("image lock");
   for (let i = 0; ; i++) {
     try {
       mkdirSync(dir);
@@ -59,6 +61,7 @@ async function withLocalLock<T>(name: string, fn: () => Promise<T>): Promise<T> 
     }
   }
   try {
+    acquired();
     return await fn();
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -78,16 +81,19 @@ export async function ensureImage(
   const image = config.image;
   if (!image) throw new Error("No phone.image in the config.");
   const want = image.label(ctx);
-  const current = await currentSnapshot(config);
+  const lookup = () => timed("image lookup", () => currentSnapshot(config), (s) => ({
+    reason: !s ? "missing" : s.label === want ? "cached" : "stale",
+  }));
+  const current = await lookup();
   if (options.onlyIfStale && current?.label === want) return;
   if (options.onlyIfStale && current && !options.auto) {
     log(`Phone image ${image.snapshot} is stale ("${current.label}", want "${want}"). Run \`agenthaul phone image\` to rebuild it.`);
     return;
   }
   await withLocalLock(`image-${image.snapshot}`, async () => {
-    const again = await currentSnapshot(config);
+    const again = await lookup();
     if (options.onlyIfStale && again?.label === want) return;
-    await buildImage(config, ctx, want, again, options.full === true);
+    await timed("image rebuild", () => buildImage(config, ctx, want, again, options.full === true));
   });
 }
 
@@ -133,7 +139,7 @@ async function buildImage(config: PhoneConfig, ctx: Ctx, label: string, old: Sna
     log(`Phone image ${image.snapshot} ready ("${label}").`);
   } finally {
     try {
-      await machine.destroy();
+      await timed("image cleanup", () => machine.destroy());
     } catch (destroyError) {
       log(
         `WARNING: Failed to destroy phone image builder VM ${machine.id}: ${errorMessage(destroyError)}. Run \`agenthaul reap\` to clean up.`,
