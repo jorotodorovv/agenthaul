@@ -6,6 +6,7 @@ import { errorMessage } from "../../core/json.js";
 import { log } from "../../core/log.js";
 import { commentOnPr, jobSummary, markdownTable, upload, type Artifact, type Published } from "../../reporters/index.js";
 import { localSink, type Sink } from "../../sinks/index.js";
+import { phoneProgress, timed, timeVerification } from "./timing.js";
 import { phoneUp, type PhoneActResult, type PhoneActStep, type PhoneShot } from "./index.js";
 
 export interface PhoneVerifyOptions {
@@ -38,6 +39,8 @@ export interface PhoneVerifyOptions {
 }
 
 export interface PhoneVerifyResult {
+  /** Correlates this run with the local phone timing log. */
+  runId?: string;
   ok: boolean;
   outDir: string;
   /** Set when `keepOnFailure` kept the phone VM alive after a failed verification. */
@@ -76,6 +79,13 @@ export async function phoneVerify(
   ctx: Ctx,
   options: PhoneVerifyOptions = {},
 ): Promise<PhoneVerifyResult> {
+  return timeVerification(options.onProgress, async (runId) => ({
+    ...await verify(config, ctx, options),
+    runId,
+  }));
+}
+
+async function verify(config: PhoneConfig | AgenthaulConfig, ctx: Ctx, options: PhoneVerifyOptions): Promise<PhoneVerifyResult> {
   const { phoneConfig, sinks } = resolvePhoneAndSinks(config, options.sinks);
 
   const wantPublish = options.pr !== undefined || options.sink !== undefined;
@@ -89,12 +99,12 @@ export async function phoneVerify(
   const outDir = options.out ? resolve(options.out) : mkdtempSync(join(tmpdir(), "agenthaul-phone-verify-"));
   mkdirSync(outDir, { recursive: true });
 
-  options.onProgress?.("Booting cloud phone...");
+  phoneProgress("Booting cloud phone...");
   const phone = await phoneUp(phoneConfig, ctx, {
     ...(options.skipPrepare !== undefined ? { skipPrepare: options.skipPrepare } : {}),
     ...(options.args !== undefined ? { args: options.args } : {}),
   });
-  options.onProgress?.(`Phone ready (${phone.machine.id})`);
+  phoneProgress(`Phone ready (${phone.machine.id})`);
 
   let verified = false;
   try {
@@ -104,9 +114,10 @@ export async function phoneVerify(
     const seenPaths = new Set<string>();
 
     let act: PhoneActResult | undefined;
-    if (options.steps?.length) {
-      options.onProgress?.(`Running ${options.steps.length} phone act step(s)...`);
-      act = await phone.act(options.steps, { outDir });
+    const steps = options.steps;
+    if (steps?.length) {
+      phoneProgress(`Running ${steps.length} phone act step(s)...`);
+      act = await timed("actions", () => phone.act(steps, { outDir }), (r) => ({ failed: !r.ok }));
       for (const shot of act.shots) {
         if (!seenPaths.has(shot.path)) {
           seenPaths.add(shot.path);
@@ -126,7 +137,7 @@ export async function phoneVerify(
       (options.flow !== undefined ||
         (!options.steps?.length && (phoneConfig.maestro !== undefined || existsSync(defaultMaestroPath))));
     if (shouldRunMaestro) {
-      options.onProgress?.(`Running Maestro flows${options.flow ? ` (${options.flow})` : ""}...`);
+      phoneProgress("Running Maestro flows...");
       maestro = await phone.maestro(options.flow, outDir);
       for (const file of maestro.files) {
         if (!seenPaths.has(file)) {
@@ -142,8 +153,8 @@ export async function phoneVerify(
 
     let logcat: { text: string; hits: string[] } | undefined;
     if (options.failOn?.length) {
-      options.onProgress?.("Checking React Native logcat...");
-      logcat = await phone.logcat(options.failOn);
+      phoneProgress("Checking React Native logcat...");
+      logcat = await timed("logcat", () => phone.logcat(options.failOn), (r) => ({ failed: r.hits.length > 0 }));
       if (logcat.hits.length) {
         ok = false;
         errors.push(`Found ${logcat.hits.length} logcat line(s) matching failOn.`);
@@ -153,16 +164,17 @@ export async function phoneVerify(
     let published: Published[] | undefined;
     let prCommentUrl: string | undefined;
     if (sink && shots.length > 0) {
-      options.onProgress?.(`Publishing ${shots.length} screenshot(s)...`);
+      phoneProgress(`Publishing ${shots.length} screenshot(s)...`);
       const artifacts: Artifact[] = shots.map((s) => ({
         file: s.path,
         ...(s.caption !== undefined ? { description: s.caption } : {}),
       }));
       const prefix = options.prefix ?? (options.pr !== undefined ? `pr-${options.pr}` : "uploads");
-      published = await upload(sink, artifacts, prefix);
+      published = await timed("publish", () => upload(sink, artifacts, prefix));
       const table = markdownTable(published, options.title ?? "Screenshots");
-      if (options.pr !== undefined) {
-        prCommentUrl = await commentOnPr(options.pr, table);
+      const pr = options.pr;
+      if (pr !== undefined) {
+        prCommentUrl = await timed("PR comment", () => commentOnPr(pr, table));
         log(`Commented: ${prCommentUrl}`);
       }
       if (jobSummary(table)) log("Added to the GitHub job summary.");
@@ -184,15 +196,15 @@ export async function phoneVerify(
     };
   } finally {
     if (options.keepOnFailure && !verified) {
-      await phone.machine.close();
-      options.onProgress?.(`Keeping cloud phone (${phone.machine.id}) running after verification failure.`);
+      await timed("keep phone", () => phone.machine.close());
+      phoneProgress(`Keeping cloud phone (${phone.machine.id}) running after verification failure.`);
       log(
         `Keeping phone VM ${phone.machine.id} running (--keep-on-failure). Inspect with \`agenthaul phone ui ${phone.machine.id}\` and delete with \`agenthaul phone down ${phone.machine.id}\`.`,
       );
     } else {
-      options.onProgress?.(`Destroying cloud phone (${phone.machine.id})...`);
+      phoneProgress(`Destroying cloud phone (${phone.machine.id})...`);
       try {
-        await phone.machine.destroy();
+        await timed("cleanup", () => phone.machine.destroy());
       } catch (destroyError) {
         log(
           `WARNING: Failed to destroy phone VM ${phone.machine.id}: ${errorMessage(destroyError)}. Run \`agenthaul phone down ${phone.machine.id}\` or \`agenthaul reap\`.`,
