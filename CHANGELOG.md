@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.2](https://github.com/jorotodorovv/agenthaul/compare/v0.3.1...v0.3.2) (2026-12-17)
+
+
+### Features
+
+* **phone:** add per-stage verification timing and raise default Quick Boot timeout ([f3407c9](https://github.com/jorotodorovv/agenthaul/commit/f3407c98322da33cd43236b82c5eedea28b85762))
+* **phone:** add per-stage verification timing and raise default Quick Boot timeout ([42c0a57](https://github.com/jorotodorovv/agenthaul/commit/42c0a5720574d1eaacb12d9e2512657c2f2d25c1))
+
 ## [0.3.1](https://github.com/jorotodorovv/agenthaul/compare/v0.3.0...v0.3.1) (2026-12-16)
 
 
