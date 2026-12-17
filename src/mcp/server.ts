@@ -1,14 +1,16 @@
+import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { z } from "zod";
 import { runCustomTool, type AgenthaulConfig, type Ctx } from "../config.js";
+import { raceAbort } from "../core/abort.js";
 import { probeCache, resolveCacheConfig, resolveCacheEnv } from "../core/cache.js";
 import type { GitHubOptions } from "../core/github.js";
 import { errorMessage, parseJson } from "../core/json.js";
 import { log } from "../core/log.js";
-import { acquire } from "../core/machine.js";
+import { acquire, type Machine } from "../core/machine.js";
 import { probe } from "../core/probe.js";
 import { reap, specsFromConfig } from "../core/reaper.js";
 import { summarizeUsage } from "../core/usage.js";
@@ -23,6 +25,11 @@ const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"] a
 const DEFAULT_PROTOCOL_VERSION = "2025-03-26";
 const DEFAULT_PROGRESS_HEARTBEAT_MS = 15_000;
 const DEFAULT_PROGRESS_THROTTLE_MS = 2_000;
+const DEFAULT_JOB_WAIT_SECONDS = 60;
+const MAX_JOB_WAIT_SECONDS = 240;
+const MAX_RETAINED_FINISHED_JOBS = 50;
+const MAX_JOB_RECENT_EVENTS = 20;
+const JOB_CANCEL_WAIT_MS = 5_000;
 
 const PackageVersionSchema = z.object({ version: z.string() });
 
@@ -66,7 +73,25 @@ interface ToolCallContext {
 
 interface RegisteredTool extends McpToolDefinition {
   schema: z.ZodType;
+  supportsAsync?: boolean;
   handler: (args: unknown, callCtx: ToolCallContext) => Promise<McpToolResult>;
+}
+
+type JobStatus = "running" | "done" | "cancelled";
+
+interface BackgroundJob {
+  readonly id: string;
+  readonly tool: string;
+  readonly startedAt: number;
+  finishedAt: number | undefined;
+  status: JobStatus;
+  stage: string;
+  readonly recent: string[];
+  result: McpToolResult | undefined;
+  readonly controller: AbortController;
+  completion: Promise<void>;
+  readonly waiters: Set<() => void>;
+  readonly progressListeners: Set<(message: string, isDetail: boolean) => void>;
 }
 
 export interface JsonRpcError {
@@ -346,6 +371,8 @@ export class McpServer {
   readonly #cacheFetch: typeof fetch | undefined;
   readonly #tools = new Map<string, RegisteredTool>();
   readonly #activePhones = new Map<string, Phone>();
+  readonly #inFlightMachines = new Map<string, Machine>();
+  readonly #jobs = new Map<string, BackgroundJob>();
   readonly #phoneLocks = new Map<string, Promise<void>>();
   readonly #activeRequests = new Map<string | number, ActiveRequestEntry>();
   #cleanupPromise: Promise<void> | undefined;
@@ -393,17 +420,147 @@ export class McpServer {
     }
   }
 
+  async #trackMachines<T>(fn: (onMachine: (machine: Machine) => void) => Promise<T>): Promise<T> {
+    const ownedIds = new Set<string>();
+    const onMachine = (machine: Machine): void => {
+      if (!machine.owned) return;
+      ownedIds.add(machine.id);
+      this.#inFlightMachines.set(machine.id, machine);
+    };
+    try {
+      return await fn(onMachine);
+    } finally {
+      for (const id of ownedIds) {
+        this.#inFlightMachines.delete(id);
+      }
+    }
+  }
+
+  #recordJobStage(job: BackgroundJob, message: string, isDetail: boolean): void {
+    const cleaned = message.trim().slice(0, 200);
+    if (!cleaned) return;
+    job.stage = cleaned;
+    if (!isDetail) {
+      job.recent.push(cleaned);
+      if (job.recent.length > MAX_JOB_RECENT_EVENTS) {
+        job.recent.shift();
+      }
+    }
+    for (const listener of job.progressListeners) {
+      listener(cleaned, isDetail);
+    }
+  }
+
+  #jobSnapshot(job: BackgroundJob): {
+    jobId: string;
+    tool: string;
+    status: JobStatus;
+    stage: string;
+    elapsedMs: number;
+    recent: string[];
+  } {
+    return {
+      jobId: job.id,
+      tool: job.tool,
+      status: job.status,
+      stage: job.stage,
+      elapsedMs: Math.round((job.finishedAt ?? performance.now()) - job.startedAt),
+      recent: [...job.recent],
+    };
+  }
+
+  #pruneFinishedJobs(): void {
+    const finished = [...this.#jobs.values()].filter((j) => j.status !== "running");
+    if (finished.length <= MAX_RETAINED_FINISHED_JOBS) return;
+    finished.sort((a, b) => (a.finishedAt ?? 0) - (b.finishedAt ?? 0));
+    for (const job of finished.slice(0, finished.length - MAX_RETAINED_FINISHED_JOBS)) {
+      this.#jobs.delete(job.id);
+    }
+  }
+
+  #startBackgroundJob(tool: RegisteredTool, args: unknown): McpToolResult {
+    if (this.#shuttingDown) {
+      return jsonText({ ok: false, error: "MCP server is shutting down." }, true);
+    }
+    const id = `job-${randomUUID().slice(0, 8)}`;
+    const controller = new AbortController();
+    const job: BackgroundJob = {
+      id,
+      tool: tool.name,
+      startedAt: performance.now(),
+      finishedAt: undefined,
+      status: "running",
+      stage: `Starting ${tool.name}...`,
+      recent: [],
+      result: undefined,
+      controller,
+      completion: Promise.resolve(),
+      waiters: new Set(),
+      progressListeners: new Set(),
+    };
+    let stopped = false;
+    const progress: ProgressReporter = {
+      emit: (message) => {
+        if (!stopped) this.#recordJobStage(job, message, false);
+      },
+      detail: (line) => {
+        if (!stopped) this.#recordJobStage(job, line, true);
+      },
+      stop: () => {
+        stopped = true;
+      },
+    };
+    this.#jobs.set(id, job);
+    job.completion = (async () => {
+      try {
+        const result = await tool.handler(args, { progress, signal: controller.signal });
+        if (controller.signal.aborted) {
+          job.status = "cancelled";
+        } else {
+          job.result = result;
+          job.status = "done";
+        }
+      } catch (error) {
+        if (controller.signal.aborted) {
+          job.status = "cancelled";
+        } else {
+          job.result = jsonText(errorMessage(error), true);
+          job.status = "done";
+        }
+      } finally {
+        progress.stop();
+        job.finishedAt = performance.now();
+        for (const wake of job.waiters) wake();
+        job.waiters.clear();
+        job.progressListeners.clear();
+        this.#pruneFinishedJobs();
+      }
+    })();
+    return jsonText({
+      ok: true,
+      jobId: job.id,
+      tool: job.tool,
+      status: job.status,
+      stage: job.stage,
+      elapsedMs: Math.round(performance.now() - job.startedAt),
+    });
+  }
+
   #register<S extends z.ZodType>(
     name: string,
     description: string,
     schema: S,
     handler: (args: z.infer<S>, callCtx: ToolCallContext) => Promise<McpToolResult>,
+    supportsAsync = false,
   ): void {
     this.#tools.set(name, {
       name,
-      description,
+      description: supportsAsync
+        ? `${description} Pass \`async: true\` to return a \`jobId\` immediately and poll with \`agenthaul_job\`.`
+        : description,
       inputSchema: zodToInputSchema(schema),
       schema,
+      ...(supportsAsync ? { supportsAsync: true } : {}),
       handler: (args, callCtx) => handler(args as z.infer<S>, callCtx),
     });
   }
@@ -417,29 +574,34 @@ export class McpServer {
       const checkSchema = z.object({
         steps: z.array(z.string().min(1)).optional(),
         skipSecretScan: z.boolean().optional(),
+        async: z.boolean().optional(),
       });
       this.#register(
         "agenthaul_check",
         `Run configured repository checks remotely (${Object.keys(checkConfig.steps).join(", ")}).`,
         checkSchema,
-        async (args, { progress }) => {
-          const stepList = (args.steps?.length ? args.steps : (checkConfig.defaultSteps ?? Object.keys(checkConfig.steps))).join(", ");
-          progress.emit(`Starting remote check (${stepList})...`);
-          const sync = args.skipSecretScan ? { ...config.sync, secretScan: false } : config.sync;
-          const r = await runCheck(checkConfig, ctx, args.steps ?? [], {
-            ...(sync !== undefined ? { sync } : {}),
-            ...(config.cache !== undefined ? { cache: config.cache } : {}),
-            onOutput: (text) => {
-              process.stderr.write(text);
-              for (const line of text.split(/\r?\n/)) {
-                const trimmed = line.trim();
-                if (!trimmed || line.startsWith("    ")) continue;
-                progress.emit(trimmed);
-              }
-            },
-          });
-          return jsonText({ ok: r.ok, steps: r.steps, logsDir: r.logs }, !r.ok);
-        },
+        async (args, { progress, signal }) =>
+          this.#trackMachines(async (onMachine) => {
+            const stepList = (args.steps?.length ? args.steps : (checkConfig.defaultSteps ?? Object.keys(checkConfig.steps))).join(", ");
+            progress.emit(`Starting remote check (${stepList})...`);
+            const sync = args.skipSecretScan ? { ...config.sync, secretScan: false } : config.sync;
+            const r = await runCheck(checkConfig, ctx, args.steps ?? [], {
+              ...(sync !== undefined ? { sync } : {}),
+              ...(config.cache !== undefined ? { cache: config.cache } : {}),
+              signal,
+              onMachine,
+              onOutput: (text) => {
+                process.stderr.write(text);
+                for (const line of text.split(/\r?\n/)) {
+                  const trimmed = line.trim();
+                  if (!trimmed || line.startsWith("    ")) continue;
+                  progress.emit(trimmed);
+                }
+              },
+            });
+            return jsonText({ ok: r.ok, steps: r.steps, logsDir: r.logs }, !r.ok);
+          }),
+        true,
       );
     }
 
@@ -452,45 +614,50 @@ export class McpServer {
           out: z.string().min(1).optional(),
           timeoutMinutes: z.number().int().positive().optional(),
           skipSecretScan: z.boolean().optional(),
+          async: z.boolean().optional(),
         });
         this.#register(
           "agenthaul_run",
           "Run an arbitrary shell command in the uploaded repository working tree on a remote machine.",
           runSchema,
-          async (args, { progress }) => {
-            progress.emit("Starting remote command...");
-            const env: Record<string, string> = {};
-            for (const name of config.run?.forwardEnv ?? []) {
-              const v = ctx.env(name);
-              if (v !== undefined) env[name] = v;
-            }
-            const lines: string[] = [];
-            const artifactsDir = args.artifacts?.length ? resolve(args.out ?? "agenthaul-artifacts") : undefined;
-            const sync = args.skipSecretScan ? { ...config.sync, secretScan: false } : config.sync;
-            const code = await runRemote(spec, ctx, {
-              command: args.command,
-              ...(args.artifacts !== undefined ? { artifacts: args.artifacts } : {}),
-              ...(args.out !== undefined ? { out: args.out } : {}),
-              timeoutMinutes: args.timeoutMinutes ?? config.run?.timeoutMinutes ?? 30,
-              env,
-              ...(sync !== undefined ? { sync } : {}),
-              ...(config.cache !== undefined ? { cache: config.cache } : {}),
-              onLine: (line) => {
-                lines.push(line);
-                process.stderr.write(`${line}\n`);
-                progress.detail(line);
-              },
-            });
-            return jsonText(
-              {
-                ok: code === 0,
-                code,
-                output: lines.join("\n"),
-                ...(artifactsDir !== undefined ? { artifactsDir } : {}),
-              },
-              code !== 0,
-            );
-          },
+          async (args, { progress, signal }) =>
+            this.#trackMachines(async (onMachine) => {
+              progress.emit("Starting remote command...");
+              const env: Record<string, string> = {};
+              for (const name of config.run?.forwardEnv ?? []) {
+                const v = ctx.env(name);
+                if (v !== undefined) env[name] = v;
+              }
+              const lines: string[] = [];
+              const artifactsDir = args.artifacts?.length ? resolve(args.out ?? "agenthaul-artifacts") : undefined;
+              const sync = args.skipSecretScan ? { ...config.sync, secretScan: false } : config.sync;
+              const code = await runRemote(spec, ctx, {
+                command: args.command,
+                ...(args.artifacts !== undefined ? { artifacts: args.artifacts } : {}),
+                ...(args.out !== undefined ? { out: args.out } : {}),
+                timeoutMinutes: args.timeoutMinutes ?? config.run?.timeoutMinutes ?? 30,
+                env,
+                ...(sync !== undefined ? { sync } : {}),
+                ...(config.cache !== undefined ? { cache: config.cache } : {}),
+                signal,
+                onMachine,
+                onLine: (line) => {
+                  lines.push(line);
+                  process.stderr.write(`${line}\n`);
+                  progress.detail(line);
+                },
+              });
+              return jsonText(
+                {
+                  ok: code === 0,
+                  code,
+                  output: lines.join("\n"),
+                  ...(artifactsDir !== undefined ? { artifactsDir } : {}),
+                },
+                code !== 0,
+              );
+            }),
+          true,
         );
       }
     }
@@ -511,55 +678,60 @@ export class McpServer {
         keepOnFailure: z.boolean().optional(),
         args: z.record(z.string(), z.string()).optional(),
         includeImages: z.boolean().optional(),
+        async: z.boolean().optional(),
       });
       this.#register(
         "agenthaul_phone_verify",
         "Atomically boot a cloud Android phone, run prepare/act/Maestro/logcat checks, optionally publish screenshots, and destroy the VM (unless `keepOnFailure` is true and verification fails).",
         phoneVerifySchema,
-        async (args, { progress }) => {
-          const r = await phoneVerify(config, ctx, {
-            ...(args.flow !== undefined ? { flow: args.flow } : {}),
-            ...(args.steps !== undefined ? { steps: args.steps } : {}),
-            ...(args.pr !== undefined ? { pr: args.pr } : {}),
-            ...(args.sink !== undefined ? { sink: args.sink } : {}),
-            ...(args.title !== undefined ? { title: args.title } : {}),
-            ...(args.prefix !== undefined ? { prefix: args.prefix } : {}),
-            ...(args.failOn !== undefined ? { failOn: args.failOn } : {}),
-            ...(args.out !== undefined ? { out: args.out } : {}),
-            ...(args.skipPrepare !== undefined ? { skipPrepare: args.skipPrepare } : {}),
-            ...(args.keepOnFailure !== undefined ? { keepOnFailure: args.keepOnFailure } : {}),
-            ...(args.args !== undefined ? { args: args.args } : {}),
-            onProgress: (message) => progress.emit(message),
-          });
-          const summary = {
-            ok: r.ok,
-            outDir: r.outDir,
-            runId: r.runId,
-            ...(r.kept && r.machineId !== undefined ? { kept: true, machineId: r.machineId } : {}),
-            ...(r.act !== undefined
-              ? {
-                  act: {
-                    ok: r.act.ok,
-                    completed: r.act.completed,
-                    ...(r.act.ui !== undefined ? { ui: r.act.ui } : {}),
-                    ...(r.act.error !== undefined ? { error: r.act.error } : {}),
-                  },
-                }
-              : {}),
-            ...(r.maestro !== undefined ? { maestro: r.maestro } : {}),
-            ...(r.logcat !== undefined ? { logcat: r.logcat } : {}),
-            screenshots: r.shots.map((s) => ({
-              path: s.path,
-              ...(s.caption !== undefined ? { caption: s.caption } : {}),
-            })),
-            ...(r.published !== undefined ? { published: r.published } : {}),
-            ...(r.prCommentUrl !== undefined ? { prCommentUrl: r.prCommentUrl } : {}),
-            ...(r.error !== undefined ? { error: r.error } : {}),
-          };
-          const content: McpContentBlock[] = [{ type: "text", text: JSON.stringify(summary, null, 2) }];
-          appendShotImages(content, r.shots, args.includeImages !== false);
-          return { content, ...(!r.ok ? { isError: true } : {}) };
-        },
+        async (args, { progress, signal }) =>
+          this.#trackMachines(async (onMachine) => {
+            const r = await phoneVerify(config, ctx, {
+              ...(args.flow !== undefined ? { flow: args.flow } : {}),
+              ...(args.steps !== undefined ? { steps: args.steps } : {}),
+              ...(args.pr !== undefined ? { pr: args.pr } : {}),
+              ...(args.sink !== undefined ? { sink: args.sink } : {}),
+              ...(args.title !== undefined ? { title: args.title } : {}),
+              ...(args.prefix !== undefined ? { prefix: args.prefix } : {}),
+              ...(args.failOn !== undefined ? { failOn: args.failOn } : {}),
+              ...(args.out !== undefined ? { out: args.out } : {}),
+              ...(args.skipPrepare !== undefined ? { skipPrepare: args.skipPrepare } : {}),
+              ...(args.keepOnFailure !== undefined ? { keepOnFailure: args.keepOnFailure } : {}),
+              ...(args.args !== undefined ? { args: args.args } : {}),
+              onProgress: (message) => progress.emit(message),
+              signal,
+              onMachine,
+            });
+            const summary = {
+              ok: r.ok,
+              outDir: r.outDir,
+              runId: r.runId,
+              ...(r.kept && r.machineId !== undefined ? { kept: true, machineId: r.machineId } : {}),
+              ...(r.act !== undefined
+                ? {
+                    act: {
+                      ok: r.act.ok,
+                      completed: r.act.completed,
+                      ...(r.act.ui !== undefined ? { ui: r.act.ui } : {}),
+                      ...(r.act.error !== undefined ? { error: r.act.error } : {}),
+                    },
+                  }
+                : {}),
+              ...(r.maestro !== undefined ? { maestro: r.maestro } : {}),
+              ...(r.logcat !== undefined ? { logcat: r.logcat } : {}),
+              screenshots: r.shots.map((s) => ({
+                path: s.path,
+                ...(s.caption !== undefined ? { caption: s.caption } : {}),
+              })),
+              ...(r.published !== undefined ? { published: r.published } : {}),
+              ...(r.prCommentUrl !== undefined ? { prCommentUrl: r.prCommentUrl } : {}),
+              ...(r.error !== undefined ? { error: r.error } : {}),
+            };
+            const content: McpContentBlock[] = [{ type: "text", text: JSON.stringify(summary, null, 2) }];
+            appendShotImages(content, r.shots, args.includeImages !== false);
+            return { content, ...(!r.ok ? { isError: true } : {}) };
+          }),
+        true,
       );
 
       const phoneSessionSchema = z.object({
@@ -567,25 +739,30 @@ export class McpServer {
         id: z.string().min(1).optional(),
         skipPrepare: z.boolean().optional(),
         args: z.record(z.string(), z.string()).optional(),
+        async: z.boolean().optional(),
       });
       this.#register(
         "agenthaul_phone_session",
         "Start (`up`) or destroy (`down`) an interactive cloud Android phone session. Open phones are auto-destroyed when the MCP session ends.",
         phoneSessionSchema,
-        async (args, { progress }) => {
+        async (args, { progress, signal }) => {
           if (args.action === "up") {
-            progress.emit("Booting cloud phone...");
-            const phone = await phoneUp(phoneConfig, ctx, {
-              ...(args.skipPrepare !== undefined ? { skipPrepare: args.skipPrepare } : {}),
-              ...(args.args !== undefined ? { args: args.args } : {}),
+            return this.#trackMachines(async (onMachine) => {
+              progress.emit("Booting cloud phone...");
+              const phone = await phoneUp(phoneConfig, ctx, {
+                ...(args.skipPrepare !== undefined ? { skipPrepare: args.skipPrepare } : {}),
+                ...(args.args !== undefined ? { args: args.args } : {}),
+                signal,
+                onMachine,
+              });
+              if (this.#shuttingDown || signal.aborted) {
+                await phone.machine.destroy().catch(() => undefined);
+                return jsonText({ ok: false, action: "up", error: "MCP server is shutting down." }, true);
+              }
+              this.#activePhones.set(phone.machine.id, phone);
+              progress.emit(`Phone ready (${phone.machine.id})`);
+              return jsonText({ ok: true, action: "up", id: phone.machine.id });
             });
-            if (this.#shuttingDown) {
-              await phone.machine.destroy().catch(() => undefined);
-              return jsonText({ ok: false, action: "up", error: "MCP server is shutting down." }, true);
-            }
-            this.#activePhones.set(phone.machine.id, phone);
-            progress.emit(`Phone ready (${phone.machine.id})`);
-            return jsonText({ ok: true, action: "up", id: phone.machine.id });
           }
           if (!args.id) {
             return jsonText({ ok: false, error: 'Missing required "id" for action "down".' }, true);
@@ -608,6 +785,7 @@ export class McpServer {
             return jsonText({ ok: true, action: "down", id: phoneId });
           });
         },
+        true,
       );
 
       const phoneActSchema = z.object({
@@ -665,20 +843,21 @@ export class McpServer {
         out: z.string().min(1).optional(),
         includeImages: z.boolean().optional(),
         logcatFailOn: z.array(z.string().min(1)).optional(),
+        async: z.boolean().optional(),
       });
       this.#register(
         "agenthaul_phone_maestro",
         "Run a Maestro flow or suite on an open cloud Android phone session, returning captured screenshots inline and optional logcat checks.",
         phoneMaestroSchema,
-        async (args, { progress }) =>
+        async (args, { progress, signal }) =>
           this.#withPhoneLock(args.id, async () => {
             progress.emit(`Running Maestro flows${args.flow ? ` (${args.flow})` : ""} on phone ${args.id}...`);
             const tracked = this.#activePhones.get(args.id);
-            const phone = tracked ?? (await phoneAt(phoneConfig, ctx, args.id));
+            const phone = tracked ?? (await raceAbort(phoneAt(phoneConfig, ctx, args.id), signal));
             try {
               const outDir = args.out ? resolve(ctx.root, args.out) : mkdtempSync(join(tmpdir(), "agenthaul-phone-maestro-"));
               mkdirSync(outDir, { recursive: true });
-              const maestro = await phone.maestro(args.flow, outDir);
+              const maestro = await raceAbort(phone.maestro(args.flow, outDir), signal);
               const shots: PhoneShot[] = maestro.files.map((file) => ({
                 path: file,
                 bytes: new Uint8Array(readFileSync(file)),
@@ -686,7 +865,7 @@ export class McpServer {
               let logcat: { text: string; hits: string[] } | undefined;
               if (args.logcatFailOn?.length) {
                 progress.emit("Checking React Native logcat...");
-                logcat = await phone.logcat(args.logcatFailOn);
+                logcat = await raceAbort(phone.logcat(args.logcatFailOn), signal);
               }
               const maestroOk = maestro.code === 0;
               const logcatFailed = Boolean(logcat && logcat.hits.length > 0);
@@ -714,6 +893,84 @@ export class McpServer {
               if (!tracked) await phone.machine.close();
             }
           }),
+        true,
+      );
+    }
+
+    if (config.check || config.run || config.phone) {
+      const jobSchema = z.object({
+        action: z.enum(["wait", "cancel", "list"]),
+        id: z.string().min(1).optional(),
+        waitSeconds: z.number().min(0).max(MAX_JOB_WAIT_SECONDS).optional(),
+      });
+      this.#register(
+        "agenthaul_job",
+        `Wait for, cancel, or list background jobs started with \`async: true\`. \`wait\` polls up to \`waitSeconds\` (default ${DEFAULT_JOB_WAIT_SECONDS}, max ${MAX_JOB_WAIT_SECONDS}) so each RPC stays under client timeouts, returning the original tool result (including inline screenshots) once finished.`,
+        jobSchema,
+        async (args, { progress, signal }) => {
+          if (args.action === "list") {
+            return jsonText({ ok: true, jobs: [...this.#jobs.values()].map((j) => this.#jobSnapshot(j)) });
+          }
+          if (!args.id) {
+            return jsonText({ ok: false, error: `Missing required "id" for action "${args.action}".` }, true);
+          }
+          const job = this.#jobs.get(args.id);
+          if (!job) {
+            return jsonText({ ok: false, error: `Unknown job: ${args.id}` }, true);
+          }
+          if (args.action === "cancel") {
+            if (job.status === "running") {
+              job.controller.abort("cancelled by agenthaul_job");
+              await Promise.race([
+                job.completion,
+                raceAbort(
+                  new Promise<void>((r) => {
+                    const t = setTimeout(r, JOB_CANCEL_WAIT_MS);
+                    t.unref?.();
+                  }),
+                  signal,
+                ).catch(() => undefined),
+              ]);
+            }
+            return jsonText({ ok: true, jobId: job.id, tool: job.tool, status: job.status === "running" ? "cancelled" : job.status });
+          }
+          const waitMs = Math.round((args.waitSeconds ?? DEFAULT_JOB_WAIT_SECONDS) * 1000);
+          if (job.status === "running" && waitMs > 0) {
+            progress.emit(job.stage);
+            const onProgress = (message: string, isDetail: boolean): void => {
+              if (isDetail) progress.detail(message);
+              else progress.emit(message);
+            };
+            job.progressListeners.add(onProgress);
+            try {
+              await new Promise<void>((resolveWait) => {
+                if (job.status !== "running" || signal.aborted) {
+                  resolveWait();
+                  return;
+                }
+                const done = (): void => {
+                  clearTimeout(timer);
+                  job.waiters.delete(done);
+                  signal.removeEventListener("abort", done);
+                  resolveWait();
+                };
+                const timer = setTimeout(done, waitMs);
+                timer.unref?.();
+                job.waiters.add(done);
+                signal.addEventListener("abort", done, { once: true });
+              });
+            } finally {
+              job.progressListeners.delete(onProgress);
+            }
+          }
+          if (job.status === "done" && job.result) {
+            return job.result;
+          }
+          if (job.status === "cancelled") {
+            return jsonText({ ok: false, ...this.#jobSnapshot(job), error: "Job cancelled." }, true);
+          }
+          return jsonText({ ok: true, ...this.#jobSnapshot(job) });
+        },
       );
     }
 
@@ -923,23 +1180,47 @@ export class McpServer {
     return [...this.#activePhones.keys()];
   }
 
-  /** Destroy every ephemeral phone opened in this MCP session (idempotent). */
+  /** Abort running background jobs and destroy every open phone and in-flight ephemeral machine (idempotent). */
   async cleanup(): Promise<void> {
     if (this.#cleanupPromise) return this.#cleanupPromise;
+    const runningJobs: Promise<void>[] = [];
+    for (const job of this.#jobs.values()) {
+      if (job.status === "running") {
+        job.controller.abort("server shutting down");
+        runningJobs.push(job.completion);
+      }
+    }
     const phones = [...this.#activePhones.values()];
     this.#activePhones.clear();
-    if (!phones.length) return;
+    if (!phones.length && !runningJobs.length && !this.#inFlightMachines.size) return;
     this.#cleanupPromise = (async () => {
-      log(`Cleaning up ${phones.length} open phone session(s)...`);
-      await Promise.allSettled(
-        phones.map(async (phone) => {
-          try {
-            await phone.machine.destroy();
-          } catch (error) {
-            log(`Failed to destroy phone ${phone.machine.id}: ${errorMessage(error)}`);
-          }
-        }),
-      );
+      const destroyMachine = async (machine: Machine): Promise<void> => {
+        try {
+          await machine.destroy();
+        } catch (error) {
+          log(`Failed to destroy machine ${machine.id}: ${errorMessage(error)}`);
+        }
+      };
+      const jobWait = runningJobs.length
+        ? Promise.race([
+            Promise.allSettled(runningJobs),
+            new Promise<void>((r) => {
+              const t = setTimeout(r, JOB_CANCEL_WAIT_MS);
+              t.unref?.();
+            }),
+          ])
+        : Promise.resolve();
+      if (phones.length) {
+        log(`Cleaning up ${phones.length} open phone session(s)...`);
+      }
+      await Promise.allSettled([...phones.map((phone) => destroyMachine(phone.machine)), jobWait]);
+      const activeIds = new Set(phones.map((phone) => phone.machine.id));
+      const remaining = [...this.#inFlightMachines.values()].filter((m) => !activeIds.has(m.id));
+      this.#inFlightMachines.clear();
+      if (remaining.length) {
+        log(`Cleaning up ${remaining.length} in-flight ephemeral machine(s)...`);
+        await Promise.allSettled(remaining.map((machine) => destroyMachine(machine)));
+      }
       this.#cleanupPromise = undefined;
     })();
     return this.#cleanupPromise;
@@ -1027,6 +1308,14 @@ export class McpServer {
         const validated = tool.schema.safeParse(rawArgs);
         if (!validated.success) {
           return reply(jsonText(`Invalid arguments for ${tool.name}: ${formatZodError(validated.error)}`, true));
+        }
+        if (
+          tool.supportsAsync &&
+          typeof validated.data === "object" &&
+          validated.data !== null &&
+          (validated.data as { async?: unknown }).async === true
+        ) {
+          return reply(this.#startBackgroundJob(tool, validated.data));
         }
         const progressToken = parsed.data["_meta"]?.progressToken;
         const progress = createProgressReporter(

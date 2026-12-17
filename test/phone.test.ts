@@ -249,16 +249,19 @@ describe("Phone.boot and Quick Boot", () => {
     await phone.boot();
 
     expect(waitCalls).toBe(2);
-    const qbWaitIdx = fake.scripts.findIndex((s) => s.includes("SECONDS + 35"));
+    const qbWaitIdx = fake.scripts.findIndex((s) => s.startsWith("end=$((SECONDS + 35))") || s.includes("\nend=$((SECONDS + 35))"));
     const stopIdx = fake.scripts.findIndex(
       (s) => s.includes("systemctl stop agenthaul-emulator") && s.includes("while pgrep -f '[q]emu-system'") && s.includes("*.lock") && s.includes("kill-server"),
     );
     const coldStartIdx = fake.scripts.findIndex((s) => s.includes("-no-snapshot ") && !s.includes("-no-snapshot-save") && s.includes("systemd-run"));
-    const coldWaitIdx = fake.scripts.findIndex((s) => s.includes("SECONDS + 240"));
+    const coldWaitIdx = fake.scripts.findIndex((s) => s.startsWith("end=$((SECONDS + 240))") || s.includes("\nend=$((SECONDS + 240))"));
     expect(qbWaitIdx).toBeGreaterThanOrEqual(0);
+    expect(fake.scripts[qbWaitIdx]).toContain("hard_end=$((SECONDS + 240))");
     expect(stopIdx).toBeGreaterThan(qbWaitIdx);
     expect(coldStartIdx).toBeGreaterThan(stopIdx);
     expect(coldWaitIdx).toBeGreaterThan(coldStartIdx);
+    expect(fake.scripts[coldWaitIdx]).toContain("hard_end=$((SECONDS + 240))");
+    expect(fake.scripts[coldWaitIdx]).toContain("grace=0");
   });
 
   test("boot failure includes adb devices and journalctl / emulator log tail in the thrown error", async () => {

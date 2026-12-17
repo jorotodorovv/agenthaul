@@ -4,6 +4,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import { z } from "zod";
 import type { Ctx, PhoneConfig } from "../../config.js";
+import { raceAbort, raceResource, throwIfAborted } from "../../core/abort.js";
 import { errorMessage } from "../../core/json.js";
 import { acquire, attach, isPersistent, type Machine } from "../../core/machine.js";
 import { runLocal } from "../../core/proc.js";
@@ -90,6 +91,10 @@ export interface PhoneUpOptions {
   skipPrepare?: boolean;
   /** Optional key-value arguments passed to `config.prepare(phone, { ...ctx, args })`. */
   args?: Record<string, string>;
+  /** Abort startup early and destroy any acquired VM. */
+  signal?: AbortSignal;
+  /** Called as soon as an ephemeral machine is acquired (including any image-builder VM), so callers can clean it up on shutdown. */
+  onMachine?: (machine: Machine) => void;
 }
 
 export function phoneDefaults(config: PhoneConfig) {
@@ -182,11 +187,15 @@ fi`;
   }
 
   /** Start the emulator (Quick Boot snapshot first unless `quickBoot: false`) and wait until it is booted and online. */
-  async boot(): Promise<void> {
+  async boot(signal?: AbortSignal): Promise<void> {
+    throwIfAborted(signal);
     const { avd, sdk, user, quickBoot, quickBootTimeoutSeconds, bootTimeoutSeconds } = this.d;
-    await timed("first exec (KVM)", () => this.machine.must(
-      "test -e /dev/kvm || { echo 'No /dev/kvm on this machine: the emulator needs KVM (nested virtualization).' >&2; exit 1; }",
-    ));
+    await raceAbort(
+      timed("first exec (KVM)", () => this.machine.must(
+        "test -e /dev/kvm || { echo 'No /dev/kvm on this machine: the emulator needs KVM (nested virtualization).' >&2; exit 1; }",
+      )),
+      signal,
+    );
     const avdDirExpr = `"$(getent passwd ${quote(user)} | cut -d: -f6)/.android/avd/"${quote(`${avd}.avd`)}`;
     const clearLocks = async () => {
       await this.machine.sh(
@@ -226,36 +235,46 @@ sudo -n rm -f "$avd_dir"/*.lock >/dev/null 2>&1 || rm -f "$avd_dir"/*.lock >/dev
           `else ${asUser(user, `nohup ${cmd} >/tmp/agenthaul-emulator.log 2>&1 &`)}; fi`,
       );
     };
-    const attempt = async (flags: string[], limit: number) => {
-      await start(flags);
-      return this.machine.sh(waitScript(this.adb, limit), { timeoutMs: (limit + 30) * 1000 });
+    const attempt = async (flags: string[], limit: number, maxLimit = limit) => {
+      throwIfAborted(signal);
+      await raceAbort(start(flags), signal);
+      const effectiveMax = Math.max(limit, maxLimit);
+      return raceAbort(
+        this.machine.sh(waitScript(this.adb, limit, { maxLimit: effectiveMax }), { timeoutMs: (effectiveMax + 30) * 1000 }),
+        signal,
+      );
     };
-    const hasSnapshot = await timed("snapshot lookup", async () => {
-      if (quickBoot === false) return false;
-      const snapshot = `${avdDirExpr}/snapshots/${quote(quickBoot)}/snapshot.pb`;
-      return (await this.machine.sh(`test -f ${snapshot}`)).ok;
-    }, (found) => found ? {} : { reason: quickBoot === false ? "disabled" : "missing" });
+    const hasSnapshot = await raceAbort(
+      timed("snapshot lookup", async () => {
+        if (quickBoot === false) return false;
+        const snapshot = `${avdDirExpr}/snapshots/${quote(quickBoot)}/snapshot.pb`;
+        return (await this.machine.sh(`test -f ${snapshot}`)).ok;
+      }, (found) => found ? {} : { reason: quickBoot === false ? "disabled" : "missing" }),
+      signal,
+    );
 
-    await timed("AVD locks", clearLocks);
+    await raceAbort(timed("AVD locks", clearLocks), signal);
     if (quickBoot !== false && hasSnapshot) {
       const qb = await timed("Quick Boot", () =>
-        attempt(["-snapshot", quickBoot, "-no-snapshot-save"], quickBootTimeoutSeconds), bootOutcome);
+        attempt(["-snapshot", quickBoot, "-no-snapshot-save"], quickBootTimeoutSeconds, bootTimeoutSeconds), bootOutcome);
+      throwIfAborted(signal);
       if (qb.ok) {
-        await timed("boot UI", () => this.dismissAnr());
+        await raceAbort(timed("boot UI", () => this.dismissAnr()), signal);
         return;
       }
       log(`Quick Boot failed (${bootOutcome(qb).reason}). Cold booting.`);
-      await timed("emulator stop", stopEmulatorAndCleanLocks);
+      await raceAbort(timed("emulator stop", stopEmulatorAndCleanLocks), signal);
     } else {
       log(quickBoot === false ? "Quick Boot disabled. Cold booting." : "No Quick Boot snapshot. Cold booting.");
     }
     const cold = await timed("cold boot", () => attempt(["-no-snapshot"], bootTimeoutSeconds), bootOutcome);
+    throwIfAborted(signal);
     if (!cold.ok) {
       const why = cold.stderr.trim() || (cold.timedOut ? `timed out after ${bootTimeoutSeconds}s` : `exit ${cold.code}`);
       const diag = await this.#bootDiagnostics();
       throw new Error(diag ? `Phone did not boot: ${why}\n${diag}` : `Phone did not boot: ${why}`);
     }
-    await timed("boot UI", () => this.dismissAnr());
+    await raceAbort(timed("boot UI", () => this.dismissAnr()), signal);
   }
 
   /** Install the Expo Go that matches the app's Expo SDK when the phone has another one. */
@@ -549,27 +568,47 @@ export function packFlows(target: string, root: string): { tar: Buffer; entry: s
 
 /** `phone up`: boot a phone, run optional `prepare` hook, and print nothing but its id to stdout. */
 export async function phoneUp(config: PhoneConfig, ctx: Ctx, options: PhoneUpOptions = {}): Promise<Phone> {
+  const { signal, onMachine } = options;
+  throwIfAborted(signal);
   if (isPersistent(config.machine)) throw new Error("The phone needs an ephemeral machine spec (from + lifetimeMinutes).");
-  if (config.image) await ensureImage(config, ctx, { onlyIfStale: true, auto: config.image.autoRebuild ?? false });
+  if (config.image) {
+    await ensureImage(config, ctx, {
+      onlyIfStale: true,
+      auto: config.image.autoRebuild ?? false,
+      ...(signal !== undefined ? { signal } : {}),
+      ...(onMachine !== undefined ? { onMachine } : {}),
+    });
+  }
   const from = config.machine.from ?? config.image?.snapshot;
   const spec = {
     ...config.machine,
     ...(from !== undefined ? { from } : {}),
     lifetimeMinutes: config.machine.lifetimeMinutes ?? 60,
   };
-  const machine = await timed("VM create", () => acquire(spec, "phone"));
+  const machine = await raceResource(
+    timed("VM create", () => acquire(spec, "phone")),
+    signal,
+    (m) => m.destroy(),
+  );
+  onMachine?.(machine);
   try {
     const phone = new Phone(machine, config, ctx);
-    await phone.boot();
-    await phone.ensureExpoGo();
+    await phone.boot(signal);
+    throwIfAborted(signal);
+    await raceAbort(phone.ensureExpoGo(), signal);
     const prepare = config.prepare;
     if (prepare && !options.skipPrepare) {
+      throwIfAborted(signal);
       log("Running phone.prepare...");
-      await timed("prepare", () => prepare(phone, {
-        ...ctx,
-        ...(options.args !== undefined ? { args: options.args } : {}),
-      }));
+      await raceAbort(
+        timed("prepare", () => prepare(phone, {
+          ...ctx,
+          ...(options.args !== undefined ? { args: options.args } : {}),
+        })),
+        signal,
+      );
     }
+    throwIfAborted(signal);
     return phone;
   } catch (error) {
     try {

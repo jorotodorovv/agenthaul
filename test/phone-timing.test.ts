@@ -25,6 +25,52 @@ describe("phone verification timing", () => {
     });
   });
 
+  test("waitScript extends the deadline on adb/android milestones up to maxLimit, and still fails at limit without milestones", () => {
+    const dir = tempDir();
+    // 1. ADB connects on first check (before limit=1), Android completes on second check (after limit=1, within grace=4).
+    const countFile = join(dir, "count");
+    const slowAdb = join(dir, "slow-adb");
+    writeFileSync(
+      slowAdb,
+      `#!/bin/bash
+if [[ $2 = getprop ]]; then
+  n=$(( $(cat "${countFile}" 2>/dev/null || echo 0) + 1 ))
+  echo "$n" > "${countFile}"
+  if [ "$n" -ge 2 ]; then printf '1\\r\\n'; else printf '\\r\\n'; fi
+fi
+`,
+      { mode: 0o700 },
+    );
+    const wrap = (inner: string) =>
+      `bash -c 'exec -a "emulator -avd dummy" sleep 10' </dev/null >/dev/null 2>&1 &\npid=$!\ntrap 'kill "$pid" 2>/dev/null || true' EXIT\n(${inner})`;
+    const okResult = bashAt(dir, wrap(waitScript(slowAdb, 1, { maxLimit: 10, phaseGraceSeconds: 4 })));
+    expect(okResult.code).toBe(0);
+    expect(bootOutcome({ ...okResult, ok: true, timedOut: false, output: okResult.stdout })).toMatchObject({
+      failed: false,
+      reason: undefined,
+    });
+
+    // 2. When ADB never responds, limit is not extended and exit is 1 with ADB timeout.
+    const deadAdb = join(dir, "dead-adb");
+    writeFileSync(deadAdb, "#!/bin/bash\nexit 1\n", { mode: 0o700 });
+    const failResult = bashAt(dir, wrap(waitScript(deadAdb, 1, { maxLimit: 10, phaseGraceSeconds: 4 })));
+    expect(failResult.code).toBe(1);
+    expect(bootOutcome({ ...failResult, ok: false, timedOut: false, output: failResult.stdout })).toMatchObject({
+      failed: true,
+      reason: "ADB timeout",
+    });
+
+    // 3. When ADB connects but Android never completes, hard_end caps the extension.
+    const stuckAdb = join(dir, "stuck-adb");
+    writeFileSync(stuckAdb, "#!/bin/bash\nif [[ $2 = getprop ]]; then printf '\\r\\n'; fi\n", { mode: 0o700 });
+    const capped = bashAt(dir, wrap(waitScript(stuckAdb, 1, { maxLimit: 2, phaseGraceSeconds: 20 })));
+    expect(capped.code).toBe(1);
+    expect(bootOutcome({ ...capped, ok: false, timedOut: false, output: capped.stdout })).toMatchObject({
+      failed: true,
+      reason: "Android timeout",
+    });
+  }, 15_000);
+
   test("a network timeout is distinct from a slow Android boot, and a failed flow still downloads and cleans up", async () => {
     const dir = tempDir();
     mkdirSync(join(dir, ".maestro"));

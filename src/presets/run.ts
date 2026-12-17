@@ -1,8 +1,9 @@
 import { mkdirSync } from "node:fs";
 import { resolve } from "node:path";
 import type { Ctx } from "../config.js";
+import { raceAbort, raceResource, throwIfAborted } from "../core/abort.js";
 import { resolveCacheEnv, type TurboCacheConfig } from "../core/cache.js";
-import { acquire, isPersistent, type MachineSpec } from "../core/machine.js";
+import { acquire, isPersistent, type Machine, type MachineSpec } from "../core/machine.js";
 import { takeLease } from "../core/lease.js";
 import { uploadTree } from "../core/workspace.js";
 import { runLocal } from "../core/proc.js";
@@ -24,36 +25,60 @@ export interface RunOptions {
   cache?: TurboCacheConfig;
   /** Line sink for streamed command output. Defaults to writing lines to stdout. */
   onLine?: (line: string) => void;
+  /** Abort the remote command early and clean up (destroying ephemeral machines). */
+  signal?: AbortSignal;
+  /** Called once the machine is acquired so callers can track ephemeral machines for shutdown cleanup. */
+  onMachine?: (machine: Machine) => void;
 }
 
 /** `agenthaul run -- <cmd>`: upload the tree, run any command remotely, stream it, pull artifacts back. */
 export async function runRemote(spec: MachineSpec, ctx: Ctx, options: RunOptions): Promise<number> {
+  const { signal, onMachine } = options;
+  throwIfAborted(signal);
   const started = Date.now();
   const timeoutMinutes = options.timeoutMinutes ?? 30;
   const cacheEnv = resolveCacheEnv(options.cache, { env: ctx.env });
-  const machine = await acquire(spec, "run");
-  const lease = isPersistent(spec) && spec.queue !== false
-    ? await takeLease(machine, MACHINE_QUEUE, { leaseMinutes: timeoutMinutes + 5 })
-    : undefined;
+  const machine = await raceResource(
+    acquire(spec, "run"),
+    signal,
+    (m) => (m.owned ? m.destroy() : m.close()),
+  );
+  onMachine?.(machine);
+  let lease: Awaited<ReturnType<typeof takeLease>> | undefined;
   try {
-    const ws = await uploadTree(machine, ctx.root, options.sync);
+    if (isPersistent(spec) && spec.queue !== false) {
+      lease = await raceResource(
+        takeLease(machine, MACHINE_QUEUE, { leaseMinutes: timeoutMinutes + 5 }),
+        signal,
+        (l) => l.release(),
+      );
+    }
+    throwIfAborted(signal);
+    const ws = await raceAbort(uploadTree(machine, ctx.root, options.sync), signal);
     log(`Machine ${machine.id} ready in ${seconds(Date.now() - started)} (${ws.files} files)`);
     const onLine = options.onLine ?? ((line: string) => process.stdout.write(`${line}\n`));
-    const r = await machine.job(`${exportsFor({ CI: "1", ...cacheEnv, ...options.env })} cd ${quote(ws.dir)} && { ${options.command}\n}`, {
-      name: "run",
-      timeoutMs: timeoutMinutes * 60_000,
-      onLine,
-    });
+    const r = await raceAbort(
+      machine.job(`${exportsFor({ CI: "1", ...cacheEnv, ...options.env })} cd ${quote(ws.dir)} && { ${options.command}\n}`, {
+        name: "run",
+        timeoutMs: timeoutMinutes * 60_000,
+        onLine,
+      }),
+      signal,
+    );
     if (options.artifacts?.length) {
+      throwIfAborted(signal);
       const out = resolve(options.out ?? "agenthaul-artifacts");
       mkdirSync(out, { recursive: true });
       // Globs expand on the machine; missing matches are skipped rather than failing the copy.
       const globs = options.artifacts.map((g) => g.replace(/[^A-Za-z0-9_@%+=:,./*?[\]-]/g, "")).join(" ");
-      const pack = await machine.sh(
-        `cd ${quote(ws.dir)} && shopt -s nullglob globstar && set -- ${globs} && [ $# -gt 0 ] && tar -czf /tmp/agenthaul-artifacts.tgz "$@"`,
+      const pack = await raceAbort(
+        machine.sh(
+          `cd ${quote(ws.dir)} && shopt -s nullglob globstar && set -- ${globs} && [ $# -gt 0 ] && tar -czf /tmp/agenthaul-artifacts.tgz "$@"`,
+        ),
+        signal,
       );
       if (pack.ok) {
-        const bytes = await machine.read("/tmp/agenthaul-artifacts.tgz");
+        const bytes = await raceAbort(machine.read("/tmp/agenthaul-artifacts.tgz"), signal);
         const x = runLocal("tar", ["-xzf", "-", "-C", out], { input: Buffer.from(bytes) });
         if (x.code === 0) log(`Artifacts saved to ${out}`);
       } else {

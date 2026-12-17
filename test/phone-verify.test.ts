@@ -555,4 +555,73 @@ export default {
     expect(existsSync(statePath)).toBe(false);
     expect(stderrChunks.join("")).toContain("Keeping phone VM phone-vm-1 running (--keep-on-failure)");
   });
+
+  test("aborting phoneVerify destroys the VM even when keepOnFailure is true", async () => {
+    const root = tempDir();
+    mkdirSync(join(root, ".maestro"), { recursive: true });
+    writeFileSync(join(root, ".maestro/smoke.yaml"), "appId: host.exp.exponent\n");
+    let releaseMaestro!: () => void;
+    let maestroStarted!: () => void;
+    const started = new Promise<void>((r) => {
+      maestroStarted = r;
+    });
+    const fake = fakePhoneProvider();
+    const origExec = fake.provider.exec;
+    fake.provider.exec = (id, script, opts) => {
+      if (script.includes('echo "AGENTHAUL-JOB')) {
+        maestroStarted();
+        return new Promise((r) => {
+          releaseMaestro = () => r({ code: 0, stdout: "AGENTHAUL-JOB 0 0 0 0\n\n\n", stderr: "", timedOut: false });
+        });
+      }
+      return origExec(id, script, opts);
+    };
+    const seen: string[] = [];
+    const controller = new AbortController();
+    const pending = phoneVerify(
+      { machine: { provider: fake.provider, from: "snap", lifetimeMinutes: 10 } },
+      makeCtx(root),
+      {
+        flow: ".maestro/smoke.yaml",
+        keepOnFailure: true,
+        signal: controller.signal,
+        onMachine: (m) => seen.push(m.id),
+      },
+    );
+    await started;
+    controller.abort("timed out");
+    await expect(pending).rejects.toThrow("timed out");
+    expect(seen).toEqual(["phone-vm-1"]);
+    expect(fake.destroyed).toEqual(["phone-vm-1"]);
+    releaseMaestro();
+  });
+
+  test("aborting phoneUp while provider.create is pending destroys the VM once create resolves", async () => {
+    const root = tempDir();
+    const fake = fakePhoneProvider();
+    let resolveCreate!: (id: string) => void;
+    let createStarted!: () => void;
+    const started = new Promise<void>((r) => {
+      createStarted = r;
+    });
+    fake.provider.create = () => {
+      createStarted();
+      return new Promise<string>((r) => {
+        resolveCreate = r;
+      });
+    };
+    const controller = new AbortController();
+    const pending = phoneUp(
+      { machine: { provider: fake.provider, from: "snap", lifetimeMinutes: 10 } },
+      makeCtx(root),
+      { signal: controller.signal },
+    );
+    await started;
+    controller.abort("client gone");
+    await expect(pending).rejects.toThrow("client gone");
+    expect(fake.destroyed).toEqual([]);
+    resolveCreate("late-vm-1");
+    await new Promise((r) => setTimeout(r, 20));
+    expect(fake.destroyed).toEqual(["late-vm-1"]);
+  });
 });
