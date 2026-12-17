@@ -2,8 +2,10 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { AgenthaulConfig, Ctx, PhoneConfig } from "../../config.js";
+import { raceAbort, throwIfAborted } from "../../core/abort.js";
 import { errorMessage } from "../../core/json.js";
 import { log } from "../../core/log.js";
+import type { Machine } from "../../core/machine.js";
 import { commentOnPr, jobSummary, markdownTable, upload, type Artifact, type Published } from "../../reporters/index.js";
 import { localSink, type Sink } from "../../sinks/index.js";
 import { phoneProgress, timed, timeVerification } from "./timing.js";
@@ -36,6 +38,10 @@ export interface PhoneVerifyOptions {
   sinks?: Record<string, Sink>;
   /** Optional stage progress callback (used by MCP `notifications/progress`). */
   onProgress?: (message: string) => void;
+  /** Abort verification early and destroy the VM (ignoring `keepOnFailure`). */
+  signal?: AbortSignal;
+  /** Called as soon as an ephemeral machine is acquired so callers can track it for shutdown cleanup. */
+  onMachine?: (machine: Machine) => void;
 }
 
 export interface PhoneVerifyResult {
@@ -86,6 +92,8 @@ export async function phoneVerify(
 }
 
 async function verify(config: PhoneConfig | AgenthaulConfig, ctx: Ctx, options: PhoneVerifyOptions): Promise<PhoneVerifyResult> {
+  const { signal, onMachine } = options;
+  throwIfAborted(signal);
   const { phoneConfig, sinks } = resolvePhoneAndSinks(config, options.sinks);
 
   const wantPublish = options.pr !== undefined || options.sink !== undefined;
@@ -103,6 +111,8 @@ async function verify(config: PhoneConfig | AgenthaulConfig, ctx: Ctx, options: 
   const phone = await phoneUp(phoneConfig, ctx, {
     ...(options.skipPrepare !== undefined ? { skipPrepare: options.skipPrepare } : {}),
     ...(options.args !== undefined ? { args: options.args } : {}),
+    ...(signal !== undefined ? { signal } : {}),
+    ...(onMachine !== undefined ? { onMachine } : {}),
   });
   phoneProgress(`Phone ready (${phone.machine.id})`);
 
@@ -116,8 +126,9 @@ async function verify(config: PhoneConfig | AgenthaulConfig, ctx: Ctx, options: 
     let act: PhoneActResult | undefined;
     const steps = options.steps;
     if (steps?.length) {
+      throwIfAborted(signal);
       phoneProgress(`Running ${steps.length} phone act step(s)...`);
-      act = await timed("actions", () => phone.act(steps, { outDir }), (r) => ({ failed: !r.ok }));
+      act = await raceAbort(timed("actions", () => phone.act(steps, { outDir }), (r) => ({ failed: !r.ok })), signal);
       for (const shot of act.shots) {
         if (!seenPaths.has(shot.path)) {
           seenPaths.add(shot.path);
@@ -137,8 +148,9 @@ async function verify(config: PhoneConfig | AgenthaulConfig, ctx: Ctx, options: 
       (options.flow !== undefined ||
         (!options.steps?.length && (phoneConfig.maestro !== undefined || existsSync(defaultMaestroPath))));
     if (shouldRunMaestro) {
+      throwIfAborted(signal);
       phoneProgress("Running Maestro flows...");
-      maestro = await phone.maestro(options.flow, outDir);
+      maestro = await raceAbort(phone.maestro(options.flow, outDir), signal);
       for (const file of maestro.files) {
         if (!seenPaths.has(file)) {
           seenPaths.add(file);
@@ -153,8 +165,9 @@ async function verify(config: PhoneConfig | AgenthaulConfig, ctx: Ctx, options: 
 
     let logcat: { text: string; hits: string[] } | undefined;
     if (options.failOn?.length) {
+      throwIfAborted(signal);
       phoneProgress("Checking React Native logcat...");
-      logcat = await timed("logcat", () => phone.logcat(options.failOn), (r) => ({ failed: r.hits.length > 0 }));
+      logcat = await raceAbort(timed("logcat", () => phone.logcat(options.failOn), (r) => ({ failed: r.hits.length > 0 })), signal);
       if (logcat.hits.length) {
         ok = false;
         errors.push(`Found ${logcat.hits.length} logcat line(s) matching failOn.`);
@@ -164,17 +177,19 @@ async function verify(config: PhoneConfig | AgenthaulConfig, ctx: Ctx, options: 
     let published: Published[] | undefined;
     let prCommentUrl: string | undefined;
     if (sink && shots.length > 0) {
+      throwIfAborted(signal);
       phoneProgress(`Publishing ${shots.length} screenshot(s)...`);
       const artifacts: Artifact[] = shots.map((s) => ({
         file: s.path,
         ...(s.caption !== undefined ? { description: s.caption } : {}),
       }));
       const prefix = options.prefix ?? (options.pr !== undefined ? `pr-${options.pr}` : "uploads");
-      published = await timed("publish", () => upload(sink, artifacts, prefix));
+      published = await raceAbort(timed("publish", () => upload(sink, artifacts, prefix)), signal);
       const table = markdownTable(published, options.title ?? "Screenshots");
       const pr = options.pr;
       if (pr !== undefined) {
-        prCommentUrl = await timed("PR comment", () => commentOnPr(pr, table));
+        throwIfAborted(signal);
+        prCommentUrl = await raceAbort(timed("PR comment", () => commentOnPr(pr, table)), signal);
         log(`Commented: ${prCommentUrl}`);
       }
       if (jobSummary(table)) log("Added to the GitHub job summary.");
@@ -195,7 +210,7 @@ async function verify(config: PhoneConfig | AgenthaulConfig, ctx: Ctx, options: 
       ...(errors.length ? { error: errors.join(" ") } : {}),
     };
   } finally {
-    if (options.keepOnFailure && !verified) {
+    if (options.keepOnFailure && !verified && !signal?.aborted) {
       await timed("keep phone", () => phone.machine.close());
       phoneProgress(`Keeping cloud phone (${phone.machine.id}) running after verification failure.`);
       log(

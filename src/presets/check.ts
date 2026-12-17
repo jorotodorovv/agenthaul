@@ -3,6 +3,7 @@ import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync } from
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { CheckConfig, Ctx } from "../config.js";
+import { raceAbort, raceResource, throwIfAborted } from "../core/abort.js";
 import { resolveCacheEnv, type TurboCacheConfig } from "../core/cache.js";
 import { acquire, isPersistent, type Machine } from "../core/machine.js";
 import { takeLease, type Lease } from "../core/lease.js";
@@ -68,8 +69,17 @@ export async function runCheck(
   config: CheckConfig,
   ctx: Ctx,
   requested: readonly string[],
-  options: { sync?: SyncOptions; logsDir?: string; cache?: TurboCacheConfig; onOutput?: (text: string) => void } = {},
+  options: {
+    sync?: SyncOptions;
+    logsDir?: string;
+    cache?: TurboCacheConfig;
+    onOutput?: (text: string) => void;
+    signal?: AbortSignal;
+    onMachine?: (machine: Machine) => void;
+  } = {},
 ): Promise<CheckResult> {
+  const { signal, onMachine } = options;
+  throwIfAborted(signal);
   const writeOut = options.onOutput ?? ((text: string) => process.stdout.write(text));
   const steps = pickSteps(config, requested);
   const timeoutMinutes = config.timeoutMinutes ?? 30;
@@ -87,11 +97,21 @@ export async function runCheck(
   let lease: Lease | undefined;
   const results: CheckResult["steps"] = [];
   try {
-    machine = await acquire(config.machine, "check");
+    machine = await raceResource(
+      acquire(config.machine, "check"),
+      signal,
+      (m) => (m.owned ? m.destroy() : m.close()),
+    );
+    onMachine?.(machine);
     if (isPersistent(config.machine) && config.machine.queue !== false) {
-      lease = await takeLease(machine, MACHINE_QUEUE, { leaseMinutes: timeoutMinutes + 5 });
+      lease = await raceResource(
+        takeLease(machine, MACHINE_QUEUE, { leaseMinutes: timeoutMinutes + 5 }),
+        signal,
+        (l) => l.release(),
+      );
     }
-    const ws = await uploadTree(machine, ctx.root, options.sync);
+    throwIfAborted(signal);
+    const ws = await raceAbort(uploadTree(machine, ctx.root, options.sync), signal);
     log(`Machine ${machine.id} ready in ${seconds(Date.now() - started)} (${ws.files} files, ${(ws.bytes / 1048576).toFixed(1)} MB)`);
 
     const activeMachine = machine;
@@ -107,14 +127,18 @@ export async function runCheck(
     }
 
     const executeStep = async (name: string, script: string): Promise<StepOutcome> => {
+      throwIfAborted(signal);
       const file = join(logs, `${name}.log`);
       appendFileSync(file, "");
       const t = Date.now();
-      const r = await activeMachine.job(`${exportsFor(env)} cd ${quote(ws.dir)} && { ${script}\n} 2>&1`, {
-        name: `check-${name}-${Date.now()}`,
-        timeoutMs: Math.max(60_000, deadline - Date.now()),
-        onLine: (line) => appendFileSync(file, `${line}\n`),
-      });
+      const r = await raceAbort(
+        activeMachine.job(`${exportsFor(env)} cd ${quote(ws.dir)} && { ${script}\n} 2>&1`, {
+          name: `check-${name}-${Date.now()}`,
+          timeoutMs: Math.max(60_000, deadline - Date.now()),
+          onLine: (line) => appendFileSync(file, `${line}\n`),
+        }),
+        signal,
+      );
       return {
         name,
         ok: r.code === 0 && !r.timedOut,
@@ -140,7 +164,7 @@ export async function runCheck(
       const checkCmd = hasPackageJson
         ? `test -d ${quote(`${ws.dir}/node_modules`)} && cat ${quote(setupMarker)} 2>/dev/null || true`
         : `cat ${quote(setupMarker)} 2>/dev/null || true`;
-      const current = (await activeMachine.sh(checkCmd)).stdout.trim();
+      const current = (await raceAbort(activeMachine.sh(checkCmd), signal)).stdout.trim();
       if (current === hash) {
         results.push({ name: "setup", ok: true, ms: 0 });
         writeOut(`${statusLine("setup", true, 0)} (cached)\n`);

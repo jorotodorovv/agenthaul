@@ -295,6 +295,7 @@ describe("MCP protocol & dynamic tool registration", () => {
     expect(checkOnly.listTools().map((t) => t.name)).toEqual([
       "agenthaul_check",
       "agenthaul_run",
+      "agenthaul_job",
       "agenthaul_reap",
       "agenthaul_probe",
       "agenthaul_usage",
@@ -311,6 +312,7 @@ describe("MCP protocol & dynamic tool registration", () => {
       "agenthaul_phone_session",
       "agenthaul_phone_act",
       "agenthaul_phone_maestro",
+      "agenthaul_job",
       "agenthaul_publish",
       "agenthaul_reap",
       "agenthaul_probe",
@@ -1535,5 +1537,255 @@ describe("agenthaul mcp init", () => {
         agenthaul: buildMcpEntry(undefined, "custom.config.ts"),
       },
     });
+  });
+});
+
+describe("MCP cancellation cleanup and async agenthaul_job", () => {
+  test("notifications/cancelled aborts in-flight phone_verify and destroys VM even with keepOnFailure", async () => {
+    const root = tempDir();
+    const prepareStarted = deferred<void>();
+    const releasePrepare = deferred<void>();
+    const fake = fakePhoneProvider();
+    const client = startStdioClient(
+      {
+        phone: {
+          machine: { provider: fake.provider, from: "snap", lifetimeMinutes: 10 },
+          prepare: async () => {
+            prepareStarted.resolve();
+            await releasePrepare.promise;
+          },
+        },
+      },
+      root,
+      { progressHeartbeatMs: 0 },
+    );
+    try {
+      client.send({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "agenthaul_phone_verify", arguments: { keepOnFailure: true } },
+      });
+      await prepareStarted.promise;
+      expect(fake.destroyed).toEqual([]);
+
+      client.send({
+        jsonrpc: "2.0",
+        method: "notifications/cancelled",
+        params: { requestId: 1, reason: "timeout" },
+      });
+      client.send({ jsonrpc: "2.0", id: 2, method: "ping" });
+      await client.waitResponse(2);
+      await new Promise((r) => setTimeout(r, 30));
+      expect(fake.destroyed).toEqual(["phone-vm-1"]);
+
+      releasePrepare.resolve();
+      await client.close();
+      expect(client.responses.some((r) => r.id === 1)).toBe(false);
+    } finally {
+      releasePrepare.resolve();
+    }
+  });
+
+  test("notifications/cancelled aborts in-flight phone_session up and does not track the VM", async () => {
+    const root = tempDir();
+    const prepareStarted = deferred<void>();
+    const releasePrepare = deferred<void>();
+    const fake = fakePhoneProvider();
+    const client = startStdioClient(
+      {
+        phone: {
+          machine: { provider: fake.provider, from: "snap", lifetimeMinutes: 10 },
+          prepare: async () => {
+            prepareStarted.resolve();
+            await releasePrepare.promise;
+          },
+        },
+      },
+      root,
+      { progressHeartbeatMs: 0 },
+    );
+    try {
+      client.send({
+        jsonrpc: "2.0",
+        id: 10,
+        method: "tools/call",
+        params: { name: "agenthaul_phone_session", arguments: { action: "up" } },
+      });
+      await prepareStarted.promise;
+
+      client.send({
+        jsonrpc: "2.0",
+        method: "notifications/cancelled",
+        params: { requestId: 10, reason: "cancelled" },
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      expect(fake.destroyed).toEqual(["phone-vm-1"]);
+      expect(client.server.activePhoneIds()).toEqual([]);
+
+      releasePrepare.resolve();
+      await client.close();
+      expect(client.responses.some((r) => r.id === 10)).toBe(false);
+    } finally {
+      releasePrepare.resolve();
+    }
+  });
+
+  test("async phone_verify returns jobId, streams progress, tolerates cancelled wait, and returns full result with images", async () => {
+    const root = tempDir();
+    mkdirSync(join(root, ".maestro"), { recursive: true });
+    writeFileSync(join(root, ".maestro/smoke.yaml"), "appId: host.exp.exponent\n");
+    const prepareStarted = deferred<void>();
+    const releasePrepare = deferred<void>();
+    const fake = fakePhoneProvider({ maestroShots: ["screen.png"] });
+    const client = startStdioClient(
+      {
+        phone: {
+          machine: { provider: fake.provider, from: "snap", lifetimeMinutes: 10 },
+          prepare: async () => {
+            prepareStarted.resolve();
+            await releasePrepare.promise;
+          },
+        },
+      },
+      root,
+      { progressHeartbeatMs: 0 },
+    );
+    try {
+      // Validation errors
+      client.send({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "agenthaul_job", arguments: { action: "wait" } } });
+      expect((await client.waitResponse(1)).result).toMatchObject({ isError: true });
+      client.send({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "agenthaul_job", arguments: { action: "wait", id: "nope" } } });
+      expect((await client.waitResponse(2)).result).toMatchObject({ isError: true });
+
+      // Start async verify
+      client.send({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: { name: "agenthaul_phone_verify", arguments: { flow: ".maestro/smoke.yaml", async: true } },
+      });
+      const startRes = (await client.waitResponse(3)).result as McpToolResult;
+      expect(startRes.isError).toBeUndefined();
+      const startBody = JSON.parse((startRes.content[0] as { type: "text"; text: string }).text) as { jobId: string; status: string };
+      expect(startBody.status).toBe("running");
+      const jobId = startBody.jobId;
+
+      await prepareStarted.promise;
+
+      // List shows running job
+      client.send({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "agenthaul_job", arguments: { action: "list" } } });
+      const listBody = JSON.parse((((await client.waitResponse(4)).result as McpToolResult).content[0] as { text: string }).text) as {
+        jobs: Array<{ jobId: string; status: string }>;
+      };
+      expect(listBody.jobs.some((j) => j.jobId === jobId && j.status === "running")).toBe(true);
+
+      // Short wait returns running snapshot (not an error)
+      client.send({
+        jsonrpc: "2.0",
+        id: 5,
+        method: "tools/call",
+        params: { name: "agenthaul_job", arguments: { action: "wait", id: jobId, waitSeconds: 0.03 } },
+      });
+      const pollRes = (await client.waitResponse(5)).result as McpToolResult;
+      expect(pollRes.isError).toBeUndefined();
+      const pollBody = JSON.parse((pollRes.content[0] as { text: string }).text) as { status: string; recent: string[] };
+      expect(pollBody.status).toBe("running");
+      expect(pollBody.recent.length).toBeGreaterThan(0);
+
+      // Cancelling a wait call does NOT cancel the background job
+      client.send({
+        jsonrpc: "2.0",
+        id: 6,
+        method: "tools/call",
+        params: { name: "agenthaul_job", arguments: { action: "wait", id: jobId, waitSeconds: 10 } },
+      });
+      client.send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 6, reason: "caller stopped waiting" } });
+      await new Promise((r) => setTimeout(r, 30));
+      expect(fake.destroyed).toEqual([]);
+
+      // Release job and wait for completion with progress token
+      releasePrepare.resolve();
+      client.send({
+        jsonrpc: "2.0",
+        id: 7,
+        method: "tools/call",
+        params: {
+          name: "agenthaul_job",
+          arguments: { action: "wait", id: jobId, waitSeconds: 5 },
+          _meta: { progressToken: "wait-tok" },
+        },
+      });
+      const doneRes = (await client.waitResponse(7)).result as McpToolResult;
+      expect(doneRes.isError).toBeUndefined();
+      const doneBody = JSON.parse((doneRes.content[0] as { text: string }).text) as { ok: boolean; screenshots: unknown[] };
+      expect(doneBody.ok).toBe(true);
+      expect(doneBody.screenshots).toHaveLength(1);
+      expect(doneRes.content[1]).toEqual({ type: "image", data: Buffer.from(FAKE_PNG).toString("base64"), mimeType: "image/png" });
+      expect(fake.destroyed).toEqual(["phone-vm-1"]);
+
+      // Repeating wait still returns the completed result
+      client.send({ jsonrpc: "2.0", id: 8, method: "tools/call", params: { name: "agenthaul_job", arguments: { action: "wait", id: jobId, waitSeconds: 0 } } });
+      const repeatRes = (await client.waitResponse(8)).result as McpToolResult;
+      expect(repeatRes.content).toEqual(doneRes.content);
+
+      await client.close();
+    } finally {
+      releasePrepare.resolve();
+    }
+  });
+
+  test("agenthaul_job cancel aborts a running job and destroys its VM; server close also cleans up running jobs", async () => {
+    const root = tempDir();
+    const firstStarted = deferred<void>();
+    const secondStarted = deferred<void>();
+    const release = deferred<void>();
+    let runs = 0;
+    const fake = fakePhoneProvider();
+    const client = startStdioClient(
+      {
+        phone: {
+          machine: { provider: fake.provider, from: "snap", lifetimeMinutes: 10 },
+          prepare: async () => {
+            if (++runs === 1) firstStarted.resolve();
+            else secondStarted.resolve();
+            await release.promise;
+          },
+        },
+      },
+      root,
+      { progressHeartbeatMs: 0 },
+    );
+    try {
+      // Job 1: explicit cancel
+      client.send({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "agenthaul_phone_verify", arguments: { async: true, keepOnFailure: true } },
+      });
+      const j1 = JSON.parse((((await client.waitResponse(1)).result as McpToolResult).content[0] as { text: string }).text) as { jobId: string };
+      await firstStarted.promise;
+
+      client.send({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "agenthaul_job", arguments: { action: "cancel", id: j1.jobId } } });
+      const cancelBody = JSON.parse((((await client.waitResponse(2)).result as McpToolResult).content[0] as { text: string }).text) as { status: string };
+      expect(cancelBody.status).toBe("cancelled");
+      expect(fake.destroyed).toEqual(["phone-vm-1"]);
+
+      // Job 2: abandoned when MCP server closes
+      client.send({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: { name: "agenthaul_phone_verify", arguments: { async: true } },
+      });
+      await client.waitResponse(3);
+      await secondStarted.promise;
+
+      await client.close();
+      expect(fake.destroyed).toEqual(["phone-vm-1", "phone-vm-2"]);
+    } finally {
+      release.resolve();
+    }
   });
 });

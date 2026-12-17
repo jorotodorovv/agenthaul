@@ -29,11 +29,22 @@ To avoid schema bloat, the server only registers tools backed by your config. In
 | `agenthaul_check` | `check` is configured |
 | `agenthaul_run` | `run` or `check` is configured |
 | `agenthaul_phone_verify`, `agenthaul_phone_session`, `agenthaul_phone_act`, `agenthaul_phone_maestro` | `phone` is configured |
+| `agenthaul_job` | `check`, `run`, or `phone` is configured |
 | `agenthaul_publish` | `sinks`, `phone`, or `ios` is configured |
 | `agenthaul_reap`, `agenthaul_probe` | any machine is configured |
 | `agenthaul_usage` | any machine or `usage` is configured |
 | `agenthaul_cache_status` | `cache` is configured |
 | `agenthaul_tool_<name>` | for every custom tool under `tools` |
+
+### Long-running async jobs and cancellation
+
+To avoid fixed MCP client RPC timeouts (e.g. 300s) on slower providers, image rebuilds, or large Maestro suites, pass `async: true` to `agenthaul_phone_verify`, `agenthaul_phone_session`, `agenthaul_phone_maestro`, `agenthaul_check`, or `agenthaul_run`. The call returns a `jobId` immediately, and you poll it in bounded chunks with `agenthaul_job`:
+
+- `agenthaul_job({ action: "wait", id, waitSeconds })` — waits up to `waitSeconds` (default `60`, max `240`; `0` for an instant status check) while forwarding `notifications/progress` updates. Returns `{ status: "running", stage, elapsedMs, recent }` while in flight, or the original tool result (including inline PNG screenshots) once finished.
+- `agenthaul_job({ action: "cancel", id })` — aborts a running job and destroys any ephemeral VM it created.
+- `agenthaul_job({ action: "list" })` — lists active and recently finished jobs.
+
+Sending MCP `notifications/cancelled` (or shutting down the server) also aborts in-flight phone verification/session startup, checks, and remote commands and destroys their ephemeral VMs (ignoring `keepOnFailure`). Cancelling an `agenthaul_job` `wait` call only stops waiting; it leaves the background job running.
 
 ## phone.prepare and phone.act
 
