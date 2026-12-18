@@ -220,6 +220,17 @@ export function defineConfig(config: AgenthaulConfig): AgenthaulConfig {
 
 const CONFIG_FILES = ["agenthaul.config.ts", "agenthaul.config.mts", "agenthaul.config.js", "agenthaul.config.mjs"];
 
+/** Root configs win, then the hidden directory, then a tools-only installation. */
+export function discoverConfig(root: string): string | undefined {
+  for (const dir of ["", ".agenthaul", "tools/agenthaul"]) {
+    for (const name of CONFIG_FILES) {
+      const file = join(root, dir, name);
+      if (existsSync(file)) return file;
+    }
+  }
+  return undefined;
+}
+
 export function makeCtx(root: string): Ctx {
   return { root, env: (name) => localEnv(name, root) };
 }
@@ -466,10 +477,10 @@ export function validateConfig(raw: unknown, source = "agenthaul config"): Agent
   return raw as AgenthaulConfig;
 }
 
-/** Load the config: --config path, else agenthaul.config.* at the repo root. */
+/** Load the config: --config path, otherwise use the conventional project locations. */
 export async function loadConfig(explicit?: string, cwd: string = process.cwd()): Promise<{ config: AgenthaulConfig; root: string; file: string }> {
   const root = repoRoot(cwd);
-  const file = explicit ? resolve(cwd, explicit) : CONFIG_FILES.map((f) => join(root, f)).find((f) => existsSync(f));
+  const file = explicit ? resolve(cwd, explicit) : discoverConfig(root);
   if (!file || !existsSync(file)) {
     throw new Error(`No agenthaul config found. Create ${CONFIG_FILES[0]} at ${root}, or pass --config <file>.`);
   }

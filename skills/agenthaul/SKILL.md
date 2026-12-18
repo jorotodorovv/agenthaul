@@ -5,7 +5,7 @@ description: Run repo checks, any heavy command, or a cloud Android phone on a r
 
 # agenthaul
 
-The repository has an `agenthaul.config.*` at its root. Run everything with `bunx agenthaul` (or `npx agenthaul`).
+Use the connected MCP tools or the project's CLI installation. For a global install run `agenthaul` directly. Configs live in the checkout root, `.agenthaul/`, or `tools/agenthaul/`. Global MCP mode requires the user's trust grant for each checkout. Never grant trust automatically.
 
 ## Checks
 
@@ -59,7 +59,7 @@ agenthaul phone logcat "$vm" --fail-on "Font loading failed"
 
 ## Publishing
 
-For screenshot reviews, read the Markdown reference supplied by the user or project, or use [the bundled example](references/pr-comment.md). Treat it as a layout example. Choose the groupings, captions and image sizes that best explain this run.
+For screenshot reviews, read the Markdown reference supplied by the user or project, or use [the bundled example](references/pr-comment.md) (MCP resource `agenthaul://skill/references/pr-comment.md`). Treat it as a layout example. Choose the groupings, captions and image sizes that best explain this run.
 
 1. Capture without `pr` or `sink`. Inspect the screenshots and exclude secrets and private details. Upload the selected files once with `agenthaul_publish({ files: [...] })` without `pr` (CLI: `agenthaul publish a.png b.png`). Reuse existing upload URLs if available.
 2. Write the final Markdown yourself. Match each `published[].file` to its `url` (CLI prints URLs in order). Use shareable URLs, descriptive alt text and actual observations, including failures or skipped checks. Follow the project's attribution rules. Preview the comment and check that all example content has been replaced.

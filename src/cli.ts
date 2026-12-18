@@ -14,6 +14,7 @@ import type { SyncOptions } from "./core/sync.js";
 import { formatUsageReport, summarizeUsage, withUsageLedger, type UsageConfig } from "./core/usage.js";
 import { log } from "./core/log.js";
 import { initMcpConfig } from "./mcp/init.js";
+import { setTrust } from "./mcp/workspace.js";
 import { createMcpServer } from "./mcp/server.js";
 import { runCheck } from "./presets/check.js";
 import { runRemote } from "./presets/run.js";
@@ -80,10 +81,12 @@ Usage: agenthaul [--config <file>] <command> [args]
 
   tool <name> [--json <json>]      run a custom tool defined in agenthaul.config.*
   mcp                              start the built-in stdio MCP server backed by agenthaul.config.*
+  mcp --global                     discover one trusted checkout using MCP roots or cwd
+  mcp trust | mcp untrust          allow or revoke global MCP access for this checkout
   mcp init [--path <file>] [--command <cmd>] [--force]
                                    write or print a .mcp.json entry for the agenthaul MCP server
 
-Config: agenthaul.config.ts at the repository root (see README).`;
+Config: agenthaul.config.* in the Git root, .agenthaul/ or tools/agenthaul/ (or --config <file>).`;
 
 interface Parsed {
   positional: string[];
@@ -552,6 +555,7 @@ function firstCommand(argv: readonly string[]): string | undefined {
 
 export async function main(argv: readonly string[]): Promise<number> {
   const booleans = [
+    "global",
     "full",
     "browser",
     "help",
@@ -604,6 +608,16 @@ export async function main(argv: readonly string[]): Promise<number> {
     if (cacheSub !== "status") {
       throw new Error(`Unknown cache command: ${cacheSub ?? "(none)"}. Run \`agenthaul help\`.`);
     }
+  }
+  if (command === "mcp" && one(args, "global")) {
+    if (positional.length || one(args, "config")) throw new Error("Use mcp --global without a subcommand or --config.");
+    await createMcpServer({}, makeCtx(process.cwd()), { global: true }).start();
+    return 0;
+  }
+  if (command === "mcp" && (positional[0] === "trust" || positional[0] === "untrust")) {
+    if (positional.length !== 1 || one(args, "config")) throw new Error("Run mcp trust or mcp untrust inside the target checkout.");
+    setTrust(positional[0] === "trust");
+    return 0;
   }
   if (command === "mcp" && positional[0] === "init") {
     const path = one(args, "path");

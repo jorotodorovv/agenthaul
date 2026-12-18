@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { z } from "zod";
+import { Workspace } from "./workspace.js";
 import { runCustomTool, type AgenthaulConfig, type Ctx } from "../config.js";
 import { raceAbort } from "../core/abort.js";
 import { probeCache, resolveCacheConfig, resolveCacheEnv } from "../core/cache.js";
@@ -20,6 +21,11 @@ import { phoneVerify } from "../presets/phone/verify.js";
 import { runRemote } from "../presets/run.js";
 import { commentOnPr, jobSummary, markdownTable, parseArtifactArg, upload, type Artifact } from "../reporters/index.js";
 import { localSink } from "../sinks/index.js";
+
+const resources = [
+  { uri: "agenthaul://skill/SKILL.md", name: "Agenthaul skill", mimeType: "text/markdown" },
+  { uri: "agenthaul://skill/references/pr-comment.md", name: "PR comment example", mimeType: "text/markdown" },
+];
 
 const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"] as const;
 const DEFAULT_PROTOCOL_VERSION = "2025-03-26";
@@ -124,6 +130,7 @@ const JsonRpcRequestSchema = z.object({
 const InitializeParamsSchema = z
   .object({
     protocolVersion: z.string().optional(),
+    capabilities: z.object({ roots: z.object({}).optional() }).optional(),
   })
   .optional();
 
@@ -337,6 +344,8 @@ interface ActiveRequestEntry {
 }
 
 export interface McpServerOptions {
+  /** Discover one trusted project from the client roots or launch directory. */
+  global?: boolean;
   /** Input stream for newline-delimited JSON-RPC requests. Defaults to `process.stdin`. */
   input?: Readable;
   /** Output stream for newline-delimited JSON-RPC responses. Defaults to `process.stdout`. */
@@ -367,6 +376,8 @@ export interface McpServerOptions {
 /** Zero-dependency concurrent newline-delimited JSON-RPC 2.0 MCP stdio server backed by `agenthaul.config.*`. */
 export class McpServer {
   readonly #config: AgenthaulConfig;
+  readonly #workspace?: Workspace;
+  #clientRoots = false;
   readonly #ctx: Ctx;
   readonly #input: Readable;
   readonly #output: Writable;
@@ -398,7 +409,8 @@ export class McpServer {
     this.#syncWaitMs = options.syncWaitMs ?? DEFAULT_SYNC_WAIT_SECONDS * 1000;
     this.#githubOptions = options.github;
     this.#cacheFetch = options.cacheFetch;
-    this.#registerTools();
+    if (options.global) this.#workspace = new Workspace(message => this.#writeMessage(message));
+    else this.#registerTools();
   }
 
   #writeMessage(message: JsonRpcResponse | JsonRpcNotification): void {
@@ -1299,6 +1311,10 @@ export class McpServer {
       };
     }
 
+    if (this.#workspace && typeof parsedJson === "object" && parsedJson && !("method" in parsedJson)) {
+      const response = z.object({ jsonrpc: z.literal("2.0"), id: z.string(), result: z.unknown().optional() }).safeParse(parsedJson);
+      if (response.success && this.#workspace.receive(response.data)) return;
+    }
     const req = JsonRpcRequestSchema.safeParse(parsedJson);
     if (!req.success) {
       const maybeId =
@@ -1319,7 +1335,16 @@ export class McpServer {
     const isNotification = id === undefined;
 
     if (method === "notifications/initialized") {
+      this.#workspace?.initialize(this.#clientRoots);
       return undefined;
+    }
+    if (this.#workspace && method === "notifications/roots/list_changed") {
+      this.#workspace.refresh();
+      return;
+    }
+    if (this.#workspace && (method === "tools/list" || method === "tools/call" || method === "notifications/cancelled")) {
+      const cancel = method === "notifications/cancelled" ? CancelledParamsSchema.safeParse(params).data?.requestId : undefined;
+      return this.#workspace.forward(rawLine, method, id, cancel);
     }
 
     if (method === "notifications/cancelled") {
@@ -1344,6 +1369,7 @@ export class McpServer {
       case "initialize": {
         const parsed = InitializeParamsSchema.safeParse(params);
         if (!parsed.success) return fail(-32602, `Invalid params: ${formatZodError(parsed.error)}`);
+        this.#clientRoots = Boolean(parsed.data?.capabilities?.roots);
         const requested = parsed.data?.protocolVersion;
         const protocolVersion =
           requested && (SUPPORTED_PROTOCOL_VERSIONS as readonly string[]).includes(requested)
@@ -1351,12 +1377,22 @@ export class McpServer {
             : DEFAULT_PROTOCOL_VERSION;
         return reply({
           protocolVersion,
-          capabilities: { tools: {} },
+          capabilities: { tools: this.#workspace ? { listChanged: true } : {}, resources: {} },
           serverInfo: { name: "agenthaul", version: this.#version },
         });
       }
       case "ping":
         return reply({});
+      case "resources/list":
+        return reply({ resources });
+      case "resources/read": {
+        const uri = z.object({ uri: z.string() }).safeParse(params).data?.uri;
+        const resource = resources.find(item => item.uri === uri);
+        if (!resource) return fail(-32002, "Unknown Agenthaul resource.");
+        const file = resource.uri.slice("agenthaul://skill/".length);
+        const text = readFileSync(new URL(`../../skills/agenthaul/${file}`, import.meta.url), "utf8");
+        return reply({ contents: [{ uri, mimeType: resource.mimeType, text }] });
+      }
       case "tools/list":
         return reply({ tools: this.listTools() });
       case "tools/call": {
@@ -1530,13 +1566,13 @@ export class McpServer {
             entry.stopProgress();
             entry.controller.abort("server shutting down");
           }
-          void this.cleanup().finally(() => resolveDone());
+          void Promise.all([this.cleanup(), this.#workspace?.close(true)]).finally(() => resolveDone());
           return;
         }
         void Promise.allSettled([...inFlight])
           .then(() => {
             this.#shuttingDown = true;
-            return this.cleanup();
+            return Promise.all([this.cleanup(), this.#workspace?.close(false)]);
           })
           .finally(() => resolveDone());
       };

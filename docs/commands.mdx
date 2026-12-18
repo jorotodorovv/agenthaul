@@ -73,6 +73,8 @@ See [Remote cache](/docs/cache).
 | --- | --- |
 | `tool <name> [--json <json>]` | Runs a custom tool defined under `tools` in the config, with Zod validation. |
 | `mcp` | Starts the built-in zero-dependency stdio MCP server. |
+| `mcp --global` | Select one trusted checkout from MCP roots or the launch directory. |
+| `mcp trust` / `mcp untrust` | Allow or revoke global mode for this checkout, then reconnect. |
 | `mcp init [--path file] [--command cmd] [--force]` | Writes or merges an `agenthaul` server entry into `.mcp.json` (`--path -` prints the JSON snippet). Works before `agenthaul.config.ts` exists. |
 
 See [MCP server and tools](/docs/mcp).

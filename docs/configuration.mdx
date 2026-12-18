@@ -3,7 +3,7 @@ title: "Configuration"
 description: "Every section of agenthaul.config: machines, check, run, phone, ios, sinks, cache, sync, usage, and tools."
 ---
 
-agenthaul reads `agenthaul.config.ts`, `agenthaul.config.mts`, `agenthaul.config.js`, or `agenthaul.config.mjs` at the repository root, or the file you pass with `--config <file>`. The file must `export default defineConfig({...})`. The config is validated when it loads, and errors name the failing field path.
+agenthaul reads `agenthaul.config.ts`, `agenthaul.config.mts`, `agenthaul.config.js`, or `agenthaul.config.mjs` in the Git checkout root, `.agenthaul/`, then `tools/agenthaul/`. The first match wins. An explicit `--config <file>` takes precedence. The file must `export default defineConfig({...})`. The config is validated when it loads, and errors name the failing field path.
 
 ```ts agenthaul.config.ts
 import { defineConfig } from "agenthaul";

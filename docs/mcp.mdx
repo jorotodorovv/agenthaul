@@ -5,7 +5,29 @@ description: "Give coding agents agenthaul as native MCP tools, add repo-specifi
 
 agenthaul ships a built-in zero-dependency MCP stdio server so coding agents can run checks, remote commands, atomic phone verification, interactive phone sessions, and repo-specific tools natively. PNG screenshots come back inline in tool responses, and VMs are cleaned up automatically when the MCP session closes.
 
-## Set up
+## One registration across repositories
+
+Install the runtime once with `npm install -g agenthaul`. In T3 Code, add a stdio server under **All projects** with command `agenthaul` and arguments `mcp`, `--global`. For clients that use JSON, the equivalent entry is:
+
+```json
+{
+  "mcpServers": {
+    "agenthaul": { "command": "agenthaul", "args": ["mcp", "--global"] }
+  }
+}
+```
+
+1. Install the project SDK and add a config. The CLI searches the Git checkout root, `.agenthaul/`, then `tools/agenthaul/` for `agenthaul.config.*`.
+2. Review the checkout, including the config and its imports. Run `agenthaul mcp trust` from that checkout. This records its canonical path under `~/.agenthaul/trusted/`. It grants permission to run local code at that path, including subsequent branch changes. Each linked worktree needs its own grant.
+3. Reconnect the client. Remove any duplicate per-project registration once the global server works. Use `agenthaul mcp untrust` and reconnect to revoke access.
+
+Global mode requests `roots/list` after initialization when the client supports MCP roots. It uses the launch directory only for clients without roots support. It exposes no project tools if the client supplies zero or multiple roots, the location is untrusted, or no config exists. Switching roots closes the old worker and its phone sessions, starts the new project in its own cwd and sends `notifications/tools/list_changed`. Finish ongoing jobs before switching.
+
+Use plain `agenthaul mcp` only for an explicitly selected, trusted project. It continues to load the local configuration directly and accepts `--config`. If your client supplies neither a project cwd nor a single local root, use a project-specific command with its working directory set to the checkout.
+
+Both modes serve the installed skill and example through `resources/list` and `resources/read` as `agenthaul://skill/SKILL.md` and `agenthaul://skill/references/pr-comment.md`. Clients that support MCP resources can read them directly after reconnecting to an updated runtime.
+
+## Project-specific setup
 
 <Steps>
   <Step title="Register the server">

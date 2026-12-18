@@ -61,7 +61,9 @@ To release: merging the automated Release Please PR on `main` runs the verificat
 
 ## Configure
 
-`agenthaul.config.ts` at the repository root:
+The CLI prefers an explicit `--config <file>`, then searches the Git root, `.agenthaul/` and `tools/agenthaul/` for `agenthaul.config.*`.
+
+Example local `agenthaul.config.ts` at the repository root:
 
 ```ts
 import { instabox } from "agenthaul/instabox";
@@ -305,6 +307,8 @@ Need to customize the Worker code yourself? Use `bunx agenthaul cache init [dir]
 | `usage [--month YYYY-MM] [--all] [--provider name] [--ledger path] [--json]` | Summarizes monthly machine-minutes, phone-hours, and estimated compute units per provider from `~/.agenthaul/usage.jsonl` against default or configured free-tier budgets, warning when approaching limits. |
 | `tool <name> [--json <json>]` | Runs a custom tool defined under `tools` in `agenthaul.config.*` with Zod validation. |
 | `mcp` | Starts the built-in zero-dependency stdio MCP server exposing tools backed by `agenthaul.config.*`. |
+| `mcp --global` | Discover one trusted project from the client workspace. |
+| `mcp trust` / `mcp untrust` | Grant or revoke global MCP access for the current checkout. |
 | `mcp init [--path file] [--command cmd] [--force]` | Writes or merges an `agenthaul` server entry into `.mcp.json` (pass `--path -` to print the JSON snippet; works even before `agenthaul.config.ts` exists). |
 
 Progress goes to stderr and results to stdout, so `vm=$(agenthaul phone up)` works.
@@ -329,6 +333,8 @@ export default defineConfig({
 ```
 
 ## MCP Server & Custom Tools
+
+For a single [global registration](docs/mcp.mdx#one-registration-across-repositories), use `agenthaul mcp --global`. Review each checkout before running `agenthaul mcp trust` there and reconnecting your client. Global mode loads one trusted checkout using MCP roots or the client's working directory. Revoke with `agenthaul mcp untrust` and reconnect. Both modes expose the bundled skill and Markdown example as MCP resources.
 
 agenthaul ships a built-in zero-dependency MCP stdio server (`agenthaul mcp`) so coding agents can run checks, remote commands, atomic phone verification, interactive phone sessions, and repo-specific tools natively—with inline PNG screenshots returned directly in tool responses and automatic VM cleanup when the MCP session closes.
 
