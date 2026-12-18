@@ -1,0 +1,21 @@
+{
+  "name": "@agenthaul/sdk",
+  "version": "0.1.0",
+  "description": "Typed project configuration for the Agenthaul CLI and MCP server",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jorotodorovv/agenthaul.git",
+    "directory": "sdk"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/sdk.d.ts",
+      "default": "./dist/sdk.js"
+    }
+  },
+  "files": ["dist"],
+  "peerDependencies": { "zod": "^4" },
+  "publishConfig": { "access": "public" }
+}

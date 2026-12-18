@@ -1,0 +1,36 @@
+# @agenthaul/sdk
+
+Keep typed project configuration in your repository and upgrade the Agenthaul CLI and MCP server independently.
+
+```sh
+npm install -g agenthaul
+npm install -D @agenthaul/sdk zod@4
+```
+
+In `agenthaul.config.ts` at the repository root:
+
+```ts
+import { defineConfig, defineTool, fromEnv, instabox } from "@agenthaul/sdk";
+import { z } from "zod";
+
+export default defineConfig({
+  check: {
+    machine: { provider: instabox({ apiKey: fromEnv("INSTABOX_API_KEY") }) },
+    steps: { test: "bun test" },
+  },
+  tools: {
+    greet: defineTool({
+      description: "Greet a teammate",
+      input: z.object({ name: z.string() }),
+      run: ({ name }, ctx) => ({ greeting: `Hello ${name}`, root: ctx.root }),
+    }),
+  },
+});
+```
+
+Run `agenthaul check test` or `agenthaul tool greet --json '{"name":"Sam"}'`.
+Use Node 22.18+ with type stripping or Bun for TypeScript configs. Use explicit extensions for relative imports under Node.
+
+Import built-in factories from this package, including `freestyle`, `modal`, `codespaces`, `ssh`, `githubActions`, `codemagic`, `localSink`, `githubBranchSink` and `s3Sink`. They describe the configuration. The runtime supplies the implementations. Custom tools can call `await ctx.phone.attach(id)` and should close the connection with `await phone.machine.close()` in a `finally` block.
+
+The SDK emits config format 1. Upgrade the global runtime if it reports an unsupported format. Repositories using custom provider implementations or the programmatic runtime API can continue installing `agenthaul` locally.

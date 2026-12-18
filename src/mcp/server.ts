@@ -1,18 +1,20 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Readable, Writable } from "node:stream";
+import { McpServer as SdkServer, type Server, type ServerContext } from "@modelcontextprotocol/server";
+import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
 import { z } from "zod";
-import { runCustomTool, type AgenthaulConfig, type Ctx } from "../config.js";
-import { raceAbort } from "../core/abort.js";
+import type { AgenthaulConfig, Ctx } from "../config.js";
+import { raceAbort, raceResource } from "../core/abort.js";
 import { probeCache, resolveCacheConfig, resolveCacheEnv } from "../core/cache.js";
 import type { GitHubOptions } from "../core/github.js";
 import { errorMessage, parseJson } from "../core/json.js";
 import { log } from "../core/log.js";
 import { acquire, type Machine } from "../core/machine.js";
 import { probe } from "../core/probe.js";
-import { reap, specsFromConfig } from "../core/reaper.js";
+import { reap } from "../core/reaper.js";
 import { summarizeUsage } from "../core/usage.js";
 import { runCheck } from "../presets/check.js";
 import { Phone, PhoneActStepSchema, phoneAt, phoneUp, type PhoneShot } from "../presets/phone/index.js";
@@ -21,10 +23,6 @@ import { runRemote } from "../presets/run.js";
 import { commentOnPr, jobSummary, markdownTable, parseArtifactArg, upload, type Artifact } from "../reporters/index.js";
 import { localSink } from "../sinks/index.js";
 
-const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"] as const;
-const DEFAULT_PROTOCOL_VERSION = "2025-03-26";
-const DEFAULT_PROGRESS_HEARTBEAT_MS = 15_000;
-const DEFAULT_PROGRESS_THROTTLE_MS = 2_000;
 const DEFAULT_JOB_WAIT_SECONDS = 60;
 const MAX_JOB_WAIT_SECONDS = 120;
 const DEFAULT_SYNC_WAIT_SECONDS = 120;
@@ -34,7 +32,7 @@ const JOB_CANCEL_WAIT_MS = 5_000;
 
 const PackageVersionSchema = z.object({ version: z.string() });
 
-function packageVersion(): string {
+export function packageVersion(): string {
   try {
     const pkg = parseJson(readFileSync(new URL("../../package.json", import.meta.url), "utf8"), PackageVersionSchema, "package.json");
     return pkg.version;
@@ -43,39 +41,24 @@ function packageVersion(): string {
   }
 }
 
-export type McpContentBlock =
-  | { type: "text"; text: string }
-  | { type: "image"; data: string; mimeType: "image/png" };
-
-export interface McpToolResult {
-  content: McpContentBlock[];
-  isError?: boolean;
-}
-
-export interface McpToolDefinition {
-  name: string;
-  description: string;
-  inputSchema: Record<string, unknown>;
-}
+export type {
+  JSONRPCResponse as JsonRpcResponse,
+  JSONRPCNotification as JsonRpcNotification,
+  Tool as McpToolDefinition,
+} from "@modelcontextprotocol/server";
+export type JsonRpcError = import("@modelcontextprotocol/server").JSONRPCErrorResponse["error"];
+export type McpToolResult = import("@modelcontextprotocol/server").CallToolResult;
+export type McpContentBlock = McpToolResult["content"][number];
 
 interface ProgressReporter {
-  /** Emit an immediate stage progress notification (when `progressToken` was provided). */
-  emit(message: string, opts?: { total?: number }): void;
-  /** Emit a throttled line-level detail progress notification (e.g. streamed command output). */
+  emit(message: string): void;
   detail(line: string): void;
-  /** Stop the heartbeat timer and prevent any further progress notifications. */
-  stop(): void;
 }
 
 interface ToolCallContext {
+  onMachine?: (machine: Machine) => void;
   progress: ProgressReporter;
   signal: AbortSignal;
-}
-
-interface RegisteredTool extends McpToolDefinition {
-  schema: z.ZodType;
-  supportsAsync?: boolean;
-  handler: (args: unknown, callCtx: ToolCallContext) => Promise<McpToolResult>;
 }
 
 type JobStatus = "running" | "done" | "cancelled";
@@ -91,69 +74,8 @@ interface BackgroundJob {
   result: McpToolResult | undefined;
   readonly controller: AbortController;
   completion: Promise<void>;
-  readonly waiters: Set<() => void>;
-  readonly progressListeners: Set<(message: string, isDetail: boolean) => void>;
-}
-
-export interface JsonRpcError {
-  code: number;
-  message: string;
-  data?: unknown;
-}
-
-export interface JsonRpcResponse {
-  jsonrpc: "2.0";
-  id: string | number | null;
-  result?: unknown;
-  error?: JsonRpcError;
-}
-
-export interface JsonRpcNotification {
-  jsonrpc: "2.0";
-  method: string;
-  params?: Record<string, unknown>;
-}
-
-const JsonRpcRequestSchema = z.object({
-  jsonrpc: z.literal("2.0"),
-  id: z.union([z.string(), z.number(), z.null()]).optional(),
-  method: z.string().min(1),
-  params: z.unknown().optional(),
-});
-
-const InitializeParamsSchema = z
-  .object({
-    protocolVersion: z.string().optional(),
-  })
-  .optional();
-
-const ProgressTokenSchema = z.union([z.string().min(1), z.number()]);
-
-const ToolsCallParamsSchema = z.object({
-  name: z.string().min(1),
-  arguments: z.unknown().optional(),
-  _meta: z
-    .object({
-      progressToken: ProgressTokenSchema.optional(),
-    })
-    .optional(),
-});
-
-const CancelledParamsSchema = z.object({
-  requestId: z.union([z.string(), z.number()]),
-  reason: z.string().optional(),
-});
-
-function zodToInputSchema(schema: z.ZodType): Record<string, unknown> {
-  const raw = z.toJSONSchema(schema, { unrepresentable: "any" }) as Record<string, unknown>;
-  if (raw.type === "object") return raw;
-  return { type: "object", properties: {}, additionalProperties: true };
-}
-
-function formatZodError(error: z.ZodError): string {
-  const issue = error.issues[0];
-  const path = issue?.path.length ? `${issue.path.join(".")}: ` : "";
-  return `${path}${issue?.message ?? "validation failed"}`;
+  readonly listeners: Set<ProgressReporter>;
+  readonly machines: Set<Machine>;
 }
 
 function jsonText(value: unknown, isError = false): McpToolResult {
@@ -164,179 +86,95 @@ function jsonText(value: unknown, isError = false): McpToolResult {
   };
 }
 
-function appendShotImages(content: McpContentBlock[], shots: readonly PhoneShot[], includeImages: boolean): void {
-  if (!includeImages) return;
-  for (const shot of shots) {
-    content.push({
-      type: "image",
-      data: Buffer.from(shot.bytes).toString("base64"),
-      mimeType: "image/png",
-    });
+export function registerSkills(mcp: SdkServer) {
+  for (const [file, name] of [["SKILL.md", "Agenthaul skill"], ["references/pr-comment.md", "PR comment example"]] as const) {
+    const uri = `agenthaul://skill/${file}`;
+    const mimeType = "text/markdown";
+    mcp.registerResource(name, uri, { mimeType }, () => ({
+      contents: [{ uri, mimeType, text: readFileSync(new URL(`../../skills/agenthaul/${file}`, import.meta.url), "utf8") }],
+    }));
   }
 }
 
-function createNoopProgress(): ProgressReporter {
-  return {
-    emit() {},
-    detail() {},
-    stop() {},
-  };
+function phoneResult(
+  summary: { ok: boolean; [key: string]: unknown },
+  shots: PhoneShot[],
+  includeImages = true,
+  field: "shots" | "screenshots" = "screenshots",
+) {
+  const metadata = shots.map(({ path, caption }) => ({ path, caption }));
+  const result = jsonText({ ...summary, [field]: metadata }, !summary.ok);
+  if (includeImages) {
+    for (const { bytes } of shots) {
+      result.content.push({ type: "image", data: Buffer.from(bytes).toString("base64"), mimeType: "image/png" });
+    }
+  }
+  return result;
 }
 
-function createProgressReporter(
-  token: string | number | undefined,
-  label: string,
-  send: (notification: JsonRpcNotification) => void,
-  heartbeatMs: number,
-  throttleMs: number,
-): ProgressReporter {
-  if (token === undefined) return createNoopProgress();
-
+function reportProgress(req: ServerContext["mcpReq"], name: string, { progressHeartbeatMs = 15000, progressThrottleMs = 2000 }: McpServerOptions) {
+  const progressToken = req["_meta"]?.progressToken;
   let progress = 0;
-  let stopped = false;
-  let lastEmitAt = 0;
-  let stageMessage = label;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const startedAt = performance.now();
-
-  const clearTimer = (): void => {
-    if (timer !== undefined) {
-      clearTimeout(timer);
-      timer = undefined;
-    }
-  };
-
-  const emitNow = (message: string, opts?: { total?: number; updateStage?: boolean }): void => {
-    if (stopped) return;
-    progress += 1;
-    lastEmitAt = performance.now();
-    if (opts?.updateStage !== false) stageMessage = message;
-    send({
-      jsonrpc: "2.0",
-      method: "notifications/progress",
-      params: {
-        progressToken: token,
-        progress,
-        ...(opts?.total !== undefined ? { total: opts.total } : {}),
-        message,
-      },
-    });
-    scheduleHeartbeat();
-  };
-
-  const scheduleHeartbeat = (): void => {
-    clearTimer();
-    if (stopped || heartbeatMs <= 0) return;
-    timer = setTimeout(() => {
-      timer = undefined;
-      if (stopped) return;
-      const elapsedSec = Math.max(1, Math.round((performance.now() - startedAt) / 1000));
-      emitNow(`${stageMessage} (${elapsedSec}s elapsed)`, { updateStage: false });
-    }, heartbeatMs);
-    timer.unref?.();
-  };
-
-  scheduleHeartbeat();
-
+  let stage = `Running ${name}...`;
+  let last = 0;
+  const start = performance.now();
+  function send(message: string) {
+    if (progressToken === undefined || req.signal.aborted) return;
+    last = performance.now();
+    timer?.refresh();
+    void req.notify({ method: "notifications/progress", params: { progressToken, progress: ++progress, message } }).catch(() => {});
+  }
+  const timer = progressToken !== undefined && progressHeartbeatMs > 0 ? setTimeout(() => {
+    const elapsed = Math.max(1, Math.round((performance.now() - start) / 1000));
+    send(`${stage} (${elapsed}s elapsed)`);
+  }, progressHeartbeatMs).unref() : undefined;
   return {
-    emit(message, opts) {
-      const cleaned = message.trim();
-      if (!cleaned) return;
-      emitNow(cleaned, opts);
+    emit(message: string) {
+      if (!message.trim()) return;
+      stage = message.trim();
+      send(stage);
     },
-    detail(line) {
-      if (stopped) return;
-      const cleaned = line.trim().slice(0, 200);
-      if (!cleaned) return;
-      stageMessage = cleaned;
-      if (performance.now() - lastEmitAt >= throttleMs) {
-        emitNow(cleaned);
-      }
+    detail(line: string) {
+      if (!line.trim()) return;
+      stage = line.trim().slice(0, 200);
+      if (performance.now() - last >= progressThrottleMs) send(stage);
     },
-    stop() {
-      stopped = true;
-      clearTimer();
-    },
+    stop: () => clearTimeout(timer),
   };
 }
 
-function walkRegularFiles(dir: string): string[] {
-  const entries = readdirSync(dir).sort((a, b) => a.localeCompare(b));
-  const out: string[] = [];
-  for (const name of entries) {
-    if (name.startsWith(".")) continue;
-    const full = join(dir, name);
-    const st = statSync(full);
-    if (st.isDirectory()) {
-      out.push(...walkRegularFiles(full));
-    } else if (st.isFile()) {
-      out.push(full);
-    }
-  }
-  return out;
-}
+type PublishFileInput = string | (Artifact & { caption?: string });
 
-type PublishFileInput = string | { file: string; description?: string | undefined; caption?: string | undefined };
-
-function collectPublishArtifacts(root: string, files?: readonly PublishFileInput[], dir?: string): Artifact[] {
-  const out: Artifact[] = [];
-  const seen = new Set<string>();
-
-  const pushFile = (file: string, description?: string): void => {
-    if (seen.has(file)) return;
-    seen.add(file);
-    out.push({ file, ...(description !== undefined ? { description } : {}) });
-  };
-
-  for (const entry of files ?? []) {
-    const parsed =
-      typeof entry === "string"
-        ? parseArtifactArg(entry)
-        : {
-            file: entry.file,
-            ...((entry.description ?? entry.caption) !== undefined ? { description: entry.description ?? entry.caption } : {}),
-          };
-    const resolved = resolve(root, parsed.file);
-    if (!existsSync(resolved)) {
-      throw new Error(`File or directory not found: ${parsed.file}`);
-    }
-    const st = statSync(resolved);
-    if (st.isDirectory()) {
-      for (const f of walkRegularFiles(resolved)) {
-        pushFile(f, parsed.description);
+function collectPublishArtifacts(root: string, files: readonly PublishFileInput[] = [], dir?: string): Artifact[] {
+  const items = new Map<string, Artifact>();
+  function add(file: string, description?: string, requireDir = false) {
+    const stat = statSync(file, { throwIfNoEntry: false });
+    if (!stat) throw new Error(`File or directory not found: ${file}`);
+    if (stat.isDirectory()) {
+      for (const name of readdirSync(file).sort((a, b) => a.localeCompare(b))) {
+        if (!name.startsWith(".")) add(join(file, name), description);
       }
-    } else {
-      pushFile(resolved, parsed.description);
+    } else if (requireDir) {
+      throw new Error(`Not a directory: ${file}`);
+    } else if (stat.isFile() && !items.has(file)) {
+      items.set(file, description === undefined ? { file } : { file, description });
     }
   }
-
-  if (dir !== undefined) {
-    const resolvedDir = resolve(root, dir);
-    if (!existsSync(resolvedDir)) {
-      throw new Error(`Directory not found: ${dir}`);
-    }
-    if (!statSync(resolvedDir).isDirectory()) {
-      throw new Error(`Not a directory: ${dir}`);
-    }
-    for (const f of walkRegularFiles(resolvedDir)) {
-      pushFile(f);
-    }
+  for (const entry of files) {
+    const { file, description, caption }: Artifact & { caption?: string } = typeof entry === "string" ? parseArtifactArg(entry) : entry;
+    add(resolve(root, file), description ?? caption);
   }
-
-  return out;
+  if (dir) add(resolve(root, dir), undefined, true);
+  return [...items.values()];
 }
 
 function resolveConfiguredPath(value: string, base: string): string {
   return value === "~" || value.startsWith("~/") ? value : resolve(base, value);
 }
 
-interface ActiveRequestEntry {
-  cancelled: boolean;
-  controller: AbortController;
-  stopProgress: () => void;
-}
-
 export interface McpServerOptions {
+  /** Concurrent phone boots, verifications and open interactive phones in this worker. */
+  maxPhones?: number;
   /** Input stream for newline-delimited JSON-RPC requests. Defaults to `process.stdin`. */
   input?: Readable;
   /** Output stream for newline-delimited JSON-RPC responses. Defaults to `process.stdout`. */
@@ -364,46 +202,49 @@ export interface McpServerOptions {
   cacheFetch?: typeof fetch;
 }
 
-/** Zero-dependency concurrent newline-delimited JSON-RPC 2.0 MCP stdio server backed by `agenthaul.config.*`. */
-export class McpServer {
-  readonly #config: AgenthaulConfig;
-  readonly #ctx: Ctx;
-  readonly #input: Readable;
-  readonly #output: Writable;
-  readonly #handleSignals: boolean;
-  readonly #version: string;
-  readonly #progressHeartbeatMs: number;
-  readonly #progressThrottleMs: number;
+export async function runStdio(server: Server, { input, output, handleSignals = true }: McpServerOptions = {}) {
+  const closed = new Promise<void>(done => { server.onclose = done; });
+  const stop = () => { void server.close(); };
+  if (handleSignals) {
+    process.once("SIGTERM", stop);
+    process.once("SIGINT", stop);
+  }
+  try {
+    await server.connect(new StdioServerTransport(input, output));
+    await closed;
+  } finally {
+    process.off("SIGTERM", stop);
+    process.off("SIGINT", stop);
+  }
+}
+
+export class McpServer extends SdkServer {
+  readonly #options: McpServerOptions;
   readonly #syncWaitMs: number;
-  readonly #githubOptions: GitHubOptions | undefined;
-  readonly #cacheFetch: typeof fetch | undefined;
-  readonly #tools = new Map<string, RegisteredTool>();
+  #bootingPhones = 0;
   readonly #activePhones = new Map<string, Phone>();
-  readonly #inFlightMachines = new Map<string, Machine>();
+  // Foreground calls also own machines, but only detached jobs belong in the client-visible history.
+  readonly #running = new Set<BackgroundJob>();
   readonly #jobs = new Map<string, BackgroundJob>();
   readonly #phoneLocks = new Map<string, Promise<void>>();
-  readonly #activeRequests = new Map<string | number, ActiveRequestEntry>();
   #cleanupPromise: Promise<void> | undefined;
   #shuttingDown = false;
 
   constructor(config: AgenthaulConfig, ctx: Ctx, options: McpServerOptions = {}) {
-    this.#config = config;
-    this.#ctx = ctx;
-    this.#input = options.input ?? process.stdin;
-    this.#output = options.output ?? process.stdout;
-    this.#handleSignals = options.handleSignals ?? true;
-    this.#version = options.version ?? packageVersion();
-    this.#progressHeartbeatMs = options.progressHeartbeatMs ?? DEFAULT_PROGRESS_HEARTBEAT_MS;
-    this.#progressThrottleMs = options.progressThrottleMs ?? DEFAULT_PROGRESS_THROTTLE_MS;
+    super({ name: "agenthaul", version: options.version ?? packageVersion() });
+    this.#options = options;
     this.#syncWaitMs = options.syncWaitMs ?? DEFAULT_SYNC_WAIT_SECONDS * 1000;
-    this.#githubOptions = options.github;
-    this.#cacheFetch = options.cacheFetch;
-    this.#registerTools();
+    registerSkills(this);
+    this.#registerTools(config, ctx);
   }
 
-  #writeMessage(message: JsonRpcResponse | JsonRpcNotification): void {
-    if (this.#output.writableEnded || this.#output.destroyed) return;
-    this.#output.write(`${JSON.stringify(message)}\n`);
+  async start() {
+    try {
+      await runStdio(this.server, this.#options);
+    } finally {
+      this.#shuttingDown = true;
+      await this.cleanup();
+    }
   }
 
   /**
@@ -411,37 +252,26 @@ export class McpServer {
    * while allowing operations on different phones and unrelated tools to run concurrently.
    */
   async #withPhoneLock<T>(id: string, fn: () => Promise<T>): Promise<T> {
-    const prev = this.#phoneLocks.get(id) ?? Promise.resolve();
-    let release!: () => void;
-    const next = new Promise<void>((r) => {
-      release = r;
-    });
-    const tail = prev.catch(() => undefined).then(() => next);
+    const previous = this.#phoneLocks.get(id) ?? Promise.resolve();
+    const result = previous.then(fn);
+    const tail = result.then(() => {}, () => {});
     this.#phoneLocks.set(id, tail);
-    await prev.catch(() => undefined);
     try {
-      return await fn();
+      return await result;
     } finally {
-      release();
-      if (this.#phoneLocks.get(id) === tail) {
-        this.#phoneLocks.delete(id);
-      }
+      if (this.#phoneLocks.get(id) === tail) this.#phoneLocks.delete(id);
     }
   }
 
-  async #trackMachines<T>(fn: (onMachine: (machine: Machine) => void) => Promise<T>): Promise<T> {
-    const ownedIds = new Set<string>();
-    const onMachine = (machine: Machine): void => {
-      if (!machine.owned) return;
-      ownedIds.add(machine.id);
-      this.#inFlightMachines.set(machine.id, machine);
-    };
+  async #withPhoneSlot(fn: () => Promise<McpToolResult>): Promise<McpToolResult> {
+    if (this.#activePhones.size + this.#bootingPhones >= (this.#options.maxPhones ?? Infinity)) {
+      return jsonText({ ok: false, error: "Phone limit reached. List open phones with agenthaul_phone_session (action: list), reuse one or wait." }, true);
+    }
+    this.#bootingPhones++;
     try {
-      return await fn(onMachine);
+      return await fn();
     } finally {
-      for (const id of ownedIds) {
-        this.#inFlightMachines.delete(id);
-      }
+      this.#bootingPhones--;
     }
   }
 
@@ -455,19 +285,13 @@ export class McpServer {
         job.recent.shift();
       }
     }
-    for (const listener of job.progressListeners) {
-      listener(cleaned, isDetail);
+    for (const listener of job.listeners) {
+      if (isDetail) listener.detail(cleaned);
+      else listener.emit(cleaned);
     }
   }
 
-  #jobSnapshot(job: BackgroundJob): {
-    jobId: string;
-    tool: string;
-    status: JobStatus;
-    stage: string;
-    elapsedMs: number;
-    recent: string[];
-  } {
+  #jobSnapshot(job: BackgroundJob) {
     return {
       jobId: job.id,
       tool: job.tool,
@@ -487,151 +311,125 @@ export class McpServer {
     }
   }
 
-  #createBackgroundJob(
-    tool: RegisteredTool,
-    args: unknown,
-    initialListener?: (message: string, isDetail: boolean) => void,
-  ): BackgroundJob {
+  #createBackgroundJob(name: string, run: (ctx: ToolCallContext) => Promise<McpToolResult>, listener: ProgressReporter): BackgroundJob {
     const id = `job-${randomUUID().slice(0, 8)}`;
     const controller = new AbortController();
     const job: BackgroundJob = {
       id,
-      tool: tool.name,
+      tool: name,
       startedAt: performance.now(),
       finishedAt: undefined,
       status: "running",
-      stage: `Starting ${tool.name}...`,
+      stage: `Starting ${name}...`,
       recent: [],
       result: undefined,
       controller,
       completion: Promise.resolve(),
-      waiters: new Set(),
-      progressListeners: new Set(initialListener ? [initialListener] : []),
+      listeners: new Set([listener]),
+      machines: new Set(),
     };
-    let stopped = false;
-    const progress: ProgressReporter = {
-      emit: (message) => {
-        if (!stopped) this.#recordJobStage(job, message, false);
-      },
-      detail: (line) => {
-        if (!stopped) this.#recordJobStage(job, line, true);
-      },
-      stop: () => {
-        stopped = true;
-      },
+    const progress = {
+      emit: (message: string) => this.#recordJobStage(job, message, false),
+      detail: (line: string) => this.#recordJobStage(job, line, true),
     };
-    job.completion = (async () => {
-      try {
-        const result = await tool.handler(args, { progress, signal: controller.signal });
-        if (controller.signal.aborted) {
-          job.status = "cancelled";
-        } else {
-          job.result = result;
-          job.status = "done";
-        }
-      } catch (error) {
-        if (controller.signal.aborted) {
-          job.status = "cancelled";
-        } else {
-          job.result = jsonText(errorMessage(error), true);
-          job.status = "done";
-        }
-      } finally {
-        progress.stop();
+    this.#running.add(job);
+    job.completion = run({
+      progress, signal: controller.signal,
+      onMachine: machine => { if (machine.owned) job.machines.add(machine); },
+    })
+      .catch(error => jsonText(errorMessage(error), true))
+      .then(result => {
+        job.status = controller.signal.aborted ? "cancelled" : "done";
+        if (job.status === "done") job.result = result;
         job.finishedAt = performance.now();
-        for (const wake of job.waiters) wake();
-        job.waiters.clear();
-        job.progressListeners.clear();
-        if (this.#jobs.has(job.id)) {
-          this.#pruneFinishedJobs();
-        }
-      }
-    })();
+        this.#running.delete(job);
+        job.listeners.clear();
+        job.machines.clear();
+        if (this.#jobs.has(job.id)) this.#pruneFinishedJobs();
+      });
     return job;
   }
 
-  #waitForJob(job: BackgroundJob, waitMs: number, signal: AbortSignal): Promise<void> {
-    if (job.status !== "running" || waitMs <= 0 || signal.aborted) {
-      return Promise.resolve();
-    }
-    return new Promise<void>((resolveWait) => {
-      if (job.status !== "running" || signal.aborted) {
-        resolveWait();
-        return;
-      }
-      const done = (): void => {
-        clearTimeout(timer);
-        job.waiters.delete(done);
-        signal.removeEventListener("abort", done);
-        resolveWait();
-      };
-      const timer = setTimeout(done, waitMs);
-      timer.unref?.();
-      job.waiters.add(done);
-      signal.addEventListener("abort", done, { once: true });
-    });
+  async #waitForJob(job: BackgroundJob, waitMs: number, signal: AbortSignal) {
+    if (job.status !== "running" || waitMs <= 0) return;
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(waitMs)]);
+    await raceAbort(job.completion, deadline).catch(() => {});
   }
 
-  #startBackgroundJob(tool: RegisteredTool, args: unknown): McpToolResult {
-    if (this.#shuttingDown) {
-      return jsonText({ ok: false, error: "MCP server is shutting down." }, true);
-    }
-    const job = this.#createBackgroundJob(tool, args);
-    this.#jobs.set(job.id, job);
-    return jsonText({
-      ok: true,
-      jobId: job.id,
-      tool: job.tool,
-      status: job.status,
-      stage: job.stage,
-      elapsedMs: Math.round(performance.now() - job.startedAt),
-    });
+  #jobResult(job: BackgroundJob) {
+    if (job.status === "cancelled") return jsonText({ ok: false, ...this.#jobSnapshot(job), error: "Job cancelled." }, true);
+    return job.result ?? jsonText({ ok: true, ...this.#jobSnapshot(job) });
   }
 
-  #register<S extends z.ZodType>(
+  #register<T>(
     name: string,
     description: string,
-    schema: S,
-    handler: (args: z.infer<S>, callCtx: ToolCallContext) => Promise<McpToolResult>,
+    schema: z.ZodType<T>,
+    handler: (args: T, callCtx: ToolCallContext) => Promise<McpToolResult>,
     supportsAsync = false,
   ): void {
     const defaultWaitLabel =
       this.#syncWaitMs >= 1000 ? `${Math.round(this.#syncWaitMs / 1000)}s` : `${this.#syncWaitMs}ms`;
-    this.#tools.set(name, {
-      name,
+    this.registerTool(name, {
       description: supportsAsync
         ? `${description} Automatically detaches into a background job after \`waitSeconds\` (default ${defaultWaitLabel}, max ${MAX_JOB_WAIT_SECONDS}s) and returns \`{ status: "running", jobId }\` to avoid MCP client RPC timeouts (e.g. 180s). Pass \`async: true\` to return a \`jobId\` immediately and poll with \`agenthaul_job\` instead of falling back to the CLI.`
         : description,
-      inputSchema: zodToInputSchema(schema),
-      schema,
-      ...(supportsAsync ? { supportsAsync: true } : {}),
-      handler: (args, callCtx) => handler(args as z.infer<S>, callCtx),
+      inputSchema: schema,
+    }, async (args, { mcpReq }) => {
+      const { signal } = mcpReq;
+      signal.throwIfAborted();
+      const progress = reportProgress(mcpReq, name, this.#options);
+      try {
+        if (!supportsAsync) return await handler(args, { progress, signal });
+        const { async, waitSeconds } = args as { async?: boolean; waitSeconds?: number };
+        const waitMs = async ? 0 : waitSeconds === undefined ? this.#syncWaitMs : Math.round(waitSeconds * 1000);
+        const job = this.#createBackgroundJob(name, ctx => handler(args, ctx), progress);
+        const cancel = () => job.controller.abort(signal.reason);
+        signal.addEventListener("abort", cancel, { once: true });
+        try {
+          if (waitMs > 0) await this.#waitForJob(job, waitMs, signal);
+        } finally {
+          signal.removeEventListener("abort", cancel);
+          job.listeners.delete(progress);
+        }
+        if (signal.aborted) await job.completion;
+        if (job.status !== "running") return this.#jobResult(job);
+        this.#jobs.set(job.id, job);
+        if (!waitMs) return this.#jobResult(job);
+        return jsonText({
+          ok: true, ...this.#jobSnapshot(job), backgrounded: true,
+          message: `Still running after ${waitMs}ms. Call agenthaul_job({ action: "wait", id: "${job.id}" }) or cancel with action "cancel".`,
+        });
+      } finally {
+        progress.stop();
+      }
     });
   }
 
-  #registerTools(): void {
-    const config = this.#config;
-    const ctx = this.#ctx;
+  #registerTools(config: AgenthaulConfig, ctx: Ctx): void {
     const defaultSyncWaitSeconds = Math.round(this.#syncWaitMs / 1000);
+    const text = z.string().min(1);
+    const strings = z.array(text);
+    const publishFields = {
+      pr: z.number().int().positive().exactOptional(),
+      sink: text.exactOptional(),
+      title: text.exactOptional(),
+      prefix: text.exactOptional(),
+    };
+    const waitSeconds = z.number().min(0).max(MAX_JOB_WAIT_SECONDS).optional();
     const asyncFields = {
-      async: z
-        .boolean()
-        .optional()
-        .describe("Return a jobId immediately and poll with agenthaul_job instead of waiting."),
-      waitSeconds: z
-        .number()
-        .min(0)
-        .max(MAX_JOB_WAIT_SECONDS)
-        .optional()
-        .describe(
-          `Soft wait budget in seconds before detaching into a background job (default ${defaultSyncWaitSeconds}, max ${MAX_JOB_WAIT_SECONDS}).`,
-        ),
+      async: z.boolean().optional().describe("Return a jobId immediately and poll with agenthaul_job instead of waiting."),
+      waitSeconds: waitSeconds.describe(`Soft wait budget in seconds before detaching into a background job (default ${defaultSyncWaitSeconds}, max ${MAX_JOB_WAIT_SECONDS}).`),
+    };
+    const syncOptions = (skipSecretScan?: boolean) => {
+      const sync = skipSecretScan ? { ...config.sync, secretScan: false } : config.sync;
+      return { ...(sync && { sync }), ...(config.cache && { cache: config.cache }) };
     };
 
     if (config.check) {
       const checkConfig = config.check;
       const checkSchema = z.object({
-        steps: z.array(z.string().min(1)).optional(),
+        steps: strings.exactOptional(),
         skipSecretScan: z.boolean().optional(),
         ...asyncFields,
       });
@@ -639,182 +437,138 @@ export class McpServer {
         "agenthaul_check",
         `Run configured repository checks remotely (${Object.keys(checkConfig.steps).join(", ")}). Prefer \`async: true\` for multi-step or cold-cache runs.`,
         checkSchema,
-        async (args, { progress, signal }) =>
-          this.#trackMachines(async (onMachine) => {
-            const stepList = (args.steps?.length ? args.steps : (checkConfig.defaultSteps ?? Object.keys(checkConfig.steps))).join(", ");
-            progress.emit(`Starting remote check (${stepList})...`);
-            const sync = args.skipSecretScan ? { ...config.sync, secretScan: false } : config.sync;
-            const r = await runCheck(checkConfig, ctx, args.steps ?? [], {
-              ...(sync !== undefined ? { sync } : {}),
-              ...(config.cache !== undefined ? { cache: config.cache } : {}),
-              signal,
-              onMachine,
-              onOutput: (text) => {
-                process.stderr.write(text);
-                for (const line of text.split(/\r?\n/)) {
-                  const trimmed = line.trim();
-                  if (!trimmed || line.startsWith("    ")) continue;
-                  progress.emit(trimmed);
-                }
-              },
-            });
-            return jsonText({ ok: r.ok, steps: r.steps, logsDir: r.logs }, !r.ok);
-          }),
+        async (args, { progress, ...job }) => {
+          const stepList = (args.steps?.length ? args.steps : (checkConfig.defaultSteps ?? Object.keys(checkConfig.steps))).join(", ");
+          progress.emit(`Starting remote check (${stepList})...`);
+          const r = await runCheck(checkConfig, ctx, args.steps ?? [], {
+            ...syncOptions(args.skipSecretScan),
+            ...job,
+            onOutput: (output) => {
+              process.stderr.write(output);
+              for (const line of output.split(/\r?\n/)) {
+                const trimmed = line.trim();
+                if (!trimmed || line.startsWith("    ")) continue;
+                progress.emit(trimmed);
+              }
+            },
+          });
+          return jsonText({ ok: r.ok, steps: r.steps, logsDir: r.logs }, !r.ok);
+        },
         true,
       );
     }
 
-    if (config.run || config.check) {
-      const spec = config.run?.machine ?? config.check?.machine;
-      if (spec) {
-        const runSchema = z.object({
-          command: z.string().min(1),
-          artifacts: z.array(z.string().min(1)).optional(),
-          out: z.string().min(1).optional(),
-          timeoutMinutes: z.number().int().positive().optional(),
-          skipSecretScan: z.boolean().optional(),
-          ...asyncFields,
-        });
-        this.#register(
-          "agenthaul_run",
-          "Run an arbitrary shell command in the uploaded repository working tree on a remote machine. Prefer `async: true` for builds, installs, or long-running commands.",
-          runSchema,
-          async (args, { progress, signal }) =>
-            this.#trackMachines(async (onMachine) => {
-              progress.emit("Starting remote command...");
-              const env: Record<string, string> = {};
-              for (const name of config.run?.forwardEnv ?? []) {
-                const v = ctx.env(name);
-                if (v !== undefined) env[name] = v;
-              }
-              const lines: string[] = [];
-              const artifactsDir = args.artifacts?.length ? resolve(args.out ?? "agenthaul-artifacts") : undefined;
-              const sync = args.skipSecretScan ? { ...config.sync, secretScan: false } : config.sync;
-              const code = await runRemote(spec, ctx, {
-                command: args.command,
-                ...(args.artifacts !== undefined ? { artifacts: args.artifacts } : {}),
-                ...(args.out !== undefined ? { out: args.out } : {}),
-                timeoutMinutes: args.timeoutMinutes ?? config.run?.timeoutMinutes ?? 30,
-                env,
-                ...(sync !== undefined ? { sync } : {}),
-                ...(config.cache !== undefined ? { cache: config.cache } : {}),
-                signal,
-                onMachine,
-                onLine: (line) => {
-                  lines.push(line);
-                  process.stderr.write(`${line}\n`);
-                  progress.detail(line);
-                },
-              });
-              return jsonText(
-                {
-                  ok: code === 0,
-                  code,
-                  output: lines.join("\n"),
-                  ...(artifactsDir !== undefined ? { artifactsDir } : {}),
-                },
-                code !== 0,
-              );
-            }),
-          true,
-        );
-      }
+    const runMachine = config.run?.machine ?? config.check?.machine;
+    if (runMachine) {
+      const runSchema = z.object({
+        command: text,
+        artifacts: strings.exactOptional(),
+        out: text.exactOptional(),
+        timeoutMinutes: z.number().int().positive().optional(),
+        skipSecretScan: z.boolean().optional(),
+        ...asyncFields,
+      });
+      this.#register(
+        "agenthaul_run",
+        "Run an arbitrary shell command in the uploaded repository working tree on a remote machine. Prefer `async: true` for builds, installs, or long-running commands.",
+        runSchema,
+        async (args, { progress, ...job }) => {
+          progress.emit("Starting remote command...");
+          const env: Record<string, string> = {};
+          for (const name of config.run?.forwardEnv ?? []) {
+            const v = ctx.env(name);
+            if (v !== undefined) env[name] = v;
+          }
+          const lines: string[] = [];
+          const code = await runRemote(runMachine, ctx, {
+            ...syncOptions(args.skipSecretScan),
+            ...args,
+            timeoutMinutes: args.timeoutMinutes ?? config.run?.timeoutMinutes ?? 30,
+            env,
+            ...job,
+            onLine: (line) => {
+              lines.push(line);
+              process.stderr.write(`${line}\n`);
+              progress.detail(line);
+            },
+          });
+          const artifactsDir = args.artifacts?.length ? resolve(args.out ?? "agenthaul-artifacts") : undefined;
+          return jsonText({ ok: code === 0, code, output: lines.join("\n"), artifactsDir }, code !== 0);
+        },
+        true,
+      );
     }
 
     if (config.phone) {
       const phoneConfig = config.phone;
 
-      const phoneVerifySchema = z.object({
-        flow: z.string().min(1).optional(),
-        steps: z.array(PhoneActStepSchema).optional(),
-        pr: z.number().int().positive().optional(),
-        sink: z.string().min(1).optional(),
-        title: z.string().min(1).optional(),
-        prefix: z.string().min(1).optional(),
-        failOn: z.array(z.string().min(1)).optional(),
-        out: z.string().min(1).optional(),
-        skipPrepare: z.boolean().optional(),
-        keepOnFailure: z.boolean().optional(),
-        args: z.record(z.string(), z.string()).optional(),
+      const prepareFields = {
+        skipPrepare: z.boolean().exactOptional(),
+        args: z.record(z.string(), z.string()).exactOptional(),
+      };
+      const interactiveSchema = z.object({
+        id: text,
         includeImages: z.boolean().optional(),
+        logcatFailOn: strings.exactOptional(),
+      });
+      const phoneVerifySchema = z.object({
+        flow: text.exactOptional(),
+        steps: z.array(PhoneActStepSchema).exactOptional(),
+        ...publishFields,
+        failOn: strings.exactOptional(),
+        out: text.exactOptional(),
+        keepOnFailure: z.boolean().exactOptional(),
+        includeImages: z.boolean().optional(),
+        ...prepareFields,
         ...asyncFields,
       });
       this.#register(
         "agenthaul_phone_verify",
         "Atomically boot a cloud Android phone, run prepare/act/Maestro/logcat checks, optionally publish screenshots, and destroy the VM (unless `keepOnFailure` is true and verification fails). Prefer `async: true` on slower providers, image rebuilds, or multi-flow suites.",
         phoneVerifySchema,
-        async (args, { progress, signal }) =>
-          this.#trackMachines(async (onMachine) => {
-            const r = await phoneVerify(config, ctx, {
-              ...(args.flow !== undefined ? { flow: args.flow } : {}),
-              ...(args.steps !== undefined ? { steps: args.steps } : {}),
-              ...(args.pr !== undefined ? { pr: args.pr } : {}),
-              ...(args.sink !== undefined ? { sink: args.sink } : {}),
-              ...(args.title !== undefined ? { title: args.title } : {}),
-              ...(args.prefix !== undefined ? { prefix: args.prefix } : {}),
-              ...(args.failOn !== undefined ? { failOn: args.failOn } : {}),
-              ...(args.out !== undefined ? { out: args.out } : {}),
-              ...(args.skipPrepare !== undefined ? { skipPrepare: args.skipPrepare } : {}),
-              ...(args.keepOnFailure !== undefined ? { keepOnFailure: args.keepOnFailure } : {}),
-              ...(args.args !== undefined ? { args: args.args } : {}),
-              onProgress: (message) => progress.emit(message),
-              signal,
-              onMachine,
-            });
-            const summary = {
-              ok: r.ok,
-              outDir: r.outDir,
-              runId: r.runId,
-              ...(r.kept && r.machineId !== undefined ? { kept: true, machineId: r.machineId } : {}),
-              ...(r.act !== undefined
-                ? {
-                    act: {
-                      ok: r.act.ok,
-                      completed: r.act.completed,
-                      ...(r.act.ui !== undefined ? { ui: r.act.ui } : {}),
-                      ...(r.act.error !== undefined ? { error: r.act.error } : {}),
-                    },
-                  }
-                : {}),
-              ...(r.maestro !== undefined ? { maestro: r.maestro } : {}),
-              ...(r.logcat !== undefined ? { logcat: r.logcat } : {}),
-              screenshots: r.shots.map((s) => ({
-                path: s.path,
-                ...(s.caption !== undefined ? { caption: s.caption } : {}),
-              })),
-              ...(r.published !== undefined ? { published: r.published } : {}),
-              ...(r.prCommentUrl !== undefined ? { prCommentUrl: r.prCommentUrl } : {}),
-              ...(r.error !== undefined ? { error: r.error } : {}),
-            };
-            const content: McpContentBlock[] = [{ type: "text", text: JSON.stringify(summary, null, 2) }];
-            appendShotImages(content, r.shots, args.includeImages !== false);
-            return { content, ...(!r.ok ? { isError: true } : {}) };
+        async (args, { progress, ...job }) =>
+          this.#withPhoneSlot(async () => {
+            const { shots, act, ...summary } = await phoneVerify(config, ctx, { ...args, onProgress: progress.emit, ...job });
+            return phoneResult({
+              ...summary,
+              act: act && { ok: act.ok, completed: act.completed, ui: act.ui, error: act.error },
+            }, shots, args.includeImages);
           }),
         true,
       );
 
+      const usePhone = (id: string, signal: AbortSignal, run: (phone: Phone) => Promise<McpToolResult>) =>
+        this.#withPhoneLock(id, async () => {
+          signal.throwIfAborted();
+          const tracked = this.#activePhones.get(id);
+          if (tracked) return run(tracked);
+          const phone = await raceResource(phoneAt(phoneConfig, ctx, id), signal, p => p.machine.close());
+          try {
+            return await run(phone);
+          } finally {
+            await phone.machine.close();
+          }
+        });
+
       const phoneSessionSchema = z.object({
-        action: z.enum(["up", "down"]),
-        id: z.string().min(1).optional(),
-        skipPrepare: z.boolean().optional(),
-        args: z.record(z.string(), z.string()).optional(),
+        action: z.enum(["up", "down", "list"]),
+        id: text.exactOptional(),
+        ...prepareFields,
         ...asyncFields,
       });
       this.#register(
         "agenthaul_phone_session",
-        "Start (`up`) or destroy (`down`) an interactive cloud Android phone session. Open phones are auto-destroyed when the MCP session ends. Prefer `async: true` for `up` when booting cold or rebuilding images.",
+        "Start (`up`), list (`list`) or destroy (`down`) interactive cloud Android phones. Open phones are shared by clients of this worker until explicitly closed or the worker exits. Prefer `async: true` for `up` when booting cold or rebuilding images.",
         phoneSessionSchema,
-        async (args, { progress, signal }) => {
+        async (args, { progress, ...job }) => {
+          if (args.action === "list") {
+            return jsonText({ ok: true, ids: this.activePhoneIds(), booting: this.#bootingPhones });
+          }
           if (args.action === "up") {
-            return this.#trackMachines(async (onMachine) => {
+            return this.#withPhoneSlot(async () => {
               progress.emit("Booting cloud phone...");
-              const phone = await phoneUp(phoneConfig, ctx, {
-                ...(args.skipPrepare !== undefined ? { skipPrepare: args.skipPrepare } : {}),
-                ...(args.args !== undefined ? { args: args.args } : {}),
-                signal,
-                onMachine,
-              });
-              if (this.#shuttingDown || signal.aborted) {
+              const phone = await phoneUp(phoneConfig, ctx, { ...args, ...job });
+              if (this.#shuttingDown || job.signal.aborted) {
                 await phone.machine.destroy().catch(() => undefined);
                 return jsonText({ ok: false, action: "up", error: "MCP server is shutting down." }, true);
               }
@@ -826,148 +580,69 @@ export class McpServer {
           if (!args.id) {
             return jsonText({ ok: false, error: 'Missing required "id" for action "down".' }, true);
           }
-          const phoneId = args.id;
-          return this.#withPhoneLock(phoneId, async () => {
-            progress.emit(`Destroying cloud phone (${phoneId})...`);
-            const tracked = this.#activePhones.get(phoneId);
-            if (tracked) {
-              this.#activePhones.delete(phoneId);
-              await tracked.machine.destroy();
-            } else {
-              const attached = await phoneAt(phoneConfig, ctx, phoneId);
-              try {
-                await attached.machine.destroy();
-              } finally {
-                await attached.machine.close();
-              }
-            }
-            return jsonText({ ok: true, action: "down", id: phoneId });
+          const id = args.id;
+          return usePhone(id, job.signal, async phone => {
+            progress.emit(`Destroying cloud phone (${id})...`);
+            await phone.machine.destroy();
+            this.#activePhones.delete(id);
+            return jsonText({ ok: true, action: "down", id });
           });
         },
         true,
       );
 
-      const phoneActSchema = z.object({
-        id: z.string().min(1),
-        steps: z.array(PhoneActStepSchema).min(1),
-        includeImages: z.boolean().optional(),
-        logcatFailOn: z.array(z.string().min(1)).optional(),
+      const runInteractive = (
+        args: z.infer<typeof interactiveSchema>,
+        { progress, signal }: ToolCallContext,
+        field: "shots" | "screenshots",
+        run: (phone: Phone) => Promise<{ ok: boolean; shots: PhoneShot[]; error?: string }>,
+      ) => usePhone(args.id, signal, async phone => {
+        const { shots, ...result } = await run(phone);
+        if (!args.logcatFailOn?.length) return phoneResult(result, shots, args.includeImages, field);
+        progress.emit("Checking React Native logcat...");
+        const logcat = await raceAbort(phone.logcat(args.logcatFailOn), signal);
+        const hits = logcat.hits.length;
+        const errors = [result.error, hits ? `Found ${hits} logcat line(s) matching logcatFailOn.` : undefined];
+        return phoneResult({
+          ...result, logcat, ok: result.ok && !hits, error: errors.filter(Boolean).join(" ") || undefined,
+        }, shots, args.includeImages, field);
       });
+
       this.#register(
         "agenthaul_phone_act",
         "Run a batch of UI/adb/screenshot steps on an open cloud Android phone, returning the latest UI tree and inline PNG screenshots.",
-        phoneActSchema,
-        async (args, { progress }) =>
-          this.#withPhoneLock(args.id, async () => {
-            progress.emit(`Running ${args.steps.length} step(s) on phone ${args.id}...`);
-            const tracked = this.#activePhones.get(args.id);
-            const phone = tracked ?? (await phoneAt(phoneConfig, ctx, args.id));
-            try {
-              const act = await phone.act(args.steps);
-              let logcat: { text: string; hits: string[] } | undefined;
-              if (args.logcatFailOn?.length) {
-                progress.emit("Checking React Native logcat...");
-                logcat = await phone.logcat(args.logcatFailOn);
-              }
-              const logcatFailed = Boolean(logcat && logcat.hits.length > 0);
-              const ok = act.ok && !logcatFailed;
-              const errors: string[] = [];
-              if (act.error) errors.push(act.error);
-              if (logcatFailed && logcat) {
-                errors.push(`Found ${logcat.hits.length} logcat line(s) matching logcatFailOn.`);
-              }
-              const summary = {
-                ok,
-                completed: act.completed,
-                ...(act.ui !== undefined ? { ui: act.ui } : {}),
-                shots: act.shots.map((s) => ({
-                  path: s.path,
-                  ...(s.caption !== undefined ? { caption: s.caption } : {}),
-                })),
-                ...(logcat !== undefined ? { logcat } : {}),
-                ...(errors.length ? { error: errors.join(" ") } : {}),
-              };
-              const content: McpContentBlock[] = [{ type: "text", text: JSON.stringify(summary, null, 2) }];
-              appendShotImages(content, act.shots, args.includeImages !== false);
-              return { content, ...(!ok ? { isError: true } : {}) };
-            } finally {
-              if (!tracked) await phone.machine.close();
-            }
-          }),
+        interactiveSchema.extend({ steps: z.array(PhoneActStepSchema).min(1) }),
+        async (args, call) => runInteractive(args, call, "shots", async phone => {
+          call.progress.emit(`Running ${args.steps.length} step(s) on phone ${args.id}...`);
+          return phone.act(args.steps);
+        }),
       );
-
-      const phoneMaestroSchema = z.object({
-        id: z.string().min(1),
-        flow: z.string().min(1).optional(),
-        out: z.string().min(1).optional(),
-        includeImages: z.boolean().optional(),
-        logcatFailOn: z.array(z.string().min(1)).optional(),
-        ...asyncFields,
-      });
       this.#register(
         "agenthaul_phone_maestro",
         "Run a Maestro flow or suite on an open cloud Android phone session, returning captured screenshots inline and optional logcat checks. Prefer `async: true` for multi-flow suites.",
-        phoneMaestroSchema,
-        async (args, { progress, signal }) =>
-          this.#withPhoneLock(args.id, async () => {
-            progress.emit(`Running Maestro flows${args.flow ? ` (${args.flow})` : ""} on phone ${args.id}...`);
-            const tracked = this.#activePhones.get(args.id);
-            const phone = tracked ?? (await raceAbort(phoneAt(phoneConfig, ctx, args.id), signal));
-            try {
-              const outDir = args.out ? resolve(ctx.root, args.out) : mkdtempSync(join(tmpdir(), "agenthaul-phone-maestro-"));
-              mkdirSync(outDir, { recursive: true });
-              const maestro = await raceAbort(phone.maestro(args.flow, outDir), signal);
-              const shots: PhoneShot[] = maestro.files.map((file) => ({
-                path: file,
-                bytes: new Uint8Array(readFileSync(file)),
-              }));
-              let logcat: { text: string; hits: string[] } | undefined;
-              if (args.logcatFailOn?.length) {
-                progress.emit("Checking React Native logcat...");
-                logcat = await raceAbort(phone.logcat(args.logcatFailOn), signal);
-              }
-              const maestroOk = maestro.code === 0;
-              const logcatFailed = Boolean(logcat && logcat.hits.length > 0);
-              const ok = maestroOk && !logcatFailed;
-              const errors: string[] = [];
-              if (!maestroOk) {
-                errors.push(`Maestro exited with code ${maestro.code ?? "null"}.`);
-              }
-              if (logcatFailed && logcat) {
-                errors.push(`Found ${logcat.hits.length} logcat line(s) matching logcatFailOn.`);
-              }
-              const summary = {
-                ok,
-                id: args.id,
-                outDir,
-                maestro,
-                screenshots: shots.map((s) => ({ path: s.path })),
-                ...(logcat !== undefined ? { logcat } : {}),
-                ...(errors.length ? { error: errors.join(" ") } : {}),
-              };
-              const content: McpContentBlock[] = [{ type: "text", text: JSON.stringify(summary, null, 2) }];
-              appendShotImages(content, shots, args.includeImages !== false);
-              return { content, ...(!ok ? { isError: true } : {}) };
-            } finally {
-              if (!tracked) await phone.machine.close();
-            }
-          }),
+        interactiveSchema.extend({ flow: text.exactOptional(), out: text.exactOptional(), ...asyncFields }),
+        async (args, call) => runInteractive(args, call, "screenshots", async phone => {
+          call.progress.emit(`Running Maestro flows${args.flow ? ` (${args.flow})` : ""} on phone ${args.id}...`);
+          const outDir = args.out ? resolve(ctx.root, args.out) : mkdtempSync(join(tmpdir(), "agenthaul-phone-maestro-"));
+          mkdirSync(outDir, { recursive: true });
+          const maestro = await raceAbort(phone.maestro(args.flow, outDir), call.signal);
+          const shots = maestro.files.map(path => ({ path, bytes: readFileSync(path) }));
+          const ok = maestro.code === 0;
+          return {
+            ok, id: args.id, outDir, maestro, shots,
+            ...(!ok && { error: `Maestro exited with code ${maestro.code ?? "null"}.` }),
+          };
+        }),
         true,
       );
     }
 
-    if (config.check || config.run || config.phone) {
+    const hasMachines = Boolean(runMachine || config.phone);
+    if (hasMachines) {
       const jobSchema = z.object({
         action: z.enum(["wait", "cancel", "list"]),
-        id: z.string().min(1).optional(),
-        waitSeconds: z
-          .number()
-          .min(0)
-          .max(MAX_JOB_WAIT_SECONDS)
-          .optional()
-          .describe(
-            `Seconds to wait for completion (default ${DEFAULT_JOB_WAIT_SECONDS}, max ${MAX_JOB_WAIT_SECONDS}; 0 for an instant status check).`,
-          ),
+        id: text.exactOptional(),
+        waitSeconds: waitSeconds.describe(`Seconds to wait for completion (default ${DEFAULT_JOB_WAIT_SECONDS}, max ${MAX_JOB_WAIT_SECONDS}; 0 for an instant status check).`),
       });
       this.#register(
         "agenthaul_job",
@@ -987,62 +662,39 @@ export class McpServer {
           if (args.action === "cancel") {
             if (job.status === "running") {
               job.controller.abort("cancelled by agenthaul_job");
-              await Promise.race([
-                job.completion,
-                raceAbort(
-                  new Promise<void>((r) => {
-                    const t = setTimeout(r, JOB_CANCEL_WAIT_MS);
-                    t.unref?.();
-                  }),
-                  signal,
-                ).catch(() => undefined),
-              ]);
+              await this.#waitForJob(job, JOB_CANCEL_WAIT_MS, signal);
             }
             return jsonText({ ok: true, jobId: job.id, tool: job.tool, status: job.status === "running" ? "cancelled" : job.status });
           }
           const waitMs = Math.round((args.waitSeconds ?? DEFAULT_JOB_WAIT_SECONDS) * 1000);
           if (job.status === "running" && waitMs > 0) {
             progress.emit(job.stage);
-            const onProgress = (message: string, isDetail: boolean): void => {
-              if (isDetail) progress.detail(message);
-              else progress.emit(message);
-            };
-            job.progressListeners.add(onProgress);
+            job.listeners.add(progress);
             try {
               await this.#waitForJob(job, waitMs, signal);
             } finally {
-              job.progressListeners.delete(onProgress);
+              job.listeners.delete(progress);
             }
           }
-          if (job.status === "done" && job.result) {
-            return job.result;
-          }
-          if (job.status === "cancelled") {
-            return jsonText({ ok: false, ...this.#jobSnapshot(job), error: "Job cancelled." }, true);
-          }
-          return jsonText({ ok: true, ...this.#jobSnapshot(job) });
+          return this.#jobResult(job);
         },
       );
     }
 
-    const hasSinks = Boolean(config.sinks && Object.keys(config.sinks).length > 0);
-    if (hasSinks || config.phone || config.ios) {
+    if (Object.keys(config.sinks ?? {}).length || config.phone || config.ios) {
       const publishFileSchema = z.union([
-        z.string().min(1),
+        text,
         z.object({
-          file: z.string().min(1),
-          description: z.string().optional(),
-          caption: z.string().optional(),
+          file: text,
+          description: z.string().exactOptional(),
+          caption: z.string().exactOptional(),
         }),
       ]);
       const publishSchema = z.object({
         markdown: z.string().regex(/\S/).optional().describe("Finished PR comment with uploaded URLs. Supply pr and omit files and dir."),
         files: z.array(publishFileSchema).min(1).optional(),
-        dir: z.string().min(1).optional(),
-        sink: z.string().min(1).optional(),
-        pr: z.number().int().positive().optional(),
-        title: z.string().min(1).optional(),
-        prefix: z.string().min(1).optional(),
+        dir: text.exactOptional(),
+        ...publishFields,
         updateComment: z.boolean().optional(),
       });
       this.#register(
@@ -1052,7 +704,7 @@ export class McpServer {
         async (args, { progress }) => {
           const title = args.title ?? "Screenshots";
           const commentOptions = {
-            ...this.#githubOptions,
+            ...this.#options.github,
             ...(args.updateComment ? { update: true, marker: `<!-- agenthaul:publish:${title} -->` } : {}),
           };
           if (args.markdown !== undefined) {
@@ -1093,18 +745,17 @@ export class McpServer {
             prefix,
             published,
             markdown,
-            ...(prCommentUrl !== undefined ? { prCommentUrl } : {}),
+            prCommentUrl,
             jobSummary: addedJobSummary,
           });
         },
       );
     }
 
-    const hasMachines = specsFromConfig(config).length > 0;
     if (hasMachines) {
       const reapSchema = z.object({
-        dryRun: z.boolean().optional(),
-        all: z.boolean().optional(),
+        dryRun: z.boolean().exactOptional(),
+        all: z.boolean().exactOptional(),
       });
       this.#register(
         "agenthaul_reap",
@@ -1112,75 +763,49 @@ export class McpServer {
         reapSchema,
         async (args, { progress }) => {
           progress.emit(args.dryRun ? "Listing agenthaul machines..." : "Reaping agenthaul machines...");
-          const r = await reap(config, {
-            dryRun: args.dryRun ?? false,
-            all: args.all ?? false,
-          });
+          const r = await reap(config, args);
           return jsonText(r, r.errors.length > 0);
         },
       );
 
-      const probeJobs: ("check" | "run" | "phone")[] = [];
-      if (config.check) probeJobs.push("check");
-      if (config.run || config.check) probeJobs.push("run");
-      if (config.phone) probeJobs.push("phone");
-      const firstJob = probeJobs[0];
-      if (firstJob) {
-        const probeSchema = z.object({
-          job: z.enum([firstJob, ...probeJobs.slice(1)]),
-        });
-        this.#register(
-          "agenthaul_probe",
-          `Inspect capabilities (KVM, CPUs, memory, disk, tools) of a configured machine (${probeJobs.join(", ")}).`,
-          probeSchema,
-          async (args, { progress }) => {
-            const spec =
-              args.job === "phone"
-                ? config.phone?.machine
-                : args.job === "run"
-                  ? (config.run?.machine ?? config.check?.machine)
-                  : config.check?.machine;
-            if (!spec) {
-              return jsonText({ ok: false, error: `No ${args.job} machine configured.` }, true);
-            }
-            progress.emit(`Probing ${args.job} machine...`);
-            const machine = await acquire(spec, "probe");
-            try {
-              const caps = await probe(machine);
-              return jsonText({ provider: machine.provider.name, id: machine.id, ...caps });
-            } finally {
-              await (machine.owned ? machine.destroy().catch(() => undefined) : machine.close());
-            }
-          },
-        );
-      }
+      const machines = { check: config.check?.machine, run: runMachine, phone: config.phone?.machine };
+      const probeJobs = (["check", "run", "phone"] as const).filter(job => machines[job]);
+      this.#register(
+        "agenthaul_probe",
+        `Inspect capabilities (KVM, CPUs, memory, disk, tools) of a configured machine (${probeJobs.join(", ")}).`,
+        z.object({ job: z.enum(probeJobs) }),
+        async ({ job }, { progress }) => {
+          const spec = machines[job];
+          if (!spec) throw new Error(`No ${job} machine configured.`);
+          progress.emit(`Probing ${job} machine...`);
+          const machine = await acquire(spec, "probe");
+          try {
+            return jsonText({ provider: machine.provider.name, id: machine.id, ...await probe(machine) });
+          } finally {
+            await (machine.owned ? machine.destroy().catch(() => undefined) : machine.close());
+          }
+        },
+      );
     }
 
     if (hasMachines || config.usage !== undefined) {
       const usageSchema = z.object({
-        month: z.string().min(1).optional(),
-        all: z.boolean().optional(),
-        provider: z.string().min(1).optional(),
-        ledger: z.string().min(1).optional(),
+        month: text.exactOptional(),
+        all: z.boolean().exactOptional(),
+        provider: text.exactOptional(),
+        ledger: text.exactOptional(),
       });
       this.#register(
         "agenthaul_usage",
         "Summarize monthly machine-minutes and phone-hours from the local usage ledger against free-tier budgets.",
         usageSchema,
         async (args) => {
-          const ledgerPath = args.ledger
-            ? resolveConfiguredPath(args.ledger, ctx.root)
-            : config.usage?.ledgerPath
-              ? resolveConfiguredPath(config.usage.ledgerPath, ctx.root)
-              : undefined;
-          const summary = summarizeUsage({
-            ...(ledgerPath !== undefined ? { ledgerPath } : {}),
-            ...(args.month !== undefined ? { month: args.month } : {}),
-            ...(args.provider !== undefined ? { provider: args.provider } : {}),
-            ...(args.all !== undefined ? { all: args.all } : {}),
-            ...(config.usage !== undefined ? { config: config.usage } : {}),
-          });
-          return jsonText(summary);
+          const { ledger = config.usage?.ledgerPath, ...filters } = args;
+          return jsonText(summarizeUsage({
+            ...filters,
+            ...(ledger && { ledgerPath: resolveConfiguredPath(ledger, ctx.root) }),
+            ...(config.usage && { config: config.usage }),
+          }));
         },
       );
     }
@@ -1202,7 +827,7 @@ export class McpServer {
           progress.emit(`${args.probe ? "Probing" : "Checking"} remote cache...`);
           const result = await probeCache(cacheConfig, {
             roundtrip: args.probe ?? false,
-            ...(this.#cacheFetch !== undefined ? { fetch: this.#cacheFetch } : {}),
+            ...(this.#options.cacheFetch !== undefined ? { fetch: this.#options.cacheFetch } : {}),
           });
           return jsonText({ ...result, signed, allowAnonymous, envEnabled }, !result.ok);
         },
@@ -1210,29 +835,11 @@ export class McpServer {
     }
 
     for (const [key, tool] of Object.entries(config.tools ?? {})) {
-      const mcpName = `agenthaul_tool_${key}`;
-      const schema = tool.input ?? z.object({});
-      this.#tools.set(mcpName, {
-        name: mcpName,
-        description: tool.description,
-        inputSchema: zodToInputSchema(schema),
-        schema,
-        handler: async (args) => {
-          const result = await runCustomTool(tool, args, ctx, key);
-          if (result === undefined) return jsonText("ok");
-          return jsonText(result);
-        },
+      this.#register(`agenthaul_tool_${key}`, tool.description, tool.input ?? z.object({}), async args => {
+        const result = await tool.run(args, ctx);
+        return jsonText(result === undefined ? "ok" : result);
       });
     }
-  }
-
-  /** Tool definitions advertised by `tools/list`. */
-  listTools(): McpToolDefinition[] {
-    return [...this.#tools.values()].map(({ name, description, inputSchema }) => ({
-      name,
-      description,
-      inputSchema,
-    }));
   }
 
   /** Machine ids of ephemeral phones currently tracked by this MCP session. */
@@ -1243,16 +850,13 @@ export class McpServer {
   /** Abort running background jobs and destroy every open phone and in-flight ephemeral machine (idempotent). */
   async cleanup(): Promise<void> {
     if (this.#cleanupPromise) return this.#cleanupPromise;
-    const runningJobs: Promise<void>[] = [];
-    for (const job of this.#jobs.values()) {
-      if (job.status === "running") {
-        job.controller.abort("server shutting down");
-        runningJobs.push(job.completion);
-      }
-    }
+    const runningJobs = [...this.#running].map(job => {
+      job.controller.abort("server shutting down");
+      return job.completion;
+    });
     const phones = [...this.#activePhones.values()];
     this.#activePhones.clear();
-    if (!phones.length && !runningJobs.length && !this.#inFlightMachines.size) return;
+    if (!phones.length && !runningJobs.length) return;
     this.#cleanupPromise = (async () => {
       const destroyMachine = async (machine: Machine): Promise<void> => {
         try {
@@ -1261,22 +865,14 @@ export class McpServer {
           log(`Failed to destroy machine ${machine.id}: ${errorMessage(error)}`);
         }
       };
-      const jobWait = runningJobs.length
-        ? Promise.race([
-            Promise.allSettled(runningJobs),
-            new Promise<void>((r) => {
-              const t = setTimeout(r, JOB_CANCEL_WAIT_MS);
-              t.unref?.();
-            }),
-          ])
-        : Promise.resolve();
+      const jobWait = raceAbort(Promise.allSettled(runningJobs), AbortSignal.timeout(JOB_CANCEL_WAIT_MS));
       if (phones.length) {
         log(`Cleaning up ${phones.length} open phone session(s)...`);
       }
       await Promise.allSettled([...phones.map((phone) => destroyMachine(phone.machine)), jobWait]);
       const activeIds = new Set(phones.map((phone) => phone.machine.id));
-      const remaining = [...this.#inFlightMachines.values()].filter((m) => !activeIds.has(m.id));
-      this.#inFlightMachines.clear();
+      const remaining = [...this.#running].flatMap(job => [...job.machines]).filter(machine => !activeIds.has(machine.id));
+      for (const job of this.#running) job.machines.clear();
       if (remaining.length) {
         log(`Cleaning up ${remaining.length} in-flight ephemeral machine(s)...`);
         await Promise.allSettled(remaining.map((machine) => destroyMachine(machine)));
@@ -1284,306 +880,6 @@ export class McpServer {
       this.#cleanupPromise = undefined;
     })();
     return this.#cleanupPromise;
-  }
-
-  /** Handle a single newline-delimited JSON-RPC 2.0 line; returns a response or `undefined` for notifications. */
-  async handleLine(rawLine: string): Promise<JsonRpcResponse | undefined> {
-    let parsedJson: unknown;
-    try {
-      parsedJson = JSON.parse(rawLine);
-    } catch (error) {
-      return {
-        jsonrpc: "2.0",
-        id: null,
-        error: { code: -32700, message: `Parse error: ${errorMessage(error)}` },
-      };
-    }
-
-    const req = JsonRpcRequestSchema.safeParse(parsedJson);
-    if (!req.success) {
-      const maybeId =
-        typeof parsedJson === "object" &&
-        parsedJson !== null &&
-        "id" in parsedJson &&
-        (typeof (parsedJson as { id: unknown }).id === "string" || typeof (parsedJson as { id: unknown }).id === "number")
-          ? (parsedJson as { id: string | number }).id
-          : null;
-      return {
-        jsonrpc: "2.0",
-        id: maybeId,
-        error: { code: -32600, message: `Invalid Request: ${formatZodError(req.error)}` },
-      };
-    }
-
-    const { id, method, params } = req.data;
-    const isNotification = id === undefined;
-
-    if (method === "notifications/initialized") {
-      return undefined;
-    }
-
-    if (method === "notifications/cancelled") {
-      const parsedCancel = CancelledParamsSchema.safeParse(params);
-      if (parsedCancel.success) {
-        const entry = this.#activeRequests.get(parsedCancel.data.requestId);
-        if (entry) {
-          entry.cancelled = true;
-          entry.stopProgress();
-          entry.controller.abort(parsedCancel.data.reason);
-        }
-      }
-      return undefined;
-    }
-
-    const reply = (result: unknown): JsonRpcResponse | undefined =>
-      isNotification ? undefined : { jsonrpc: "2.0", id, result };
-    const fail = (code: number, message: string): JsonRpcResponse | undefined =>
-      isNotification ? undefined : { jsonrpc: "2.0", id, error: { code, message } };
-
-    switch (method) {
-      case "initialize": {
-        const parsed = InitializeParamsSchema.safeParse(params);
-        if (!parsed.success) return fail(-32602, `Invalid params: ${formatZodError(parsed.error)}`);
-        const requested = parsed.data?.protocolVersion;
-        const protocolVersion =
-          requested && (SUPPORTED_PROTOCOL_VERSIONS as readonly string[]).includes(requested)
-            ? requested
-            : DEFAULT_PROTOCOL_VERSION;
-        return reply({
-          protocolVersion,
-          capabilities: { tools: {} },
-          serverInfo: { name: "agenthaul", version: this.#version },
-        });
-      }
-      case "ping":
-        return reply({});
-      case "tools/list":
-        return reply({ tools: this.listTools() });
-      case "tools/call": {
-        const parsed = ToolsCallParamsSchema.safeParse(params);
-        if (!parsed.success) return fail(-32602, `Invalid params: ${formatZodError(parsed.error)}`);
-        const tool = this.#tools.get(parsed.data.name);
-        if (!tool) return fail(-32602, `Unknown tool: ${parsed.data.name}`);
-        const rawArgs = parsed.data.arguments === undefined ? {} : parsed.data.arguments;
-        const validated = tool.schema.safeParse(rawArgs);
-        if (!validated.success) {
-          return reply(jsonText(`Invalid arguments for ${tool.name}: ${formatZodError(validated.error)}`, true));
-        }
-        if (tool.supportsAsync && typeof validated.data === "object" && validated.data !== null) {
-          const asyncArgs = validated.data as { async?: unknown; waitSeconds?: unknown };
-          const waitMs =
-            asyncArgs.async === true
-              ? 0
-              : typeof asyncArgs.waitSeconds === "number"
-                ? Math.round(asyncArgs.waitSeconds * 1000)
-                : this.#syncWaitMs;
-          if (waitMs <= 0) {
-            return reply(this.#startBackgroundJob(tool, validated.data));
-          }
-          if (this.#shuttingDown) {
-            return reply(jsonText({ ok: false, error: "MCP server is shutting down." }, true));
-          }
-          const progressToken = parsed.data["_meta"]?.progressToken;
-          const progress = createProgressReporter(
-            progressToken,
-            `Running ${tool.name}...`,
-            (notification) => this.#writeMessage(notification),
-            this.#progressHeartbeatMs,
-            this.#progressThrottleMs,
-          );
-          const controller = new AbortController();
-          const requestEntry: ActiveRequestEntry = {
-            cancelled: false,
-            controller,
-            stopProgress: () => progress.stop(),
-          };
-          const trackId = id !== undefined && id !== null ? id : undefined;
-          if (trackId !== undefined) {
-            this.#activeRequests.set(trackId, requestEntry);
-          }
-          try {
-            const onProgress = (message: string, isDetail: boolean): void => {
-              if (isDetail) progress.detail(message);
-              else progress.emit(message);
-            };
-            const job = this.#createBackgroundJob(tool, validated.data, onProgress);
-            const onCancel = (): void => {
-              job.controller.abort(controller.signal.reason);
-            };
-            controller.signal.addEventListener("abort", onCancel, { once: true });
-            try {
-              await this.#waitForJob(job, waitMs, controller.signal);
-            } finally {
-              controller.signal.removeEventListener("abort", onCancel);
-              job.progressListeners.delete(onProgress);
-            }
-            progress.stop();
-            if (requestEntry.cancelled) {
-              await job.completion;
-              return undefined;
-            }
-            if (job.status === "done" && job.result) {
-              return reply(job.result);
-            }
-            if (job.status === "cancelled") {
-              return reply(jsonText({ ok: false, ...this.#jobSnapshot(job), error: "Job cancelled." }, true));
-            }
-            if (this.#shuttingDown) {
-              job.controller.abort("server shutting down");
-              await job.completion;
-              return reply(jsonText({ ok: false, error: "MCP server is shutting down." }, true));
-            }
-            this.#jobs.set(job.id, job);
-            const waited = waitMs < 1000 ? `${waitMs}ms` : `${Math.round(waitMs / 1000)}s`;
-            return reply(
-              jsonText({
-                ok: true,
-                ...this.#jobSnapshot(job),
-                backgrounded: true,
-                message: `Still running after ${waited}; detached to avoid MCP client timeouts. Call agenthaul_job({ action: "wait", id: "${job.id}" }) to continue waiting or agenthaul_job({ action: "cancel", id: "${job.id}" }) to stop it.`,
-              }),
-            );
-          } finally {
-            progress.stop();
-            if (trackId !== undefined && this.#activeRequests.get(trackId) === requestEntry) {
-              this.#activeRequests.delete(trackId);
-            }
-          }
-        }
-        const progressToken = parsed.data["_meta"]?.progressToken;
-        const progress = createProgressReporter(
-          progressToken,
-          `Running ${tool.name}...`,
-          (notification) => this.#writeMessage(notification),
-          this.#progressHeartbeatMs,
-          this.#progressThrottleMs,
-        );
-        const controller = new AbortController();
-        const requestEntry: ActiveRequestEntry = {
-          cancelled: false,
-          controller,
-          stopProgress: () => progress.stop(),
-        };
-        const trackId = id !== undefined && id !== null ? id : undefined;
-        if (trackId !== undefined) {
-          this.#activeRequests.set(trackId, requestEntry);
-        }
-        try {
-          const result = await tool.handler(validated.data, { progress, signal: controller.signal });
-          progress.stop();
-          if (requestEntry.cancelled) return undefined;
-          return reply(result);
-        } catch (error) {
-          progress.stop();
-          if (requestEntry.cancelled) return undefined;
-          return reply(jsonText(errorMessage(error), true));
-        } finally {
-          progress.stop();
-          if (trackId !== undefined && this.#activeRequests.get(trackId) === requestEntry) {
-            this.#activeRequests.delete(trackId);
-          }
-        }
-      }
-      default:
-        return fail(-32601, `Method not found: ${method}`);
-    }
-  }
-
-  /** Run the concurrent stdio transport loop until stdin closes or a termination signal arrives. */
-  async start(): Promise<void> {
-    let buffer = "";
-    const inFlight = new Set<Promise<void>>();
-    let finished = false;
-    this.#shuttingDown = false;
-
-    const dispatchLine = (line: string): void => {
-      const trimmed = line.trim();
-      if (!trimmed) return;
-      const task = (async () => {
-        try {
-          const response = await this.handleLine(trimmed);
-          if (response) this.#writeMessage(response);
-        } catch (error) {
-          log(`MCP internal error: ${errorMessage(error)}`);
-          this.#writeMessage({
-            jsonrpc: "2.0",
-            id: null,
-            error: { code: -32603, message: `Internal error: ${errorMessage(error)}` },
-          });
-        }
-      })();
-      inFlight.add(task);
-      void task.finally(() => {
-        inFlight.delete(task);
-      });
-    };
-
-    return new Promise<void>((resolveDone) => {
-      const finish = (waitForInFlight: boolean): void => {
-        if (finished) return;
-        finished = true;
-        cleanupListeners();
-        if (!waitForInFlight) {
-          this.#shuttingDown = true;
-          for (const entry of this.#activeRequests.values()) {
-            entry.cancelled = true;
-            entry.stopProgress();
-            entry.controller.abort("server shutting down");
-          }
-          void this.cleanup().finally(() => resolveDone());
-          return;
-        }
-        void Promise.allSettled([...inFlight])
-          .then(() => {
-            this.#shuttingDown = true;
-            return this.cleanup();
-          })
-          .finally(() => resolveDone());
-      };
-
-      const onData = (chunk: Buffer | string): void => {
-        buffer += typeof chunk === "string" ? chunk : chunk.toString("utf8");
-        let newline = buffer.indexOf("\n");
-        while (newline >= 0) {
-          const line = buffer.slice(0, newline);
-          buffer = buffer.slice(newline + 1);
-          dispatchLine(line);
-          newline = buffer.indexOf("\n");
-        }
-      };
-
-      const onEnd = (): void => {
-        if (buffer.trim()) {
-          dispatchLine(buffer);
-          buffer = "";
-        }
-        finish(true);
-      };
-
-      const onSignal = (signal: NodeJS.Signals): void => {
-        log(`Received ${signal}; shutting down agenthaul MCP server.`);
-        finish(false);
-      };
-
-      const cleanupListeners = (): void => {
-        this.#input.off("data", onData);
-        this.#input.off("end", onEnd);
-        this.#input.off("close", onEnd);
-        if (this.#handleSignals) {
-          process.off("SIGINT", onSignal);
-          process.off("SIGTERM", onSignal);
-        }
-      };
-
-      this.#input.on("data", onData);
-      this.#input.on("end", onEnd);
-      this.#input.on("close", onEnd);
-      if (this.#handleSignals) {
-        process.on("SIGINT", onSignal);
-        process.on("SIGTERM", onSignal);
-      }
-      this.#input.resume();
-    });
   }
 }
 

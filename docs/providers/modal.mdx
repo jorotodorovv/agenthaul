@@ -5,19 +5,7 @@ description: "Ephemeral Modal Sandboxes with persistent cache Volumes and option
 
 [Modal](https://modal.com) runs fast-booting ephemeral sandboxes billed per second. They are serverless containers, not VMs: no KVM, so no Android emulator. Mount persistent Modal Volumes to keep package and build caches warm with zero idle cost. Modal is also the GPU option.
 
-## Install
-
-<CodeGroup>
-
-```sh bun
-bun add -d modal
-```
-
-```sh npm
-npm install -D modal
-```
-
-</CodeGroup>
+The runtime installs `modal` as an optional dependency. If you omitted optional packages, reinstall the runtime with optional dependencies enabled.
 
 ## Configure
 

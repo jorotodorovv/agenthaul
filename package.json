@@ -78,46 +78,40 @@
     "node": ">=22"
   },
   "scripts": {
-    "build": "rm -rf dist && tsc -p tsconfig.build.json && tsc -p tsconfig.worker.json && mv dist/workers/index.js dist/workers/cloudflare-turbo-cache.mjs && chmod +x dist/cli.js",
+    "build": "rm -rf dist && tsc -p tsconfig.build.json && tsc -p tsconfig.worker.json && mv dist/workers/index.js dist/workers/cloudflare-turbo-cache.mjs && chmod +x dist/cli.js && bun run build:sdk",
     "typecheck": "tsc --noEmit",
     "lint": "oxlint",
     "knip": "knip",
-    "publint": "publint",
+    "publint": "publint && publint sdk",
     "verify": "bun run typecheck && bun run lint && bun run knip && bun test test/ && bun run build && bun run publint",
     "test": "bun test test/",
     "test:conformance": "vitest run --root conformance",
     "dev": "bun src/cli.ts",
-    "prepublishOnly": "bun run build"
+    "prepublishOnly": "bun run build",
+    "build:sdk": "rm -rf sdk/dist && tsc -p sdk/tsconfig.json && bun build src/sdk.ts --target=node --packages=external --outfile=sdk/dist/sdk.js && cp LICENSE sdk/dist/LICENSE"
   },
   "dependencies": {
+    "@modelcontextprotocol/client": "2.6.0",
+    "@modelcontextprotocol/node": "2.1.3",
+    "@modelcontextprotocol/server": "2.6.0",
     "aws4fetch": "1.0.20",
-    "zod": "^4"
+    "zod": "^4.3.0"
   },
   "devDependencies": {
     "@types/node": "^22.16.5",
     "bun-types": "^1.4.3",
-    "freestyle": "0.2.24",
     "knip": "^6.53.0",
-    "modal": "^0.12.0",
     "oxlint": "^1.97.0",
     "publint": "^0.3.25",
     "typescript": "^5.8.3",
     "vitest": "^3.2.7"
   },
-  "peerDependencies": {
-    "freestyle": ">=0.2.24 <0.3",
-    "modal": ">=0.12.0 <0.13"
-  },
-  "peerDependenciesMeta": {
-    "freestyle": {
-      "optional": true
-    },
-    "modal": {
-      "optional": true
-    }
-  },
   "publishConfig": {
     "registry": "https://registry.npmjs.org",
     "access": "public"
+  },
+  "optionalDependencies": {
+    "freestyle": "0.2.24",
+    "modal": "^0.12.0"
   }
 }

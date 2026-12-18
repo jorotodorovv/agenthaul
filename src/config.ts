@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { z } from "zod";
+import { resolveSdk } from "./resolve-sdk.js";
 import type { MachineSpec } from "./core/machine.js";
 import type { BatchRunner } from "./core/runner.js";
 import type { SyncOptions } from "./core/sync.js";
@@ -164,19 +165,9 @@ export function defineTool(tool: {
   input?: undefined;
   run: (input: Record<string, never>, ctx: Ctx) => Promise<unknown> | unknown;
 }): CustomToolConfig;
-export function defineTool(tool: {
-  description: string;
-  input?: z.ZodType | undefined;
-  run: (input: never, ctx: Ctx) => Promise<unknown> | unknown;
-}): CustomToolConfig {
-  return {
-    description: tool.description,
-    ...(tool.input !== undefined ? { input: tool.input } : {}),
-    run: (input, ctx) => {
-      const parsed = tool.input ? tool.input.parse(input) : input;
-      return (tool.run as (input: unknown, ctx: Ctx) => Promise<unknown> | unknown)(parsed, ctx);
-    },
-  };
+export function defineTool<T>(tool: T): T {
+  // The CLI runner and MCP SDK validate inputs before calling run.
+  return tool;
 }
 
 /** Validate `rawInput` against a custom tool's optional Zod schema and invoke its `run` handler. */
@@ -218,6 +209,17 @@ export function defineConfig(config: AgenthaulConfig): AgenthaulConfig {
 }
 
 const CONFIG_FILES = ["agenthaul.config.ts", "agenthaul.config.mts", "agenthaul.config.js", "agenthaul.config.mjs"];
+
+/** Root configs win, then the hidden directory, then a tools-only installation. */
+export function discoverConfig(root: string): string | undefined {
+  for (const dir of ["", ".agenthaul", "tools/agenthaul"]) {
+    for (const name of CONFIG_FILES) {
+      const file = join(root, dir, name);
+      if (existsSync(file)) return file;
+    }
+  }
+  return undefined;
+}
 
 export function makeCtx(root: string): Ctx {
   return { root, env: (name) => localEnv(name, root) };
@@ -465,14 +467,14 @@ export function validateConfig(raw: unknown, source = "agenthaul config"): Agent
   return raw as AgenthaulConfig;
 }
 
-/** Load the config: --config path, else agenthaul.config.* at the repo root. */
+/** Load the config: --config path, otherwise use the conventional project locations. */
 export async function loadConfig(explicit?: string, cwd: string = process.cwd()): Promise<{ config: AgenthaulConfig; root: string; file: string }> {
   const root = repoRoot(cwd);
-  const file = explicit ? resolve(cwd, explicit) : CONFIG_FILES.map((f) => join(root, f)).find((f) => existsSync(f));
+  const file = explicit ? resolve(cwd, explicit) : discoverConfig(root);
   if (!file || !existsSync(file)) {
     throw new Error(`No agenthaul config found. Create ${CONFIG_FILES[0]} at ${root}, or pass --config <file>.`);
   }
   const mod = (await import(pathToFileURL(file).href)) as { default?: unknown };
   if (!mod.default) throw new Error(`${file} has no default export (use \`export default defineConfig({...})\`).`);
-  return { config: validateConfig(mod.default, file), root, file };
+  return { config: validateConfig(await resolveSdk(mod.default), file), root, file };
 }

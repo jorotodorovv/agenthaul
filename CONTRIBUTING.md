@@ -46,6 +46,12 @@ Changes to cloud provider implementations (`src/providers/freestyle.ts`, `src/pr
 - **Pull requests (`.github/workflows/ci.yml`):** Runs `verify` and Docker SSH `conformance` on PRs targeting `main`, cancelling superseded runs on new pushes and skipping automated `release-please--*` version-bump PRs.
 - **Main branch (`.github/workflows/release.yml`):** Runs the same checks once per push to `main`, then updates the Release Please PR. Merging that Release PR tags `v<version>`, creates the GitHub Release, and publishes `agenthaul` to npm (with provenance) and `@jorotodorovv/agenthaul` to GitHub Packages in parallel.
 
+### Configuration SDK releases
+
+The project SDK has its own version in `sdk/package.json`. Bump it when changing the SDK API. Runtime-only releases require no SDK publish. Keep the existing format number for compatible changes. Add a decoder before shipping a new format.
+
+Run `bun run verify` at the root, then inspect `npm pack ./sdk --dry-run`. Publish the SDK separately with `npm publish ./sdk --access public` from the verified checkout using an account with rights to the `@agenthaul` scope. The build bundles the SDK helpers and emits type declarations from the same TypeScript definitions the runtime uses.
+
 ## License
 
 By contributing to `agenthaul`, you agree that your contributions will be licensed under the [MIT License](LICENSE).

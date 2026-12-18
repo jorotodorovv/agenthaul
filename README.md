@@ -22,6 +22,12 @@ Machines come from five built-in providers: [Freestyle](https://freestyle.sh) VM
 
 ## Install
 
+### One runtime for multiple projects
+
+Install the CLI and MCP runtime once with `npm install -g agenthaul`. In each configured repo run `npm install -D @agenthaul/sdk zod@4`. Import config helpers and provider factories from [`@agenthaul/sdk`](sdk/README.md). Upgrade the runtime with `npm update -g agenthaul` and reconnect MCP clients. Compatible runtime updates leave project lockfiles unchanged.
+
+### Project-local runtime
+
 Run directly with `bunx` or `npx`, or add it to a repository as a dev dependency:
 
 ```sh
@@ -34,9 +40,7 @@ npx agenthaul --help
 bun add -d agenthaul
 # or: npm install -D agenthaul
 
-# Optional provider SDKs (install only what you use):
-bun add -d freestyle    # Freestyle VMs
-bun add -d modal        # Modal sandboxes
+# Freestyle and Modal ship as optional runtime dependencies.
 ```
 
 It needs Node 22+ or Bun. A TypeScript config file (`agenthaul.config.ts`) needs Bun or Node 23.6+; `agenthaul.config.mjs` works everywhere.
@@ -57,7 +61,9 @@ To release: merging the automated Release Please PR on `main` runs the verificat
 
 ## Configure
 
-`agenthaul.config.ts` at the repository root:
+The CLI prefers an explicit `--config <file>`, then searches the Git root, `.agenthaul/` and `tools/agenthaul/` for `agenthaul.config.*`.
+
+Example local `agenthaul.config.ts` at the repository root:
 
 ```ts
 import { instabox } from "agenthaul/instabox";
@@ -300,7 +306,10 @@ Need to customize the Worker code yourself? Use `bunx agenthaul cache init [dir]
 | `reap [--dry-run\|--list] [--all] [--json]` | Lists or deletes agenthaul-labelled ephemeral machines that outlived their lifetime (`--all` deletes unexpired ones too; never touches persistent or unlabelled machines). |
 | `usage [--month YYYY-MM] [--all] [--provider name] [--ledger path] [--json]` | Summarizes monthly machine-minutes, phone-hours, and estimated compute units per provider from `~/.agenthaul/usage.jsonl` against default or configured free-tier budgets, warning when approaching limits. |
 | `tool <name> [--json <json>]` | Runs a custom tool defined under `tools` in `agenthaul.config.*` with Zod validation. |
-| `mcp` | Starts the built-in zero-dependency stdio MCP server exposing tools backed by `agenthaul.config.*`. |
+| `mcp` | Start the stdio MCP server for the selected config. |
+| `mcp --global` | Discover one trusted project from the client workspace. |
+| `mcp serve` | Share a trusted checkout over authenticated loopback HTTP. |
+| `mcp trust` / `mcp untrust` | Grant or revoke global and HTTP access for the current checkout. |
 | `mcp init [--path file] [--command cmd] [--force]` | Writes or merges an `agenthaul` server entry into `.mcp.json` (pass `--path -` to print the JSON snippet; works even before `agenthaul.config.ts` exists). |
 
 Progress goes to stderr and results to stdout, so `vm=$(agenthaul phone up)` works.
@@ -326,7 +335,11 @@ export default defineConfig({
 
 ## MCP Server & Custom Tools
 
-agenthaul ships a built-in zero-dependency MCP stdio server (`agenthaul mcp`) so coding agents can run checks, remote commands, atomic phone verification, interactive phone sessions, and repo-specific tools natively—with inline PNG screenshots returned directly in tool responses and automatic VM cleanup when the MCP session closes.
+For a single [global registration](docs/mcp.mdx#one-registration-across-repositories), use `agenthaul mcp --global`. Review each checkout before running `agenthaul mcp trust` there and reconnecting your client. Global mode loads one trusted checkout using MCP roots or the client's working directory. Revoke with `agenthaul mcp untrust` and reconnect.
+
+For [shared jobs and phones](docs/mcp.mdx#shared-http-server), set `AGENTHAUL_MCP_TOKEN` and run `agenthaul mcp serve` in a trusted checkout. Connect with Streamable HTTP at `http://127.0.0.1:3100/mcp`. Restart the server after changing trust or configuration.
+
+All modes expose the bundled skill and Markdown example as resources. To register plain stdio for one project:
 
 ```sh
 bunx agenthaul mcp init                   # writes/merges .mcp.json (or pass --path - to print)

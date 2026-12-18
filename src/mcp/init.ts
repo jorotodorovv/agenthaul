@@ -1,5 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
+import { z } from "zod";
+import { tryParseJson } from "../core/json.js";
 
 export interface McpServerEntry {
   command: string;
@@ -31,31 +33,13 @@ export interface McpInitResult {
 
 /** Build the `{ command, args }` entry for an MCP client config. */
 export function buildMcpEntry(command?: string, config?: string): McpServerEntry {
-  const trimmed = command?.trim();
-  let cmd: string;
-  let args: string[];
-  if (!trimmed) {
-    cmd = "bunx";
-    args = ["agenthaul", "mcp"];
-  } else {
-    const tokens = trimmed.split(/\s+/).filter(Boolean);
-    cmd = tokens[0] ?? "bunx";
-    if (tokens.length > 1) {
-      args = tokens.slice(1);
-    } else if (cmd === "bunx" || cmd === "npx") {
-      args = ["agenthaul", "mcp"];
-    } else {
-      args = ["mcp"];
-    }
+  const [cmd = "bunx", ...args] = (command?.trim() || "bunx").split(/\s+/);
+  if (!args.length) {
+    if (cmd === "bunx" || cmd === "npx") args.push("agenthaul");
+    args.push("mcp");
   }
-  if (config && !args.includes("--config")) {
-    args = [...args, "--config", config];
-  }
+  if (config && !args.includes("--config")) args.push("--config", config);
   return { command: cmd, args };
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 /**
@@ -71,45 +55,15 @@ export function initMcpConfig(options: McpInitOptions = {}): McpInitResult {
   }
 
   const target = resolve(options.cwd ?? process.cwd(), options.path ?? ".mcp.json");
-  const force = options.force === true;
-
-  if (existsSync(target)) {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(readFileSync(target, "utf8"));
-    } catch {
-      if (!force) {
-        return { path: target, written: false, skipped: true, entry, snippet };
-      }
-      writeFileSync(target, snippet);
-      return { path: target, written: true, skipped: false, entry, snippet };
-    }
-
-    if (!isRecord(parsed)) {
-      if (!force) {
-        return { path: target, written: false, skipped: true, entry, snippet };
-      }
-      writeFileSync(target, snippet);
-      return { path: target, written: true, skipped: false, entry, snippet };
-    }
-
-    const existingServers = isRecord(parsed.mcpServers) ? parsed.mcpServers : undefined;
-    if (existingServers && "agenthaul" in existingServers && !force) {
-      return { path: target, written: false, skipped: true, entry, snippet };
-    }
-
-    const merged = {
-      ...parsed,
-      mcpServers: {
-        ...(existingServers ?? {}),
-        agenthaul: entry,
-      },
-    };
-    writeFileSync(target, `${JSON.stringify(merged, null, 2)}\n`);
-    return { path: target, written: true, skipped: false, entry, snippet };
+  const record = z.record(z.string(), z.unknown());
+  const current = existsSync(target) ? tryParseJson(readFileSync(target, "utf8"), record) : {};
+  const servers = record.safeParse(current?.mcpServers).data ?? {};
+  if (!options.force && (!current || "agenthaul" in servers)) {
+    return { path: target, written: false, skipped: true, entry, snippet };
   }
 
+  const merged = { ...current, mcpServers: { ...servers, agenthaul: entry } };
   mkdirSync(dirname(target), { recursive: true });
-  writeFileSync(target, snippet);
+  writeFileSync(target, JSON.stringify(merged, null, 2) + "\n");
   return { path: target, written: true, skipped: false, entry, snippet };
 }

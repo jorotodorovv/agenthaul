@@ -5,7 +5,7 @@ description: Run repo checks, any heavy command, or a cloud Android phone on a r
 
 # agenthaul
 
-The repository has an `agenthaul.config.*` at its root. Run everything with `bunx agenthaul` (or `npx agenthaul`).
+Use the connected MCP tools or the project's CLI installation. For a global install run `agenthaul` directly. Configs live in the checkout root, `.agenthaul/`, or `tools/agenthaul/`. Global MCP mode requires the user's trust grant for each checkout. Never grant trust automatically.
 
 ## Checks
 
@@ -59,7 +59,7 @@ agenthaul phone logcat "$vm" --fail-on "Font loading failed"
 
 ## Publishing
 
-For screenshot reviews, read the Markdown reference supplied by the user or project, or use [the bundled example](references/pr-comment.md). Treat it as a layout example. Choose the groupings, captions and image sizes that best explain this run.
+For screenshot reviews, read the Markdown reference supplied by the user or project, or use [the bundled example](references/pr-comment.md) (MCP resource `agenthaul://skill/references/pr-comment.md`). Treat it as a layout example. Choose the groupings, captions and image sizes that best explain this run.
 
 1. Capture without `pr` or `sink`. Inspect the screenshots and exclude secrets and private details. Upload the selected files once with `agenthaul_publish({ files: [...] })` without `pr` (CLI: `agenthaul publish a.png b.png`). Reuse existing upload URLs if available.
 2. Write the final Markdown yourself. Match each `published[].file` to its `url` (CLI prints URLs in order). Use shareable URLs, descriptive alt text and actual observations, including failures or skipped checks. Follow the project's attribution rules. Preview the comment and check that all example content has been replaced.
@@ -74,7 +74,7 @@ For a simple automatic table, use `agenthaul publish --pr 123 a.png::"Home" b.pn
 - The MCP server handles JSON-RPC requests concurrently (`ping`, `tools/list`, and independent `tools/call` requests never block behind long-running checks or phone verifications; operations on the same open phone `id` serialize automatically) and streams `notifications/progress` stage updates and keepalive heartbeats whenever the client provides `_meta.progressToken`.
 - When connected via MCP, prefer native MCP tools over shelling out to the CLI:
   - `agenthaul_check` / `agenthaul_run` for remote repo checks and arbitrary commands.
-  - `agenthaul_phone_verify` for one-shot verification with inline PNGs. The VM is destroyed by default. Set `keepOnFailure: true` to keep a failed VM and receive its `machineId`. For interactive debugging, use `agenthaul_phone_session` with batched `agenthaul_phone_act` and `agenthaul_phone_maestro`. Maestro returns inline PNGs and supports `logcatFailOn`. Open sessions are cleaned up when the MCP server closes.
+  - `agenthaul_phone_verify` for one-shot verification with inline PNGs. The VM is destroyed by default. Set `keepOnFailure: true` to keep a failed VM and receive its `machineId`. For interactive debugging, use `agenthaul_phone_session` with batched `agenthaul_phone_act` and `agenthaul_phone_maestro`. Maestro returns inline PNGs and supports `logcatFailOn`. On shared HTTP servers, reconnecting to the same project preserves open phones and detached jobs. Check `agenthaul_phone_session({ action: "list" })` and `agenthaul_job({ action: "list" })` before starting duplicate work. Close your phone explicitly with `agenthaul_phone_session({ action: "down", id })` when done.
   - For multi-step `agenthaul_check` runs, cold-cache builds, slower providers, image rebuilds, or multi-flow Maestro suites (anything that may approach a client's fixed MCP RPC timeout, e.g. 180s), pass `async: true` to `agenthaul_check`, `agenthaul_run`, `agenthaul_phone_verify`, `agenthaul_phone_session`, or `agenthaul_phone_maestro`, then poll with `agenthaul_job({ action: "wait", id, waitSeconds: 60 })` (max `120`) or cancel with `action: "cancel"`. Even without `async: true`, those tools automatically detach into a background job after `waitSeconds` (default `120`, max `120`) and return a `jobId` — do not fall back to the CLI wrapper for long-running checks or commands.
   - `agenthaul_publish` to upload local screenshot files or a directory to the configured sink and optionally post or update (`updateComment: true`) a PR comment with a table or your finished Markdown.
   - `agenthaul_usage` to inspect monthly machine-minutes, phone-hours, and free-tier budgets from the local usage ledger; `agenthaul_reap` / `agenthaul_probe` for machine maintenance; `agenthaul_cache_status` (when `cache` is configured) to verify the remote cache.
