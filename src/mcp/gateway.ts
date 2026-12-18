@@ -1,9 +1,8 @@
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
-import { Server, ProtocolError, ResourceNotFoundError } from "@modelcontextprotocol/server";
-import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
-import { packageVersion, readResource, resources } from "./server.js";
+import { McpServer, ProtocolError } from "@modelcontextprotocol/server";
+import { packageVersion, registerSkills, runStdio } from "./server.js";
 import { trustedConfig } from "./workspace.js";
 
 const info = { name: "agenthaul", version: packageVersion() };
@@ -36,15 +35,13 @@ export function worker(project: Project, maxPhones?: number) {
 
 /** Both transports use the SDK for negotiation, dispatch, cancellation and progress routing. */
 export function gateway(current: (call: boolean) => Promise<Client | undefined>, dynamic = false) {
-  const server = new Server(info, { capabilities: { tools: { listChanged: dynamic }, resources: {} } });
-  server.setRequestHandler("resources/list", () => ({ resources }));
-  server.setRequestHandler("resources/templates/list", () => ({ resourceTemplates: [] }));
-  server.setRequestHandler("resources/read", ({ params }) => {
-    const resource = readResource(params.uri);
-    if (!resource) throw new ResourceNotFoundError(params.uri);
-    return resource;
+  const mcp = new McpServer(info, { capabilities: { tools: { listChanged: dynamic } } });
+  registerSkills(mcp);
+  const { server } = mcp;
+  server.setRequestHandler("tools/list", async () => {
+    const client = await current(false);
+    return client?.getServerCapabilities()?.tools ? client.listTools() : { tools: [] };
   });
-  server.setRequestHandler("tools/list", async () => (await current(false))?.listTools() ?? { tools: [] });
   server.setRequestHandler("tools/call", async ({ params }, { mcpReq }) => {
     const client = await current(true);
     if (!client) throw new ProtocolError(-32602, "No single trusted Agenthaul project.");
@@ -94,16 +91,9 @@ export async function serveWorkspace() {
 
   server.oninitialized = () => refresh(false);
   server.setNotificationHandler("notifications/roots/list_changed", () => refresh(true));
-  const closed = new Promise<void>(resolve => { server.onclose = resolve; });
-  const stop = () => { void server.close(); };
-  process.once("SIGTERM", stop);
-  process.once("SIGINT", stop);
   try {
-    await server.connect(new StdioServerTransport());
-    await closed;
+    await runStdio(server);
   } finally {
-    process.off("SIGTERM", stop);
-    process.off("SIGINT", stop);
     await changing;
     await active?.close();
   }

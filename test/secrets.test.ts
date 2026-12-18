@@ -21,7 +21,7 @@ import {
 import { uploadTree } from "../src/core/workspace.js";
 import { runCheck } from "../src/presets/check.js";
 import { runRemote } from "../src/presets/run.js";
-import { gitRepo, localProvider, tempDir } from "./helpers.js";
+import { connectMcp, gitRepo, localProvider, tempDir } from "./helpers.js";
 
 // Build synthetic test tokens dynamically so literal credential patterns never appear in test source.
 const TOKENS = {
@@ -760,22 +760,17 @@ export default {
       { handleSignals: false },
     );
 
-    const blocked = await server.handleLine(
-      JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "agenthaul_check", arguments: {} } }),
-    );
+    const client = await connectMcp(server);
+    const blocked = await client.callTool({ name: "agenthaul_check", arguments: {} });
     const blockedText = JSON.stringify(blocked);
     expect(blockedText).toContain("anthropic-api-key");
     expect(blockedText).not.toContain(TOKENS.anthropic);
     expect(writes.some((p) => p.endsWith("src.tgz"))).toBe(false);
 
-    const allowed = await server.handleLine(
-      JSON.stringify({
-        jsonrpc: "2.0",
-        id: 2,
-        method: "tools/call",
-        params: { name: "agenthaul_run", arguments: { command: "echo skipped-scan", skipSecretScan: true } },
-      }),
-    );
+    const allowed = await client.callTool({
+      name: "agenthaul_run", arguments: { command: "echo skipped-scan", skipSecretScan: true },
+    });
+    await client.close();
     const allowedText = JSON.stringify(allowed);
     expect(allowedText).toContain("skipped-scan");
     expect(allowedText).not.toContain(TOKENS.anthropic);

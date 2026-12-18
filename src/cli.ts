@@ -15,7 +15,6 @@ import { formatUsageReport, summarizeUsage, withUsageLedger, type UsageConfig } 
 import { log } from "./core/log.js";
 import { initMcpConfig } from "./mcp/init.js";
 import { setTrust } from "./mcp/workspace.js";
-import { createMcpServer } from "./mcp/server.js";
 import { runCheck } from "./presets/check.js";
 import { runRemote } from "./presets/run.js";
 import { iosCheck, iosExec, iosInit, iosRun } from "./presets/ios.js";
@@ -764,6 +763,7 @@ export async function main(argv: readonly string[]): Promise<number> {
       if (positional.length > 0) {
         throw new Error(`Unknown mcp command: ${positional[0]}. Run \`agenthaul help\`.`);
       }
+      const { createMcpServer } = await import("./mcp/server.js");
       const limit = one(args, "max-phones");
       const server = createMcpServer(config, ctx, limit === undefined ? {} : { maxPhones: parsePositiveInt(limit, "--max-phones") });
       await server.start();

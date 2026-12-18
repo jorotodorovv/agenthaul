@@ -1,3 +1,5 @@
+import { Client } from "@modelcontextprotocol/client";
+import { InMemoryTransport, type McpServer } from "@modelcontextprotocol/server";
 import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -271,4 +273,21 @@ export function fakePhoneProvider(options: FakePhoneOptions = {}): FakePhoneHand
   };
 
   return { provider, created, destroyed, scripts, events };
+}
+
+export async function connectMcp(server: McpServer) {
+  const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: "test", version: "1" });
+  await server.connect(serverSide);
+  await client.connect(clientSide);
+  return client;
+}
+
+export async function listTools(server: McpServer) {
+  const client = await connectMcp(server);
+  try {
+    return (await client.listTools()).tools;
+  } finally {
+    await client.close();
+  }
 }

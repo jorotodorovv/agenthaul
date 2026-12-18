@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { createInterface } from "node:readline";
 import { PassThrough } from "node:stream";
 import { pathToFileURL } from "node:url";
 import { z } from "zod";
@@ -11,13 +12,14 @@ import { buildMcpEntry, initMcpConfig } from "../src/mcp/init.js";
 import {
   createMcpServer,
   type JsonRpcNotification,
-  type JsonRpcResponse,
+  type JsonRpcResponse as SdkResponse,
   type McpServerOptions,
   type McpToolResult,
 } from "../src/mcp/server.js";
 import { localSink } from "../src/sinks/index.js";
-import { FAKE_PNG, fakePhoneProvider, gitRepo, localProvider, tempDir } from "./helpers.js";
+import { connectMcp, listTools, FAKE_PNG, fakePhoneProvider, gitRepo, localProvider, tempDir } from "./helpers.js";
 
+type JsonRpcResponse = SdkResponse & { result?: unknown; error?: { code: number; message: string } };
 type StdioMessage = JsonRpcResponse | JsonRpcNotification;
 
 function isNotification(msg: StdioMessage): msg is JsonRpcNotification {
@@ -34,45 +36,25 @@ function responseById(responses: readonly JsonRpcResponse[], id: string | number
   return found;
 }
 
-function runStdioSession(
+async function runStdioSession(
   config: AgenthaulConfig,
   root: string,
   lines: readonly string[],
   options: Omit<McpServerOptions, "input" | "output" | "handleSignals"> = {},
-): Promise<{
-  responses: JsonRpcResponse[];
-  notifications: JsonRpcNotification[];
-  messages: StdioMessage[];
-  rawOutput: string;
-  server: ReturnType<typeof createMcpServer>;
-}> {
-  const input = new PassThrough();
-  const output = new PassThrough();
-  let rawOutput = "";
-  output.on("data", (chunk: Buffer | string) => {
-    rawOutput += typeof chunk === "string" ? chunk : chunk.toString("utf8");
-  });
-  const server = createMcpServer(config, makeCtx(root), { ...options, input, output, handleSignals: false });
-  const done = server.start();
-  for (const line of lines) input.write(`${line}\n`);
-  input.end();
-  return done.then(() => {
-    const messages = rawOutput
-      .split("\n")
-      .filter((l) => l.trim().length > 0)
-      .map((l) => JSON.parse(l) as StdioMessage);
-    return {
-      responses: messages.filter(isResponse),
-      notifications: messages.filter(isNotification),
-      messages,
-      rawOutput,
-      server,
-    };
-  });
+) {
+  const client = startStdioClient(config, root, options);
+  try {
+    const requests = lines.map(line => JSON.parse(line) as { id?: number });
+    for (const request of requests) client.send(request);
+    await Promise.all(requests.map(({ id }) => id === undefined ? undefined : client.waitResponse(id)));
+    return { ...client, rawOutput: client.rawOutput() };
+  } finally {
+    await client.close();
+  }
 }
 
 interface InteractiveMcpClient {
-  send(message: Record<string, unknown>): void;
+  send(message: Record<string, unknown> | string): void;
   waitResponse(id: string | number, timeoutMs?: number): Promise<JsonRpcResponse>;
   waitNotifications(count: number, timeoutMs?: number): Promise<JsonRpcNotification[]>;
   close(): Promise<void>;
@@ -91,33 +73,18 @@ function startStdioClient(
   const input = new PassThrough();
   const output = new PassThrough();
   let rawOutput = "";
-  let lineBuf = "";
   const messages: StdioMessage[] = [];
   const responses: JsonRpcResponse[] = [];
   const notifications: JsonRpcNotification[] = [];
   const waiters: Array<() => void> = [];
 
-  const notifyWaiters = (): void => {
-    for (const w of waiters.splice(0)) w();
-  };
-
-  output.on("data", (chunk: Buffer | string) => {
-    const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
-    rawOutput += text;
-    lineBuf += text;
-    let nl = lineBuf.indexOf("\n");
-    while (nl >= 0) {
-      const line = lineBuf.slice(0, nl).trim();
-      lineBuf = lineBuf.slice(nl + 1);
-      if (line) {
-        const parsed = JSON.parse(line) as StdioMessage;
-        messages.push(parsed);
-        if (isResponse(parsed)) responses.push(parsed);
-        else notifications.push(parsed);
-        notifyWaiters();
-      }
-      nl = lineBuf.indexOf("\n");
-    }
+  createInterface({ input: output }).on("line", line => {
+    rawOutput += line + "\n";
+    const parsed = JSON.parse(line) as StdioMessage;
+    messages.push(parsed);
+    if (isResponse(parsed)) responses.push(parsed);
+    else notifications.push(parsed);
+    for (const wake of waiters.splice(0)) wake();
   });
 
   const server = createMcpServer(config, makeCtx(root), { ...options, input, output, handleSignals: false });
@@ -141,7 +108,7 @@ function startStdioClient(
 
   return {
     send(message) {
-      input.write(`${JSON.stringify(message)}\n`);
+      input.write(`${typeof message === "string" ? message : JSON.stringify(message)}\n`);
     },
     async waitResponse(id, timeoutMs = 5_000) {
       await waitUntil(() => responses.some((r) => r.id === id), timeoutMs, `response id=${String(id)}`);
@@ -256,29 +223,38 @@ export default {
 });
 
 describe("MCP protocol & dynamic tool registration", () => {
-  test("handles initialize, notifications/initialized, ping, parse error, unknown method", async () => {
+  test("handles initialize, notifications/initialized, ping and unknown method", async () => {
     const root = tempDir();
     const { responses } = await runStdioSession({}, root, [
-      JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05" } }),
+      JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "test", version: "1" } } }),
       JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
       JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping" }),
       JSON.stringify({ jsonrpc: "2.0", id: 3, method: "unknown/method" }),
-      "{not valid json",
     ]);
 
-    expect(responses).toHaveLength(4);
+    expect(responses).toHaveLength(3);
     expect(responseById(responses, 1)).toMatchObject({
       jsonrpc: "2.0",
       id: 1,
       result: {
         protocolVersion: "2024-11-05",
-        capabilities: { tools: {} },
+        capabilities: { resources: {} },
         serverInfo: { name: "agenthaul" },
       },
     });
     expect(responseById(responses, 2)).toEqual({ jsonrpc: "2.0", id: 2, result: {} });
     expect(responseById(responses, 3)).toMatchObject({ jsonrpc: "2.0", id: 3, error: { code: -32601 } });
-    expect(responseById(responses, null)).toMatchObject({ jsonrpc: "2.0", id: null, error: { code: -32700 } });
+  });
+
+  test("the SDK skips malformed input and continues reading requests", async () => {
+    const client = startStdioClient({}, tempDir());
+    try {
+      client.send("{not valid json");
+      client.send({ jsonrpc: "2.0", id: 1, method: "ping" });
+      expect(await client.waitResponse(1)).toMatchObject({ result: {} });
+    } finally {
+      await client.close();
+    }
   });
 
   test("dynamically registers only tools backed by the repo config", async () => {
@@ -292,7 +268,7 @@ describe("MCP protocol & dynamic tool registration", () => {
       makeCtx(root),
       { handleSignals: false },
     );
-    expect(checkOnly.listTools().map((t) => t.name)).toEqual([
+    expect((await listTools(checkOnly)).map((t) => t.name)).toEqual([
       "agenthaul_check",
       "agenthaul_run",
       "agenthaul_job",
@@ -307,7 +283,7 @@ describe("MCP protocol & dynamic tool registration", () => {
       makeCtx(root),
       { handleSignals: false },
     );
-    expect(phoneOnly.listTools().map((t) => t.name)).toEqual([
+    expect((await listTools(phoneOnly)).map((t) => t.name)).toEqual([
       "agenthaul_phone_verify",
       "agenthaul_phone_session",
       "agenthaul_phone_act",
@@ -325,7 +301,7 @@ describe("MCP protocol & dynamic tool registration", () => {
       makeCtx(root),
       { handleSignals: false },
     );
-    expect(sinksOnly.listTools().map((t) => t.name)).toEqual(["agenthaul_publish"]);
+    expect((await listTools(sinksOnly)).map((t) => t.name)).toEqual(["agenthaul_publish"]);
 
     // 4. Cache-only config
     const cacheOnly = createMcpServer(
@@ -333,7 +309,7 @@ describe("MCP protocol & dynamic tool registration", () => {
       makeCtx(root),
       { handleSignals: false },
     );
-    expect(cacheOnly.listTools().map((t) => t.name)).toEqual(["agenthaul_cache_status"]);
+    expect((await listTools(cacheOnly)).map((t) => t.name)).toEqual(["agenthaul_cache_status"]);
 
     // 5. Usage-only config
     const usageOnly = createMcpServer(
@@ -341,7 +317,7 @@ describe("MCP protocol & dynamic tool registration", () => {
       makeCtx(root),
       { handleSignals: false },
     );
-    expect(usageOnly.listTools().map((t) => t.name)).toEqual(["agenthaul_usage"]);
+    expect((await listTools(usageOnly)).map((t) => t.name)).toEqual(["agenthaul_usage"]);
 
     // 6. Custom-tools-only config (no machines/sinks/cache/usage)
     const customOnly = createMcpServer(
@@ -357,7 +333,7 @@ describe("MCP protocol & dynamic tool registration", () => {
       makeCtx(root),
       { handleSignals: false },
     );
-    const tools = customOnly.listTools();
+    const tools = await listTools(customOnly);
     expect(tools.map((t) => t.name)).toEqual(["agenthaul_tool_ping_custom"]);
     expect(tools[0]!.inputSchema).toMatchObject({
       type: "object",
@@ -831,7 +807,7 @@ describe("MCP tools/call execution, images, validation, and auto-cleanup", () =>
 
     const unknownRes = responseById(responses, 2);
     expect(unknownRes.error).toMatchObject({ code: -32602 });
-    expect(unknownRes.error?.message).toContain("Unknown tool");
+    expect(unknownRes.error?.message).toContain("agenthaul_nonexistent");
   });
 
   test("returns inline base64 PNG image blocks from agenthaul_phone_verify and agenthaul_phone_act", async () => {
@@ -1610,6 +1586,27 @@ describe("MCP cancellation cleanup and async agenthaul_job", () => {
     }
   });
 
+  test("closing stdio aborts a pending verification and cleans up its VM", async () => {
+    const started = deferred();
+    const gate = deferred();
+    const fake = fakePhoneProvider();
+    const client = startStdioClient({
+      phone: {
+        machine: { provider: fake.provider, from: "snap" },
+        prepare: () => { started.resolve(); return gate.promise; },
+      },
+    }, tempDir());
+    try {
+      client.send({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "agenthaul_phone_verify" } });
+      await started.promise;
+      await client.close();
+      expect(fake.destroyed).toEqual(["phone-vm-1"]);
+      expect(client.responses).toHaveLength(0);
+    } finally {
+      gate.resolve();
+    }
+  });
+
   test("notifications/cancelled aborts in-flight phone_session up and does not track the VM", async () => {
     const root = tempDir();
     const prepareStarted = deferred<void>();
@@ -1945,7 +1942,8 @@ describe("MCP cancellation cleanup and async agenthaul_job", () => {
       { handleSignals: false },
     );
 
-    const tools = new Map(server.listTools().map((t) => [t.name, t]));
+    const client = await connectMcp(server);
+    const tools = new Map((await client.listTools()).tools.map((t) => [t.name, t]));
     const asyncTools = [
       "agenthaul_check",
       "agenthaul_run",
@@ -1970,14 +1968,10 @@ describe("MCP cancellation cleanup and async agenthaul_job", () => {
     expect(jobDef.description).toContain("max 120");
 
     // Reject waitSeconds > 120 on both agenthaul_job and async-capable tools
-    const badJob = await server.handleLine(
-      JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "agenthaul_job", arguments: { action: "wait", id: "x", waitSeconds: 180 } } }),
-    );
-    expect((badJob?.result as McpToolResult | undefined)?.isError).toBe(true);
-
-    const badCheck = await server.handleLine(
-      JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "agenthaul_check", arguments: { waitSeconds: 240 } } }),
-    );
-    expect((badCheck?.result as McpToolResult | undefined)?.isError).toBe(true);
+    const badJob = await client.callTool({ name: "agenthaul_job", arguments: { action: "wait", id: "x", waitSeconds: 180 } });
+    expect(badJob.isError).toBe(true);
+    const badCheck = await client.callTool({ name: "agenthaul_check", arguments: { waitSeconds: 240 } });
+    expect(badCheck.isError).toBe(true);
+    await client.close();
   });
 });

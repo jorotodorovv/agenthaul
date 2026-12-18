@@ -3,7 +3,7 @@ title: "MCP server and tools"
 description: "Give coding agents agenthaul as native MCP tools, add repo-specific tools, and install the agent skill."
 ---
 
-Use stdio for a client-managed process or Streamable HTTP to share jobs and phones across clients. Both expose the tools configured for your checkout and return PNG screenshots inline. Global stdio and HTTP use the official MCP TypeScript SDK.
+Use stdio for a client-managed process or Streamable HTTP to share jobs and phones across clients. Both expose the tools configured for your checkout and return PNG screenshots inline. All transports use the official MCP TypeScript SDK.
 
 ## One registration across repositories
 
@@ -63,6 +63,12 @@ These routes are `/mcp/app` and `/mcp/api`. Each runs a separate worker with its
     Your agent launches `agenthaul mcp`, which runs a newline-delimited JSON-RPC 2.0 server over stdio.
   </Step>
 </Steps>
+
+## Embedding the server
+
+`createMcpServer(config, ctx)` returns an SDK `McpServer` subclass. For programmatic access, connect an SDK client with `InMemoryTransport.createLinkedPair()`. Use `client.listTools()` and `client.callTool({ name, arguments })`. The old synchronous `server.listTools()` and raw `server.handleLine()` methods have been removed.
+
+Stdio clients should send a complete MCP initialization request and keep stdin open until they receive their responses. Closing stdin cancels outstanding requests and starts cleanup.
 
 ## Tools
 
