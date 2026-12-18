@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.3.3](https://github.com/jorotodorovv/agenthaul/compare/v0.3.2...v0.3.3) (2026-12-18)
+
+
+### Bug Fixes
+
+* **mcp:** cap waitSeconds at 120s and auto-detach long tool calls ([063a215](https://github.com/jorotodorovv/agenthaul/commit/063a215eb83fc803822570cea4d7e873d350d773))
+* **mcp:** cap waitSeconds at 120s and auto-detach long tool calls ([4cf1ff5](https://github.com/jorotodorovv/agenthaul/commit/4cf1ff5927f3053bd8c2294ba191bd55362c4286))
+* **phone,mcp:** extend Quick Boot deadline and add async MCP jobs ([83c1ff2](https://github.com/jorotodorovv/agenthaul/commit/83c1ff2b47ea2e3ba063dc915f849ad01956ca40))
+* **phone,mcp:** extend Quick Boot deadline and add async MCP jobs ([1cdc830](https://github.com/jorotodorovv/agenthaul/commit/1cdc83033cc6be0da9c35e83c0a0500f16a27425))
+
 ## [0.3.2](https://github.com/jorotodorovv/agenthaul/compare/v0.3.1...v0.3.2) (2026-12-17)
 
 
