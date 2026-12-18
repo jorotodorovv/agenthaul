@@ -56,6 +56,15 @@ describe("reporters", () => {
     expect(md).toContain('| **discover**<br>Dark \\| mode<br>new | <img src="https://u/1.png" width="260"> |');
     expect(md).toContain("[report.html](https://u/r.html)");
   });
+  test("before and after screenshots with the same name get distinct URLs", async () => {
+    const files = ["before", "after"].map((state) => {
+      const file = join(tempDir(), "home.png");
+      writeFileSync(file, state);
+      return { file };
+    });
+    const shots = await upload(localSink({ dir: tempDir() }), files, "preview");
+    expect(shots.map(({ url }) => readFileSync(url, "utf8"))).toEqual(["before", "after"]);
+  });
   test("upload puts each file under a timestamped prefix", async () => {
     const dir = tempDir();
     writeFileSync(join(dir, "a.png"), "png");

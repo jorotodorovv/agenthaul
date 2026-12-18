@@ -380,6 +380,8 @@ Run custom tools from the CLI with `bunx agenthaul tool greet --json '{"name":"w
 
 ## Sinks
 
+For a custom screenshot report, give the [agent skill](skills/agenthaul/SKILL.md) a Markdown example or use its [bundled reference](skills/agenthaul/references/pr-comment.md). Upload once, then post finished Markdown with `agenthaul publish --pr 123 --markdown-file review.md` or `agenthaul_publish({ pr: 123, markdown: body })`. See [custom PR comments](docs/sinks.mdx#custom-pr-comments).
+
 | Sink | Notes |
 |---|---|
 | `githubBranchSink({ branch })` | A branch with no shared history, so images never bloat `main`. On a private repository only people with access see them. |

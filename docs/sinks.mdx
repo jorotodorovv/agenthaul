@@ -11,6 +11,18 @@ bunx agenthaul publish --pr 123 home.png::"Home, dark mode" settings.png::"Setti
 
 Each argument is `file` or `file::caption`. Files are stored under the prefix `pr-<n>` with `--pr`, otherwise `uploads`; override it with `--prefix <path>`. `--title <text>` sets the table heading (default `Screenshots`). `phone verify --pr` and `phone verify --sink` publish automatically.
 
+## Custom PR comments
+
+Give the [agent skill](/docs/mcp#agent-skill) a Markdown example from your project or let it use the bundled reference. The agent chooses how to arrange the images and writes the report using the uploaded URLs.
+
+```sh
+bunx agenthaul publish before.png after.png
+# Write review.md with the returned URLs, then post it.
+bunx agenthaul publish --pr 123 --markdown-file review.md
+```
+
+With MCP, call `agenthaul_publish` with `files` and no `pr`. Use the returned `published` file and URL pairs to compose the comment. Call the same tool with `pr` and the finished `markdown` only. Agenthaul posts the text as supplied, without uploading files again. To update a tagged comment, set `updateComment: true` and keep the same `title` across posts.
+
 ## Configure
 
 Define named sinks in the config. The one named `default` is used unless you pass `--sink <name>`:

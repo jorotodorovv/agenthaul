@@ -1036,6 +1036,7 @@ export class McpServer {
         }),
       ]);
       const publishSchema = z.object({
+        markdown: z.string().regex(/\S/).optional().describe("Finished PR comment with uploaded URLs. Supply pr and omit files and dir."),
         files: z.array(publishFileSchema).min(1).optional(),
         dir: z.string().min(1).optional(),
         sink: z.string().min(1).optional(),
@@ -1046,9 +1047,21 @@ export class McpServer {
       });
       this.#register(
         "agenthaul_publish",
-        "Upload local screenshot files or a directory to a configured artifact sink and optionally post or update a pull request Markdown table comment.",
+        "Upload files and optionally comment as a table. For a custom layout, upload without pr, then post the finished markdown with pr.",
         publishSchema,
         async (args, { progress }) => {
+          const title = args.title ?? "Screenshots";
+          const commentOptions = {
+            ...this.#githubOptions,
+            ...(args.updateComment ? { update: true, marker: `<!-- agenthaul:publish:${title} -->` } : {}),
+          };
+          if (args.markdown !== undefined) {
+            if (args.pr === undefined || args.files || args.dir) {
+              return jsonText({ ok: false, error: 'Use "markdown" with "pr" and without "files" or "dir".' }, true);
+            }
+            const prCommentUrl = await commentOnPr(args.pr, args.markdown, commentOptions);
+            return jsonText({ ok: true, markdown: args.markdown, prCommentUrl });
+          }
           if (!args.files?.length && !args.dir) {
             return jsonText({ ok: false, error: 'Provide at least one of "files" or "dir".' }, true);
           }
@@ -1063,17 +1076,13 @@ export class McpServer {
             return jsonText({ ok: false, error: "No files found to publish." }, true);
           }
           const prefix = args.prefix ?? (args.pr !== undefined ? `pr-${args.pr}` : "uploads");
-          const title = args.title ?? "Screenshots";
           progress.emit(`Uploading ${items.length} file(s) to sink "${sinkName}"...`);
           const published = await upload(sink, items, prefix);
           const markdown = markdownTable(published, title);
           let prCommentUrl: string | undefined;
           if (args.pr !== undefined) {
             progress.emit(`${args.updateComment ? "Updating" : "Posting"} comment on PR #${args.pr}...`);
-            prCommentUrl = await commentOnPr(args.pr, markdown, {
-              ...this.#githubOptions,
-              ...(args.updateComment ? { update: true, marker: `<!-- agenthaul:publish:${title} -->` } : {}),
-            });
+            prCommentUrl = await commentOnPr(args.pr, markdown, commentOptions);
             log(`Commented: ${prCommentUrl}`);
           }
           const addedJobSummary = jobSummary(markdown);

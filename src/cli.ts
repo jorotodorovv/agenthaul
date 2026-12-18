@@ -69,6 +69,8 @@ Usage: agenthaul [--config <file>] <command> [args]
 
   publish [--sink <name>] [--pr <n>] [--title <text>] [--prefix <path>] <file[::caption]>...
                                    upload files to a sink; with --pr, comment them as a table
+  publish --pr <n> --markdown-file <path>
+                                   post a finished Markdown comment using already uploaded URLs
 
   cache deploy [--name <worker>] [--bucket <r2-bucket>] [--team <slug[,slug2]>] [--expire-days <n>] [--token <token>] [--read-only] [--account-id <id>] [--write-env] [--no-probe] [--json]
                                    provision R2 bucket + lifecycle rule and deploy the bundled Cloudflare Worker
@@ -763,12 +765,20 @@ export async function main(argv: readonly string[]): Promise<number> {
       return 0;
     }
     case "publish": {
+      const pr = one(args, "pr");
+      const prNumber = pr !== undefined ? parsePositiveInt(pr, "--pr") : undefined;
+      const markdownFile = one(args, "markdown-file");
+      if (markdownFile !== undefined) {
+        if (prNumber === undefined || positional.length) throw new Error("--markdown-file requires --pr and no files to upload.");
+        const body = readFileSync(markdownFile, "utf8");
+        if (!body.trim()) throw new Error("The Markdown comment is empty.");
+        log(`Commented: ${await commentOnPr(prNumber, body)}`);
+        return 0;
+      }
       const sinkName = one(args, "sink") ?? "default";
       const sink = config.sinks?.[sinkName] ?? (sinkName === "default" ? localSink({ dir: resolve(root, "agenthaul-published") }) : undefined);
       if (!sink) throw new Error(`No sink named ${sinkName} in the config.`);
       const items = need(positional.length ? positional : undefined, "files to publish").map(parseArtifactArg);
-      const pr = one(args, "pr");
-      const prNumber = pr !== undefined ? parsePositiveInt(pr, "--pr") : undefined;
       const prefix = one(args, "prefix") ?? (prNumber !== undefined ? `pr-${prNumber}` : "uploads");
       const published = await upload(sink, items, prefix);
       for (const p of published) process.stdout.write(`${p.url}\n`);

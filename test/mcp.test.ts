@@ -1321,6 +1321,29 @@ describe("MCP new tools: agenthaul_phone_maestro, agenthaul_publish, agenthaul_u
       expect((missingArgs.result as McpToolResult).isError).toBe(true);
       expect((missingSink.result as McpToolResult).isError).toBe(true);
       expect(((missingSink.result as McpToolResult).content[0] as { text: string }).text).toContain("No sink named missing");
+
+      // Reuse an uploaded URL without rendering a template or uploading again.
+      const markdown = `Custom **{{title}}**\n\n<img src="${firstBody.published[0]!.url}" alt="Home">`;
+      client.send({
+        jsonrpc: "2.0",
+        id: 5,
+        method: "tools/call",
+        params: {
+          name: "agenthaul_publish",
+          arguments: { pr: 42, title: "Android Shots", updateComment: true, markdown },
+        },
+      });
+      const custom = (await client.waitResponse(5)).result as McpToolResult;
+      expect(custom.isError).toBeUndefined();
+      expect(prComments).toHaveLength(1);
+      expect(prComments[0]!.body).toBe(`${markdown}\n<!-- agenthaul:publish:Android Shots -->`);
+
+      const calls = githubCalls.length;
+      for (const [i, args] of [{ markdown }, { pr: 42, markdown: " " }, { pr: 42, files: ["extra.png"], markdown }].entries()) {
+        client.send({ jsonrpc: "2.0", id: 6 + i, method: "tools/call", params: { name: "agenthaul_publish", arguments: args } });
+        expect(((await client.waitResponse(6 + i)).result as McpToolResult).isError).toBe(true);
+      }
+      expect(githubCalls).toHaveLength(calls);
     } finally {
       await client.close();
     }

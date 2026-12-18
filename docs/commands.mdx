@@ -48,6 +48,7 @@ Flags for agenthaul itself go before `--`. Everything after `--` belongs to the 
 | Command | What it does |
 | --- | --- |
 | `publish [--pr n] [--sink name] [--title text] [--prefix path] <file[::caption]>...` | Uploads files (sink `default`, prefix `pr-<n>` with `--pr` else `uploads`, table title `Screenshots` unless overridden) and, with `--pr`, comments them on the PR as a table. In GitHub Actions it also writes the job summary. See [Sinks](/docs/sinks). |
+| `publish --pr n --markdown-file path` | Post finished Markdown with existing upload URLs. See [custom PR comments](/docs/sinks#custom-pr-comments). |
 
 ## Remote cache
 

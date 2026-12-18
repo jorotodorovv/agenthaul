@@ -41,9 +41,14 @@ export function markdownTable(items: readonly Published[], title = "Screenshots"
 export async function upload(sink: Sink, items: readonly Artifact[], prefix: string): Promise<Published[]> {
   const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\..+/, "").replace("T", "-");
   const out: Published[] = [];
+  const used = new Set<string>();
   for (const item of items) {
     const data = readFileSync(item.file);
-    const path = safePath(prefix, `${stamp}-${basename(item.file)}`);
+    // Before/after directories often contain identically named screenshots.
+    const name = basename(item.file);
+    let path = safePath(prefix, `${stamp}-${name}`);
+    for (let n = 2; used.has(path); n++) path = safePath(prefix, `${stamp}-${n}-${name}`);
+    used.add(path);
     const { url } = await sink.put(path, data, contentTypeOf(item.file));
     out.push({ ...item, url });
   }
@@ -60,7 +65,7 @@ export interface CommentOnPrOptions extends GitHubOptions {
   marker?: string;
 }
 
-/** Comment the table on a pull request (or update an existing tagged comment when `options.update` is true). */
+/** Post Markdown on a pull request (or update an existing tagged comment when `options.update` is true). */
 export async function commentOnPr(pr: number, body: string, options: CommentOnPrOptions = {}): Promise<string> {
   const gh = new GitHub(options);
   if (options.update) {
