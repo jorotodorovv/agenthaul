@@ -165,19 +165,9 @@ export function defineTool(tool: {
   input?: undefined;
   run: (input: Record<string, never>, ctx: Ctx) => Promise<unknown> | unknown;
 }): CustomToolConfig;
-export function defineTool(tool: {
-  description: string;
-  input?: z.ZodType | undefined;
-  run: (input: never, ctx: Ctx) => Promise<unknown> | unknown;
-}): CustomToolConfig {
-  return {
-    description: tool.description,
-    ...(tool.input !== undefined ? { input: tool.input } : {}),
-    run: (input, ctx) => {
-      const parsed = tool.input ? tool.input.parse(input) : input;
-      return (tool.run as (input: unknown, ctx: Ctx) => Promise<unknown> | unknown)(parsed, ctx);
-    },
-  };
+export function defineTool<T>(tool: T): T {
+  // The CLI runner and MCP SDK validate inputs before calling run.
+  return tool;
 }
 
 /** Validate `rawInput` against a custom tool's optional Zod schema and invoke its `run` handler. */

@@ -6,7 +6,7 @@ import { PassThrough } from "node:stream";
 import { pathToFileURL } from "node:url";
 import { z } from "zod";
 import { main } from "../src/cli.js";
-import { defineConfig, defineTool, makeCtx, validateConfig, type AgenthaulConfig } from "../src/config.js";
+import { defineConfig, defineTool, makeCtx, runCustomTool, validateConfig, type AgenthaulConfig } from "../src/config.js";
 import { recordUsageSession } from "../src/core/usage.js";
 import { buildMcpEntry, initMcpConfig } from "../src/mcp/init.js";
 import {
@@ -174,6 +174,26 @@ describe("config.tools validation & CLI tool command", () => {
         "test.ts",
       ),
     ).toThrow(/Invalid test\.ts: tools\.good\.input/);
+  });
+
+  test("legacy defineTool transforms input exactly once through the CLI runner and MCP", async () => {
+    const ctx = makeCtx(tempDir());
+    const echo = defineTool({
+      description: "Append one exclamation mark",
+      input: z.object({ value: z.string().transform(value => value + "!") }),
+      run: ({ value }) => value,
+    });
+    const input = { value: "hi" };
+    const client = await connectMcp(createMcpServer({ tools: { echo } }, ctx));
+    try {
+      const result = await client.callTool({ name: "agenthaul_tool_echo", arguments: input });
+      expect(result.content).toEqual([{ type: "text", text: "hi!" }]);
+      expect(await runCustomTool(echo, input, ctx)).toBe("hi!");
+      await expect(runCustomTool(echo, { value: 42 }, ctx)).rejects.toThrow("value");
+      expect((await client.callTool({ name: "agenthaul_tool_echo", arguments: { value: 42 } })).isError).toBe(true);
+    } finally {
+      await client.close();
+    }
   });
 
   test("CLI `agenthaul tool <name> --json ...` validates input and writes result to stdout", async () => {
@@ -844,6 +864,9 @@ describe("MCP tools/call execution, images, validation, and auto-cleanup", () =>
     expect(withImg.isError).toBeUndefined();
     expect(withImg.content).toHaveLength(2);
     expect(withImg.content[0]!.type).toBe("text");
+    const summary = JSON.parse((withImg.content[0] as { text: string }).text) as { act: object; screenshots: object[] };
+    expect(summary.screenshots).toEqual([{ path: expect.any(String), caption: "Verify home" }]);
+    expect(summary.act).not.toHaveProperty("shots");
     expect(withImg.content[1]).toEqual({
       type: "image",
       data: Buffer.from(FAKE_PNG).toString("base64"),
@@ -949,7 +972,8 @@ describe("MCP tools/call execution, images, validation, and auto-cleanup", () =>
       mimeType: "image/png",
     });
     const actText = JSON.parse((actRes.content[0] as { type: "text"; text: string }).text) as { ok: boolean; ui: string };
-    expect(actText.ok).toBe(true);
+    expect(actText).toMatchObject({ ok: true, shots: [{ path: expect.any(String) }] });
+    expect(actText).not.toHaveProperty("screenshots");
     expect(actText.ui).toContain("100 50 Settings");
 
     // phone-vm-2 was destroyed explicitly; phone-vm-1 and phone-vm-3 were auto-destroyed on session close!
@@ -1227,7 +1251,7 @@ describe("MCP new tools: agenthaul_phone_maestro, agenthaul_publish, agenthaul_u
           name: "agenthaul_publish",
           arguments: {
             dir: "shots",
-            files: [{ file: "extra.png", caption: "Extra screen" }],
+            files: [{ file: "extra.png", caption: "Extra screen" }, "./extra.png::Duplicate", "shots/01-home.png"],
             pr: 42,
             title: "Android Shots",
             updateComment: true,
@@ -1483,6 +1507,19 @@ describe("MCP new tools: agenthaul_phone_maestro, agenthaul_publish, agenthaul_u
 });
 
 describe("agenthaul mcp init", () => {
+  test("invalid client files are preserved unless force is set", () => {
+    const path = join(tempDir(), ".mcp.json");
+    for (const raw of ["{broken", "null", "[]"]) {
+      writeFileSync(path, raw);
+      expect(initMcpConfig({ path }).skipped).toBe(true);
+      expect(readFileSync(path, "utf8")).toBe(raw);
+      const result = initMcpConfig({ path, force: true });
+      expect(readFileSync(path, "utf8")).toBe(result.snippet);
+    }
+    expect(buildMcpEntry("npx")).toEqual({ command: "npx", args: ["agenthaul", "mcp"] });
+    expect(buildMcpEntry("agenthaul mcp --config a.ts", "b.ts").args).toEqual(["mcp", "--config", "a.ts"]);
+  });
+
   test("writes .mcp.json, merges with existing servers, respects --force, and works without agenthaul.config.ts", async () => {
     const dir = tempDir("agenthaul-mcp-init-");
     const target = join(dir, ".mcp.json");

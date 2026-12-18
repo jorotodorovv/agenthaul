@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Readable, Writable } from "node:stream";
@@ -7,14 +7,14 @@ import { McpServer as SdkServer, type Server, type ServerContext } from "@modelc
 import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
 import { z } from "zod";
 import type { AgenthaulConfig, Ctx } from "../config.js";
-import { raceAbort } from "../core/abort.js";
+import { raceAbort, raceResource } from "../core/abort.js";
 import { probeCache, resolveCacheConfig, resolveCacheEnv } from "../core/cache.js";
 import type { GitHubOptions } from "../core/github.js";
 import { errorMessage, parseJson } from "../core/json.js";
 import { log } from "../core/log.js";
 import { acquire, type Machine } from "../core/machine.js";
 import { probe } from "../core/probe.js";
-import { reap, specsFromConfig } from "../core/reaper.js";
+import { reap } from "../core/reaper.js";
 import { summarizeUsage } from "../core/usage.js";
 import { runCheck } from "../presets/check.js";
 import { Phone, PhoneActStepSchema, phoneAt, phoneUp, type PhoneShot } from "../presets/phone/index.js";
@@ -56,6 +56,7 @@ interface ProgressReporter {
 }
 
 interface ToolCallContext {
+  onMachine?: (machine: Machine) => void;
   progress: ProgressReporter;
   signal: AbortSignal;
 }
@@ -74,6 +75,7 @@ interface BackgroundJob {
   readonly controller: AbortController;
   completion: Promise<void>;
   readonly listeners: Set<ProgressReporter>;
+  readonly machines: Set<Machine>;
 }
 
 function jsonText(value: unknown, isError = false): McpToolResult {
@@ -94,15 +96,20 @@ export function registerSkills(mcp: SdkServer) {
   }
 }
 
-function appendShotImages(content: McpContentBlock[], shots: readonly PhoneShot[], includeImages: boolean): void {
-  if (!includeImages) return;
-  for (const shot of shots) {
-    content.push({
-      type: "image",
-      data: Buffer.from(shot.bytes).toString("base64"),
-      mimeType: "image/png",
-    });
+function phoneResult(
+  summary: { ok: boolean; [key: string]: unknown },
+  shots: PhoneShot[],
+  includeImages = true,
+  field: "shots" | "screenshots" = "screenshots",
+) {
+  const metadata = shots.map(({ path, caption }) => ({ path, caption }));
+  const result = jsonText({ ...summary, [field]: metadata }, !summary.ok);
+  if (includeImages) {
+    for (const { bytes } of shots) {
+      result.content.push({ type: "image", data: Buffer.from(bytes).toString("base64"), mimeType: "image/png" });
+    }
   }
+  return result;
 }
 
 function reportProgress(req: ServerContext["mcpReq"], name: string, { progressHeartbeatMs = 15000, progressThrottleMs = 2000 }: McpServerOptions) {
@@ -136,70 +143,29 @@ function reportProgress(req: ServerContext["mcpReq"], name: string, { progressHe
   };
 }
 
-function walkRegularFiles(dir: string): string[] {
-  const entries = readdirSync(dir).sort((a, b) => a.localeCompare(b));
-  const out: string[] = [];
-  for (const name of entries) {
-    if (name.startsWith(".")) continue;
-    const full = join(dir, name);
-    const st = statSync(full);
-    if (st.isDirectory()) {
-      out.push(...walkRegularFiles(full));
-    } else if (st.isFile()) {
-      out.push(full);
-    }
-  }
-  return out;
-}
+type PublishFileInput = string | (Artifact & { caption?: string });
 
-type PublishFileInput = string | { file: string; description?: string | undefined; caption?: string | undefined };
-
-function collectPublishArtifacts(root: string, files?: readonly PublishFileInput[], dir?: string): Artifact[] {
-  const out: Artifact[] = [];
-  const seen = new Set<string>();
-
-  const pushFile = (file: string, description?: string): void => {
-    if (seen.has(file)) return;
-    seen.add(file);
-    out.push({ file, ...(description !== undefined ? { description } : {}) });
-  };
-
-  for (const entry of files ?? []) {
-    const parsed =
-      typeof entry === "string"
-        ? parseArtifactArg(entry)
-        : {
-            file: entry.file,
-            ...((entry.description ?? entry.caption) !== undefined ? { description: entry.description ?? entry.caption } : {}),
-          };
-    const resolved = resolve(root, parsed.file);
-    if (!existsSync(resolved)) {
-      throw new Error(`File or directory not found: ${parsed.file}`);
-    }
-    const st = statSync(resolved);
-    if (st.isDirectory()) {
-      for (const f of walkRegularFiles(resolved)) {
-        pushFile(f, parsed.description);
+function collectPublishArtifacts(root: string, files: readonly PublishFileInput[] = [], dir?: string): Artifact[] {
+  const items = new Map<string, Artifact>();
+  function add(file: string, description?: string, requireDir = false) {
+    const stat = statSync(file, { throwIfNoEntry: false });
+    if (!stat) throw new Error(`File or directory not found: ${file}`);
+    if (stat.isDirectory()) {
+      for (const name of readdirSync(file).sort((a, b) => a.localeCompare(b))) {
+        if (!name.startsWith(".")) add(join(file, name), description);
       }
-    } else {
-      pushFile(resolved, parsed.description);
+    } else if (requireDir) {
+      throw new Error(`Not a directory: ${file}`);
+    } else if (stat.isFile() && !items.has(file)) {
+      items.set(file, description === undefined ? { file } : { file, description });
     }
   }
-
-  if (dir !== undefined) {
-    const resolvedDir = resolve(root, dir);
-    if (!existsSync(resolvedDir)) {
-      throw new Error(`Directory not found: ${dir}`);
-    }
-    if (!statSync(resolvedDir).isDirectory()) {
-      throw new Error(`Not a directory: ${dir}`);
-    }
-    for (const f of walkRegularFiles(resolvedDir)) {
-      pushFile(f);
-    }
+  for (const entry of files) {
+    const { file, description, caption }: Artifact & { caption?: string } = typeof entry === "string" ? parseArtifactArg(entry) : entry;
+    add(resolve(root, file), description ?? caption);
   }
-
-  return out;
+  if (dir) add(resolve(root, dir), undefined, true);
+  return [...items.values()];
 }
 
 function resolveConfiguredPath(value: string, base: string): string {
@@ -257,7 +223,6 @@ export class McpServer extends SdkServer {
   readonly #syncWaitMs: number;
   #bootingPhones = 0;
   readonly #activePhones = new Map<string, Phone>();
-  readonly #inFlightMachines = new Map<string, Machine>();
   // Foreground calls also own machines, but only detached jobs belong in the client-visible history.
   readonly #running = new Set<BackgroundJob>();
   readonly #jobs = new Map<string, BackgroundJob>();
@@ -298,29 +263,13 @@ export class McpServer extends SdkServer {
     }
   }
 
-  async #trackMachines<T>(fn: (onMachine: (machine: Machine) => void) => Promise<T>): Promise<T> {
-    const ownedIds = new Set<string>();
-    const onMachine = (machine: Machine): void => {
-      if (!machine.owned) return;
-      ownedIds.add(machine.id);
-      this.#inFlightMachines.set(machine.id, machine);
-    };
-    try {
-      return await fn(onMachine);
-    } finally {
-      for (const id of ownedIds) {
-        this.#inFlightMachines.delete(id);
-      }
-    }
-  }
-
-  async #withPhoneSlot(fn: (onMachine: (machine: Machine) => void) => Promise<McpToolResult>): Promise<McpToolResult> {
+  async #withPhoneSlot(fn: () => Promise<McpToolResult>): Promise<McpToolResult> {
     if (this.#activePhones.size + this.#bootingPhones >= (this.#options.maxPhones ?? Infinity)) {
       return jsonText({ ok: false, error: "Phone limit reached. List open phones with agenthaul_phone_session (action: list), reuse one or wait." }, true);
     }
     this.#bootingPhones++;
     try {
-      return await this.#trackMachines(fn);
+      return await fn();
     } finally {
       this.#bootingPhones--;
     }
@@ -377,13 +326,17 @@ export class McpServer extends SdkServer {
       controller,
       completion: Promise.resolve(),
       listeners: new Set([listener]),
+      machines: new Set(),
     };
     const progress = {
       emit: (message: string) => this.#recordJobStage(job, message, false),
       detail: (line: string) => this.#recordJobStage(job, line, true),
     };
     this.#running.add(job);
-    job.completion = run({ progress, signal: controller.signal })
+    job.completion = run({
+      progress, signal: controller.signal,
+      onMachine: machine => { if (machine.owned) job.machines.add(machine); },
+    })
       .catch(error => jsonText(errorMessage(error), true))
       .then(result => {
         job.status = controller.signal.aborted ? "cancelled" : "done";
@@ -391,6 +344,7 @@ export class McpServer extends SdkServer {
         job.finishedAt = performance.now();
         this.#running.delete(job);
         job.listeners.clear();
+        job.machines.clear();
         if (this.#jobs.has(job.id)) this.#pruneFinishedJobs();
       });
     return job;
@@ -454,25 +408,28 @@ export class McpServer extends SdkServer {
 
   #registerTools(config: AgenthaulConfig, ctx: Ctx): void {
     const defaultSyncWaitSeconds = Math.round(this.#syncWaitMs / 1000);
+    const text = z.string().min(1);
+    const strings = z.array(text);
+    const publishFields = {
+      pr: z.number().int().positive().exactOptional(),
+      sink: text.exactOptional(),
+      title: text.exactOptional(),
+      prefix: text.exactOptional(),
+    };
+    const waitSeconds = z.number().min(0).max(MAX_JOB_WAIT_SECONDS).optional();
     const asyncFields = {
-      async: z
-        .boolean()
-        .optional()
-        .describe("Return a jobId immediately and poll with agenthaul_job instead of waiting."),
-      waitSeconds: z
-        .number()
-        .min(0)
-        .max(MAX_JOB_WAIT_SECONDS)
-        .optional()
-        .describe(
-          `Soft wait budget in seconds before detaching into a background job (default ${defaultSyncWaitSeconds}, max ${MAX_JOB_WAIT_SECONDS}).`,
-        ),
+      async: z.boolean().optional().describe("Return a jobId immediately and poll with agenthaul_job instead of waiting."),
+      waitSeconds: waitSeconds.describe(`Soft wait budget in seconds before detaching into a background job (default ${defaultSyncWaitSeconds}, max ${MAX_JOB_WAIT_SECONDS}).`),
+    };
+    const syncOptions = (skipSecretScan?: boolean) => {
+      const sync = skipSecretScan ? { ...config.sync, secretScan: false } : config.sync;
+      return { ...(sync && { sync }), ...(config.cache && { cache: config.cache }) };
     };
 
     if (config.check) {
       const checkConfig = config.check;
       const checkSchema = z.object({
-        steps: z.array(z.string().min(1)).optional(),
+        steps: strings.exactOptional(),
         skipSecretScan: z.boolean().optional(),
         ...asyncFields,
       });
@@ -480,185 +437,138 @@ export class McpServer extends SdkServer {
         "agenthaul_check",
         `Run configured repository checks remotely (${Object.keys(checkConfig.steps).join(", ")}). Prefer \`async: true\` for multi-step or cold-cache runs.`,
         checkSchema,
-        async (args, { progress, signal }) =>
-          this.#trackMachines(async (onMachine) => {
-            const stepList = (args.steps?.length ? args.steps : (checkConfig.defaultSteps ?? Object.keys(checkConfig.steps))).join(", ");
-            progress.emit(`Starting remote check (${stepList})...`);
-            const sync = args.skipSecretScan ? { ...config.sync, secretScan: false } : config.sync;
-            const r = await runCheck(checkConfig, ctx, args.steps ?? [], {
-              ...(sync !== undefined ? { sync } : {}),
-              ...(config.cache !== undefined ? { cache: config.cache } : {}),
-              signal,
-              onMachine,
-              onOutput: (text) => {
-                process.stderr.write(text);
-                for (const line of text.split(/\r?\n/)) {
-                  const trimmed = line.trim();
-                  if (!trimmed || line.startsWith("    ")) continue;
-                  progress.emit(trimmed);
-                }
-              },
-            });
-            return jsonText({ ok: r.ok, steps: r.steps, logsDir: r.logs }, !r.ok);
-          }),
+        async (args, { progress, ...job }) => {
+          const stepList = (args.steps?.length ? args.steps : (checkConfig.defaultSteps ?? Object.keys(checkConfig.steps))).join(", ");
+          progress.emit(`Starting remote check (${stepList})...`);
+          const r = await runCheck(checkConfig, ctx, args.steps ?? [], {
+            ...syncOptions(args.skipSecretScan),
+            ...job,
+            onOutput: (output) => {
+              process.stderr.write(output);
+              for (const line of output.split(/\r?\n/)) {
+                const trimmed = line.trim();
+                if (!trimmed || line.startsWith("    ")) continue;
+                progress.emit(trimmed);
+              }
+            },
+          });
+          return jsonText({ ok: r.ok, steps: r.steps, logsDir: r.logs }, !r.ok);
+        },
         true,
       );
     }
 
-    if (config.run || config.check) {
-      const spec = config.run?.machine ?? config.check?.machine;
-      if (spec) {
-        const runSchema = z.object({
-          command: z.string().min(1),
-          artifacts: z.array(z.string().min(1)).optional(),
-          out: z.string().min(1).optional(),
-          timeoutMinutes: z.number().int().positive().optional(),
-          skipSecretScan: z.boolean().optional(),
-          ...asyncFields,
-        });
-        this.#register(
-          "agenthaul_run",
-          "Run an arbitrary shell command in the uploaded repository working tree on a remote machine. Prefer `async: true` for builds, installs, or long-running commands.",
-          runSchema,
-          async (args, { progress, signal }) =>
-            this.#trackMachines(async (onMachine) => {
-              progress.emit("Starting remote command...");
-              const env: Record<string, string> = {};
-              for (const name of config.run?.forwardEnv ?? []) {
-                const v = ctx.env(name);
-                if (v !== undefined) env[name] = v;
-              }
-              const lines: string[] = [];
-              const artifactsDir = args.artifacts?.length ? resolve(args.out ?? "agenthaul-artifacts") : undefined;
-              const sync = args.skipSecretScan ? { ...config.sync, secretScan: false } : config.sync;
-              const code = await runRemote(spec, ctx, {
-                command: args.command,
-                ...(args.artifacts !== undefined ? { artifacts: args.artifacts } : {}),
-                ...(args.out !== undefined ? { out: args.out } : {}),
-                timeoutMinutes: args.timeoutMinutes ?? config.run?.timeoutMinutes ?? 30,
-                env,
-                ...(sync !== undefined ? { sync } : {}),
-                ...(config.cache !== undefined ? { cache: config.cache } : {}),
-                signal,
-                onMachine,
-                onLine: (line) => {
-                  lines.push(line);
-                  process.stderr.write(`${line}\n`);
-                  progress.detail(line);
-                },
-              });
-              return jsonText(
-                {
-                  ok: code === 0,
-                  code,
-                  output: lines.join("\n"),
-                  ...(artifactsDir !== undefined ? { artifactsDir } : {}),
-                },
-                code !== 0,
-              );
-            }),
-          true,
-        );
-      }
+    const runMachine = config.run?.machine ?? config.check?.machine;
+    if (runMachine) {
+      const runSchema = z.object({
+        command: text,
+        artifacts: strings.exactOptional(),
+        out: text.exactOptional(),
+        timeoutMinutes: z.number().int().positive().optional(),
+        skipSecretScan: z.boolean().optional(),
+        ...asyncFields,
+      });
+      this.#register(
+        "agenthaul_run",
+        "Run an arbitrary shell command in the uploaded repository working tree on a remote machine. Prefer `async: true` for builds, installs, or long-running commands.",
+        runSchema,
+        async (args, { progress, ...job }) => {
+          progress.emit("Starting remote command...");
+          const env: Record<string, string> = {};
+          for (const name of config.run?.forwardEnv ?? []) {
+            const v = ctx.env(name);
+            if (v !== undefined) env[name] = v;
+          }
+          const lines: string[] = [];
+          const code = await runRemote(runMachine, ctx, {
+            ...syncOptions(args.skipSecretScan),
+            ...args,
+            timeoutMinutes: args.timeoutMinutes ?? config.run?.timeoutMinutes ?? 30,
+            env,
+            ...job,
+            onLine: (line) => {
+              lines.push(line);
+              process.stderr.write(`${line}\n`);
+              progress.detail(line);
+            },
+          });
+          const artifactsDir = args.artifacts?.length ? resolve(args.out ?? "agenthaul-artifacts") : undefined;
+          return jsonText({ ok: code === 0, code, output: lines.join("\n"), artifactsDir }, code !== 0);
+        },
+        true,
+      );
     }
 
     if (config.phone) {
       const phoneConfig = config.phone;
 
-      const phoneVerifySchema = z.object({
-        flow: z.string().min(1).optional(),
-        steps: z.array(PhoneActStepSchema).optional(),
-        pr: z.number().int().positive().optional(),
-        sink: z.string().min(1).optional(),
-        title: z.string().min(1).optional(),
-        prefix: z.string().min(1).optional(),
-        failOn: z.array(z.string().min(1)).optional(),
-        out: z.string().min(1).optional(),
-        skipPrepare: z.boolean().optional(),
-        keepOnFailure: z.boolean().optional(),
-        args: z.record(z.string(), z.string()).optional(),
+      const prepareFields = {
+        skipPrepare: z.boolean().exactOptional(),
+        args: z.record(z.string(), z.string()).exactOptional(),
+      };
+      const interactiveSchema = z.object({
+        id: text,
         includeImages: z.boolean().optional(),
+        logcatFailOn: strings.exactOptional(),
+      });
+      const phoneVerifySchema = z.object({
+        flow: text.exactOptional(),
+        steps: z.array(PhoneActStepSchema).exactOptional(),
+        ...publishFields,
+        failOn: strings.exactOptional(),
+        out: text.exactOptional(),
+        keepOnFailure: z.boolean().exactOptional(),
+        includeImages: z.boolean().optional(),
+        ...prepareFields,
         ...asyncFields,
       });
       this.#register(
         "agenthaul_phone_verify",
         "Atomically boot a cloud Android phone, run prepare/act/Maestro/logcat checks, optionally publish screenshots, and destroy the VM (unless `keepOnFailure` is true and verification fails). Prefer `async: true` on slower providers, image rebuilds, or multi-flow suites.",
         phoneVerifySchema,
-        async (args, { progress, signal }) =>
-          this.#withPhoneSlot(async (onMachine) => {
-            const r = await phoneVerify(config, ctx, {
-              ...(args.flow !== undefined ? { flow: args.flow } : {}),
-              ...(args.steps !== undefined ? { steps: args.steps } : {}),
-              ...(args.pr !== undefined ? { pr: args.pr } : {}),
-              ...(args.sink !== undefined ? { sink: args.sink } : {}),
-              ...(args.title !== undefined ? { title: args.title } : {}),
-              ...(args.prefix !== undefined ? { prefix: args.prefix } : {}),
-              ...(args.failOn !== undefined ? { failOn: args.failOn } : {}),
-              ...(args.out !== undefined ? { out: args.out } : {}),
-              ...(args.skipPrepare !== undefined ? { skipPrepare: args.skipPrepare } : {}),
-              ...(args.keepOnFailure !== undefined ? { keepOnFailure: args.keepOnFailure } : {}),
-              ...(args.args !== undefined ? { args: args.args } : {}),
-              onProgress: (message) => progress.emit(message),
-              signal,
-              onMachine,
-            });
-            const summary = {
-              ok: r.ok,
-              outDir: r.outDir,
-              runId: r.runId,
-              ...(r.kept && r.machineId !== undefined ? { kept: true, machineId: r.machineId } : {}),
-              ...(r.act !== undefined
-                ? {
-                    act: {
-                      ok: r.act.ok,
-                      completed: r.act.completed,
-                      ...(r.act.ui !== undefined ? { ui: r.act.ui } : {}),
-                      ...(r.act.error !== undefined ? { error: r.act.error } : {}),
-                    },
-                  }
-                : {}),
-              ...(r.maestro !== undefined ? { maestro: r.maestro } : {}),
-              ...(r.logcat !== undefined ? { logcat: r.logcat } : {}),
-              screenshots: r.shots.map((s) => ({
-                path: s.path,
-                ...(s.caption !== undefined ? { caption: s.caption } : {}),
-              })),
-              ...(r.published !== undefined ? { published: r.published } : {}),
-              ...(r.prCommentUrl !== undefined ? { prCommentUrl: r.prCommentUrl } : {}),
-              ...(r.error !== undefined ? { error: r.error } : {}),
-            };
-            const content: McpContentBlock[] = [{ type: "text", text: JSON.stringify(summary, null, 2) }];
-            appendShotImages(content, r.shots, args.includeImages !== false);
-            return { content, ...(!r.ok ? { isError: true } : {}) };
+        async (args, { progress, ...job }) =>
+          this.#withPhoneSlot(async () => {
+            const { shots, act, ...summary } = await phoneVerify(config, ctx, { ...args, onProgress: progress.emit, ...job });
+            return phoneResult({
+              ...summary,
+              act: act && { ok: act.ok, completed: act.completed, ui: act.ui, error: act.error },
+            }, shots, args.includeImages);
           }),
         true,
       );
 
+      const usePhone = (id: string, signal: AbortSignal, run: (phone: Phone) => Promise<McpToolResult>) =>
+        this.#withPhoneLock(id, async () => {
+          signal.throwIfAborted();
+          const tracked = this.#activePhones.get(id);
+          if (tracked) return run(tracked);
+          const phone = await raceResource(phoneAt(phoneConfig, ctx, id), signal, p => p.machine.close());
+          try {
+            return await run(phone);
+          } finally {
+            await phone.machine.close();
+          }
+        });
+
       const phoneSessionSchema = z.object({
         action: z.enum(["up", "down", "list"]),
-        id: z.string().min(1).optional(),
-        skipPrepare: z.boolean().optional(),
-        args: z.record(z.string(), z.string()).optional(),
+        id: text.exactOptional(),
+        ...prepareFields,
         ...asyncFields,
       });
       this.#register(
         "agenthaul_phone_session",
         "Start (`up`), list (`list`) or destroy (`down`) interactive cloud Android phones. Open phones are shared by clients of this worker until explicitly closed or the worker exits. Prefer `async: true` for `up` when booting cold or rebuilding images.",
         phoneSessionSchema,
-        async (args, { progress, signal }) => {
+        async (args, { progress, ...job }) => {
           if (args.action === "list") {
             return jsonText({ ok: true, ids: this.activePhoneIds(), booting: this.#bootingPhones });
           }
           if (args.action === "up") {
-            return this.#withPhoneSlot(async (onMachine) => {
+            return this.#withPhoneSlot(async () => {
               progress.emit("Booting cloud phone...");
-              const phone = await phoneUp(phoneConfig, ctx, {
-                ...(args.skipPrepare !== undefined ? { skipPrepare: args.skipPrepare } : {}),
-                ...(args.args !== undefined ? { args: args.args } : {}),
-                signal,
-                onMachine,
-              });
-              if (this.#shuttingDown || signal.aborted) {
+              const phone = await phoneUp(phoneConfig, ctx, { ...args, ...job });
+              if (this.#shuttingDown || job.signal.aborted) {
                 await phone.machine.destroy().catch(() => undefined);
                 return jsonText({ ok: false, action: "up", error: "MCP server is shutting down." }, true);
               }
@@ -670,148 +580,69 @@ export class McpServer extends SdkServer {
           if (!args.id) {
             return jsonText({ ok: false, error: 'Missing required "id" for action "down".' }, true);
           }
-          const phoneId = args.id;
-          return this.#withPhoneLock(phoneId, async () => {
-            progress.emit(`Destroying cloud phone (${phoneId})...`);
-            const tracked = this.#activePhones.get(phoneId);
-            if (tracked) {
-              await tracked.machine.destroy();
-              this.#activePhones.delete(phoneId);
-            } else {
-              const attached = await phoneAt(phoneConfig, ctx, phoneId);
-              try {
-                await attached.machine.destroy();
-              } finally {
-                await attached.machine.close();
-              }
-            }
-            return jsonText({ ok: true, action: "down", id: phoneId });
+          const id = args.id;
+          return usePhone(id, job.signal, async phone => {
+            progress.emit(`Destroying cloud phone (${id})...`);
+            await phone.machine.destroy();
+            this.#activePhones.delete(id);
+            return jsonText({ ok: true, action: "down", id });
           });
         },
         true,
       );
 
-      const phoneActSchema = z.object({
-        id: z.string().min(1),
-        steps: z.array(PhoneActStepSchema).min(1),
-        includeImages: z.boolean().optional(),
-        logcatFailOn: z.array(z.string().min(1)).optional(),
+      const runInteractive = (
+        args: z.infer<typeof interactiveSchema>,
+        { progress, signal }: ToolCallContext,
+        field: "shots" | "screenshots",
+        run: (phone: Phone) => Promise<{ ok: boolean; shots: PhoneShot[]; error?: string }>,
+      ) => usePhone(args.id, signal, async phone => {
+        const { shots, ...result } = await run(phone);
+        if (!args.logcatFailOn?.length) return phoneResult(result, shots, args.includeImages, field);
+        progress.emit("Checking React Native logcat...");
+        const logcat = await raceAbort(phone.logcat(args.logcatFailOn), signal);
+        const hits = logcat.hits.length;
+        const errors = [result.error, hits ? `Found ${hits} logcat line(s) matching logcatFailOn.` : undefined];
+        return phoneResult({
+          ...result, logcat, ok: result.ok && !hits, error: errors.filter(Boolean).join(" ") || undefined,
+        }, shots, args.includeImages, field);
       });
+
       this.#register(
         "agenthaul_phone_act",
         "Run a batch of UI/adb/screenshot steps on an open cloud Android phone, returning the latest UI tree and inline PNG screenshots.",
-        phoneActSchema,
-        async (args, { progress }) =>
-          this.#withPhoneLock(args.id, async () => {
-            progress.emit(`Running ${args.steps.length} step(s) on phone ${args.id}...`);
-            const tracked = this.#activePhones.get(args.id);
-            const phone = tracked ?? (await phoneAt(phoneConfig, ctx, args.id));
-            try {
-              const act = await phone.act(args.steps);
-              let logcat: { text: string; hits: string[] } | undefined;
-              if (args.logcatFailOn?.length) {
-                progress.emit("Checking React Native logcat...");
-                logcat = await phone.logcat(args.logcatFailOn);
-              }
-              const logcatFailed = Boolean(logcat && logcat.hits.length > 0);
-              const ok = act.ok && !logcatFailed;
-              const errors: string[] = [];
-              if (act.error) errors.push(act.error);
-              if (logcatFailed && logcat) {
-                errors.push(`Found ${logcat.hits.length} logcat line(s) matching logcatFailOn.`);
-              }
-              const summary = {
-                ok,
-                completed: act.completed,
-                ...(act.ui !== undefined ? { ui: act.ui } : {}),
-                shots: act.shots.map((s) => ({
-                  path: s.path,
-                  ...(s.caption !== undefined ? { caption: s.caption } : {}),
-                })),
-                ...(logcat !== undefined ? { logcat } : {}),
-                ...(errors.length ? { error: errors.join(" ") } : {}),
-              };
-              const content: McpContentBlock[] = [{ type: "text", text: JSON.stringify(summary, null, 2) }];
-              appendShotImages(content, act.shots, args.includeImages !== false);
-              return { content, ...(!ok ? { isError: true } : {}) };
-            } finally {
-              if (!tracked) await phone.machine.close();
-            }
-          }),
+        interactiveSchema.extend({ steps: z.array(PhoneActStepSchema).min(1) }),
+        async (args, call) => runInteractive(args, call, "shots", async phone => {
+          call.progress.emit(`Running ${args.steps.length} step(s) on phone ${args.id}...`);
+          return phone.act(args.steps);
+        }),
       );
-
-      const phoneMaestroSchema = z.object({
-        id: z.string().min(1),
-        flow: z.string().min(1).optional(),
-        out: z.string().min(1).optional(),
-        includeImages: z.boolean().optional(),
-        logcatFailOn: z.array(z.string().min(1)).optional(),
-        ...asyncFields,
-      });
       this.#register(
         "agenthaul_phone_maestro",
         "Run a Maestro flow or suite on an open cloud Android phone session, returning captured screenshots inline and optional logcat checks. Prefer `async: true` for multi-flow suites.",
-        phoneMaestroSchema,
-        async (args, { progress, signal }) =>
-          this.#withPhoneLock(args.id, async () => {
-            progress.emit(`Running Maestro flows${args.flow ? ` (${args.flow})` : ""} on phone ${args.id}...`);
-            const tracked = this.#activePhones.get(args.id);
-            const phone = tracked ?? (await raceAbort(phoneAt(phoneConfig, ctx, args.id), signal));
-            try {
-              const outDir = args.out ? resolve(ctx.root, args.out) : mkdtempSync(join(tmpdir(), "agenthaul-phone-maestro-"));
-              mkdirSync(outDir, { recursive: true });
-              const maestro = await raceAbort(phone.maestro(args.flow, outDir), signal);
-              const shots: PhoneShot[] = maestro.files.map((file) => ({
-                path: file,
-                bytes: new Uint8Array(readFileSync(file)),
-              }));
-              let logcat: { text: string; hits: string[] } | undefined;
-              if (args.logcatFailOn?.length) {
-                progress.emit("Checking React Native logcat...");
-                logcat = await raceAbort(phone.logcat(args.logcatFailOn), signal);
-              }
-              const maestroOk = maestro.code === 0;
-              const logcatFailed = Boolean(logcat && logcat.hits.length > 0);
-              const ok = maestroOk && !logcatFailed;
-              const errors: string[] = [];
-              if (!maestroOk) {
-                errors.push(`Maestro exited with code ${maestro.code ?? "null"}.`);
-              }
-              if (logcatFailed && logcat) {
-                errors.push(`Found ${logcat.hits.length} logcat line(s) matching logcatFailOn.`);
-              }
-              const summary = {
-                ok,
-                id: args.id,
-                outDir,
-                maestro,
-                screenshots: shots.map((s) => ({ path: s.path })),
-                ...(logcat !== undefined ? { logcat } : {}),
-                ...(errors.length ? { error: errors.join(" ") } : {}),
-              };
-              const content: McpContentBlock[] = [{ type: "text", text: JSON.stringify(summary, null, 2) }];
-              appendShotImages(content, shots, args.includeImages !== false);
-              return { content, ...(!ok ? { isError: true } : {}) };
-            } finally {
-              if (!tracked) await phone.machine.close();
-            }
-          }),
+        interactiveSchema.extend({ flow: text.exactOptional(), out: text.exactOptional(), ...asyncFields }),
+        async (args, call) => runInteractive(args, call, "screenshots", async phone => {
+          call.progress.emit(`Running Maestro flows${args.flow ? ` (${args.flow})` : ""} on phone ${args.id}...`);
+          const outDir = args.out ? resolve(ctx.root, args.out) : mkdtempSync(join(tmpdir(), "agenthaul-phone-maestro-"));
+          mkdirSync(outDir, { recursive: true });
+          const maestro = await raceAbort(phone.maestro(args.flow, outDir), call.signal);
+          const shots = maestro.files.map(path => ({ path, bytes: readFileSync(path) }));
+          const ok = maestro.code === 0;
+          return {
+            ok, id: args.id, outDir, maestro, shots,
+            ...(!ok && { error: `Maestro exited with code ${maestro.code ?? "null"}.` }),
+          };
+        }),
         true,
       );
     }
 
-    if (config.check || config.run || config.phone) {
+    const hasMachines = Boolean(runMachine || config.phone);
+    if (hasMachines) {
       const jobSchema = z.object({
         action: z.enum(["wait", "cancel", "list"]),
-        id: z.string().min(1).optional(),
-        waitSeconds: z
-          .number()
-          .min(0)
-          .max(MAX_JOB_WAIT_SECONDS)
-          .optional()
-          .describe(
-            `Seconds to wait for completion (default ${DEFAULT_JOB_WAIT_SECONDS}, max ${MAX_JOB_WAIT_SECONDS}; 0 for an instant status check).`,
-          ),
+        id: text.exactOptional(),
+        waitSeconds: waitSeconds.describe(`Seconds to wait for completion (default ${DEFAULT_JOB_WAIT_SECONDS}, max ${MAX_JOB_WAIT_SECONDS}; 0 for an instant status check).`),
       });
       this.#register(
         "agenthaul_job",
@@ -850,24 +681,20 @@ export class McpServer extends SdkServer {
       );
     }
 
-    const hasSinks = Boolean(config.sinks && Object.keys(config.sinks).length > 0);
-    if (hasSinks || config.phone || config.ios) {
+    if (Object.keys(config.sinks ?? {}).length || config.phone || config.ios) {
       const publishFileSchema = z.union([
-        z.string().min(1),
+        text,
         z.object({
-          file: z.string().min(1),
-          description: z.string().optional(),
-          caption: z.string().optional(),
+          file: text,
+          description: z.string().exactOptional(),
+          caption: z.string().exactOptional(),
         }),
       ]);
       const publishSchema = z.object({
         markdown: z.string().regex(/\S/).optional().describe("Finished PR comment with uploaded URLs. Supply pr and omit files and dir."),
         files: z.array(publishFileSchema).min(1).optional(),
-        dir: z.string().min(1).optional(),
-        sink: z.string().min(1).optional(),
-        pr: z.number().int().positive().optional(),
-        title: z.string().min(1).optional(),
-        prefix: z.string().min(1).optional(),
+        dir: text.exactOptional(),
+        ...publishFields,
         updateComment: z.boolean().optional(),
       });
       this.#register(
@@ -918,18 +745,17 @@ export class McpServer extends SdkServer {
             prefix,
             published,
             markdown,
-            ...(prCommentUrl !== undefined ? { prCommentUrl } : {}),
+            prCommentUrl,
             jobSummary: addedJobSummary,
           });
         },
       );
     }
 
-    const hasMachines = specsFromConfig(config).length > 0;
     if (hasMachines) {
       const reapSchema = z.object({
-        dryRun: z.boolean().optional(),
-        all: z.boolean().optional(),
+        dryRun: z.boolean().exactOptional(),
+        all: z.boolean().exactOptional(),
       });
       this.#register(
         "agenthaul_reap",
@@ -937,75 +763,49 @@ export class McpServer extends SdkServer {
         reapSchema,
         async (args, { progress }) => {
           progress.emit(args.dryRun ? "Listing agenthaul machines..." : "Reaping agenthaul machines...");
-          const r = await reap(config, {
-            dryRun: args.dryRun ?? false,
-            all: args.all ?? false,
-          });
+          const r = await reap(config, args);
           return jsonText(r, r.errors.length > 0);
         },
       );
 
-      const probeJobs: ("check" | "run" | "phone")[] = [];
-      if (config.check) probeJobs.push("check");
-      if (config.run || config.check) probeJobs.push("run");
-      if (config.phone) probeJobs.push("phone");
-      const firstJob = probeJobs[0];
-      if (firstJob) {
-        const probeSchema = z.object({
-          job: z.enum([firstJob, ...probeJobs.slice(1)]),
-        });
-        this.#register(
-          "agenthaul_probe",
-          `Inspect capabilities (KVM, CPUs, memory, disk, tools) of a configured machine (${probeJobs.join(", ")}).`,
-          probeSchema,
-          async (args, { progress }) => {
-            const spec =
-              args.job === "phone"
-                ? config.phone?.machine
-                : args.job === "run"
-                  ? (config.run?.machine ?? config.check?.machine)
-                  : config.check?.machine;
-            if (!spec) {
-              return jsonText({ ok: false, error: `No ${args.job} machine configured.` }, true);
-            }
-            progress.emit(`Probing ${args.job} machine...`);
-            const machine = await acquire(spec, "probe");
-            try {
-              const caps = await probe(machine);
-              return jsonText({ provider: machine.provider.name, id: machine.id, ...caps });
-            } finally {
-              await (machine.owned ? machine.destroy().catch(() => undefined) : machine.close());
-            }
-          },
-        );
-      }
+      const machines = { check: config.check?.machine, run: runMachine, phone: config.phone?.machine };
+      const probeJobs = (["check", "run", "phone"] as const).filter(job => machines[job]);
+      this.#register(
+        "agenthaul_probe",
+        `Inspect capabilities (KVM, CPUs, memory, disk, tools) of a configured machine (${probeJobs.join(", ")}).`,
+        z.object({ job: z.enum(probeJobs) }),
+        async ({ job }, { progress }) => {
+          const spec = machines[job];
+          if (!spec) throw new Error(`No ${job} machine configured.`);
+          progress.emit(`Probing ${job} machine...`);
+          const machine = await acquire(spec, "probe");
+          try {
+            return jsonText({ provider: machine.provider.name, id: machine.id, ...await probe(machine) });
+          } finally {
+            await (machine.owned ? machine.destroy().catch(() => undefined) : machine.close());
+          }
+        },
+      );
     }
 
     if (hasMachines || config.usage !== undefined) {
       const usageSchema = z.object({
-        month: z.string().min(1).optional(),
-        all: z.boolean().optional(),
-        provider: z.string().min(1).optional(),
-        ledger: z.string().min(1).optional(),
+        month: text.exactOptional(),
+        all: z.boolean().exactOptional(),
+        provider: text.exactOptional(),
+        ledger: text.exactOptional(),
       });
       this.#register(
         "agenthaul_usage",
         "Summarize monthly machine-minutes and phone-hours from the local usage ledger against free-tier budgets.",
         usageSchema,
         async (args) => {
-          const ledgerPath = args.ledger
-            ? resolveConfiguredPath(args.ledger, ctx.root)
-            : config.usage?.ledgerPath
-              ? resolveConfiguredPath(config.usage.ledgerPath, ctx.root)
-              : undefined;
-          const summary = summarizeUsage({
-            ...(ledgerPath !== undefined ? { ledgerPath } : {}),
-            ...(args.month !== undefined ? { month: args.month } : {}),
-            ...(args.provider !== undefined ? { provider: args.provider } : {}),
-            ...(args.all !== undefined ? { all: args.all } : {}),
-            ...(config.usage !== undefined ? { config: config.usage } : {}),
-          });
-          return jsonText(summary);
+          const { ledger = config.usage?.ledgerPath, ...filters } = args;
+          return jsonText(summarizeUsage({
+            ...filters,
+            ...(ledger && { ledgerPath: resolveConfiguredPath(ledger, ctx.root) }),
+            ...(config.usage && { config: config.usage }),
+          }));
         },
       );
     }
@@ -1056,7 +856,7 @@ export class McpServer extends SdkServer {
     });
     const phones = [...this.#activePhones.values()];
     this.#activePhones.clear();
-    if (!phones.length && !runningJobs.length && !this.#inFlightMachines.size) return;
+    if (!phones.length && !runningJobs.length) return;
     this.#cleanupPromise = (async () => {
       const destroyMachine = async (machine: Machine): Promise<void> => {
         try {
@@ -1071,8 +871,8 @@ export class McpServer extends SdkServer {
       }
       await Promise.allSettled([...phones.map((phone) => destroyMachine(phone.machine)), jobWait]);
       const activeIds = new Set(phones.map((phone) => phone.machine.id));
-      const remaining = [...this.#inFlightMachines.values()].filter((m) => !activeIds.has(m.id));
-      this.#inFlightMachines.clear();
+      const remaining = [...this.#running].flatMap(job => [...job.machines]).filter(machine => !activeIds.has(machine.id));
+      for (const job of this.#running) job.machines.clear();
       if (remaining.length) {
         log(`Cleaning up ${remaining.length} in-flight ephemeral machine(s)...`);
         await Promise.allSettled(remaining.map((machine) => destroyMachine(machine)));
