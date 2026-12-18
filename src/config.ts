@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { z } from "zod";
+import { resolveSdk } from "./resolve-sdk.js";
 import type { MachineSpec } from "./core/machine.js";
 import type { BatchRunner } from "./core/runner.js";
 import type { SyncOptions } from "./core/sync.js";
@@ -474,5 +475,5 @@ export async function loadConfig(explicit?: string, cwd: string = process.cwd())
   }
   const mod = (await import(pathToFileURL(file).href)) as { default?: unknown };
   if (!mod.default) throw new Error(`${file} has no default export (use \`export default defineConfig({...})\`).`);
-  return { config: validateConfig(mod.default, file), root, file };
+  return { config: validateConfig(await resolveSdk(mod.default), file), root, file };
 }

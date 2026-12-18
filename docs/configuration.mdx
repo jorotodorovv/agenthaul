@@ -23,6 +23,23 @@ export default defineConfig({
 
 Every section is optional. Commands only work for the sections you configure.
 
+## Project SDK
+
+Run `npm install -g agenthaul` once per machine and `npm install -D @agenthaul/sdk zod@4` in each project. Run `agenthaul` directly. After a runtime update, reconnect the MCP client. The SDK and CLI versions are independent.
+
+```ts agenthaul.config.ts
+import { defineConfig, instabox, fromEnv } from "@agenthaul/sdk";
+
+export default defineConfig({
+  check: {
+    machine: { provider: instabox({ apiKey: fromEnv("INSTABOX_API_KEY") }) },
+    steps: { test: "bun test" },
+  },
+});
+```
+
+When migrating the examples below, import all built-in provider, runner and sink factories directly from `@agenthaul/sdk`. The runtime resolves the resulting descriptors when it loads your config. In custom tools replace `phoneAt(config, ctx, id)` with `ctx.phone.attach(id)` and close the connection in a `finally` block. Keep a local runtime dependency if you implement a custom provider or use the programmatic API.
+
 ## Machines
 
 `check`, `run`, and `phone` each take a `machine` spec in one of two shapes:

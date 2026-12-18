@@ -80,21 +80,7 @@ npm install -D agenthaul
 
 </CodeGroup>
 
-Install provider SDKs only for the providers you use:
-
-<CodeGroup>
-
-```sh bun
-bun add -d freestyle    # Freestyle VMs
-bun add -d modal        # Modal sandboxes
-```
-
-```sh npm
-npm install -D freestyle    # Freestyle VMs
-npm install -D modal        # Modal sandboxes
-```
-
-</CodeGroup>
+Freestyle and Modal install as optional dependencies. To share the CLI and MCP server across projects, install the runtime globally and use the [project SDK](/docs/configuration#project-sdk).
 
 It needs Node 22+ or Bun. A TypeScript config file (`agenthaul.config.ts`) needs Bun or Node 23.6+; `agenthaul.config.mjs` works everywhere.
 

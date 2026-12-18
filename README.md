@@ -22,6 +22,12 @@ Machines come from five built-in providers: [Freestyle](https://freestyle.sh) VM
 
 ## Install
 
+### One runtime for multiple projects
+
+Install the CLI and MCP runtime once with `npm install -g agenthaul`. In each configured repo run `npm install -D @agenthaul/sdk zod@4`. Import config helpers and provider factories from [`@agenthaul/sdk`](sdk/README.md). Upgrade the runtime with `npm update -g agenthaul` and reconnect MCP clients. Compatible runtime updates leave project lockfiles unchanged.
+
+### Project-local runtime
+
 Run directly with `bunx` or `npx`, or add it to a repository as a dev dependency:
 
 ```sh
@@ -34,9 +40,7 @@ npx agenthaul --help
 bun add -d agenthaul
 # or: npm install -D agenthaul
 
-# Optional provider SDKs (install only what you use):
-bun add -d freestyle    # Freestyle VMs
-bun add -d modal        # Modal sandboxes
+# Freestyle and Modal ship as optional runtime dependencies.
 ```
 
 It needs Node 22+ or Bun. A TypeScript config file (`agenthaul.config.ts`) needs Bun or Node 23.6+; `agenthaul.config.mjs` works everywhere.
