@@ -4,7 +4,6 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { z } from "zod";
-import { Workspace } from "./workspace.js";
 import { runCustomTool, type AgenthaulConfig, type Ctx } from "../config.js";
 import { raceAbort } from "../core/abort.js";
 import { probeCache, resolveCacheConfig, resolveCacheEnv } from "../core/cache.js";
@@ -22,7 +21,7 @@ import { runRemote } from "../presets/run.js";
 import { commentOnPr, jobSummary, markdownTable, parseArtifactArg, upload, type Artifact } from "../reporters/index.js";
 import { localSink } from "../sinks/index.js";
 
-const resources = [
+export const resources = [
   { uri: "agenthaul://skill/SKILL.md", name: "Agenthaul skill", mimeType: "text/markdown" },
   { uri: "agenthaul://skill/references/pr-comment.md", name: "PR comment example", mimeType: "text/markdown" },
 ];
@@ -40,7 +39,7 @@ const JOB_CANCEL_WAIT_MS = 5_000;
 
 const PackageVersionSchema = z.object({ version: z.string() });
 
-function packageVersion(): string {
+export function packageVersion(): string {
   try {
     const pkg = parseJson(readFileSync(new URL("../../package.json", import.meta.url), "utf8"), PackageVersionSchema, "package.json");
     return pkg.version;
@@ -130,7 +129,6 @@ const JsonRpcRequestSchema = z.object({
 const InitializeParamsSchema = z
   .object({
     protocolVersion: z.string().optional(),
-    capabilities: z.object({ roots: z.object({}).optional() }).optional(),
   })
   .optional();
 
@@ -169,6 +167,14 @@ function jsonText(value: unknown, isError = false): McpToolResult {
     content: [{ type: "text", text }],
     ...(isError ? { isError: true } : {}),
   };
+}
+
+export function readResource(uri: string) {
+  const resource = resources.find(item => item.uri === uri);
+  if (!resource) return;
+  const file = resource.uri.slice("agenthaul://skill/".length);
+  const text = readFileSync(new URL(`../../skills/agenthaul/${file}`, import.meta.url), "utf8");
+  return { contents: [{ uri, mimeType: resource.mimeType, text }] };
 }
 
 function appendShotImages(content: McpContentBlock[], shots: readonly PhoneShot[], includeImages: boolean): void {
@@ -344,8 +350,8 @@ interface ActiveRequestEntry {
 }
 
 export interface McpServerOptions {
-  /** Discover one trusted project from the client roots or launch directory. */
-  global?: boolean;
+  /** Concurrent phone boots, verifications and open interactive phones in this worker. */
+  maxPhones?: number;
   /** Input stream for newline-delimited JSON-RPC requests. Defaults to `process.stdin`. */
   input?: Readable;
   /** Output stream for newline-delimited JSON-RPC responses. Defaults to `process.stdout`. */
@@ -373,11 +379,9 @@ export interface McpServerOptions {
   cacheFetch?: typeof fetch;
 }
 
-/** Zero-dependency concurrent newline-delimited JSON-RPC 2.0 MCP stdio server backed by `agenthaul.config.*`. */
+/** Concurrent newline-delimited JSON-RPC 2.0 MCP stdio server backed by `agenthaul.config.*`. */
 export class McpServer {
   readonly #config: AgenthaulConfig;
-  readonly #workspace?: Workspace;
-  #clientRoots = false;
   readonly #ctx: Ctx;
   readonly #input: Readable;
   readonly #output: Writable;
@@ -389,6 +393,8 @@ export class McpServer {
   readonly #githubOptions: GitHubOptions | undefined;
   readonly #cacheFetch: typeof fetch | undefined;
   readonly #tools = new Map<string, RegisteredTool>();
+  readonly #maxPhones: number;
+  #bootingPhones = 0;
   readonly #activePhones = new Map<string, Phone>();
   readonly #inFlightMachines = new Map<string, Machine>();
   readonly #jobs = new Map<string, BackgroundJob>();
@@ -399,6 +405,7 @@ export class McpServer {
 
   constructor(config: AgenthaulConfig, ctx: Ctx, options: McpServerOptions = {}) {
     this.#config = config;
+    this.#maxPhones = options.maxPhones ?? Infinity;
     this.#ctx = ctx;
     this.#input = options.input ?? process.stdin;
     this.#output = options.output ?? process.stdout;
@@ -409,8 +416,7 @@ export class McpServer {
     this.#syncWaitMs = options.syncWaitMs ?? DEFAULT_SYNC_WAIT_SECONDS * 1000;
     this.#githubOptions = options.github;
     this.#cacheFetch = options.cacheFetch;
-    if (options.global) this.#workspace = new Workspace(message => this.#writeMessage(message));
-    else this.#registerTools();
+    this.#registerTools();
   }
 
   #writeMessage(message: JsonRpcResponse | JsonRpcNotification): void {
@@ -454,6 +460,18 @@ export class McpServer {
       for (const id of ownedIds) {
         this.#inFlightMachines.delete(id);
       }
+    }
+  }
+
+  async #withPhoneSlot(fn: (onMachine: (machine: Machine) => void) => Promise<McpToolResult>): Promise<McpToolResult> {
+    if (this.#activePhones.size + this.#bootingPhones >= this.#maxPhones) {
+      return jsonText({ ok: false, error: "Phone limit reached. List open phones with agenthaul_phone_session (action: list), reuse one or wait." }, true);
+    }
+    this.#bootingPhones++;
+    try {
+      return await this.#trackMachines(fn);
+    } finally {
+      this.#bootingPhones--;
     }
   }
 
@@ -756,7 +774,7 @@ export class McpServer {
         "Atomically boot a cloud Android phone, run prepare/act/Maestro/logcat checks, optionally publish screenshots, and destroy the VM (unless `keepOnFailure` is true and verification fails). Prefer `async: true` on slower providers, image rebuilds, or multi-flow suites.",
         phoneVerifySchema,
         async (args, { progress, signal }) =>
-          this.#trackMachines(async (onMachine) => {
+          this.#withPhoneSlot(async (onMachine) => {
             const r = await phoneVerify(config, ctx, {
               ...(args.flow !== undefined ? { flow: args.flow } : {}),
               ...(args.steps !== undefined ? { steps: args.steps } : {}),
@@ -806,7 +824,7 @@ export class McpServer {
       );
 
       const phoneSessionSchema = z.object({
-        action: z.enum(["up", "down"]),
+        action: z.enum(["up", "down", "list"]),
         id: z.string().min(1).optional(),
         skipPrepare: z.boolean().optional(),
         args: z.record(z.string(), z.string()).optional(),
@@ -814,11 +832,14 @@ export class McpServer {
       });
       this.#register(
         "agenthaul_phone_session",
-        "Start (`up`) or destroy (`down`) an interactive cloud Android phone session. Open phones are auto-destroyed when the MCP session ends. Prefer `async: true` for `up` when booting cold or rebuilding images.",
+        "Start (`up`), list (`list`) or destroy (`down`) interactive cloud Android phones. Open phones are shared by clients of this worker until explicitly closed or the worker exits. Prefer `async: true` for `up` when booting cold or rebuilding images.",
         phoneSessionSchema,
         async (args, { progress, signal }) => {
+          if (args.action === "list") {
+            return jsonText({ ok: true, ids: this.activePhoneIds(), booting: this.#bootingPhones });
+          }
           if (args.action === "up") {
-            return this.#trackMachines(async (onMachine) => {
+            return this.#withPhoneSlot(async (onMachine) => {
               progress.emit("Booting cloud phone...");
               const phone = await phoneUp(phoneConfig, ctx, {
                 ...(args.skipPrepare !== undefined ? { skipPrepare: args.skipPrepare } : {}),
@@ -843,8 +864,8 @@ export class McpServer {
             progress.emit(`Destroying cloud phone (${phoneId})...`);
             const tracked = this.#activePhones.get(phoneId);
             if (tracked) {
-              this.#activePhones.delete(phoneId);
               await tracked.machine.destroy();
+              this.#activePhones.delete(phoneId);
             } else {
               const attached = await phoneAt(phoneConfig, ctx, phoneId);
               try {
@@ -1311,10 +1332,6 @@ export class McpServer {
       };
     }
 
-    if (this.#workspace && typeof parsedJson === "object" && parsedJson && !("method" in parsedJson)) {
-      const response = z.object({ jsonrpc: z.literal("2.0"), id: z.string(), result: z.unknown().optional() }).safeParse(parsedJson);
-      if (response.success && this.#workspace.receive(response.data)) return;
-    }
     const req = JsonRpcRequestSchema.safeParse(parsedJson);
     if (!req.success) {
       const maybeId =
@@ -1334,19 +1351,7 @@ export class McpServer {
     const { id, method, params } = req.data;
     const isNotification = id === undefined;
 
-    if (method === "notifications/initialized") {
-      this.#workspace?.initialize(this.#clientRoots);
-      return undefined;
-    }
-    if (this.#workspace && method === "notifications/roots/list_changed") {
-      this.#workspace.refresh();
-      return;
-    }
-    if (this.#workspace && (method === "tools/list" || method === "tools/call" || method === "notifications/cancelled")) {
-      const cancel = method === "notifications/cancelled" ? CancelledParamsSchema.safeParse(params).data?.requestId : undefined;
-      return this.#workspace.forward(rawLine, method, id, cancel);
-    }
-
+    if (method === "notifications/initialized") return;
     if (method === "notifications/cancelled") {
       const parsedCancel = CancelledParamsSchema.safeParse(params);
       if (parsedCancel.success) {
@@ -1369,7 +1374,6 @@ export class McpServer {
       case "initialize": {
         const parsed = InitializeParamsSchema.safeParse(params);
         if (!parsed.success) return fail(-32602, `Invalid params: ${formatZodError(parsed.error)}`);
-        this.#clientRoots = Boolean(parsed.data?.capabilities?.roots);
         const requested = parsed.data?.protocolVersion;
         const protocolVersion =
           requested && (SUPPORTED_PROTOCOL_VERSIONS as readonly string[]).includes(requested)
@@ -1377,7 +1381,7 @@ export class McpServer {
             : DEFAULT_PROTOCOL_VERSION;
         return reply({
           protocolVersion,
-          capabilities: { tools: this.#workspace ? { listChanged: true } : {}, resources: {} },
+          capabilities: { tools: {}, resources: {} },
           serverInfo: { name: "agenthaul", version: this.#version },
         });
       }
@@ -1387,11 +1391,8 @@ export class McpServer {
         return reply({ resources });
       case "resources/read": {
         const uri = z.object({ uri: z.string() }).safeParse(params).data?.uri;
-        const resource = resources.find(item => item.uri === uri);
-        if (!resource) return fail(-32002, "Unknown Agenthaul resource.");
-        const file = resource.uri.slice("agenthaul://skill/".length);
-        const text = readFileSync(new URL(`../../skills/agenthaul/${file}`, import.meta.url), "utf8");
-        return reply({ contents: [{ uri, mimeType: resource.mimeType, text }] });
+        const result = uri && readResource(uri);
+        return result ? reply(result) : fail(-32002, "Unknown Agenthaul resource.");
       }
       case "tools/list":
         return reply({ tools: this.listTools() });
@@ -1405,9 +1406,10 @@ export class McpServer {
         if (!validated.success) {
           return reply(jsonText(`Invalid arguments for ${tool.name}: ${formatZodError(validated.error)}`, true));
         }
+        let waitMs: number | undefined;
         if (tool.supportsAsync && typeof validated.data === "object" && validated.data !== null) {
           const asyncArgs = validated.data as { async?: unknown; waitSeconds?: unknown };
-          const waitMs =
+          waitMs =
             asyncArgs.async === true
               ? 0
               : typeof asyncArgs.waitSeconds === "number"
@@ -1418,72 +1420,6 @@ export class McpServer {
           }
           if (this.#shuttingDown) {
             return reply(jsonText({ ok: false, error: "MCP server is shutting down." }, true));
-          }
-          const progressToken = parsed.data["_meta"]?.progressToken;
-          const progress = createProgressReporter(
-            progressToken,
-            `Running ${tool.name}...`,
-            (notification) => this.#writeMessage(notification),
-            this.#progressHeartbeatMs,
-            this.#progressThrottleMs,
-          );
-          const controller = new AbortController();
-          const requestEntry: ActiveRequestEntry = {
-            cancelled: false,
-            controller,
-            stopProgress: () => progress.stop(),
-          };
-          const trackId = id !== undefined && id !== null ? id : undefined;
-          if (trackId !== undefined) {
-            this.#activeRequests.set(trackId, requestEntry);
-          }
-          try {
-            const onProgress = (message: string, isDetail: boolean): void => {
-              if (isDetail) progress.detail(message);
-              else progress.emit(message);
-            };
-            const job = this.#createBackgroundJob(tool, validated.data, onProgress);
-            const onCancel = (): void => {
-              job.controller.abort(controller.signal.reason);
-            };
-            controller.signal.addEventListener("abort", onCancel, { once: true });
-            try {
-              await this.#waitForJob(job, waitMs, controller.signal);
-            } finally {
-              controller.signal.removeEventListener("abort", onCancel);
-              job.progressListeners.delete(onProgress);
-            }
-            progress.stop();
-            if (requestEntry.cancelled) {
-              await job.completion;
-              return undefined;
-            }
-            if (job.status === "done" && job.result) {
-              return reply(job.result);
-            }
-            if (job.status === "cancelled") {
-              return reply(jsonText({ ok: false, ...this.#jobSnapshot(job), error: "Job cancelled." }, true));
-            }
-            if (this.#shuttingDown) {
-              job.controller.abort("server shutting down");
-              await job.completion;
-              return reply(jsonText({ ok: false, error: "MCP server is shutting down." }, true));
-            }
-            this.#jobs.set(job.id, job);
-            const waited = waitMs < 1000 ? `${waitMs}ms` : `${Math.round(waitMs / 1000)}s`;
-            return reply(
-              jsonText({
-                ok: true,
-                ...this.#jobSnapshot(job),
-                backgrounded: true,
-                message: `Still running after ${waited}; detached to avoid MCP client timeouts. Call agenthaul_job({ action: "wait", id: "${job.id}" }) to continue waiting or agenthaul_job({ action: "cancel", id: "${job.id}" }) to stop it.`,
-              }),
-            );
-          } finally {
-            progress.stop();
-            if (trackId !== undefined && this.#activeRequests.get(trackId) === requestEntry) {
-              this.#activeRequests.delete(trackId);
-            }
           }
         }
         const progressToken = parsed.data["_meta"]?.progressToken;
@@ -1505,12 +1441,52 @@ export class McpServer {
           this.#activeRequests.set(trackId, requestEntry);
         }
         try {
-          const result = await tool.handler(validated.data, { progress, signal: controller.signal });
+          if (waitMs === undefined) {
+            const result = await tool.handler(validated.data, { progress, signal: controller.signal });
+            return requestEntry.cancelled ? undefined : reply(result);
+          }
+          const onProgress = (message: string, isDetail: boolean): void => {
+            if (isDetail) progress.detail(message);
+            else progress.emit(message);
+          };
+          const job = this.#createBackgroundJob(tool, validated.data, onProgress);
+          const onCancel = (): void => {
+            job.controller.abort(controller.signal.reason);
+          };
+          controller.signal.addEventListener("abort", onCancel, { once: true });
+          try {
+            await this.#waitForJob(job, waitMs, controller.signal);
+          } finally {
+            controller.signal.removeEventListener("abort", onCancel);
+            job.progressListeners.delete(onProgress);
+          }
           progress.stop();
-          if (requestEntry.cancelled) return undefined;
-          return reply(result);
+          if (requestEntry.cancelled) {
+            await job.completion;
+            return undefined;
+          }
+          if (job.status === "done" && job.result) {
+            return reply(job.result);
+          }
+          if (job.status === "cancelled") {
+            return reply(jsonText({ ok: false, ...this.#jobSnapshot(job), error: "Job cancelled." }, true));
+          }
+          if (this.#shuttingDown) {
+            job.controller.abort("server shutting down");
+            await job.completion;
+            return reply(jsonText({ ok: false, error: "MCP server is shutting down." }, true));
+          }
+          this.#jobs.set(job.id, job);
+          const waited = waitMs < 1000 ? `${waitMs}ms` : `${Math.round(waitMs / 1000)}s`;
+          return reply(
+            jsonText({
+              ok: true,
+              ...this.#jobSnapshot(job),
+              backgrounded: true,
+              message: `Still running after ${waited}; detached to avoid MCP client timeouts. Call agenthaul_job({ action: "wait", id: "${job.id}" }) to continue waiting or agenthaul_job({ action: "cancel", id: "${job.id}" }) to stop it.`,
+            }),
+          );
         } catch (error) {
-          progress.stop();
           if (requestEntry.cancelled) return undefined;
           return reply(jsonText(errorMessage(error), true));
         } finally {
@@ -1566,13 +1542,13 @@ export class McpServer {
             entry.stopProgress();
             entry.controller.abort("server shutting down");
           }
-          void Promise.all([this.cleanup(), this.#workspace?.close(true)]).finally(() => resolveDone());
+          void this.cleanup().finally(() => resolveDone());
           return;
         }
         void Promise.allSettled([...inFlight])
           .then(() => {
             this.#shuttingDown = true;
-            return Promise.all([this.cleanup(), this.#workspace?.close(false)]);
+            return this.cleanup();
           })
           .finally(() => resolveDone());
       };

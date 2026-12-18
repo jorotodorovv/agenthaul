@@ -92,7 +92,7 @@ Status: **v0.1** shipped, **next** (v0.2), **later**, **no** (non-goal). "Plugs 
 | Idea | Status | Plugs into / compared with |
 | --- | --- | --- |
 | Agent skill shipped in the package (`skills/agenthaul/SKILL.md`) | v0.1 | skills.sh (`npx skills add`, 20 agents) |
-| Built-in zero-dependency MCP stdio server (`agenthaul mcp`, `agenthaul mcp init`), batched `phone.act`, inline PNGs, custom `config.tools`, auto session cleanup (bearer-token HTTP mode later) | v0.2 | mobile-mcp tool names, Depot's `depot-mcp`, BrowserStack MCP |
+| Built-in MCP stdio server (`agenthaul mcp`, `agenthaul mcp init`), batched `phone.act`, inline PNGs, custom `config.tools`, auto session cleanup | v0.2 | mobile-mcp tool names, Depot's `depot-mcp`, BrowserStack MCP |
 | Publish the skill on skills.sh | next | skills.sh |
 
 ### Operations

@@ -3,7 +3,7 @@ title: "MCP server and tools"
 description: "Give coding agents agenthaul as native MCP tools, add repo-specific tools, and install the agent skill."
 ---
 
-agenthaul ships a built-in zero-dependency MCP stdio server so coding agents can run checks, remote commands, atomic phone verification, interactive phone sessions, and repo-specific tools natively. PNG screenshots come back inline in tool responses, and VMs are cleaned up automatically when the MCP session closes.
+Use stdio for a client-managed process or Streamable HTTP to share jobs and phones across clients. Both expose the tools configured for your checkout and return PNG screenshots inline. Global stdio and HTTP use the official MCP TypeScript SDK.
 
 ## One registration across repositories
 
@@ -25,7 +25,29 @@ Global mode requests `roots/list` after initialization when the client supports 
 
 Use plain `agenthaul mcp` only for an explicitly selected, trusted project. It continues to load the local configuration directly and accepts `--config`. If your client supplies neither a project cwd nor a single local root, use a project-specific command with its working directory set to the checkout.
 
-Both modes serve the installed skill and example through `resources/list` and `resources/read` as `agenthaul://skill/SKILL.md` and `agenthaul://skill/references/pr-comment.md`. Clients that support MCP resources can read them directly after reconnecting to an updated runtime.
+All modes serve the installed skill and example through `resources/list` and `resources/read` as `agenthaul://skill/SKILL.md` and `agenthaul://skill/references/pr-comment.md`. Clients that support MCP resources can read them directly after reconnecting to an updated runtime.
+
+## Shared HTTP server
+
+After reviewing the checkout and running `agenthaul mcp trust`, set `AGENTHAUL_MCP_TOKEN` in the server environment to a random secret of at least 32 characters. Use a password manager to generate and store it. Keep the token out of command arguments and repository files.
+
+```sh
+agenthaul mcp serve
+```
+
+Connect your MCP client to `http://127.0.0.1:3100/mcp` using Streamable HTTP. Set the same secret in the client's bearer token field. Agenthaul listens only on IPv4 loopback. Use `--port` to change the port.
+
+For multiple checkouts, trust each one separately and name the routes at startup.
+
+```sh
+agenthaul mcp serve --project "app=$HOME/code/app" --project "api=$HOME/code/api"
+```
+
+These routes are `/mcp/app` and `/mcp/api`. Each runs a separate worker with its own config and working directory. **One token grants access to every route** and all clients on a route share its tools, job results and phones. Only connect trusted clients. Use separate processes with different tokens and ports for separate access. Restart after config or trust changes.
+
+- Start long work with `async: true`. After reconnecting to the same route, use `agenthaul_job({ action: "list" })` and `agenthaul_job({ action: "wait", id })`. Job history lives in worker memory and is lost on restart.
+- Use `agenthaul_phone_session({ action: "list" })` to find open phones. Disconnecting leaves them running. Close your phone with `{ action: "down", id }` when finished. Each worker allows one phone boot, verification or open interactive phone at a time by default. Change this with `--max-phones`.
+- On SIGINT or SIGTERM, workers attempt to destroy their tracked phones. Provider lifetime limits still apply. A failed verification retained with `keepOnFailure` is outside the worker limit and requires manual cleanup.
 
 ## Project-specific setup
 
