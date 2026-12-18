@@ -18,7 +18,7 @@ Install the runtime once with `npm install -g agenthaul`. In T3 Code, add a stdi
 ```
 
 1. Install the project SDK and add a config. The CLI searches the Git checkout root, `.agenthaul/`, then `tools/agenthaul/` for `agenthaul.config.*`.
-2. Review the checkout, including the config and its imports. Run `agenthaul mcp trust` from that checkout. This records its canonical path under `~/.agenthaul/trusted/`. It grants permission to run local code at that path, including subsequent branch changes. Each linked worktree needs its own grant.
+2. Review the checkout, including the config and its imports. Run `agenthaul mcp trust` from that checkout (or any linked worktree). This records the repository's canonical main path under `~/.agenthaul/trusted/`. It grants permission to run local code across that repository and its registered linked worktrees, including subsequent branch changes.
 3. Reconnect the client. Remove any duplicate per-project registration once the global server works. Use `agenthaul mcp untrust` and reconnect to revoke access.
 
 Global mode requests `roots/list` after initialization when the client supports MCP roots. It uses the launch directory only for clients without roots support. It exposes no project tools if the client supplies zero or multiple roots, the location is untrusted, or no config exists. Switching roots closes the old worker and its phone sessions, starts the new project in its own cwd and sends `notifications/tools/list_changed`. Finish ongoing jobs before switching.
