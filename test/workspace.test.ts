@@ -28,7 +28,7 @@ function client(cwd: string) {
   return {
     send, next,
     async initialize(roots: boolean) {
-      send({ id: 1, method: "initialize", params: { capabilities: roots ? { roots: { listChanged: true } } : {} } });
+      send({ id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", clientInfo: { name: "test", version: "1" }, capabilities: roots ? { roots: { listChanged: true } } : {} } });
       expect(await next()).toMatchObject({ id: 1, result: { capabilities: { tools: { listChanged: true } } } });
       send({ method: "notifications/initialized" });
     },
@@ -92,7 +92,7 @@ test("global MCP uses cwd without roots support and serves bundled resources", a
     c.send({ id: 3, method: "resources/read", params: { uri: "agenthaul://skill/references/pr-comment.md" } });
     expect(JSON.stringify(await c.next())).toContain("Ingredients");
     c.send({ id: 4, method: "resources/read", params: { uri: "agenthaul://skill/../../.env.local" } });
-    expect(await c.next()).toMatchObject({ id: 4, error: { code: -32002 } });
+    expect(await c.next()).toMatchObject({ id: 4, error: { code: -32602, data: { uri: "agenthaul://skill/../../.env.local" } } });
   } finally { await c.close(); }
 });
 

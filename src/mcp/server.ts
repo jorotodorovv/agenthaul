@@ -3,9 +3,10 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Readable, Writable } from "node:stream";
+import { McpServer as SdkServer, type Server, type ServerContext } from "@modelcontextprotocol/server";
+import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
 import { z } from "zod";
-import { Workspace } from "./workspace.js";
-import { runCustomTool, type AgenthaulConfig, type Ctx } from "../config.js";
+import type { AgenthaulConfig, Ctx } from "../config.js";
 import { raceAbort } from "../core/abort.js";
 import { probeCache, resolveCacheConfig, resolveCacheEnv } from "../core/cache.js";
 import type { GitHubOptions } from "../core/github.js";
@@ -22,15 +23,6 @@ import { runRemote } from "../presets/run.js";
 import { commentOnPr, jobSummary, markdownTable, parseArtifactArg, upload, type Artifact } from "../reporters/index.js";
 import { localSink } from "../sinks/index.js";
 
-const resources = [
-  { uri: "agenthaul://skill/SKILL.md", name: "Agenthaul skill", mimeType: "text/markdown" },
-  { uri: "agenthaul://skill/references/pr-comment.md", name: "PR comment example", mimeType: "text/markdown" },
-];
-
-const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"] as const;
-const DEFAULT_PROTOCOL_VERSION = "2025-03-26";
-const DEFAULT_PROGRESS_HEARTBEAT_MS = 15_000;
-const DEFAULT_PROGRESS_THROTTLE_MS = 2_000;
 const DEFAULT_JOB_WAIT_SECONDS = 60;
 const MAX_JOB_WAIT_SECONDS = 120;
 const DEFAULT_SYNC_WAIT_SECONDS = 120;
@@ -40,7 +32,7 @@ const JOB_CANCEL_WAIT_MS = 5_000;
 
 const PackageVersionSchema = z.object({ version: z.string() });
 
-function packageVersion(): string {
+export function packageVersion(): string {
   try {
     const pkg = parseJson(readFileSync(new URL("../../package.json", import.meta.url), "utf8"), PackageVersionSchema, "package.json");
     return pkg.version;
@@ -49,39 +41,23 @@ function packageVersion(): string {
   }
 }
 
-export type McpContentBlock =
-  | { type: "text"; text: string }
-  | { type: "image"; data: string; mimeType: "image/png" };
-
-export interface McpToolResult {
-  content: McpContentBlock[];
-  isError?: boolean;
-}
-
-export interface McpToolDefinition {
-  name: string;
-  description: string;
-  inputSchema: Record<string, unknown>;
-}
+export type {
+  JSONRPCResponse as JsonRpcResponse,
+  JSONRPCNotification as JsonRpcNotification,
+  Tool as McpToolDefinition,
+} from "@modelcontextprotocol/server";
+export type JsonRpcError = import("@modelcontextprotocol/server").JSONRPCErrorResponse["error"];
+export type McpToolResult = import("@modelcontextprotocol/server").CallToolResult;
+export type McpContentBlock = McpToolResult["content"][number];
 
 interface ProgressReporter {
-  /** Emit an immediate stage progress notification (when `progressToken` was provided). */
-  emit(message: string, opts?: { total?: number }): void;
-  /** Emit a throttled line-level detail progress notification (e.g. streamed command output). */
+  emit(message: string): void;
   detail(line: string): void;
-  /** Stop the heartbeat timer and prevent any further progress notifications. */
-  stop(): void;
 }
 
 interface ToolCallContext {
   progress: ProgressReporter;
   signal: AbortSignal;
-}
-
-interface RegisteredTool extends McpToolDefinition {
-  schema: z.ZodType;
-  supportsAsync?: boolean;
-  handler: (args: unknown, callCtx: ToolCallContext) => Promise<McpToolResult>;
 }
 
 type JobStatus = "running" | "done" | "cancelled";
@@ -97,70 +73,7 @@ interface BackgroundJob {
   result: McpToolResult | undefined;
   readonly controller: AbortController;
   completion: Promise<void>;
-  readonly waiters: Set<() => void>;
-  readonly progressListeners: Set<(message: string, isDetail: boolean) => void>;
-}
-
-export interface JsonRpcError {
-  code: number;
-  message: string;
-  data?: unknown;
-}
-
-export interface JsonRpcResponse {
-  jsonrpc: "2.0";
-  id: string | number | null;
-  result?: unknown;
-  error?: JsonRpcError;
-}
-
-export interface JsonRpcNotification {
-  jsonrpc: "2.0";
-  method: string;
-  params?: Record<string, unknown>;
-}
-
-const JsonRpcRequestSchema = z.object({
-  jsonrpc: z.literal("2.0"),
-  id: z.union([z.string(), z.number(), z.null()]).optional(),
-  method: z.string().min(1),
-  params: z.unknown().optional(),
-});
-
-const InitializeParamsSchema = z
-  .object({
-    protocolVersion: z.string().optional(),
-    capabilities: z.object({ roots: z.object({}).optional() }).optional(),
-  })
-  .optional();
-
-const ProgressTokenSchema = z.union([z.string().min(1), z.number()]);
-
-const ToolsCallParamsSchema = z.object({
-  name: z.string().min(1),
-  arguments: z.unknown().optional(),
-  _meta: z
-    .object({
-      progressToken: ProgressTokenSchema.optional(),
-    })
-    .optional(),
-});
-
-const CancelledParamsSchema = z.object({
-  requestId: z.union([z.string(), z.number()]),
-  reason: z.string().optional(),
-});
-
-function zodToInputSchema(schema: z.ZodType): Record<string, unknown> {
-  const raw = z.toJSONSchema(schema, { unrepresentable: "any" }) as Record<string, unknown>;
-  if (raw.type === "object") return raw;
-  return { type: "object", properties: {}, additionalProperties: true };
-}
-
-function formatZodError(error: z.ZodError): string {
-  const issue = error.issues[0];
-  const path = issue?.path.length ? `${issue.path.join(".")}: ` : "";
-  return `${path}${issue?.message ?? "validation failed"}`;
+  readonly listeners: Set<ProgressReporter>;
 }
 
 function jsonText(value: unknown, isError = false): McpToolResult {
@@ -169,6 +82,16 @@ function jsonText(value: unknown, isError = false): McpToolResult {
     content: [{ type: "text", text }],
     ...(isError ? { isError: true } : {}),
   };
+}
+
+export function registerSkills(mcp: SdkServer) {
+  for (const [file, name] of [["SKILL.md", "Agenthaul skill"], ["references/pr-comment.md", "PR comment example"]] as const) {
+    const uri = `agenthaul://skill/${file}`;
+    const mimeType = "text/markdown";
+    mcp.registerResource(name, uri, { mimeType }, () => ({
+      contents: [{ uri, mimeType, text: readFileSync(new URL(`../../skills/agenthaul/${file}`, import.meta.url), "utf8") }],
+    }));
+  }
 }
 
 function appendShotImages(content: McpContentBlock[], shots: readonly PhoneShot[], includeImages: boolean): void {
@@ -182,88 +105,34 @@ function appendShotImages(content: McpContentBlock[], shots: readonly PhoneShot[
   }
 }
 
-function createNoopProgress(): ProgressReporter {
-  return {
-    emit() {},
-    detail() {},
-    stop() {},
-  };
-}
-
-function createProgressReporter(
-  token: string | number | undefined,
-  label: string,
-  send: (notification: JsonRpcNotification) => void,
-  heartbeatMs: number,
-  throttleMs: number,
-): ProgressReporter {
-  if (token === undefined) return createNoopProgress();
-
+function reportProgress(req: ServerContext["mcpReq"], name: string, { progressHeartbeatMs = 15000, progressThrottleMs = 2000 }: McpServerOptions) {
+  const progressToken = req["_meta"]?.progressToken;
   let progress = 0;
-  let stopped = false;
-  let lastEmitAt = 0;
-  let stageMessage = label;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const startedAt = performance.now();
-
-  const clearTimer = (): void => {
-    if (timer !== undefined) {
-      clearTimeout(timer);
-      timer = undefined;
-    }
-  };
-
-  const emitNow = (message: string, opts?: { total?: number; updateStage?: boolean }): void => {
-    if (stopped) return;
-    progress += 1;
-    lastEmitAt = performance.now();
-    if (opts?.updateStage !== false) stageMessage = message;
-    send({
-      jsonrpc: "2.0",
-      method: "notifications/progress",
-      params: {
-        progressToken: token,
-        progress,
-        ...(opts?.total !== undefined ? { total: opts.total } : {}),
-        message,
-      },
-    });
-    scheduleHeartbeat();
-  };
-
-  const scheduleHeartbeat = (): void => {
-    clearTimer();
-    if (stopped || heartbeatMs <= 0) return;
-    timer = setTimeout(() => {
-      timer = undefined;
-      if (stopped) return;
-      const elapsedSec = Math.max(1, Math.round((performance.now() - startedAt) / 1000));
-      emitNow(`${stageMessage} (${elapsedSec}s elapsed)`, { updateStage: false });
-    }, heartbeatMs);
-    timer.unref?.();
-  };
-
-  scheduleHeartbeat();
-
+  let stage = `Running ${name}...`;
+  let last = 0;
+  const start = performance.now();
+  function send(message: string) {
+    if (progressToken === undefined || req.signal.aborted) return;
+    last = performance.now();
+    timer?.refresh();
+    void req.notify({ method: "notifications/progress", params: { progressToken, progress: ++progress, message } }).catch(() => {});
+  }
+  const timer = progressToken !== undefined && progressHeartbeatMs > 0 ? setTimeout(() => {
+    const elapsed = Math.max(1, Math.round((performance.now() - start) / 1000));
+    send(`${stage} (${elapsed}s elapsed)`);
+  }, progressHeartbeatMs).unref() : undefined;
   return {
-    emit(message, opts) {
-      const cleaned = message.trim();
-      if (!cleaned) return;
-      emitNow(cleaned, opts);
+    emit(message: string) {
+      if (!message.trim()) return;
+      stage = message.trim();
+      send(stage);
     },
-    detail(line) {
-      if (stopped) return;
-      const cleaned = line.trim().slice(0, 200);
-      if (!cleaned) return;
-      stageMessage = cleaned;
-      if (performance.now() - lastEmitAt >= throttleMs) {
-        emitNow(cleaned);
-      }
+    detail(line: string) {
+      if (!line.trim()) return;
+      stage = line.trim().slice(0, 200);
+      if (performance.now() - last >= progressThrottleMs) send(stage);
     },
-    stop() {
-      stopped = true;
-      clearTimer();
-    },
+    stop: () => clearTimeout(timer),
   };
 }
 
@@ -337,15 +206,9 @@ function resolveConfiguredPath(value: string, base: string): string {
   return value === "~" || value.startsWith("~/") ? value : resolve(base, value);
 }
 
-interface ActiveRequestEntry {
-  cancelled: boolean;
-  controller: AbortController;
-  stopProgress: () => void;
-}
-
 export interface McpServerOptions {
-  /** Discover one trusted project from the client roots or launch directory. */
-  global?: boolean;
+  /** Concurrent phone boots, verifications and open interactive phones in this worker. */
+  maxPhones?: number;
   /** Input stream for newline-delimited JSON-RPC requests. Defaults to `process.stdin`. */
   input?: Readable;
   /** Output stream for newline-delimited JSON-RPC responses. Defaults to `process.stdout`. */
@@ -373,49 +236,50 @@ export interface McpServerOptions {
   cacheFetch?: typeof fetch;
 }
 
-/** Zero-dependency concurrent newline-delimited JSON-RPC 2.0 MCP stdio server backed by `agenthaul.config.*`. */
-export class McpServer {
-  readonly #config: AgenthaulConfig;
-  readonly #workspace?: Workspace;
-  #clientRoots = false;
-  readonly #ctx: Ctx;
-  readonly #input: Readable;
-  readonly #output: Writable;
-  readonly #handleSignals: boolean;
-  readonly #version: string;
-  readonly #progressHeartbeatMs: number;
-  readonly #progressThrottleMs: number;
+export async function runStdio(server: Server, { input, output, handleSignals = true }: McpServerOptions = {}) {
+  const closed = new Promise<void>(done => { server.onclose = done; });
+  const stop = () => { void server.close(); };
+  if (handleSignals) {
+    process.once("SIGTERM", stop);
+    process.once("SIGINT", stop);
+  }
+  try {
+    await server.connect(new StdioServerTransport(input, output));
+    await closed;
+  } finally {
+    process.off("SIGTERM", stop);
+    process.off("SIGINT", stop);
+  }
+}
+
+export class McpServer extends SdkServer {
+  readonly #options: McpServerOptions;
   readonly #syncWaitMs: number;
-  readonly #githubOptions: GitHubOptions | undefined;
-  readonly #cacheFetch: typeof fetch | undefined;
-  readonly #tools = new Map<string, RegisteredTool>();
+  #bootingPhones = 0;
   readonly #activePhones = new Map<string, Phone>();
   readonly #inFlightMachines = new Map<string, Machine>();
+  // Foreground calls also own machines, but only detached jobs belong in the client-visible history.
+  readonly #running = new Set<BackgroundJob>();
   readonly #jobs = new Map<string, BackgroundJob>();
   readonly #phoneLocks = new Map<string, Promise<void>>();
-  readonly #activeRequests = new Map<string | number, ActiveRequestEntry>();
   #cleanupPromise: Promise<void> | undefined;
   #shuttingDown = false;
 
   constructor(config: AgenthaulConfig, ctx: Ctx, options: McpServerOptions = {}) {
-    this.#config = config;
-    this.#ctx = ctx;
-    this.#input = options.input ?? process.stdin;
-    this.#output = options.output ?? process.stdout;
-    this.#handleSignals = options.handleSignals ?? true;
-    this.#version = options.version ?? packageVersion();
-    this.#progressHeartbeatMs = options.progressHeartbeatMs ?? DEFAULT_PROGRESS_HEARTBEAT_MS;
-    this.#progressThrottleMs = options.progressThrottleMs ?? DEFAULT_PROGRESS_THROTTLE_MS;
+    super({ name: "agenthaul", version: options.version ?? packageVersion() });
+    this.#options = options;
     this.#syncWaitMs = options.syncWaitMs ?? DEFAULT_SYNC_WAIT_SECONDS * 1000;
-    this.#githubOptions = options.github;
-    this.#cacheFetch = options.cacheFetch;
-    if (options.global) this.#workspace = new Workspace(message => this.#writeMessage(message));
-    else this.#registerTools();
+    registerSkills(this);
+    this.#registerTools(config, ctx);
   }
 
-  #writeMessage(message: JsonRpcResponse | JsonRpcNotification): void {
-    if (this.#output.writableEnded || this.#output.destroyed) return;
-    this.#output.write(`${JSON.stringify(message)}\n`);
+  async start() {
+    try {
+      await runStdio(this.server, this.#options);
+    } finally {
+      this.#shuttingDown = true;
+      await this.cleanup();
+    }
   }
 
   /**
@@ -423,21 +287,14 @@ export class McpServer {
    * while allowing operations on different phones and unrelated tools to run concurrently.
    */
   async #withPhoneLock<T>(id: string, fn: () => Promise<T>): Promise<T> {
-    const prev = this.#phoneLocks.get(id) ?? Promise.resolve();
-    let release!: () => void;
-    const next = new Promise<void>((r) => {
-      release = r;
-    });
-    const tail = prev.catch(() => undefined).then(() => next);
+    const previous = this.#phoneLocks.get(id) ?? Promise.resolve();
+    const result = previous.then(fn);
+    const tail = result.then(() => {}, () => {});
     this.#phoneLocks.set(id, tail);
-    await prev.catch(() => undefined);
     try {
-      return await fn();
+      return await result;
     } finally {
-      release();
-      if (this.#phoneLocks.get(id) === tail) {
-        this.#phoneLocks.delete(id);
-      }
+      if (this.#phoneLocks.get(id) === tail) this.#phoneLocks.delete(id);
     }
   }
 
@@ -457,6 +314,18 @@ export class McpServer {
     }
   }
 
+  async #withPhoneSlot(fn: (onMachine: (machine: Machine) => void) => Promise<McpToolResult>): Promise<McpToolResult> {
+    if (this.#activePhones.size + this.#bootingPhones >= (this.#options.maxPhones ?? Infinity)) {
+      return jsonText({ ok: false, error: "Phone limit reached. List open phones with agenthaul_phone_session (action: list), reuse one or wait." }, true);
+    }
+    this.#bootingPhones++;
+    try {
+      return await this.#trackMachines(fn);
+    } finally {
+      this.#bootingPhones--;
+    }
+  }
+
   #recordJobStage(job: BackgroundJob, message: string, isDetail: boolean): void {
     const cleaned = message.trim().slice(0, 200);
     if (!cleaned) return;
@@ -467,19 +336,13 @@ export class McpServer {
         job.recent.shift();
       }
     }
-    for (const listener of job.progressListeners) {
-      listener(cleaned, isDetail);
+    for (const listener of job.listeners) {
+      if (isDetail) listener.detail(cleaned);
+      else listener.emit(cleaned);
     }
   }
 
-  #jobSnapshot(job: BackgroundJob): {
-    jobId: string;
-    tool: string;
-    status: JobStatus;
-    stage: string;
-    elapsedMs: number;
-    recent: string[];
-  } {
+  #jobSnapshot(job: BackgroundJob) {
     return {
       jobId: job.id,
       tool: job.tool,
@@ -499,131 +362,97 @@ export class McpServer {
     }
   }
 
-  #createBackgroundJob(
-    tool: RegisteredTool,
-    args: unknown,
-    initialListener?: (message: string, isDetail: boolean) => void,
-  ): BackgroundJob {
+  #createBackgroundJob(name: string, run: (ctx: ToolCallContext) => Promise<McpToolResult>, listener: ProgressReporter): BackgroundJob {
     const id = `job-${randomUUID().slice(0, 8)}`;
     const controller = new AbortController();
     const job: BackgroundJob = {
       id,
-      tool: tool.name,
+      tool: name,
       startedAt: performance.now(),
       finishedAt: undefined,
       status: "running",
-      stage: `Starting ${tool.name}...`,
+      stage: `Starting ${name}...`,
       recent: [],
       result: undefined,
       controller,
       completion: Promise.resolve(),
-      waiters: new Set(),
-      progressListeners: new Set(initialListener ? [initialListener] : []),
+      listeners: new Set([listener]),
     };
-    let stopped = false;
-    const progress: ProgressReporter = {
-      emit: (message) => {
-        if (!stopped) this.#recordJobStage(job, message, false);
-      },
-      detail: (line) => {
-        if (!stopped) this.#recordJobStage(job, line, true);
-      },
-      stop: () => {
-        stopped = true;
-      },
+    const progress = {
+      emit: (message: string) => this.#recordJobStage(job, message, false),
+      detail: (line: string) => this.#recordJobStage(job, line, true),
     };
-    job.completion = (async () => {
-      try {
-        const result = await tool.handler(args, { progress, signal: controller.signal });
-        if (controller.signal.aborted) {
-          job.status = "cancelled";
-        } else {
-          job.result = result;
-          job.status = "done";
-        }
-      } catch (error) {
-        if (controller.signal.aborted) {
-          job.status = "cancelled";
-        } else {
-          job.result = jsonText(errorMessage(error), true);
-          job.status = "done";
-        }
-      } finally {
-        progress.stop();
+    this.#running.add(job);
+    job.completion = run({ progress, signal: controller.signal })
+      .catch(error => jsonText(errorMessage(error), true))
+      .then(result => {
+        job.status = controller.signal.aborted ? "cancelled" : "done";
+        if (job.status === "done") job.result = result;
         job.finishedAt = performance.now();
-        for (const wake of job.waiters) wake();
-        job.waiters.clear();
-        job.progressListeners.clear();
-        if (this.#jobs.has(job.id)) {
-          this.#pruneFinishedJobs();
-        }
-      }
-    })();
+        this.#running.delete(job);
+        job.listeners.clear();
+        if (this.#jobs.has(job.id)) this.#pruneFinishedJobs();
+      });
     return job;
   }
 
-  #waitForJob(job: BackgroundJob, waitMs: number, signal: AbortSignal): Promise<void> {
-    if (job.status !== "running" || waitMs <= 0 || signal.aborted) {
-      return Promise.resolve();
-    }
-    return new Promise<void>((resolveWait) => {
-      if (job.status !== "running" || signal.aborted) {
-        resolveWait();
-        return;
-      }
-      const done = (): void => {
-        clearTimeout(timer);
-        job.waiters.delete(done);
-        signal.removeEventListener("abort", done);
-        resolveWait();
-      };
-      const timer = setTimeout(done, waitMs);
-      timer.unref?.();
-      job.waiters.add(done);
-      signal.addEventListener("abort", done, { once: true });
-    });
+  async #waitForJob(job: BackgroundJob, waitMs: number, signal: AbortSignal) {
+    if (job.status !== "running" || waitMs <= 0) return;
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(waitMs)]);
+    await raceAbort(job.completion, deadline).catch(() => {});
   }
 
-  #startBackgroundJob(tool: RegisteredTool, args: unknown): McpToolResult {
-    if (this.#shuttingDown) {
-      return jsonText({ ok: false, error: "MCP server is shutting down." }, true);
-    }
-    const job = this.#createBackgroundJob(tool, args);
-    this.#jobs.set(job.id, job);
-    return jsonText({
-      ok: true,
-      jobId: job.id,
-      tool: job.tool,
-      status: job.status,
-      stage: job.stage,
-      elapsedMs: Math.round(performance.now() - job.startedAt),
-    });
+  #jobResult(job: BackgroundJob) {
+    if (job.status === "cancelled") return jsonText({ ok: false, ...this.#jobSnapshot(job), error: "Job cancelled." }, true);
+    return job.result ?? jsonText({ ok: true, ...this.#jobSnapshot(job) });
   }
 
-  #register<S extends z.ZodType>(
+  #register<T>(
     name: string,
     description: string,
-    schema: S,
-    handler: (args: z.infer<S>, callCtx: ToolCallContext) => Promise<McpToolResult>,
+    schema: z.ZodType<T>,
+    handler: (args: T, callCtx: ToolCallContext) => Promise<McpToolResult>,
     supportsAsync = false,
   ): void {
     const defaultWaitLabel =
       this.#syncWaitMs >= 1000 ? `${Math.round(this.#syncWaitMs / 1000)}s` : `${this.#syncWaitMs}ms`;
-    this.#tools.set(name, {
-      name,
+    this.registerTool(name, {
       description: supportsAsync
         ? `${description} Automatically detaches into a background job after \`waitSeconds\` (default ${defaultWaitLabel}, max ${MAX_JOB_WAIT_SECONDS}s) and returns \`{ status: "running", jobId }\` to avoid MCP client RPC timeouts (e.g. 180s). Pass \`async: true\` to return a \`jobId\` immediately and poll with \`agenthaul_job\` instead of falling back to the CLI.`
         : description,
-      inputSchema: zodToInputSchema(schema),
-      schema,
-      ...(supportsAsync ? { supportsAsync: true } : {}),
-      handler: (args, callCtx) => handler(args as z.infer<S>, callCtx),
+      inputSchema: schema,
+    }, async (args, { mcpReq }) => {
+      const { signal } = mcpReq;
+      signal.throwIfAborted();
+      const progress = reportProgress(mcpReq, name, this.#options);
+      try {
+        if (!supportsAsync) return await handler(args, { progress, signal });
+        const { async, waitSeconds } = args as { async?: boolean; waitSeconds?: number };
+        const waitMs = async ? 0 : waitSeconds === undefined ? this.#syncWaitMs : Math.round(waitSeconds * 1000);
+        const job = this.#createBackgroundJob(name, ctx => handler(args, ctx), progress);
+        const cancel = () => job.controller.abort(signal.reason);
+        signal.addEventListener("abort", cancel, { once: true });
+        try {
+          if (waitMs > 0) await this.#waitForJob(job, waitMs, signal);
+        } finally {
+          signal.removeEventListener("abort", cancel);
+          job.listeners.delete(progress);
+        }
+        if (signal.aborted) await job.completion;
+        if (job.status !== "running") return this.#jobResult(job);
+        this.#jobs.set(job.id, job);
+        if (!waitMs) return this.#jobResult(job);
+        return jsonText({
+          ok: true, ...this.#jobSnapshot(job), backgrounded: true,
+          message: `Still running after ${waitMs}ms. Call agenthaul_job({ action: "wait", id: "${job.id}" }) or cancel with action "cancel".`,
+        });
+      } finally {
+        progress.stop();
+      }
     });
   }
 
-  #registerTools(): void {
-    const config = this.#config;
-    const ctx = this.#ctx;
+  #registerTools(config: AgenthaulConfig, ctx: Ctx): void {
     const defaultSyncWaitSeconds = Math.round(this.#syncWaitMs / 1000);
     const asyncFields = {
       async: z
@@ -756,7 +585,7 @@ export class McpServer {
         "Atomically boot a cloud Android phone, run prepare/act/Maestro/logcat checks, optionally publish screenshots, and destroy the VM (unless `keepOnFailure` is true and verification fails). Prefer `async: true` on slower providers, image rebuilds, or multi-flow suites.",
         phoneVerifySchema,
         async (args, { progress, signal }) =>
-          this.#trackMachines(async (onMachine) => {
+          this.#withPhoneSlot(async (onMachine) => {
             const r = await phoneVerify(config, ctx, {
               ...(args.flow !== undefined ? { flow: args.flow } : {}),
               ...(args.steps !== undefined ? { steps: args.steps } : {}),
@@ -806,7 +635,7 @@ export class McpServer {
       );
 
       const phoneSessionSchema = z.object({
-        action: z.enum(["up", "down"]),
+        action: z.enum(["up", "down", "list"]),
         id: z.string().min(1).optional(),
         skipPrepare: z.boolean().optional(),
         args: z.record(z.string(), z.string()).optional(),
@@ -814,11 +643,14 @@ export class McpServer {
       });
       this.#register(
         "agenthaul_phone_session",
-        "Start (`up`) or destroy (`down`) an interactive cloud Android phone session. Open phones are auto-destroyed when the MCP session ends. Prefer `async: true` for `up` when booting cold or rebuilding images.",
+        "Start (`up`), list (`list`) or destroy (`down`) interactive cloud Android phones. Open phones are shared by clients of this worker until explicitly closed or the worker exits. Prefer `async: true` for `up` when booting cold or rebuilding images.",
         phoneSessionSchema,
         async (args, { progress, signal }) => {
+          if (args.action === "list") {
+            return jsonText({ ok: true, ids: this.activePhoneIds(), booting: this.#bootingPhones });
+          }
           if (args.action === "up") {
-            return this.#trackMachines(async (onMachine) => {
+            return this.#withPhoneSlot(async (onMachine) => {
               progress.emit("Booting cloud phone...");
               const phone = await phoneUp(phoneConfig, ctx, {
                 ...(args.skipPrepare !== undefined ? { skipPrepare: args.skipPrepare } : {}),
@@ -843,8 +675,8 @@ export class McpServer {
             progress.emit(`Destroying cloud phone (${phoneId})...`);
             const tracked = this.#activePhones.get(phoneId);
             if (tracked) {
-              this.#activePhones.delete(phoneId);
               await tracked.machine.destroy();
+              this.#activePhones.delete(phoneId);
             } else {
               const attached = await phoneAt(phoneConfig, ctx, phoneId);
               try {
@@ -999,40 +831,21 @@ export class McpServer {
           if (args.action === "cancel") {
             if (job.status === "running") {
               job.controller.abort("cancelled by agenthaul_job");
-              await Promise.race([
-                job.completion,
-                raceAbort(
-                  new Promise<void>((r) => {
-                    const t = setTimeout(r, JOB_CANCEL_WAIT_MS);
-                    t.unref?.();
-                  }),
-                  signal,
-                ).catch(() => undefined),
-              ]);
+              await this.#waitForJob(job, JOB_CANCEL_WAIT_MS, signal);
             }
             return jsonText({ ok: true, jobId: job.id, tool: job.tool, status: job.status === "running" ? "cancelled" : job.status });
           }
           const waitMs = Math.round((args.waitSeconds ?? DEFAULT_JOB_WAIT_SECONDS) * 1000);
           if (job.status === "running" && waitMs > 0) {
             progress.emit(job.stage);
-            const onProgress = (message: string, isDetail: boolean): void => {
-              if (isDetail) progress.detail(message);
-              else progress.emit(message);
-            };
-            job.progressListeners.add(onProgress);
+            job.listeners.add(progress);
             try {
               await this.#waitForJob(job, waitMs, signal);
             } finally {
-              job.progressListeners.delete(onProgress);
+              job.listeners.delete(progress);
             }
           }
-          if (job.status === "done" && job.result) {
-            return job.result;
-          }
-          if (job.status === "cancelled") {
-            return jsonText({ ok: false, ...this.#jobSnapshot(job), error: "Job cancelled." }, true);
-          }
-          return jsonText({ ok: true, ...this.#jobSnapshot(job) });
+          return this.#jobResult(job);
         },
       );
     }
@@ -1064,7 +877,7 @@ export class McpServer {
         async (args, { progress }) => {
           const title = args.title ?? "Screenshots";
           const commentOptions = {
-            ...this.#githubOptions,
+            ...this.#options.github,
             ...(args.updateComment ? { update: true, marker: `<!-- agenthaul:publish:${title} -->` } : {}),
           };
           if (args.markdown !== undefined) {
@@ -1214,7 +1027,7 @@ export class McpServer {
           progress.emit(`${args.probe ? "Probing" : "Checking"} remote cache...`);
           const result = await probeCache(cacheConfig, {
             roundtrip: args.probe ?? false,
-            ...(this.#cacheFetch !== undefined ? { fetch: this.#cacheFetch } : {}),
+            ...(this.#options.cacheFetch !== undefined ? { fetch: this.#options.cacheFetch } : {}),
           });
           return jsonText({ ...result, signed, allowAnonymous, envEnabled }, !result.ok);
         },
@@ -1222,29 +1035,11 @@ export class McpServer {
     }
 
     for (const [key, tool] of Object.entries(config.tools ?? {})) {
-      const mcpName = `agenthaul_tool_${key}`;
-      const schema = tool.input ?? z.object({});
-      this.#tools.set(mcpName, {
-        name: mcpName,
-        description: tool.description,
-        inputSchema: zodToInputSchema(schema),
-        schema,
-        handler: async (args) => {
-          const result = await runCustomTool(tool, args, ctx, key);
-          if (result === undefined) return jsonText("ok");
-          return jsonText(result);
-        },
+      this.#register(`agenthaul_tool_${key}`, tool.description, tool.input ?? z.object({}), async args => {
+        const result = await tool.run(args, ctx);
+        return jsonText(result === undefined ? "ok" : result);
       });
     }
-  }
-
-  /** Tool definitions advertised by `tools/list`. */
-  listTools(): McpToolDefinition[] {
-    return [...this.#tools.values()].map(({ name, description, inputSchema }) => ({
-      name,
-      description,
-      inputSchema,
-    }));
   }
 
   /** Machine ids of ephemeral phones currently tracked by this MCP session. */
@@ -1255,13 +1050,10 @@ export class McpServer {
   /** Abort running background jobs and destroy every open phone and in-flight ephemeral machine (idempotent). */
   async cleanup(): Promise<void> {
     if (this.#cleanupPromise) return this.#cleanupPromise;
-    const runningJobs: Promise<void>[] = [];
-    for (const job of this.#jobs.values()) {
-      if (job.status === "running") {
-        job.controller.abort("server shutting down");
-        runningJobs.push(job.completion);
-      }
-    }
+    const runningJobs = [...this.#running].map(job => {
+      job.controller.abort("server shutting down");
+      return job.completion;
+    });
     const phones = [...this.#activePhones.values()];
     this.#activePhones.clear();
     if (!phones.length && !runningJobs.length && !this.#inFlightMachines.size) return;
@@ -1273,15 +1065,7 @@ export class McpServer {
           log(`Failed to destroy machine ${machine.id}: ${errorMessage(error)}`);
         }
       };
-      const jobWait = runningJobs.length
-        ? Promise.race([
-            Promise.allSettled(runningJobs),
-            new Promise<void>((r) => {
-              const t = setTimeout(r, JOB_CANCEL_WAIT_MS);
-              t.unref?.();
-            }),
-          ])
-        : Promise.resolve();
+      const jobWait = raceAbort(Promise.allSettled(runningJobs), AbortSignal.timeout(JOB_CANCEL_WAIT_MS));
       if (phones.length) {
         log(`Cleaning up ${phones.length} open phone session(s)...`);
       }
@@ -1296,330 +1080,6 @@ export class McpServer {
       this.#cleanupPromise = undefined;
     })();
     return this.#cleanupPromise;
-  }
-
-  /** Handle a single newline-delimited JSON-RPC 2.0 line; returns a response or `undefined` for notifications. */
-  async handleLine(rawLine: string): Promise<JsonRpcResponse | undefined> {
-    let parsedJson: unknown;
-    try {
-      parsedJson = JSON.parse(rawLine);
-    } catch (error) {
-      return {
-        jsonrpc: "2.0",
-        id: null,
-        error: { code: -32700, message: `Parse error: ${errorMessage(error)}` },
-      };
-    }
-
-    if (this.#workspace && typeof parsedJson === "object" && parsedJson && !("method" in parsedJson)) {
-      const response = z.object({ jsonrpc: z.literal("2.0"), id: z.string(), result: z.unknown().optional() }).safeParse(parsedJson);
-      if (response.success && this.#workspace.receive(response.data)) return;
-    }
-    const req = JsonRpcRequestSchema.safeParse(parsedJson);
-    if (!req.success) {
-      const maybeId =
-        typeof parsedJson === "object" &&
-        parsedJson !== null &&
-        "id" in parsedJson &&
-        (typeof (parsedJson as { id: unknown }).id === "string" || typeof (parsedJson as { id: unknown }).id === "number")
-          ? (parsedJson as { id: string | number }).id
-          : null;
-      return {
-        jsonrpc: "2.0",
-        id: maybeId,
-        error: { code: -32600, message: `Invalid Request: ${formatZodError(req.error)}` },
-      };
-    }
-
-    const { id, method, params } = req.data;
-    const isNotification = id === undefined;
-
-    if (method === "notifications/initialized") {
-      this.#workspace?.initialize(this.#clientRoots);
-      return undefined;
-    }
-    if (this.#workspace && method === "notifications/roots/list_changed") {
-      this.#workspace.refresh();
-      return;
-    }
-    if (this.#workspace && (method === "tools/list" || method === "tools/call" || method === "notifications/cancelled")) {
-      const cancel = method === "notifications/cancelled" ? CancelledParamsSchema.safeParse(params).data?.requestId : undefined;
-      return this.#workspace.forward(rawLine, method, id, cancel);
-    }
-
-    if (method === "notifications/cancelled") {
-      const parsedCancel = CancelledParamsSchema.safeParse(params);
-      if (parsedCancel.success) {
-        const entry = this.#activeRequests.get(parsedCancel.data.requestId);
-        if (entry) {
-          entry.cancelled = true;
-          entry.stopProgress();
-          entry.controller.abort(parsedCancel.data.reason);
-        }
-      }
-      return undefined;
-    }
-
-    const reply = (result: unknown): JsonRpcResponse | undefined =>
-      isNotification ? undefined : { jsonrpc: "2.0", id, result };
-    const fail = (code: number, message: string): JsonRpcResponse | undefined =>
-      isNotification ? undefined : { jsonrpc: "2.0", id, error: { code, message } };
-
-    switch (method) {
-      case "initialize": {
-        const parsed = InitializeParamsSchema.safeParse(params);
-        if (!parsed.success) return fail(-32602, `Invalid params: ${formatZodError(parsed.error)}`);
-        this.#clientRoots = Boolean(parsed.data?.capabilities?.roots);
-        const requested = parsed.data?.protocolVersion;
-        const protocolVersion =
-          requested && (SUPPORTED_PROTOCOL_VERSIONS as readonly string[]).includes(requested)
-            ? requested
-            : DEFAULT_PROTOCOL_VERSION;
-        return reply({
-          protocolVersion,
-          capabilities: { tools: this.#workspace ? { listChanged: true } : {}, resources: {} },
-          serverInfo: { name: "agenthaul", version: this.#version },
-        });
-      }
-      case "ping":
-        return reply({});
-      case "resources/list":
-        return reply({ resources });
-      case "resources/read": {
-        const uri = z.object({ uri: z.string() }).safeParse(params).data?.uri;
-        const resource = resources.find(item => item.uri === uri);
-        if (!resource) return fail(-32002, "Unknown Agenthaul resource.");
-        const file = resource.uri.slice("agenthaul://skill/".length);
-        const text = readFileSync(new URL(`../../skills/agenthaul/${file}`, import.meta.url), "utf8");
-        return reply({ contents: [{ uri, mimeType: resource.mimeType, text }] });
-      }
-      case "tools/list":
-        return reply({ tools: this.listTools() });
-      case "tools/call": {
-        const parsed = ToolsCallParamsSchema.safeParse(params);
-        if (!parsed.success) return fail(-32602, `Invalid params: ${formatZodError(parsed.error)}`);
-        const tool = this.#tools.get(parsed.data.name);
-        if (!tool) return fail(-32602, `Unknown tool: ${parsed.data.name}`);
-        const rawArgs = parsed.data.arguments === undefined ? {} : parsed.data.arguments;
-        const validated = tool.schema.safeParse(rawArgs);
-        if (!validated.success) {
-          return reply(jsonText(`Invalid arguments for ${tool.name}: ${formatZodError(validated.error)}`, true));
-        }
-        if (tool.supportsAsync && typeof validated.data === "object" && validated.data !== null) {
-          const asyncArgs = validated.data as { async?: unknown; waitSeconds?: unknown };
-          const waitMs =
-            asyncArgs.async === true
-              ? 0
-              : typeof asyncArgs.waitSeconds === "number"
-                ? Math.round(asyncArgs.waitSeconds * 1000)
-                : this.#syncWaitMs;
-          if (waitMs <= 0) {
-            return reply(this.#startBackgroundJob(tool, validated.data));
-          }
-          if (this.#shuttingDown) {
-            return reply(jsonText({ ok: false, error: "MCP server is shutting down." }, true));
-          }
-          const progressToken = parsed.data["_meta"]?.progressToken;
-          const progress = createProgressReporter(
-            progressToken,
-            `Running ${tool.name}...`,
-            (notification) => this.#writeMessage(notification),
-            this.#progressHeartbeatMs,
-            this.#progressThrottleMs,
-          );
-          const controller = new AbortController();
-          const requestEntry: ActiveRequestEntry = {
-            cancelled: false,
-            controller,
-            stopProgress: () => progress.stop(),
-          };
-          const trackId = id !== undefined && id !== null ? id : undefined;
-          if (trackId !== undefined) {
-            this.#activeRequests.set(trackId, requestEntry);
-          }
-          try {
-            const onProgress = (message: string, isDetail: boolean): void => {
-              if (isDetail) progress.detail(message);
-              else progress.emit(message);
-            };
-            const job = this.#createBackgroundJob(tool, validated.data, onProgress);
-            const onCancel = (): void => {
-              job.controller.abort(controller.signal.reason);
-            };
-            controller.signal.addEventListener("abort", onCancel, { once: true });
-            try {
-              await this.#waitForJob(job, waitMs, controller.signal);
-            } finally {
-              controller.signal.removeEventListener("abort", onCancel);
-              job.progressListeners.delete(onProgress);
-            }
-            progress.stop();
-            if (requestEntry.cancelled) {
-              await job.completion;
-              return undefined;
-            }
-            if (job.status === "done" && job.result) {
-              return reply(job.result);
-            }
-            if (job.status === "cancelled") {
-              return reply(jsonText({ ok: false, ...this.#jobSnapshot(job), error: "Job cancelled." }, true));
-            }
-            if (this.#shuttingDown) {
-              job.controller.abort("server shutting down");
-              await job.completion;
-              return reply(jsonText({ ok: false, error: "MCP server is shutting down." }, true));
-            }
-            this.#jobs.set(job.id, job);
-            const waited = waitMs < 1000 ? `${waitMs}ms` : `${Math.round(waitMs / 1000)}s`;
-            return reply(
-              jsonText({
-                ok: true,
-                ...this.#jobSnapshot(job),
-                backgrounded: true,
-                message: `Still running after ${waited}; detached to avoid MCP client timeouts. Call agenthaul_job({ action: "wait", id: "${job.id}" }) to continue waiting or agenthaul_job({ action: "cancel", id: "${job.id}" }) to stop it.`,
-              }),
-            );
-          } finally {
-            progress.stop();
-            if (trackId !== undefined && this.#activeRequests.get(trackId) === requestEntry) {
-              this.#activeRequests.delete(trackId);
-            }
-          }
-        }
-        const progressToken = parsed.data["_meta"]?.progressToken;
-        const progress = createProgressReporter(
-          progressToken,
-          `Running ${tool.name}...`,
-          (notification) => this.#writeMessage(notification),
-          this.#progressHeartbeatMs,
-          this.#progressThrottleMs,
-        );
-        const controller = new AbortController();
-        const requestEntry: ActiveRequestEntry = {
-          cancelled: false,
-          controller,
-          stopProgress: () => progress.stop(),
-        };
-        const trackId = id !== undefined && id !== null ? id : undefined;
-        if (trackId !== undefined) {
-          this.#activeRequests.set(trackId, requestEntry);
-        }
-        try {
-          const result = await tool.handler(validated.data, { progress, signal: controller.signal });
-          progress.stop();
-          if (requestEntry.cancelled) return undefined;
-          return reply(result);
-        } catch (error) {
-          progress.stop();
-          if (requestEntry.cancelled) return undefined;
-          return reply(jsonText(errorMessage(error), true));
-        } finally {
-          progress.stop();
-          if (trackId !== undefined && this.#activeRequests.get(trackId) === requestEntry) {
-            this.#activeRequests.delete(trackId);
-          }
-        }
-      }
-      default:
-        return fail(-32601, `Method not found: ${method}`);
-    }
-  }
-
-  /** Run the concurrent stdio transport loop until stdin closes or a termination signal arrives. */
-  async start(): Promise<void> {
-    let buffer = "";
-    const inFlight = new Set<Promise<void>>();
-    let finished = false;
-    this.#shuttingDown = false;
-
-    const dispatchLine = (line: string): void => {
-      const trimmed = line.trim();
-      if (!trimmed) return;
-      const task = (async () => {
-        try {
-          const response = await this.handleLine(trimmed);
-          if (response) this.#writeMessage(response);
-        } catch (error) {
-          log(`MCP internal error: ${errorMessage(error)}`);
-          this.#writeMessage({
-            jsonrpc: "2.0",
-            id: null,
-            error: { code: -32603, message: `Internal error: ${errorMessage(error)}` },
-          });
-        }
-      })();
-      inFlight.add(task);
-      void task.finally(() => {
-        inFlight.delete(task);
-      });
-    };
-
-    return new Promise<void>((resolveDone) => {
-      const finish = (waitForInFlight: boolean): void => {
-        if (finished) return;
-        finished = true;
-        cleanupListeners();
-        if (!waitForInFlight) {
-          this.#shuttingDown = true;
-          for (const entry of this.#activeRequests.values()) {
-            entry.cancelled = true;
-            entry.stopProgress();
-            entry.controller.abort("server shutting down");
-          }
-          void Promise.all([this.cleanup(), this.#workspace?.close(true)]).finally(() => resolveDone());
-          return;
-        }
-        void Promise.allSettled([...inFlight])
-          .then(() => {
-            this.#shuttingDown = true;
-            return Promise.all([this.cleanup(), this.#workspace?.close(false)]);
-          })
-          .finally(() => resolveDone());
-      };
-
-      const onData = (chunk: Buffer | string): void => {
-        buffer += typeof chunk === "string" ? chunk : chunk.toString("utf8");
-        let newline = buffer.indexOf("\n");
-        while (newline >= 0) {
-          const line = buffer.slice(0, newline);
-          buffer = buffer.slice(newline + 1);
-          dispatchLine(line);
-          newline = buffer.indexOf("\n");
-        }
-      };
-
-      const onEnd = (): void => {
-        if (buffer.trim()) {
-          dispatchLine(buffer);
-          buffer = "";
-        }
-        finish(true);
-      };
-
-      const onSignal = (signal: NodeJS.Signals): void => {
-        log(`Received ${signal}; shutting down agenthaul MCP server.`);
-        finish(false);
-      };
-
-      const cleanupListeners = (): void => {
-        this.#input.off("data", onData);
-        this.#input.off("end", onEnd);
-        this.#input.off("close", onEnd);
-        if (this.#handleSignals) {
-          process.off("SIGINT", onSignal);
-          process.off("SIGTERM", onSignal);
-        }
-      };
-
-      this.#input.on("data", onData);
-      this.#input.on("end", onEnd);
-      this.#input.on("close", onEnd);
-      if (this.#handleSignals) {
-        process.on("SIGINT", onSignal);
-        process.on("SIGTERM", onSignal);
-      }
-      this.#input.resume();
-    });
   }
 }
 

@@ -306,9 +306,10 @@ Need to customize the Worker code yourself? Use `bunx agenthaul cache init [dir]
 | `reap [--dry-run\|--list] [--all] [--json]` | Lists or deletes agenthaul-labelled ephemeral machines that outlived their lifetime (`--all` deletes unexpired ones too; never touches persistent or unlabelled machines). |
 | `usage [--month YYYY-MM] [--all] [--provider name] [--ledger path] [--json]` | Summarizes monthly machine-minutes, phone-hours, and estimated compute units per provider from `~/.agenthaul/usage.jsonl` against default or configured free-tier budgets, warning when approaching limits. |
 | `tool <name> [--json <json>]` | Runs a custom tool defined under `tools` in `agenthaul.config.*` with Zod validation. |
-| `mcp` | Starts the built-in zero-dependency stdio MCP server exposing tools backed by `agenthaul.config.*`. |
+| `mcp` | Start the stdio MCP server for the selected config. |
 | `mcp --global` | Discover one trusted project from the client workspace. |
-| `mcp trust` / `mcp untrust` | Grant or revoke global MCP access for the current checkout. |
+| `mcp serve` | Share a trusted checkout over authenticated loopback HTTP. |
+| `mcp trust` / `mcp untrust` | Grant or revoke global and HTTP access for the current checkout. |
 | `mcp init [--path file] [--command cmd] [--force]` | Writes or merges an `agenthaul` server entry into `.mcp.json` (pass `--path -` to print the JSON snippet; works even before `agenthaul.config.ts` exists). |
 
 Progress goes to stderr and results to stdout, so `vm=$(agenthaul phone up)` works.
@@ -334,9 +335,11 @@ export default defineConfig({
 
 ## MCP Server & Custom Tools
 
-For a single [global registration](docs/mcp.mdx#one-registration-across-repositories), use `agenthaul mcp --global`. Review each checkout before running `agenthaul mcp trust` there and reconnecting your client. Global mode loads one trusted checkout using MCP roots or the client's working directory. Revoke with `agenthaul mcp untrust` and reconnect. Both modes expose the bundled skill and Markdown example as MCP resources.
+For a single [global registration](docs/mcp.mdx#one-registration-across-repositories), use `agenthaul mcp --global`. Review each checkout before running `agenthaul mcp trust` there and reconnecting your client. Global mode loads one trusted checkout using MCP roots or the client's working directory. Revoke with `agenthaul mcp untrust` and reconnect.
 
-agenthaul ships a built-in zero-dependency MCP stdio server (`agenthaul mcp`) so coding agents can run checks, remote commands, atomic phone verification, interactive phone sessions, and repo-specific tools natively—with inline PNG screenshots returned directly in tool responses and automatic VM cleanup when the MCP session closes.
+For [shared jobs and phones](docs/mcp.mdx#shared-http-server), set `AGENTHAUL_MCP_TOKEN` and run `agenthaul mcp serve` in a trusted checkout. Connect with Streamable HTTP at `http://127.0.0.1:3100/mcp`. Restart the server after changing trust or configuration.
+
+All modes expose the bundled skill and Markdown example as resources. To register plain stdio for one project:
 
 ```sh
 bunx agenthaul mcp init                   # writes/merges .mcp.json (or pass --path - to print)

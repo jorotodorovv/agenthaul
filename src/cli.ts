@@ -15,7 +15,6 @@ import { formatUsageReport, summarizeUsage, withUsageLedger, type UsageConfig } 
 import { log } from "./core/log.js";
 import { initMcpConfig } from "./mcp/init.js";
 import { setTrust } from "./mcp/workspace.js";
-import { createMcpServer } from "./mcp/server.js";
 import { runCheck } from "./presets/check.js";
 import { runRemote } from "./presets/run.js";
 import { iosCheck, iosExec, iosInit, iosRun } from "./presets/ios.js";
@@ -81,8 +80,10 @@ Usage: agenthaul [--config <file>] <command> [args]
 
   tool <name> [--json <json>]      run a custom tool defined in agenthaul.config.*
   mcp                              start the built-in stdio MCP server backed by agenthaul.config.*
+  mcp serve [--port <n>] [--project <name=path>]... [--max-phones <n>]
+                                   share trusted project workers over authenticated loopback HTTP
   mcp --global                     discover one trusted checkout using MCP roots or cwd
-  mcp trust | mcp untrust          allow or revoke global MCP access for this checkout
+  mcp trust | mcp untrust          allow or revoke global and HTTP access for this checkout
   mcp init [--path <file>] [--command <cmd>] [--force]
                                    write or print a .mcp.json entry for the agenthaul MCP server
 
@@ -609,9 +610,25 @@ export async function main(argv: readonly string[]): Promise<number> {
       throw new Error(`Unknown cache command: ${cacheSub ?? "(none)"}. Run \`agenthaul help\`.`);
     }
   }
+  if (command === "mcp" && positional[0] === "serve") {
+    if (positional.length !== 1 || [...args.flags.keys()].some(key => !["port", "project", "max-phones"].includes(key))) {
+      throw new Error("Use mcp serve [--port <n>] [--project <name=path>]... [--max-phones <n>].");
+    }
+    const port = one(args, "port") === "0" ? 0 : parsePositiveInt(one(args, "port") ?? "3100", "--port");
+    if (port > 65535) throw new Error("Invalid --port. Expected 0 through 65535.");
+    const { serve } = await import("./mcp/http.js");
+    await serve({
+      port,
+      token: process.env.AGENTHAUL_MCP_TOKEN ?? "",
+      projects: args.flags.get("project") ?? [],
+      maxPhones: parsePositiveInt(one(args, "max-phones") ?? "1", "--max-phones"),
+    });
+    return 0;
+  }
   if (command === "mcp" && one(args, "global")) {
     if (positional.length || one(args, "config")) throw new Error("Use mcp --global without a subcommand or --config.");
-    await createMcpServer({}, makeCtx(process.cwd()), { global: true }).start();
+    const { serveWorkspace } = await import("./mcp/gateway.js");
+    await serveWorkspace();
     return 0;
   }
   if (command === "mcp" && (positional[0] === "trust" || positional[0] === "untrust")) {
@@ -746,7 +763,9 @@ export async function main(argv: readonly string[]): Promise<number> {
       if (positional.length > 0) {
         throw new Error(`Unknown mcp command: ${positional[0]}. Run \`agenthaul help\`.`);
       }
-      const server = createMcpServer(config, ctx);
+      const { createMcpServer } = await import("./mcp/server.js");
+      const limit = one(args, "max-phones");
+      const server = createMcpServer(config, ctx, limit === undefined ? {} : { maxPhones: parsePositiveInt(limit, "--max-phones") });
       await server.start();
       return 0;
     }

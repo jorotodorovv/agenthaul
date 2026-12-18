@@ -3,6 +3,7 @@ import { z } from "zod";
 import { makeCtx, runCustomTool, validateConfig } from "../src/config.js";
 import { resolveSdk } from "../src/resolve-sdk.js";
 import * as sdk from "../src/sdk.js";
+import { listTools } from "./helpers.js";
 import { createMcpServer } from "../src/mcp/server.js";
 
 test("SDK configs resolve built-ins and preserve callbacks and tool schemas", async () => {
@@ -31,7 +32,7 @@ test("SDK configs resolve built-ins and preserve callbacks and tool schemas", as
   const tool = config.tools!.echo!;
   expect(await runCustomTool(tool, { message: "hi" }, ctx)).toEqual(["HI", "/repo", "function"]);
   await expect(runCustomTool(tool, {}, ctx)).rejects.toThrow("message");
-  const tools = createMcpServer(config, ctx).listTools();
+  const tools = await listTools(createMcpServer(config, ctx));
   expect(tools.find(t => t.name === "agenthaul_tool_echo")?.inputSchema.properties).toHaveProperty("message");
 });
 
