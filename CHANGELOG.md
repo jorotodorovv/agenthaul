@@ -1,5 +1,32 @@
 # Changelog
 
+## [0.4.0](https://github.com/jorotodorovv/agenthaul/compare/v0.3.4...v0.4.0) (2026-12-18)
+
+
+### ⚠ BREAKING CHANGES
+
+* **mcp:** use an SDK client for listTools and callTool instead of server.listTools and server.handleLine. Stdio EOF now cancels pending requests.
+
+### Features
+
+* **mcp:** discover trusted projects and switch tools on workspace changes ([2c1d475](https://github.com/jorotodorovv/agenthaul/commit/2c1d475a4282cf23ff14357a341289616d6ea8e7))
+* **mcp:** share trusted project workers over HTTP using the official SDK ([e27170b](https://github.com/jorotodorovv/agenthaul/commit/e27170bdbfc5ab0a216a38230b55ec449d4c39a2))
+* **sdk:** separate typed project configs from the CLI and MCP runtime ([eb4c6c1](https://github.com/jorotodorovv/agenthaul/commit/eb4c6c1ebf2e10a955f61c0f61a67e3ee58d1c12))
+* share one Agenthaul runtime across projects with a typed config SDK ([c42501d](https://github.com/jorotodorovv/agenthaul/commit/c42501d24fa48752d3107b1bbc0a05c55003420a))
+
+
+### Bug Fixes
+
+* **mcp:** validate custom tools once and simplify phone and job handling ([455e191](https://github.com/jorotodorovv/agenthaul/commit/455e1915cebff4a845cbad4bfb42b0bc9e9b9eb9))
+* **mcp:** validate custom tools once and simplify phone and job handling ([c99b1f5](https://github.com/jorotodorovv/agenthaul/commit/c99b1f5c970cd472ad075352aa30a67f87d6d354))
+* **release:** publish the configuration SDK independently ([37c92da](https://github.com/jorotodorovv/agenthaul/commit/37c92daa6dcc8667c442379ea2a46153c49326b4))
+* **release:** publish the configuration SDK independently ([b696b2d](https://github.com/jorotodorovv/agenthaul/commit/b696b2d02f104eeb76da58d52ade9b8149b5e6bc))
+
+
+### Code Refactoring
+
+* **mcp:** replace handwritten protocol handling with the official SDK ([dcdbe3f](https://github.com/jorotodorovv/agenthaul/commit/dcdbe3f801e73dc36dac1a7a0b7ab7bf7b864285))
+
 ## [0.3.4](https://github.com/jorotodorovv/agenthaul/compare/v0.3.3...v0.3.4) (2026-12-18)
 
 
