@@ -15,7 +15,13 @@
       "default": "./dist/sdk.js"
     }
   },
-  "files": ["dist"],
-  "peerDependencies": { "zod": "^4" },
-  "publishConfig": { "access": "public" }
+  "files": [
+    "dist"
+  ],
+  "peerDependencies": {
+    "zod": "^4"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
 }
