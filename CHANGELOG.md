@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.4](https://github.com/jorotodorovv/agenthaul/compare/v0.3.3...v0.3.4) (2026-12-18)
+
+
+### Features
+
+* **publish:** customize PR Markdown and group screenshots in galleries ([3c92dbb](https://github.com/jorotodorovv/agenthaul/commit/3c92dbbeb176225ba23ec043dc63c7f4bc37fdd6))
+* **publish:** post agent-written Markdown with uploaded screenshots ([4e949b8](https://github.com/jorotodorovv/agenthaul/commit/4e949b868baf980972a2f0cf03e28875d1cc0498))
+
 ## [0.3.3](https://github.com/jorotodorovv/agenthaul/compare/v0.3.2...v0.3.3) (2026-12-18)
 
 
