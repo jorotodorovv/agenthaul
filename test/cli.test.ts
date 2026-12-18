@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { parseArgs, parsePositiveInt, rawAfter } from "../src/cli.js";
 import { makeCtx, validateConfig, type CheckConfig } from "../src/config.js";
 import { expandHome, pickSteps, runCheck, statusLine, tail } from "../src/presets/check.js";
@@ -24,6 +24,32 @@ describe("cli args", () => {
     expect(() => parsePositiveInt("abc", "--pr")).toThrow(/positive integer/);
     expect(() => parsePositiveInt("0", "--retries")).toThrow(/positive integer/);
     expect(() => parsePositiveInt("-5", "--timeout")).toThrow(/positive integer/);
+  });
+});
+
+describe("publish CLI", () => {
+  test("a Markdown file overrides the configured report and stdout still carries only URLs", () => {
+    const root = gitRepo({
+      "agenthaul.config.ts": 'export default { publish: { markdown: "Default\\n\\n{{gallery}}" } };',
+      "report.md": "Custom\n\n[Download]({{url:1}})",
+      "screen.png": "png",
+    });
+    const run = (...args: string[]) => {
+      const summary = join(root, "summary.md");
+      writeFileSync(summary, "");
+      const result = Bun.spawnSync([process.execPath, resolve("src/cli.ts"), "publish", ...args, "screen.png::Home"], {
+        cwd: root,
+        env: { ...process.env, GITHUB_STEP_SUMMARY: summary },
+      });
+      expect(result.exitCode).toBe(0);
+      const url = result.stdout.toString().trim();
+      expect(readFileSync(url, "utf8")).toBe("png");
+      return { url, body: readFileSync(summary, "utf8").trim() };
+    };
+    expect(run().body).toStartWith("Default\n\n**Home**");
+    const { url, body } = run("--markdown-file", "report.md");
+    expect(body).toBe(`Custom\n\n[Download](${url})`);
+    expect(run("--markdown", "{{table}}").body).toStartWith("### Screenshots");
   });
 });
 

@@ -233,6 +233,7 @@ describe("phoneVerify", () => {
           await phone.open("exp://preview.test");
         },
       },
+      publish: { markdown: "### {{title}}\n\n{{gallery}}" },
       sinks: {
         default: localSink({ dir: publishDir }),
       },
@@ -254,6 +255,7 @@ describe("phoneVerify", () => {
     expect(r.logcat?.hits).toEqual([]);
     expect(r.shots).toHaveLength(2);
     expect(r.published).toHaveLength(2);
+    expect(r.markdown).toContain("### Screenshots\n\n| Before Maestro | 01-home |");
     expect(fake.created).toEqual(["phone-vm-1"]);
     expect(fake.destroyed).toEqual(["phone-vm-1"]);
     expect(existsSync(join(outDir, "act-shot.png"))).toBe(true);

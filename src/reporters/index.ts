@@ -41,13 +41,82 @@ export function markdownTable(items: readonly Published[], title = "Screenshots"
 export async function upload(sink: Sink, items: readonly Artifact[], prefix: string): Promise<Published[]> {
   const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\..+/, "").replace("T", "-");
   const out: Published[] = [];
+  const used = new Set<string>();
   for (const item of items) {
     const data = readFileSync(item.file);
-    const path = safePath(prefix, `${stamp}-${basename(item.file)}`);
+    // Before/after directories often contain identically named screenshots.
+    const name = basename(item.file);
+    let path = safePath(prefix, `${stamp}-${name}`);
+    for (let n = 2; used.has(path); n++) path = safePath(prefix, `${stamp}-${n}-${name}`);
+    used.add(path);
     const { url } = await sink.put(path, data, contentTypeOf(item.file));
     out.push({ ...item, url });
   }
   return out;
+}
+
+const escapeHtml = (s: string) =>
+  s.replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll("|", "&#124;");
+
+/** Keep related previews side by side, balancing the last four as two pairs. */
+function gallery(items: readonly Published[]): string {
+  const groups: string[] = [];
+  for (let i = 0; i < items.length;) {
+    const row = items.slice(i, i + (items.length - i === 4 ? 2 : 3));
+    const captions = row.map((item) => {
+      const caption = item.description?.trim() || basename(item.file).replace(/\.[^.]+$/, "");
+      return escapeHtml(caption.replace(/[\r\n]+/g, " "));
+    });
+    const previews = row.map((item, index) => {
+      const url = escapeHtml(item.url);
+      return contentTypeOf(item.file).startsWith("image/")
+        ? `<img width="245" src="${url}" alt="${captions[index]}">`
+        : `<a href="${url}">${escapeHtml(basename(item.file))}</a>`;
+    });
+    if (row.length === 1) {
+      groups.push(`**${captions[0]}**\n\n${previews[0]}`);
+    } else {
+      groups.push(`| ${captions.join(" | ")} |\n| ${row.map(() => "---").join(" | ")} |\n| ${previews.join(" | ")} |`);
+    }
+    i += row.length;
+  }
+  return groups.join("\n\n");
+}
+
+/** Validate references before uploading. Only the supplied template is expanded, never captions or URLs. */
+export async function publishArtifacts(
+  sink: Sink,
+  items: readonly Artifact[],
+  prefix: string,
+  title = "Screenshots",
+  template = "{{table}}",
+): Promise<{ published: Published[]; markdown: string }> {
+  if (!template.trim()) throw new Error("Publish markdown must not be blank.");
+  const tokens = /\{\{(title|table|gallery|url)(?::([^{}]*))?\}\}/g;
+  const references = new Map<string, number[]>();
+  for (const [token, kind, args] of template.matchAll(tokens)) {
+    if (args === undefined && kind !== "url") continue;
+    const indexes = (args ?? "").split(",").map((value) => /^\d+$/.test(value.trim()) ? Number(value) - 1 : -1);
+    if (
+      (kind !== "gallery" && kind !== "url") ||
+      (kind === "url" && indexes.length !== 1) ||
+      indexes.some((index) => index < 0 || index >= items.length)
+    ) {
+      throw new Error(`Invalid publish reference ${token}. Use {{url:1}} or {{gallery:1,2}} with file numbers from 1 to ${items.length}.`);
+    }
+    references.set(token, indexes);
+  }
+
+  const published = await upload(sink, items, prefix);
+  const markdown = template.replace(tokens, (token, kind: string) => {
+    if (kind === "title") return title;
+    if (kind === "table") return markdownTable(published, title);
+    const indexes = references.get(token);
+    const selected = indexes ? indexes.map((index) => published[index]).filter((item) => item !== undefined) : published;
+    if (kind === "url" && selected[0]) return selected[0].url;
+    return gallery(selected);
+  });
+  return { published, markdown };
 }
 
 const PrCommentResponseSchema = z.object({ html_url: z.string() });

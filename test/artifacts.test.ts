@@ -3,7 +3,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { githubBranchSink, localSink, s3Sink } from "../src/sinks/index.js";
 import { contentTypeOf, safePath, type Sink } from "../src/sinks/types.js";
-import { commentOnPr, markdownTable, parseArtifactArg, upload } from "../src/reporters/index.js";
+import { commentOnPr, markdownTable, parseArtifactArg, publishArtifacts, upload } from "../src/reporters/index.js";
 import { repoFromRemote } from "../src/core/github.js";
 import { tempDir } from "./helpers.js";
 
@@ -56,6 +56,32 @@ describe("reporters", () => {
     expect(md).toContain('| **discover**<br>Dark \\| mode<br>new | <img src="https://u/1.png" width="260"> |');
     expect(md).toContain("[report.html](https://u/r.html)");
   });
+  test("galleries balance rows, preserve distinct uploads and escape caption text", async () => {
+    const files = ["First | \"A\"\n<b>", "Second", "Third", "{{url:1}}", "Log"].map((description, i) => {
+      const file = join(tempDir(), i === 4 ? "report.txt" : "home.png");
+      writeFileSync(file, description);
+      return { file, description };
+    });
+    const sink = localSink({ dir: tempDir() });
+    const { published, markdown } = await publishArtifacts(sink, files, "preview", "Checks", "## {{title}}\n\n{{gallery}}");
+    expect(published.map(({ url }) => readFileSync(url, "utf8"))).toEqual(files.map((item) => item.description));
+    expect(markdown).toStartWith("## Checks\n\n| First &#124; &quot;A&quot; &lt;b&gt; | Second | Third |");
+    expect(markdown).toContain('alt="First &#124; &quot;A&quot; &lt;b&gt;"');
+    expect(markdown).toContain("\n\n| {{url:1}} | Log |");
+    expect(markdown).toContain(`<a href="${published[4]!.url}">report.txt</a>`);
+    const four = await publishArtifacts(sink, files.slice(0, 4), "four", "Checks", "{{gallery}}");
+    expect(four.markdown.match(/^\| --- \| --- \|$/gm)).toHaveLength(2);
+  });
+
+  test("invalid references fail before uploading or posting", async () => {
+    let calls = 0;
+    const sink: Sink = { name: "test", put: async () => ({ url: String(++calls) }) };
+    for (const template of [" ", "{{url:0}}", "{{url:1,2}}", "{{gallery:1,2}}", "{{gallery:foo}}"]) {
+      await expect(publishArtifacts(sink, [{ file: import.meta.path }], "shots", "Report", template)).rejects.toThrow(/publish/i);
+    }
+    expect(calls).toBe(0);
+  });
+
   test("upload puts each file under a timestamped prefix", async () => {
     const dir = tempDir();
     writeFileSync(join(dir, "a.png"), "png");

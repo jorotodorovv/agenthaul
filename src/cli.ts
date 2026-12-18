@@ -22,7 +22,7 @@ import { phoneAt, phoneUp } from "./presets/phone/index.js";
 import { ensureImage } from "./presets/phone/image.js";
 import { phoneVerify } from "./presets/phone/verify.js";
 import { localSink } from "./sinks/index.js";
-import { commentOnPr, jobSummary, markdownTable, parseArtifactArg, upload } from "./reporters/index.js";
+import { commentOnPr, jobSummary, parseArtifactArg, publishArtifacts } from "./reporters/index.js";
 
 const HELP = `agenthaul - haul heavy dev work off your laptop
 
@@ -40,7 +40,7 @@ Usage: agenthaul [--config <file>] <command> [args]
 
   phone up [--no-prepare] [--arg key=value]...
                                    boot a cloud phone (running phone.prepare unless --no-prepare); prints its id
-  phone verify [flow] [--pr <n>] [--sink <name>] [--title <text>] [--prefix <path>] [--fail-on <text>]... [--out <dir>] [--no-prepare] [--keep-on-failure] [--arg key=value]...
+  phone verify [flow] [--pr <n>] [--sink <name>] [--title <text>] [--markdown <text> | --markdown-file <path>] [--prefix <path>] [--fail-on <text>]... [--out <dir>] [--no-prepare] [--keep-on-failure] [--arg key=value]...
                                    atomic flow: boot, prepare, Maestro, logcat, publish, and destroy the phone (unless --keep-on-failure on fail)
   phone open <id> <url>            open an exp:// or https:// URL in Expo Go (--browser: default handler)
   phone ui <id>                    on-screen labels with tap points ("x y label")
@@ -67,8 +67,8 @@ Usage: agenthaul [--config <file>] <command> [args]
   ios init [--runner <name>] [--force]
                                    write starter CI workflow template(s) for configured iOS runner(s)
 
-  publish [--sink <name>] [--pr <n>] [--title <text>] [--prefix <path>] <file[::caption]>...
-                                   upload files to a sink; with --pr, comment them as a table
+  publish [--sink <name>] [--pr <n>] [--title <text>] [--markdown <text> | --markdown-file <path>] [--prefix <path>] <file[::caption]>...
+                                   upload files and optionally comment on a PR. Markdown supports {{title}}, {{table}}, {{gallery}}, {{gallery:1,2}}, {{url:1}}
 
   cache deploy [--name <worker>] [--bucket <r2-bucket>] [--team <slug[,slug2]>] [--expire-days <n>] [--token <token>] [--read-only] [--account-id <id>] [--write-env] [--no-probe] [--json]
                                    provision R2 bucket + lifecycle rule and deploy the bundled Cloudflare Worker
@@ -152,6 +152,13 @@ function need<T>(value: T | undefined, what: string): T {
   return value;
 }
 
+function markdownOption(args: Parsed): string | undefined {
+  const inline = one(args, "markdown");
+  const file = one(args, "markdown-file");
+  if (inline !== undefined && file !== undefined) throw new Error("Use either --markdown or --markdown-file.");
+  return file === undefined ? inline : readFileSync(file, "utf8");
+}
+
 function effectiveSync(config: AgenthaulConfig, args: Parsed): SyncOptions | undefined {
   if (one(args, "skip-secret-scan") === "true") {
     return { ...config.sync, secretScan: false };
@@ -179,6 +186,7 @@ async function phone(config: AgenthaulConfig, ctx: Ctx, args: Parsed, argv: read
     const pr = prRaw !== undefined ? parsePositiveInt(prRaw, "--pr") : undefined;
     const sink = one(args, "sink");
     const title = one(args, "title");
+    const markdown = markdownOption(args);
     const prefix = one(args, "prefix");
     const failOn = args.flags.get("fail-on");
     const out = one(args, "out");
@@ -190,6 +198,7 @@ async function phone(config: AgenthaulConfig, ctx: Ctx, args: Parsed, argv: read
       ...(pr !== undefined ? { pr } : {}),
       ...(sink !== undefined ? { sink } : {}),
       ...(title !== undefined ? { title } : {}),
+      ...(markdown !== undefined ? { markdown } : {}),
       ...(prefix !== undefined ? { prefix } : {}),
       ...(failOn !== undefined ? { failOn } : {}),
       ...(out !== undefined ? { out } : {}),
@@ -770,11 +779,12 @@ export async function main(argv: readonly string[]): Promise<number> {
       const pr = one(args, "pr");
       const prNumber = pr !== undefined ? parsePositiveInt(pr, "--pr") : undefined;
       const prefix = one(args, "prefix") ?? (prNumber !== undefined ? `pr-${prNumber}` : "uploads");
-      const published = await upload(sink, items, prefix);
+      const { published, markdown } = await publishArtifacts(
+        sink, items, prefix, one(args, "title"), markdownOption(args) ?? config.publish?.markdown,
+      );
       for (const p of published) process.stdout.write(`${p.url}\n`);
-      const table = markdownTable(published, one(args, "title") ?? "Screenshots");
-      if (prNumber !== undefined) log(`Commented: ${await commentOnPr(prNumber, table)}`);
-      if (jobSummary(table)) log("Added to the GitHub job summary.");
+      if (prNumber !== undefined) log(`Commented: ${await commentOnPr(prNumber, markdown)}`);
+      if (jobSummary(markdown)) log("Added to the GitHub job summary.");
       return 0;
     }
     default:

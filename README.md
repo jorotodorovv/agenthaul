@@ -18,7 +18,7 @@ Machines come from five built-in providers: [Freestyle](https://freestyle.sh) VM
 
 - **Your laptop stays usable.** Five agents running `turbo test` at once will melt a laptop. On a remote machine they queue fairly and reuse a warm cache.
 - **Agents get a real phone.** `phone ui` lists on-screen labels with tap points, `phone tap` taps by label, and `phone shot` saves a PNG the agent can look at. Maestro flows run on the same phone.
-- **Results land where reviewers look.** `publish` uploads screenshots to a GitHub branch or any S3-compatible bucket and comments them on the PR as a table.
+- **Results land where reviewers look.** `publish` uploads screenshots to a GitHub branch or any S3-compatible bucket and posts a table, gallery or custom Markdown on the PR.
 
 ## Install
 
@@ -281,7 +281,7 @@ Need to customize the Worker code yourself? Use `bunx agenthaul cache init [dir]
 | `run [--skip-secret-scan] [--artifact glob]... [--out dir] -- <cmd>` | Scans changed files for secrets, runs any command in the uploaded tree, and copies matching files back, even when the command fails. |
 | `probe <check\|run\|phone>` | Reports what the machine actually offers: KVM, CPUs, memory, free disk, sudo, tools. |
 | `phone up [--no-prepare] [--arg k=v]` / `down <id>` | Boots a phone (Quick Boot snapshot, cold boot fallback, then optional `phone.prepare`) and prints its id; deletes it. |
-| `phone verify [flow] [--pr n] [--sink name] [--title text] [--prefix path] [--fail-on text]... [--out dir] [--no-prepare] [--keep-on-failure] [--arg k=v]...` | Atomic verification flow: `phone up` (with `prepare`) → Maestro → `logcat --fail-on` → `publish` (when `--pr` or `--sink` is set and screenshots exist) → guaranteed `phone down` on every path (unless `--keep-on-failure` keeps the VM for debugging on failure). |
+| `phone verify [flow] [--pr n] [--sink name] [--title text] [--markdown text] [--markdown-file path] [--prefix path] [--fail-on text]... [--out dir] [--no-prepare] [--keep-on-failure] [--arg k=v]...` | Atomic verification flow: `phone up` (with `prepare`) → Maestro → `logcat --fail-on` → `publish` (when `--pr` or `--sink` is set and screenshots exist) → guaranteed `phone down` on every path (unless `--keep-on-failure` keeps the VM for debugging on failure). |
 | `phone open <id> <url>` | Opens an `exp://` or deep link in Expo Go (`--browser` for the default handler). |
 | `phone ui <id>` / `tap <id> <label> [n]` | Lists labels with tap points; taps the nth exact match, waiting for it and dismissing "isn't responding" dialogs. Password fields read `[password]`. |
 | `phone type <id> <text>` / `type-env <id> <VAR>` | Types text; `type-env` types a secret from `.env.local` without printing it. |
@@ -293,7 +293,7 @@ Need to customize the Worker code yourself? Use `bunx agenthaul cache init [dir]
 | `ios run [--runner name] [--ref branch] [--device name] [--machine label] [--url url] [--flow path] [--out dir]` | Boots an Apple Silicon iOS Simulator on a batch CI runner, runs Expo Go/app + Maestro flows, and downloads screenshots and JUnit reports. |
 | `ios check [--runner name] [--ref branch] [--machine label] [--out dir] [step...]` | Runs configured `ios.checks` (build, lint, test) on a batch CI runner (e.g. `--machine ubuntu-latest` or `linux_x2` for Linux checks) and downloads logs. |
 | `ios exec [--runner name] [--ref branch] [--machine label] [--artifact glob]... [--out dir] -- <cmd>` | Runs any command on a batch CI runner and downloads matching artifacts. |
-| `publish [--pr n] [--sink name] <file[::caption]>...` | Uploads files and, with `--pr`, comments them on the PR as a table. In GitHub Actions it also writes the job summary. |
+| `publish [--pr n] [--sink name] [--title text] [--markdown text] [--markdown-file path] <file[::caption]>...` | Uploads files and, with `--pr`, posts a table, gallery or custom Markdown on the PR. In GitHub Actions it also writes the job summary. |
 | `cache deploy [--name worker] [--bucket r2] [--team slug[,slug2]] [--expire-days n] [--token tok] [--read-only] [--account-id id] [--write-env] [--no-probe] [--json]` | Idempotently provisions the R2 bucket + `artifacts/` lifecycle rule, sets/generates `TURBO_TOKEN`, deploys the bundled Cloudflare Worker (via direct Cloudflare REST API with `CLOUDFLARE_API_TOKEN`, or Wrangler fallback), and probes end-to-end. |
 | `cache status [--probe] [--json]` | Checks the configured remote cache (`GET /v8/artifacts/status`); `--probe` also runs a `PUT -> HEAD -> GET -> DELETE` roundtrip without printing secrets. |
 | `cache init [dir] [--name worker] [--bucket r2] [--team slug] [--force]` | Eject hatch: scaffolds a customizable standalone Cloudflare Workers + R2 Turborepo Remote Cache project (works before `agenthaul.config.ts` exists). |
@@ -379,6 +379,8 @@ export default defineConfig({
 Run custom tools from the CLI with `bunx agenthaul tool greet --json '{"name":"world"}'`, or run an atomic phone verification in one command with `bunx agenthaul phone verify .maestro/smoke.yaml --arg url=exp://... --fail-on "Error" --pr 123`.
 
 ## Sinks
+
+Set `publish: { markdown: "### {{title}}\n\n{{gallery}}" }` in your config for side-by-side screenshots. Override it per run with `--markdown`, `--markdown-file` or the MCP `markdown` input on `publish` and `phone verify`. The default remains `{{table}}`. See [custom PR Markdown](docs/sinks.mdx#customize-pr-markdown) for grouping, captions and individual URLs.
 
 | Sink | Notes |
 |---|---|

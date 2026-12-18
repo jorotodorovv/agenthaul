@@ -6,7 +6,7 @@ import { raceAbort, throwIfAborted } from "../../core/abort.js";
 import { errorMessage } from "../../core/json.js";
 import { log } from "../../core/log.js";
 import type { Machine } from "../../core/machine.js";
-import { commentOnPr, jobSummary, markdownTable, upload, type Artifact, type Published } from "../../reporters/index.js";
+import { commentOnPr, jobSummary, publishArtifacts, type Artifact, type Published } from "../../reporters/index.js";
 import { localSink, type Sink } from "../../sinks/index.js";
 import { phoneProgress, timed, timeVerification } from "./timing.js";
 import { phoneUp, type PhoneActResult, type PhoneActStep, type PhoneShot } from "./index.js";
@@ -22,6 +22,8 @@ export interface PhoneVerifyOptions {
   sink?: string;
   /** Markdown table title when publishing. Default `"Screenshots"`. */
   title?: string;
+  /** Override the publish.markdown template for this run. */
+  markdown?: string;
   /** Upload prefix when publishing. Default `pr-<n>` when `pr` is set, else `"uploads"`. */
   prefix?: string;
   /** Substrings in React Native logcat that fail verification. */
@@ -58,6 +60,7 @@ export interface PhoneVerifyResult {
   logcat?: { text: string; hits: string[] };
   shots: PhoneShot[];
   published?: Published[];
+  markdown?: string;
   prCommentUrl?: string;
   error?: string;
 }
@@ -174,7 +177,7 @@ async function verify(config: PhoneConfig | AgenthaulConfig, ctx: Ctx, options: 
       }
     }
 
-    let published: Published[] | undefined;
+    let report: Awaited<ReturnType<typeof publishArtifacts>> | undefined;
     let prCommentUrl: string | undefined;
     if (sink && shots.length > 0) {
       throwIfAborted(signal);
@@ -184,15 +187,16 @@ async function verify(config: PhoneConfig | AgenthaulConfig, ctx: Ctx, options: 
         ...(s.caption !== undefined ? { description: s.caption } : {}),
       }));
       const prefix = options.prefix ?? (options.pr !== undefined ? `pr-${options.pr}` : "uploads");
-      published = await raceAbort(timed("publish", () => upload(sink, artifacts, prefix)), signal);
-      const table = markdownTable(published, options.title ?? "Screenshots");
+      const template = options.markdown ?? ("machine" in config ? undefined : config.publish?.markdown);
+      report = await raceAbort(timed("publish", () => publishArtifacts(sink, artifacts, prefix, options.title, template)), signal);
+      const { markdown } = report;
       const pr = options.pr;
       if (pr !== undefined) {
         throwIfAborted(signal);
-        prCommentUrl = await raceAbort(timed("PR comment", () => commentOnPr(pr, table)), signal);
+        prCommentUrl = await raceAbort(timed("PR comment", () => commentOnPr(pr, markdown)), signal);
         log(`Commented: ${prCommentUrl}`);
       }
-      if (jobSummary(table)) log("Added to the GitHub job summary.");
+      if (jobSummary(markdown)) log("Added to the GitHub job summary.");
     }
 
     verified = ok;
@@ -205,7 +209,7 @@ async function verify(config: PhoneConfig | AgenthaulConfig, ctx: Ctx, options: 
       ...(maestro !== undefined ? { maestro } : {}),
       ...(logcat !== undefined ? { logcat } : {}),
       shots,
-      ...(published !== undefined ? { published } : {}),
+      ...report,
       ...(prCommentUrl !== undefined ? { prCommentUrl } : {}),
       ...(errors.length ? { error: errors.join(" ") } : {}),
     };

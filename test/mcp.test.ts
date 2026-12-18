@@ -1289,7 +1289,8 @@ describe("MCP new tools: agenthaul_phone_maestro, agenthaul_publish, agenthaul_u
         params: {
           name: "agenthaul_publish",
           arguments: {
-            files: ["extra.png::Updated caption"],
+            files: ["extra.png::Updated caption", "shots/02-settings.png"],
+            markdown: "Verified on Android.\n\n{{gallery:2,1}}\n\n[Original]({{url:1}})",
             pr: 42,
             title: "Android Shots",
             updateComment: true,
@@ -1298,10 +1299,16 @@ describe("MCP new tools: agenthaul_phone_maestro, agenthaul_publish, agenthaul_u
       });
       const secondRes = (await client.waitResponse(2)).result as McpToolResult;
       expect(secondRes.isError).toBeUndefined();
-      const secondBody = JSON.parse((secondRes.content[0] as { text: string }).text) as { prCommentUrl: string };
+      const secondBody = JSON.parse((secondRes.content[0] as { text: string }).text) as {
+        prCommentUrl: string;
+        markdown: string;
+        published: Array<{ url: string }>;
+      };
       expect(secondBody.prCommentUrl).toBe("https://github.com/acme/app/pull/42#issuecomment-1");
       expect(prComments).toHaveLength(1);
-      expect(prComments[0]!.body).toContain("Updated caption");
+      expect(secondBody.markdown).toStartWith("Verified on Android.\n\n| 02-settings | Updated caption |");
+      expect(secondBody.markdown).toEndWith(`[Original](${secondBody.published[0]!.url})`);
+      expect(prComments[0]!.body).toBe(`${secondBody.markdown}\n<!-- agenthaul:publish:Android Shots -->`);
       expect(githubCalls.some((c) => c.method === "PATCH")).toBe(true);
 
       // 3. Error cases: missing both files & dir, unknown sink

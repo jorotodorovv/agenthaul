@@ -18,7 +18,7 @@ import { runCheck } from "../presets/check.js";
 import { Phone, PhoneActStepSchema, phoneAt, phoneUp, type PhoneShot } from "../presets/phone/index.js";
 import { phoneVerify } from "../presets/phone/verify.js";
 import { runRemote } from "../presets/run.js";
-import { commentOnPr, jobSummary, markdownTable, parseArtifactArg, upload, type Artifact } from "../reporters/index.js";
+import { commentOnPr, jobSummary, parseArtifactArg, publishArtifacts, type Artifact } from "../reporters/index.js";
 import { localSink } from "../sinks/index.js";
 
 const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"] as const;
@@ -613,6 +613,9 @@ export class McpServer {
     const config = this.#config;
     const ctx = this.#ctx;
     const defaultSyncWaitSeconds = Math.round(this.#syncWaitMs / 1000);
+    const markdownSchema = z.string().min(1).optional().describe(
+      "Override publish.markdown for this report. Use {{gallery}} for side-by-side previews, {{gallery:1,2}} for a group, {{url:1}} for the first URL, {{title}} or {{table}} (default).",
+    );
     const asyncFields = {
       async: z
         .boolean()
@@ -730,6 +733,7 @@ export class McpServer {
         pr: z.number().int().positive().optional(),
         sink: z.string().min(1).optional(),
         title: z.string().min(1).optional(),
+        markdown: markdownSchema,
         prefix: z.string().min(1).optional(),
         failOn: z.array(z.string().min(1)).optional(),
         out: z.string().min(1).optional(),
@@ -751,6 +755,7 @@ export class McpServer {
               ...(args.pr !== undefined ? { pr: args.pr } : {}),
               ...(args.sink !== undefined ? { sink: args.sink } : {}),
               ...(args.title !== undefined ? { title: args.title } : {}),
+              ...(args.markdown !== undefined ? { markdown: args.markdown } : {}),
               ...(args.prefix !== undefined ? { prefix: args.prefix } : {}),
               ...(args.failOn !== undefined ? { failOn: args.failOn } : {}),
               ...(args.out !== undefined ? { out: args.out } : {}),
@@ -783,6 +788,7 @@ export class McpServer {
                 ...(s.caption !== undefined ? { caption: s.caption } : {}),
               })),
               ...(r.published !== undefined ? { published: r.published } : {}),
+              ...(r.markdown !== undefined ? { markdown: r.markdown } : {}),
               ...(r.prCommentUrl !== undefined ? { prCommentUrl: r.prCommentUrl } : {}),
               ...(r.error !== undefined ? { error: r.error } : {}),
             };
@@ -1041,12 +1047,13 @@ export class McpServer {
         sink: z.string().min(1).optional(),
         pr: z.number().int().positive().optional(),
         title: z.string().min(1).optional(),
+        markdown: markdownSchema,
         prefix: z.string().min(1).optional(),
         updateComment: z.boolean().optional(),
       });
       this.#register(
         "agenthaul_publish",
-        "Upload local screenshot files or a directory to a configured artifact sink and optionally post or update a pull request Markdown table comment.",
+        "Upload local screenshot files or a directory to a configured artifact sink and optionally post or update a pull request comment with a table, gallery or custom Markdown.",
         publishSchema,
         async (args, { progress }) => {
           if (!args.files?.length && !args.dir) {
@@ -1065,8 +1072,7 @@ export class McpServer {
           const prefix = args.prefix ?? (args.pr !== undefined ? `pr-${args.pr}` : "uploads");
           const title = args.title ?? "Screenshots";
           progress.emit(`Uploading ${items.length} file(s) to sink "${sinkName}"...`);
-          const published = await upload(sink, items, prefix);
-          const markdown = markdownTable(published, title);
+          const { published, markdown } = await publishArtifacts(sink, items, prefix, title, args.markdown ?? config.publish?.markdown);
           let prCommentUrl: string | undefined;
           if (args.pr !== undefined) {
             progress.emit(`${args.updateComment ? "Updating" : "Posting"} comment on PR #${args.pr}...`);
