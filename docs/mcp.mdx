@@ -38,13 +38,20 @@ To avoid schema bloat, the server only registers tools backed by your config. In
 
 ### Long-running async jobs and cancellation
 
-To avoid fixed MCP client RPC timeouts (e.g. 300s) on slower providers, image rebuilds, or large Maestro suites, pass `async: true` to `agenthaul_phone_verify`, `agenthaul_phone_session`, `agenthaul_phone_maestro`, `agenthaul_check`, or `agenthaul_run`. The call returns a `jobId` immediately, and you poll it in bounded chunks with `agenthaul_job`:
+Many MCP clients enforce fixed RPC timeouts (for example `180s` wall-clock in Antigravity or `300s` in other clients). Some clients do **not** reset that deadline when `notifications/progress` arrives, so streaming stage updates and 15s keepalives alone cannot keep a long call alive past the client's RPC limit.
 
-- `agenthaul_job({ action: "wait", id, waitSeconds })` — waits up to `waitSeconds` (default `60`, max `240`; `0` for an instant status check) while forwarding `notifications/progress` updates. Returns `{ status: "running", stage, elapsedMs, recent }` while in flight, or the original tool result (including inline PNG screenshots) once finished.
+To prevent long calls from timing out or losing nearly finished work on multi-step checks, cold-cache builds, slower providers, image rebuilds, or large Maestro suites:
+
+- **Automatic background handoff:** Synchronous calls to `agenthaul_check`, `agenthaul_run`, `agenthaul_phone_verify`, `agenthaul_phone_session`, and `agenthaul_phone_maestro` wait up to `waitSeconds` (default `120`, max `120`) and then automatically detach into a background job, returning `{ ok: true, status: "running", backgrounded: true, jobId, stage, elapsedMs, recent, message }` so the run keeps going safely in the background. Fast calls that finish within `waitSeconds` still return their normal result directly.
+- **Immediate async mode:** Pass `async: true` (or `waitSeconds: 0`) to any of those five tools to return a `jobId` immediately without waiting.
+
+Poll or manage detached/async jobs with `agenthaul_job`:
+
+- `agenthaul_job({ action: "wait", id, waitSeconds })` — waits up to `waitSeconds` (default `60`, max `120`; `0` for an instant status check) while forwarding `notifications/progress` updates. Returns `{ status: "running", stage, elapsedMs, recent }` while in flight, or the original tool result (including inline PNG screenshots) once finished.
 - `agenthaul_job({ action: "cancel", id })` — aborts a running job and destroys any ephemeral VM it created.
 - `agenthaul_job({ action: "list" })` — lists active and recently finished jobs.
 
-Sending MCP `notifications/cancelled` (or shutting down the server) also aborts in-flight phone verification/session startup, checks, and remote commands and destroys their ephemeral VMs (ignoring `keepOnFailure`). Cancelling an `agenthaul_job` `wait` call only stops waiting; it leaves the background job running.
+Sending MCP `notifications/cancelled` while an initial synchronous call is still waiting (before background handoff), or shutting down the server, aborts in-flight phone verification/session startup, checks, and remote commands and destroys their ephemeral VMs (ignoring `keepOnFailure`). Once a job is detached (or started with `async: true`), cancelling an `agenthaul_job` `wait` call only stops waiting; it leaves the background job running until it finishes, is cancelled via `agenthaul_job`, or the server shuts down.
 
 ## phone.prepare and phone.act
 

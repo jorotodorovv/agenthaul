@@ -1788,4 +1788,173 @@ describe("MCP cancellation cleanup and async agenthaul_job", () => {
       release.resolve();
     }
   });
+
+  test("auto-detaches slow sync call after syncWaitMs, keeps fast calls out of job list, and supports waitSeconds: 0", async () => {
+    const root = tempDir();
+    mkdirSync(join(root, ".maestro"), { recursive: true });
+    writeFileSync(join(root, ".maestro/smoke.yaml"), "appId: host.exp.exponent\n");
+    let prepareCount = 0;
+    const slowStarted = deferred<void>();
+    const releaseSlow = deferred<void>();
+    const fake = fakePhoneProvider({ maestroShots: ["screen.png"] });
+    const client = startStdioClient(
+      {
+        phone: {
+          machine: { provider: fake.provider, from: "snap", lifetimeMinutes: 10 },
+          prepare: async () => {
+            prepareCount += 1;
+            if (prepareCount === 2) {
+              slowStarted.resolve();
+              await releaseSlow.promise;
+            }
+          },
+        },
+      },
+      root,
+      { progressHeartbeatMs: 0, syncWaitMs: 60 },
+    );
+    try {
+      // 1. Fast sync call returns directly and is not left in agenthaul_job list
+      client.send({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "agenthaul_phone_verify", arguments: { flow: ".maestro/smoke.yaml", includeImages: false, waitSeconds: 5 } },
+      });
+      const fastRes = (await client.waitResponse(1)).result as McpToolResult;
+      expect(fastRes.isError).toBeUndefined();
+      const fastBody = JSON.parse((fastRes.content[0] as { text: string }).text) as { ok: boolean; status?: string; jobId?: string };
+      expect(fastBody.ok).toBe(true);
+      expect(fastBody.jobId).toBeUndefined();
+
+      client.send({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "agenthaul_job", arguments: { action: "list" } } });
+      const emptyList = JSON.parse((((await client.waitResponse(2)).result as McpToolResult).content[0] as { text: string }).text) as {
+        jobs: unknown[];
+      };
+      expect(emptyList.jobs).toEqual([]);
+
+      // 2. Slow sync call auto-detaches into a background job after syncWaitMs
+      client.send({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: { name: "agenthaul_phone_verify", arguments: { flow: ".maestro/smoke.yaml" } },
+      });
+      await slowStarted.promise;
+      const handoffRes = (await client.waitResponse(3)).result as McpToolResult;
+      expect(handoffRes.isError).toBeUndefined();
+      const handoffBody = JSON.parse((handoffRes.content[0] as { text: string }).text) as {
+        ok: boolean;
+        jobId: string;
+        status: string;
+        backgrounded: boolean;
+        message: string;
+        recent: string[];
+      };
+      expect(handoffBody.ok).toBe(true);
+      expect(handoffBody.status).toBe("running");
+      expect(handoffBody.backgrounded).toBe(true);
+      expect(handoffBody.message).toContain(handoffBody.jobId);
+      expect(handoffBody.recent.length).toBeGreaterThan(0);
+
+      // Late cancellation notification for the already-returned initial RPC does not abort the detached job
+      client.send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 3, reason: "late" } });
+      await new Promise((r) => setTimeout(r, 25));
+      expect(fake.destroyed).toEqual(["phone-vm-1"]);
+
+      // Waiting via agenthaul_job yields the full original result + inline screenshot
+      releaseSlow.resolve();
+      client.send({
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tools/call",
+        params: { name: "agenthaul_job", arguments: { action: "wait", id: handoffBody.jobId, waitSeconds: 5 } },
+      });
+      const doneRes = (await client.waitResponse(4)).result as McpToolResult;
+      expect(doneRes.isError).toBeUndefined();
+      const doneBody = JSON.parse((doneRes.content[0] as { text: string }).text) as { ok: boolean; screenshots: unknown[] };
+      expect(doneBody.ok).toBe(true);
+      expect(doneBody.screenshots).toHaveLength(1);
+      expect(doneRes.content[1]).toEqual({ type: "image", data: Buffer.from(FAKE_PNG).toString("base64"), mimeType: "image/png" });
+      expect(fake.destroyed).toEqual(["phone-vm-1", "phone-vm-2"]);
+
+      // 3. Explicit waitSeconds: 0 returns immediately like async: true
+      client.send({
+        jsonrpc: "2.0",
+        id: 5,
+        method: "tools/call",
+        params: { name: "agenthaul_phone_verify", arguments: { flow: ".maestro/smoke.yaml", waitSeconds: 0 } },
+      });
+      const zeroRes = (await client.waitResponse(5)).result as McpToolResult;
+      expect(zeroRes.isError).toBeUndefined();
+      const zeroBody = JSON.parse((zeroRes.content[0] as { text: string }).text) as { jobId: string; status: string };
+      expect(zeroBody.status).toBe("running");
+
+      client.send({
+        jsonrpc: "2.0",
+        id: 6,
+        method: "tools/call",
+        params: { name: "agenthaul_job", arguments: { action: "wait", id: zeroBody.jobId, waitSeconds: 5 } },
+      });
+      const zeroDone = (await client.waitResponse(6)).result as McpToolResult;
+      expect(zeroDone.isError).toBeUndefined();
+
+      await client.close();
+    } finally {
+      releaseSlow.resolve();
+    }
+  });
+
+  test("caps waitSeconds at 120s across schemas and documents async guidance in tool descriptions", async () => {
+    const root = tempDir();
+    const fake = fakePhoneProvider();
+    const server = createMcpServer(
+      {
+        check: {
+          machine: { provider: fake.provider, from: "snap", lifetimeMinutes: 10 },
+          steps: { typecheck: "true", lint: "true" },
+        },
+        phone: {
+          machine: { provider: fake.provider, from: "snap", lifetimeMinutes: 10 },
+        },
+      },
+      makeCtx(root),
+      { handleSignals: false },
+    );
+
+    const tools = new Map(server.listTools().map((t) => [t.name, t]));
+    const asyncTools = [
+      "agenthaul_check",
+      "agenthaul_run",
+      "agenthaul_phone_verify",
+      "agenthaul_phone_session",
+      "agenthaul_phone_maestro",
+    ];
+    for (const name of asyncTools) {
+      const def = tools.get(name)!;
+      expect(def.description).toContain("async: true");
+      expect(def.description).toContain("agenthaul_job");
+      expect(def.description).toContain("180s");
+      const props = def.inputSchema.properties as Record<string, { maximum?: number; description?: string }>;
+      expect(props.waitSeconds?.maximum).toBe(120);
+      expect(props.async?.description).toContain("jobId");
+    }
+    expect(tools.get("agenthaul_check")!.description).toContain("multi-step");
+
+    const jobDef = tools.get("agenthaul_job")!;
+    const jobProps = jobDef.inputSchema.properties as Record<string, { maximum?: number }>;
+    expect(jobProps.waitSeconds?.maximum).toBe(120);
+    expect(jobDef.description).toContain("max 120");
+
+    // Reject waitSeconds > 120 on both agenthaul_job and async-capable tools
+    const badJob = await server.handleLine(
+      JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "agenthaul_job", arguments: { action: "wait", id: "x", waitSeconds: 180 } } }),
+    );
+    expect((badJob?.result as McpToolResult | undefined)?.isError).toBe(true);
+
+    const badCheck = await server.handleLine(
+      JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "agenthaul_check", arguments: { waitSeconds: 240 } } }),
+    );
+    expect((badCheck?.result as McpToolResult | undefined)?.isError).toBe(true);
+  });
 });

@@ -26,7 +26,8 @@ const DEFAULT_PROTOCOL_VERSION = "2025-03-26";
 const DEFAULT_PROGRESS_HEARTBEAT_MS = 15_000;
 const DEFAULT_PROGRESS_THROTTLE_MS = 2_000;
 const DEFAULT_JOB_WAIT_SECONDS = 60;
-const MAX_JOB_WAIT_SECONDS = 240;
+const MAX_JOB_WAIT_SECONDS = 120;
+const DEFAULT_SYNC_WAIT_SECONDS = 120;
 const MAX_RETAINED_FINISHED_JOBS = 50;
 const MAX_JOB_RECENT_EVENTS = 20;
 const JOB_CANCEL_WAIT_MS = 5_000;
@@ -351,6 +352,12 @@ export interface McpServerOptions {
   progressHeartbeatMs?: number;
   /** Minimum interval in ms between throttled line-level progress updates. Default `2000`. */
   progressThrottleMs?: number;
+  /**
+   * Default soft wait budget in ms for synchronous calls to async-capable tools before detaching into a
+   * background job and returning a `jobId`. Default `120000` (120s) to stay safely under fixed MCP client
+   * RPC timeouts (e.g. 180s).
+   */
+  syncWaitMs?: number;
   /** Optional GitHub client options forwarded to `commentOnPr` in `agenthaul_publish`. */
   github?: GitHubOptions;
   /** Optional `fetch` implementation forwarded to `probeCache` in `agenthaul_cache_status`. */
@@ -367,6 +374,7 @@ export class McpServer {
   readonly #version: string;
   readonly #progressHeartbeatMs: number;
   readonly #progressThrottleMs: number;
+  readonly #syncWaitMs: number;
   readonly #githubOptions: GitHubOptions | undefined;
   readonly #cacheFetch: typeof fetch | undefined;
   readonly #tools = new Map<string, RegisteredTool>();
@@ -387,6 +395,7 @@ export class McpServer {
     this.#version = options.version ?? packageVersion();
     this.#progressHeartbeatMs = options.progressHeartbeatMs ?? DEFAULT_PROGRESS_HEARTBEAT_MS;
     this.#progressThrottleMs = options.progressThrottleMs ?? DEFAULT_PROGRESS_THROTTLE_MS;
+    this.#syncWaitMs = options.syncWaitMs ?? DEFAULT_SYNC_WAIT_SECONDS * 1000;
     this.#githubOptions = options.github;
     this.#cacheFetch = options.cacheFetch;
     this.#registerTools();
@@ -478,10 +487,11 @@ export class McpServer {
     }
   }
 
-  #startBackgroundJob(tool: RegisteredTool, args: unknown): McpToolResult {
-    if (this.#shuttingDown) {
-      return jsonText({ ok: false, error: "MCP server is shutting down." }, true);
-    }
+  #createBackgroundJob(
+    tool: RegisteredTool,
+    args: unknown,
+    initialListener?: (message: string, isDetail: boolean) => void,
+  ): BackgroundJob {
     const id = `job-${randomUUID().slice(0, 8)}`;
     const controller = new AbortController();
     const job: BackgroundJob = {
@@ -496,7 +506,7 @@ export class McpServer {
       controller,
       completion: Promise.resolve(),
       waiters: new Set(),
-      progressListeners: new Set(),
+      progressListeners: new Set(initialListener ? [initialListener] : []),
     };
     let stopped = false;
     const progress: ProgressReporter = {
@@ -510,7 +520,6 @@ export class McpServer {
         stopped = true;
       },
     };
-    this.#jobs.set(id, job);
     job.completion = (async () => {
       try {
         const result = await tool.handler(args, { progress, signal: controller.signal });
@@ -533,9 +542,42 @@ export class McpServer {
         for (const wake of job.waiters) wake();
         job.waiters.clear();
         job.progressListeners.clear();
-        this.#pruneFinishedJobs();
+        if (this.#jobs.has(job.id)) {
+          this.#pruneFinishedJobs();
+        }
       }
     })();
+    return job;
+  }
+
+  #waitForJob(job: BackgroundJob, waitMs: number, signal: AbortSignal): Promise<void> {
+    if (job.status !== "running" || waitMs <= 0 || signal.aborted) {
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolveWait) => {
+      if (job.status !== "running" || signal.aborted) {
+        resolveWait();
+        return;
+      }
+      const done = (): void => {
+        clearTimeout(timer);
+        job.waiters.delete(done);
+        signal.removeEventListener("abort", done);
+        resolveWait();
+      };
+      const timer = setTimeout(done, waitMs);
+      timer.unref?.();
+      job.waiters.add(done);
+      signal.addEventListener("abort", done, { once: true });
+    });
+  }
+
+  #startBackgroundJob(tool: RegisteredTool, args: unknown): McpToolResult {
+    if (this.#shuttingDown) {
+      return jsonText({ ok: false, error: "MCP server is shutting down." }, true);
+    }
+    const job = this.#createBackgroundJob(tool, args);
+    this.#jobs.set(job.id, job);
     return jsonText({
       ok: true,
       jobId: job.id,
@@ -553,10 +595,12 @@ export class McpServer {
     handler: (args: z.infer<S>, callCtx: ToolCallContext) => Promise<McpToolResult>,
     supportsAsync = false,
   ): void {
+    const defaultWaitLabel =
+      this.#syncWaitMs >= 1000 ? `${Math.round(this.#syncWaitMs / 1000)}s` : `${this.#syncWaitMs}ms`;
     this.#tools.set(name, {
       name,
       description: supportsAsync
-        ? `${description} Pass \`async: true\` to return a \`jobId\` immediately and poll with \`agenthaul_job\`.`
+        ? `${description} Automatically detaches into a background job after \`waitSeconds\` (default ${defaultWaitLabel}, max ${MAX_JOB_WAIT_SECONDS}s) and returns \`{ status: "running", jobId }\` to avoid MCP client RPC timeouts (e.g. 180s). Pass \`async: true\` to return a \`jobId\` immediately and poll with \`agenthaul_job\` instead of falling back to the CLI.`
         : description,
       inputSchema: zodToInputSchema(schema),
       schema,
@@ -568,17 +612,32 @@ export class McpServer {
   #registerTools(): void {
     const config = this.#config;
     const ctx = this.#ctx;
+    const defaultSyncWaitSeconds = Math.round(this.#syncWaitMs / 1000);
+    const asyncFields = {
+      async: z
+        .boolean()
+        .optional()
+        .describe("Return a jobId immediately and poll with agenthaul_job instead of waiting."),
+      waitSeconds: z
+        .number()
+        .min(0)
+        .max(MAX_JOB_WAIT_SECONDS)
+        .optional()
+        .describe(
+          `Soft wait budget in seconds before detaching into a background job (default ${defaultSyncWaitSeconds}, max ${MAX_JOB_WAIT_SECONDS}).`,
+        ),
+    };
 
     if (config.check) {
       const checkConfig = config.check;
       const checkSchema = z.object({
         steps: z.array(z.string().min(1)).optional(),
         skipSecretScan: z.boolean().optional(),
-        async: z.boolean().optional(),
+        ...asyncFields,
       });
       this.#register(
         "agenthaul_check",
-        `Run configured repository checks remotely (${Object.keys(checkConfig.steps).join(", ")}).`,
+        `Run configured repository checks remotely (${Object.keys(checkConfig.steps).join(", ")}). Prefer \`async: true\` for multi-step or cold-cache runs.`,
         checkSchema,
         async (args, { progress, signal }) =>
           this.#trackMachines(async (onMachine) => {
@@ -614,11 +673,11 @@ export class McpServer {
           out: z.string().min(1).optional(),
           timeoutMinutes: z.number().int().positive().optional(),
           skipSecretScan: z.boolean().optional(),
-          async: z.boolean().optional(),
+          ...asyncFields,
         });
         this.#register(
           "agenthaul_run",
-          "Run an arbitrary shell command in the uploaded repository working tree on a remote machine.",
+          "Run an arbitrary shell command in the uploaded repository working tree on a remote machine. Prefer `async: true` for builds, installs, or long-running commands.",
           runSchema,
           async (args, { progress, signal }) =>
             this.#trackMachines(async (onMachine) => {
@@ -678,11 +737,11 @@ export class McpServer {
         keepOnFailure: z.boolean().optional(),
         args: z.record(z.string(), z.string()).optional(),
         includeImages: z.boolean().optional(),
-        async: z.boolean().optional(),
+        ...asyncFields,
       });
       this.#register(
         "agenthaul_phone_verify",
-        "Atomically boot a cloud Android phone, run prepare/act/Maestro/logcat checks, optionally publish screenshots, and destroy the VM (unless `keepOnFailure` is true and verification fails).",
+        "Atomically boot a cloud Android phone, run prepare/act/Maestro/logcat checks, optionally publish screenshots, and destroy the VM (unless `keepOnFailure` is true and verification fails). Prefer `async: true` on slower providers, image rebuilds, or multi-flow suites.",
         phoneVerifySchema,
         async (args, { progress, signal }) =>
           this.#trackMachines(async (onMachine) => {
@@ -739,11 +798,11 @@ export class McpServer {
         id: z.string().min(1).optional(),
         skipPrepare: z.boolean().optional(),
         args: z.record(z.string(), z.string()).optional(),
-        async: z.boolean().optional(),
+        ...asyncFields,
       });
       this.#register(
         "agenthaul_phone_session",
-        "Start (`up`) or destroy (`down`) an interactive cloud Android phone session. Open phones are auto-destroyed when the MCP session ends.",
+        "Start (`up`) or destroy (`down`) an interactive cloud Android phone session. Open phones are auto-destroyed when the MCP session ends. Prefer `async: true` for `up` when booting cold or rebuilding images.",
         phoneSessionSchema,
         async (args, { progress, signal }) => {
           if (args.action === "up") {
@@ -843,11 +902,11 @@ export class McpServer {
         out: z.string().min(1).optional(),
         includeImages: z.boolean().optional(),
         logcatFailOn: z.array(z.string().min(1)).optional(),
-        async: z.boolean().optional(),
+        ...asyncFields,
       });
       this.#register(
         "agenthaul_phone_maestro",
-        "Run a Maestro flow or suite on an open cloud Android phone session, returning captured screenshots inline and optional logcat checks.",
+        "Run a Maestro flow or suite on an open cloud Android phone session, returning captured screenshots inline and optional logcat checks. Prefer `async: true` for multi-flow suites.",
         phoneMaestroSchema,
         async (args, { progress, signal }) =>
           this.#withPhoneLock(args.id, async () => {
@@ -901,11 +960,18 @@ export class McpServer {
       const jobSchema = z.object({
         action: z.enum(["wait", "cancel", "list"]),
         id: z.string().min(1).optional(),
-        waitSeconds: z.number().min(0).max(MAX_JOB_WAIT_SECONDS).optional(),
+        waitSeconds: z
+          .number()
+          .min(0)
+          .max(MAX_JOB_WAIT_SECONDS)
+          .optional()
+          .describe(
+            `Seconds to wait for completion (default ${DEFAULT_JOB_WAIT_SECONDS}, max ${MAX_JOB_WAIT_SECONDS}; 0 for an instant status check).`,
+          ),
       });
       this.#register(
         "agenthaul_job",
-        `Wait for, cancel, or list background jobs started with \`async: true\`. \`wait\` polls up to \`waitSeconds\` (default ${DEFAULT_JOB_WAIT_SECONDS}, max ${MAX_JOB_WAIT_SECONDS}) so each RPC stays under client timeouts, returning the original tool result (including inline screenshots) once finished.`,
+        `Wait for, cancel, or list background jobs (started with \`async: true\` or auto-detached after \`waitSeconds\`). \`wait\` polls up to \`waitSeconds\` (default ${DEFAULT_JOB_WAIT_SECONDS}, max ${MAX_JOB_WAIT_SECONDS}) so each RPC stays under client timeouts (e.g. 180s), returning the original tool result (including inline screenshots) once finished.`,
         jobSchema,
         async (args, { progress, signal }) => {
           if (args.action === "list") {
@@ -943,22 +1009,7 @@ export class McpServer {
             };
             job.progressListeners.add(onProgress);
             try {
-              await new Promise<void>((resolveWait) => {
-                if (job.status !== "running" || signal.aborted) {
-                  resolveWait();
-                  return;
-                }
-                const done = (): void => {
-                  clearTimeout(timer);
-                  job.waiters.delete(done);
-                  signal.removeEventListener("abort", done);
-                  resolveWait();
-                };
-                const timer = setTimeout(done, waitMs);
-                timer.unref?.();
-                job.waiters.add(done);
-                signal.addEventListener("abort", done, { once: true });
-              });
+              await this.#waitForJob(job, waitMs, signal);
             } finally {
               job.progressListeners.delete(onProgress);
             }
@@ -1309,13 +1360,86 @@ export class McpServer {
         if (!validated.success) {
           return reply(jsonText(`Invalid arguments for ${tool.name}: ${formatZodError(validated.error)}`, true));
         }
-        if (
-          tool.supportsAsync &&
-          typeof validated.data === "object" &&
-          validated.data !== null &&
-          (validated.data as { async?: unknown }).async === true
-        ) {
-          return reply(this.#startBackgroundJob(tool, validated.data));
+        if (tool.supportsAsync && typeof validated.data === "object" && validated.data !== null) {
+          const asyncArgs = validated.data as { async?: unknown; waitSeconds?: unknown };
+          const waitMs =
+            asyncArgs.async === true
+              ? 0
+              : typeof asyncArgs.waitSeconds === "number"
+                ? Math.round(asyncArgs.waitSeconds * 1000)
+                : this.#syncWaitMs;
+          if (waitMs <= 0) {
+            return reply(this.#startBackgroundJob(tool, validated.data));
+          }
+          if (this.#shuttingDown) {
+            return reply(jsonText({ ok: false, error: "MCP server is shutting down." }, true));
+          }
+          const progressToken = parsed.data["_meta"]?.progressToken;
+          const progress = createProgressReporter(
+            progressToken,
+            `Running ${tool.name}...`,
+            (notification) => this.#writeMessage(notification),
+            this.#progressHeartbeatMs,
+            this.#progressThrottleMs,
+          );
+          const controller = new AbortController();
+          const requestEntry: ActiveRequestEntry = {
+            cancelled: false,
+            controller,
+            stopProgress: () => progress.stop(),
+          };
+          const trackId = id !== undefined && id !== null ? id : undefined;
+          if (trackId !== undefined) {
+            this.#activeRequests.set(trackId, requestEntry);
+          }
+          try {
+            const onProgress = (message: string, isDetail: boolean): void => {
+              if (isDetail) progress.detail(message);
+              else progress.emit(message);
+            };
+            const job = this.#createBackgroundJob(tool, validated.data, onProgress);
+            const onCancel = (): void => {
+              job.controller.abort(controller.signal.reason);
+            };
+            controller.signal.addEventListener("abort", onCancel, { once: true });
+            try {
+              await this.#waitForJob(job, waitMs, controller.signal);
+            } finally {
+              controller.signal.removeEventListener("abort", onCancel);
+              job.progressListeners.delete(onProgress);
+            }
+            progress.stop();
+            if (requestEntry.cancelled) {
+              await job.completion;
+              return undefined;
+            }
+            if (job.status === "done" && job.result) {
+              return reply(job.result);
+            }
+            if (job.status === "cancelled") {
+              return reply(jsonText({ ok: false, ...this.#jobSnapshot(job), error: "Job cancelled." }, true));
+            }
+            if (this.#shuttingDown) {
+              job.controller.abort("server shutting down");
+              await job.completion;
+              return reply(jsonText({ ok: false, error: "MCP server is shutting down." }, true));
+            }
+            this.#jobs.set(job.id, job);
+            const waited = waitMs < 1000 ? `${waitMs}ms` : `${Math.round(waitMs / 1000)}s`;
+            return reply(
+              jsonText({
+                ok: true,
+                ...this.#jobSnapshot(job),
+                backgrounded: true,
+                message: `Still running after ${waited}; detached to avoid MCP client timeouts. Call agenthaul_job({ action: "wait", id: "${job.id}" }) to continue waiting or agenthaul_job({ action: "cancel", id: "${job.id}" }) to stop it.`,
+              }),
+            );
+          } finally {
+            progress.stop();
+            if (trackId !== undefined && this.#activeRequests.get(trackId) === requestEntry) {
+              this.#activeRequests.delete(trackId);
+            }
+          }
         }
         const progressToken = parsed.data["_meta"]?.progressToken;
         const progress = createProgressReporter(
