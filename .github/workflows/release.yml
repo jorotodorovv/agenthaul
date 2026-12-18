@@ -23,7 +23,9 @@ jobs:
       contents: write
       pull-requests: write
     outputs:
-      release_created: ${{ steps.release.outputs.release_created }}
+      releases_created: ${{ steps.release.outputs.releases_created }}
+      paths_released: ${{ steps.release.outputs.paths_released }}
+      sdk_tag_name: ${{ steps.release.outputs['sdk--tag_name'] }}
       tag_name: ${{ steps.release.outputs.tag_name }}
     steps:
       - uses: googleapis/release-please-action@v4
@@ -34,7 +36,11 @@ jobs:
 
   publish-npm:
     needs: [release]
-    if: ${{ needs.release.outputs.release_created == 'true' }}
+    if: ${{ needs.release.outputs.releases_created == 'true' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        path: ${{ fromJSON(needs.release.outputs.paths_released) }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -43,7 +49,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.release.outputs.tag_name }}
+          ref: ${{ matrix.path == 'sdk' && needs.release.outputs.sdk_tag_name || needs.release.outputs.tag_name }}
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.5
@@ -53,13 +59,14 @@ jobs:
           registry-url: https://registry.npmjs.org
       - run: bun install --frozen-lockfile
       - run: bun run build
-      - run: npm publish --provenance --access public
+      - run: npm publish --provenance --access public --ignore-scripts
+        working-directory: ${{ matrix.path }}
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
   publish-github-packages:
     needs: [release]
-    if: ${{ needs.release.outputs.release_created == 'true' }}
+    if: ${{ needs.release.outputs.tag_name }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:

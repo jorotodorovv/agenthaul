@@ -57,7 +57,7 @@ bun add -d @jorotodorovv/agenthaul
 # or: npm install -D @jorotodorovv/agenthaul
 ```
 
-To release: merging the automated Release Please PR on `main` runs the verification and conformance suites, tags `v<version>`, publishes `agenthaul` to npm with provenance, and mirrors `@jorotodorovv/agenthaul` to GitHub Packages.
+[Release Please](CONTRIBUTING.md#ci--releases) versions the runtime (`v<version>`) and project SDK (`sdk-v<version>`) independently. Each release publishes to npm with provenance. The runtime also ships to GitHub Packages as `@jorotodorovv/agenthaul`.
 
 ## Configure
 

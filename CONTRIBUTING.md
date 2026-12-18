@@ -44,13 +44,18 @@ Changes to cloud provider implementations (`src/providers/freestyle.ts`, `src/pr
 ## CI & Releases
 
 - **Pull requests (`.github/workflows/ci.yml`):** Runs `verify` and Docker SSH `conformance` on PRs targeting `main`, cancelling superseded runs on new pushes and skipping automated `release-please--*` version-bump PRs.
-- **Main branch (`.github/workflows/release.yml`):** Runs the same checks once per push to `main`, then updates the Release Please PR. Merging that Release PR tags `v<version>`, creates the GitHub Release, and publishes `agenthaul` to npm (with provenance) and `@jorotodorovv/agenthaul` to GitHub Packages in parallel.
+- **Main branch (`.github/workflows/release.yml`):** Each push runs the same checks, then Release Please updates separate version PRs for the runtime and project SDK. Merging one creates its GitHub release and publishes that tag to npm with provenance. Let the workflow refresh the other PR before merging it, since both update the same version manifest.
+
+| Package | Tag | Registry |
+| --- | --- | --- |
+| `agenthaul` | `v<version>` | npm and GitHub Packages (as `@jorotodorovv/agenthaul`) |
+| `@agenthaul/sdk` | `sdk-v<version>` | npm |
 
 ### Configuration SDK releases
 
-The project SDK has its own version in `sdk/package.json`. Bump it when changing the SDK API. Runtime-only releases require no SDK publish. Keep the existing format number for compatible changes. Add a decoder before shipping a new format.
+Release Please uses file paths. A `feat` or `fix` confined to `sdk/` releases only the SDK. When changing the public API in `src/sdk.ts` or shared types, include the usage change in `sdk/README.md` in the same commit to release both packages. Runtime-only changes leave the SDK version alone. Keep the existing config format for compatible changes and add a decoder before shipping a new format.
 
-Run `bun run verify` at the root, then inspect `npm pack ./sdk --dry-run`. Publish the SDK separately with `npm publish ./sdk --access public` from the verified checkout using an account with rights to the `@agenthaul` scope. The build bundles the SDK helpers and emits type declarations from the same TypeScript definitions the runtime uses.
+Run `bun run verify` at the root and inspect `npm pack ./sdk --dry-run`. Before merging the first SDK release (`0.1.0`), ensure the repository's `NPM_TOKEN` can create public packages in the `@agenthaul` scope and publish future versions.
 
 ## License
 
