@@ -22,8 +22,6 @@ agenthaul ships a built-in zero-dependency MCP stdio server so coding agents can
 
 ## Tools
 
-Both `agenthaul_publish` and `agenthaul_phone_verify` accept a [Markdown template](/docs/sinks#customize-pr-markdown) in `markdown`, overriding `publish.markdown` for one run. For example, pass `"Compared on Android.\n\n{{gallery}}"` to show captioned images side by side.
-
 To avoid schema bloat, the server only registers tools backed by your config. Incoming JSON-RPC requests execute concurrently (so `ping`, `tools/list`, and independent tool calls are never blocked behind a running check or phone verification, while operations targeting the same open phone `id` serialize safely), and long-running tools emit MCP `notifications/progress` stage updates and periodic keepalives whenever the client supplies `_meta.progressToken`.
 
 | Tool | Registered when |

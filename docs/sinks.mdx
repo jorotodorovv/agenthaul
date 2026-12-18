@@ -11,42 +11,17 @@ bunx agenthaul publish --pr 123 home.png::"Home, dark mode" settings.png::"Setti
 
 Each argument is `file` or `file::caption`. Files are stored under the prefix `pr-<n>` with `--pr`, otherwise `uploads`; override it with `--prefix <path>`. `--title <text>` sets the table heading (default `Screenshots`). `phone verify --pr` and `phone verify --sink` publish automatically.
 
-## Customize PR Markdown
+## Custom PR comments
 
-Set a project default in `agenthaul.config.ts` to show screenshots side by side. Both `publish` and `phone verify` use the same template for PR comments and GitHub Actions job summaries.
-
-```ts
-export default defineConfig({
-  sinks: { default: githubBranchSink({ branch: "pr-screenshots" }) },
-  publish: { markdown: "### {{title}}\n\n{{gallery}}" },
-});
-```
-
-Override the entire template for one run with `--markdown` or `--markdown-file`. For example, save this as `review.md`:
-
-```md
-Checked on Pixel 7 running Android 15. Changing the quantity updated the subtotal.
-
-{{gallery:1,2}}
-
-[Download the test log]({{url:3}})
-```
+Give the [agent skill](/docs/mcp#agent-skill) a Markdown example from your project or let it use the bundled reference. The agent chooses how to arrange the images and writes the report using the uploaded URLs.
 
 ```sh
-bunx agenthaul publish --pr 123 --markdown-file review.md before.png::Before after.png::After test.log
+bunx agenthaul publish before.png after.png
+# Write review.md with the returned URLs, then post it.
+bunx agenthaul publish --pr 123 --markdown-file review.md
 ```
 
-With MCP, pass the template as `markdown` to `agenthaul_publish` or `agenthaul_phone_verify`. The response includes the rendered `markdown` when artifacts are published. To refresh one tagged comment on later runs, set `updateComment: true` on `agenthaul_publish` and keep the same `title`.
-
-| Placeholder | Result |
-| --- | --- |
-| `{{table}}` | Original table with its heading. This is the default when no template is set. |
-| `{{title}}` | The title without a heading prefix, defaulting to `Screenshots`. |
-| `{{gallery}}` | All files in rows of two or three. A single file stands alone. Images are 245 pixels wide with the caption or filename stem as alt text. Other files appear as links. |
-| `{{gallery:2,1}}` | A selection in the given order. Use multiple galleries to group related screens. |
-| `{{url:1}}` | The first uploaded URL, for links or your own image tags. |
-
-File numbers start at 1 in upload order. Use an explicit file list for positional references. Invalid file numbers stop publication before upload. Include only files you want to share, since the template controls presentation and all supplied files are uploaded. Place galleries and tables on their own lines with blank lines around them.
+With MCP, call `agenthaul_publish` with `files` and no `pr`. Use the returned `published` file and URL pairs to compose the comment. Call the same tool with `pr` and the finished `markdown` only. Agenthaul posts the text as supplied, without uploading files again. To update a tagged comment, set `updateComment: true` and keep the same `title` across posts.
 
 ## Configure
 

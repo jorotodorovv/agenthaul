@@ -203,8 +203,6 @@ export interface AgenthaulConfig {
   ios?: IosConfig;
   /** Where artifacts go. `default` is used when no sink is named. */
   sinks?: Record<string, Sink>;
-  /** Default PR comment and job summary template for publish and phone verify. */
-  publish?: { markdown: string };
   /** Turborepo Remote Cache settings, automatically injected into `check` and `run` jobs. */
   cache?: TurboCacheConfig;
   /** Upload filter and pre-upload secret scan settings, on top of .gitignore and the built-in secret patterns. */
@@ -400,7 +398,6 @@ const AgenthaulConfigSchema = z.object({
     .refine((c) => Boolean(c.runner || (c.runners && Object.keys(c.runners).length > 0)), "ios config needs runner or runners")
     .optional(),
   sinks: z.record(z.string(), SinkShapeSchema).optional(),
-  publish: z.object({ markdown: z.string().trim().min(1) }).optional(),
   cache: z
     .object({
       url: z
