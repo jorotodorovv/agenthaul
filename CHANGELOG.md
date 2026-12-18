@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.4.1](https://github.com/jorotodorovv/agenthaul/compare/v0.4.0...v0.4.1) (2026-12-18)
+
+
+### Bug Fixes
+
+* **mcp:** share trust across registered linked git worktrees ([adb6e36](https://github.com/jorotodorovv/agenthaul/commit/adb6e36be471d1c64f7eaafe48ba8c6c0d4862a0))
+* **mcp:** share trust across registered linked git worktrees ([77a1cb1](https://github.com/jorotodorovv/agenthaul/commit/77a1cb1869e92ee2dac40efe4f15c2e5852d7809))
+
 ## [0.4.0](https://github.com/jorotodorovv/agenthaul/compare/v0.3.4...v0.4.0) (2026-12-18)
 
 
