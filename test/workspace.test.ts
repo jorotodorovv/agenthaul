@@ -128,23 +128,33 @@ test("roots take priority over cwd, switch workers, and fail closed for multiple
   } finally { await c.close(); }
 }, 15000);
 
-test("linked worktrees need separate trust, and the worker sees the selected checkout", async () => {
+test("linked worktrees inherit trust from the main repository, while spoofed .git pointers do not", async () => {
   const root = gitRepo({ "agenthaul.config.mjs": fixture("project") });
   const linked = join(tempDir(), "other checkout");
   expect(spawnSync("git", ["worktree", "add", "--detach", linked], { cwd: root }).status).toBe(0);
+  const spoofed = tempDir();
+  writeFileSync(join(spoofed, ".git"), `gitdir: ${join(root, ".git")}\n`);
+  writeFileSync(join(spoofed, "agenthaul.config.mjs"), fixture("spoofed"));
   trust(root);
   const c = client(root);
   try {
     await c.initialize(true);
-    const roots = [{ uri: pathToFileURL(linked).href }];
-    c.send({ id: (await c.next()).id, result: { roots } });
+    c.send({ id: (await c.next()).id, result: { roots: [{ uri: pathToFileURL(linked).href }] } });
     c.send({ id: 2, method: "tools/list" });
-    expect(await c.next()).toMatchObject({ id: 2, result: { tools: [] } });
-    trust(linked);
-    c.send({ method: "notifications/roots/list_changed" });
-    c.send({ id: (await c.next()).id, result: { roots } });
-    expect((await c.next()).method).toBe("notifications/tools/list_changed");
+    expect(await c.next()).toMatchObject({ id: 2, result: { tools: [{ name: "agenthaul_tool_project" }] } });
     c.send({ id: 3, method: "tools/call", params: { name: "agenthaul_tool_project" } });
     expect(await c.next()).toMatchObject({ id: 3, result: { content: [{ text: JSON.stringify({ root: linked, cwd: linked }, null, 2) }] } });
+
+    c.send({ method: "notifications/roots/list_changed" });
+    c.send({ id: (await c.next()).id, result: { roots: [{ uri: pathToFileURL(spoofed).href }] } });
+    expect((await c.next()).method).toBe("notifications/tools/list_changed");
+    c.send({ id: 4, method: "tools/list" });
+    expect(await c.next()).toMatchObject({ id: 4, result: { tools: [] } });
+
+    trust(linked, "untrust");
+    c.send({ method: "notifications/roots/list_changed" });
+    c.send({ id: (await c.next()).id, result: { roots: [{ uri: pathToFileURL(root).href }] } });
+    c.send({ id: 5, method: "tools/list" });
+    expect(await c.next()).toMatchObject({ id: 5, result: { tools: [] } });
   } finally { await c.close(); }
 });
