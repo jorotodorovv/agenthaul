@@ -75,7 +75,7 @@
     "LICENSE"
   ],
   "engines": {
-    "node": ">=22"
+    "node": ">=22.13.0 <23 || >=23.4.0"
   },
   "scripts": {
     "build": "rm -rf dist && tsc -p tsconfig.build.json && tsc -p tsconfig.worker.json && mv dist/workers/index.js dist/workers/cloudflare-turbo-cache.mjs && chmod +x dist/cli.js && bun run build:sdk",

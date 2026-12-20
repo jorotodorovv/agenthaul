@@ -1,0 +1,1174 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Agenthaul · Local activity</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0b0e14;
+      --card: #131821;
+      --edge: #252d3b;
+      --muted: #97a5bc;
+      --fg: #edf3fb;
+      --teal: #4bdac0;
+      --purple: #9686ff;
+      --blue: #6caaff;
+    }
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      margin: 0;
+      color: var(--fg);
+      background: var(--bg);
+      font:
+        14px/1.5 Inter,
+        -apple-system,
+        BlinkMacSystemFont,
+        "Segoe UI",
+        sans-serif;
+      font-variant-numeric: tabular-nums;
+    }
+    header {
+      border-bottom: 1px solid var(--edge);
+      background: #10141c;
+    }
+    header div,
+    main {
+      width: min(1360px, 93%);
+      margin: auto;
+    }
+    header div,
+    .spread,
+    .bar,
+    .legend,
+    .metric {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    header div {
+      height: 64px;
+      color: var(--muted);
+    }
+    header strong {
+      color: var(--fg);
+      font-size: 19px;
+      letter-spacing: -0.7px;
+    }
+    header svg {
+      background: var(--teal);
+      color: #08241e;
+      padding: 5px;
+      border-radius: 9px;
+    }
+    header #state {
+      margin-left: auto;
+      font-size: 12px;
+      border: 1px solid var(--edge);
+      border-radius: 24px;
+      padding: 4px 11px;
+    }
+    #state.live {
+      color: var(--teal);
+      background: #102824;
+      border-color: #1d443e;
+    }
+    main {
+      padding: 26px 0 42px;
+    }
+    .spread {
+      justify-content: space-between;
+      margin-bottom: 18px;
+      flex-wrap: wrap;
+    }
+    h1,
+    h2,
+    p {
+      margin: 0;
+    }
+    h1 {
+      font-size: 28px;
+      letter-spacing: -1px;
+      line-height: 1.26;
+    }
+    h2 {
+      font-size: 16px;
+      letter-spacing: -0.32px;
+      font-weight: 600;
+    }
+    small,
+    th,
+    .legend,
+    #empty,
+    summary {
+      color: var(--muted);
+      font-size: 12px;
+    }
+    summary {
+      cursor: pointer;
+      margin: 12px 0;
+    }
+    .grid,
+    .graphs {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 16px;
+      margin-bottom: 16px;
+    }
+    .graphs {
+      grid-template-columns: minmax(0, 1.9fr) minmax(320px, 1fr);
+    }
+    section,
+    article,
+    form {
+      padding: 20px;
+      min-width: 0;
+      background: var(--card);
+      border: 1px solid var(--edge);
+      border-radius: 15px;
+    }
+    section {
+      margin-bottom: 16px;
+    }
+    article {
+      position: relative;
+      overflow: hidden;
+    }
+    .metric {
+      gap: 9px;
+      font-size: 13px;
+      font-weight: 500;
+      color: #b8c5d9;
+    }
+    .metric svg {
+      width: 18px;
+      height: 18px;
+    }
+    .value {
+      font-size: 29px;
+      font-weight: 600;
+      letter-spacing: -1px;
+      margin: 9px 0 1px;
+    }
+    .value span {
+      color: var(--muted);
+      font-size: 15px;
+      font-weight: 500;
+      letter-spacing: 0;
+    }
+    .spark {
+      position: absolute;
+      bottom: 19px;
+      right: 16px;
+      width: 32%;
+      height: 43px;
+    }
+    .legend,
+    .bar {
+      flex-wrap: wrap;
+      gap: 10px 15px;
+    }
+    .legend {
+      margin-top: 5px;
+    }
+    .dot {
+      display: inline-block;
+      width: 9px;
+      height: 9px;
+      border-radius: 3px;
+      margin-right: 7px;
+    }
+    #series {
+      position: relative;
+      height: 188px;
+      margin: 25px 6px 26px 36px;
+    }
+    .rule {
+      position: absolute;
+      left: 0;
+      right: 0;
+      border-top: 1px dashed #303847;
+      pointer-events: none;
+    }
+    .rule span,
+    .column small {
+      position: absolute;
+      font-size: 11px;
+      white-space: nowrap;
+      color: #90a0b7;
+    }
+    .rule span {
+      right: calc(100% + 10px);
+      top: -9px;
+    }
+    #bars {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      justify-content: space-around;
+      gap: 1%;
+    }
+    .column {
+      flex: 1;
+      display: flex;
+      flex-direction: column-reverse;
+      max-width: 38px;
+      position: relative;
+      border-radius: 5px;
+    }
+    .column small {
+      bottom: -24px;
+      left: 50%;
+      transform: translateX(-50%);
+    }
+    .column i {
+      display: block;
+      width: 100%;
+      min-height: 1px;
+    }
+    .column i:last-of-type {
+      border-radius: 4px 4px 0 0;
+    }
+    .column:hover,
+    .column:focus {
+      background: #ffffff0b;
+      outline: 1px solid #ffffff25;
+    }
+    #tooltip {
+      position: absolute;
+      pointer-events: none;
+      z-index: 3;
+      top: 3px;
+      border-radius: 8px;
+      padding: 10px 14px;
+      box-shadow: 0 6px 30px #0007;
+      color: white;
+      background: #202936;
+      border: 1px solid #3c4659;
+      font-size: 12px;
+      white-space: pre-line;
+    }
+    #ring {
+      width: 142px;
+      aspect-ratio: 1;
+      border-radius: 50%;
+      margin: 16px auto;
+      display: grid;
+      place-items: center;
+    }
+    #ring div {
+      border-radius: 50%;
+      background: var(--card);
+      width: 116px;
+      height: 116px;
+      display: grid;
+      align-content: center;
+      text-align: center;
+    }
+    #ring strong {
+      font-size: 28px;
+      line-height: 1.15;
+      letter-spacing: -1px;
+    }
+    #mix {
+      display: grid;
+      gap: 7px;
+    }
+    #mix div {
+      display: flex;
+      align-items: center;
+      font-size: 13px;
+    }
+    #mix b {
+      margin-left: auto;
+    }
+    #mix small {
+      width: 53px;
+      text-align: right;
+    }
+    input,
+    button,
+    select {
+      font: inherit;
+      font-size: 13px;
+      padding: 8px 11px;
+      background: #0e131c;
+      color: var(--fg);
+      border: 1px solid #30394a;
+      border-radius: 8px;
+      max-width: 100%;
+      min-width: 0;
+    }
+    button,
+    select {
+      cursor: pointer;
+    }
+    button:hover,
+    tr:hover,
+    .active {
+      background: #1b2733;
+    }
+    input:focus,
+    button:focus-visible,
+    select:focus {
+      outline: 2px solid var(--teal);
+    }
+    button {
+      font-weight: 550;
+    }
+    #period {
+      display: flex;
+      gap: 3px;
+      border: 1px solid var(--edge);
+      border-radius: 10px;
+      padding: 3px;
+      background: #10141c;
+    }
+    #period button {
+      border: none;
+      background: none;
+      padding: 6px 13px;
+      color: var(--muted);
+    }
+    #period button[aria-pressed="true"] {
+      color: var(--fg);
+      background: #293244;
+      box-shadow: 0 1px 3px #0003;
+    }
+    form {
+      max-width: 438px;
+      margin: 64px auto;
+      padding: 30px;
+    }
+    form label {
+      display: block;
+      margin: 20px 0 8px;
+    }
+    form input {
+      width: 100%;
+      margin-top: 6px;
+      padding: 12px;
+    }
+    form button {
+      width: 100%;
+      padding: 11px;
+      background: var(--teal);
+      color: #08221b;
+      margin: 8px 0 12px;
+    }
+    form button:hover {
+      background: #85ebd5;
+    }
+    #usage .bar,
+    #resources .bar {
+      margin-top: 12px;
+      font-size: 13px;
+      overflow-wrap: anywhere;
+      line-height: 1.8;
+    }
+    #usage b {
+      min-width: 96px;
+      text-transform: capitalize;
+    }
+    progress {
+      accent-color: var(--teal);
+      height: 9px;
+    }
+    #filters {
+      margin: 15px 0;
+      gap: 8px;
+    }
+    #filters label {
+      font-size: 12px;
+      color: var(--muted);
+    }
+    #filters input {
+      margin-left: 3px;
+    }
+    #find,
+    #query {
+      flex: 1 1 155px;
+    }
+    .scroll {
+      overflow: auto;
+      max-height: 448px;
+    }
+    table {
+      border-collapse: collapse;
+      width: 100%;
+      text-align: left;
+    }
+    td,
+    th {
+      border-bottom: 1px solid var(--edge);
+      padding: 11px 9px;
+      white-space: nowrap;
+      font-size: 13px;
+    }
+    th {
+      font-weight: 500;
+      position: sticky;
+      top: 0;
+      background: #191f2a;
+    }
+    td:nth-child(4) {
+      max-width: 300px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      color: var(--muted);
+    }
+    td button {
+      color: var(--blue);
+      background: none;
+      border: none;
+      padding: 0;
+    }
+    .failed,
+    .exceeded,
+    .interrupted,
+    #notice {
+      color: #ff8797;
+    }
+    .done {
+      color: var(--teal);
+    }
+    .running,
+    a {
+      color: var(--blue);
+    }
+    .unknown,
+    .cancelled {
+      color: var(--muted);
+    }
+    .warning {
+      color: #f4bd6f;
+    }
+    pre {
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      max-height: 420px;
+      overflow: auto;
+      background: #090e15;
+      color: #d4dfef;
+      padding: 15px;
+      border-radius: 9px;
+      font-size: 12px;
+    }
+    a,
+    #title {
+      overflow-wrap: anywhere;
+    }
+    #notice:not(:empty),
+    #empty {
+      margin: 14px 0;
+    }
+    #detail .bar {
+      margin: 12px 0;
+    }
+    @media (max-width: 1100px) {
+      .grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+      .graphs {
+        grid-template-columns: minmax(0, 1.7fr) minmax(260px, 1fr);
+      }
+    }
+    @media (max-width: 800px) {
+      .graphs {
+        grid-template-columns: 1fr;
+      }
+      #breakdown {
+        display: grid;
+        grid-template-columns: 1fr 1.3fr;
+        gap: 12px;
+        align-items: center;
+      }
+      #breakdown h2 {
+        grid-column: 1/-1;
+      }
+      #ring {
+        margin: 3px auto;
+      }
+      .grid,
+      .graphs {
+        gap: 11px;
+      }
+      article,
+      section {
+        padding: 15px;
+      }
+      header div,
+      main {
+        width: 94%;
+      }
+      #series {
+        height: 160px;
+      }
+      .value {
+        font-size: 25px;
+      }
+    }
+    @media (max-width: 540px) {
+      .spark,
+      header .sub {
+        display: none;
+      }
+      .value {
+        font-size: 23px;
+      }
+      .metric {
+        font-size: 12px;
+        gap: 5px;
+      }
+      .grid article {
+        padding: 12px;
+      }
+      #breakdown {
+        grid-template-columns: 1fr;
+      }
+      #ring {
+        margin: 8px auto;
+      }
+      h1 {
+        font-size: 24px;
+      }
+      #period button {
+        padding: 6px 10px;
+      }
+      .column small {
+        font-size: 10px;
+      }
+      #series {
+        margin-left: 28px;
+      }
+      .grid small {
+        font-size: 11px;
+      }
+      #filters label {
+        width: 100%;
+      }
+      #filters label input {
+        float: right;
+        width: 80%;
+      }
+    }
+  </style>
+  <header>
+    <div>
+      <svg
+        width="32"
+        height="32"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="2.8"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+      >
+        <path d="M4 19 19 4M6 4h13v13M4 11l7-7M12 19l7-7" /></svg
+      ><strong>Agenthaul</strong><span class="sub">/ &nbsp; Local dashboard</span><span id="state">Disconnected</span>
+    </div>
+  </header>
+  <main>
+    <form id="login">
+      <h1>Connect to the daemon</h1>
+      <label>Bearer token<input id="token" type="password" required autocomplete="off" /></label> <button>Connect</button>
+      <small>Kept in this tab until reload</small>
+    </form>
+    <p id="notice" role="alert"></p>
+    <div id="app" hidden>
+      <div class="spread">
+        <div>
+          <h1>Activity overview</h1>
+          <small id="range"></small>
+        </div>
+        <div id="period" aria-label="Chart range">
+          <button data-days="7">7 days</button><button data-days="14" aria-pressed="true">14 days</button
+          ><button data-days="30">30 days</button>
+        </div>
+      </div>
+      <div class="grid" id="charts"></div>
+      <div class="graphs">
+        <article>
+          <div class="spread">
+            <h2>Daily activity</h2>
+            <select id="measure" aria-label="Chart metric">
+              <option value="machineMinutes">Machine minutes</option>
+              <option value="count">Sessions</option>
+              <option value="phoneHours">Phone hours</option>
+              <option value="vcpuHours">vCPU-hours</option>
+              <option value="outcomes">Run outcomes</option>
+              <option value="steps">Avg. check step (s)</option>
+            </select>
+          </div>
+          <div class="legend" id="seriesKey"></div>
+          <div id="series"></div>
+        </article>
+        <article id="breakdown">
+          <h2>Sessions by task</h2>
+          <div id="ring"></div>
+          <div id="mix"></div>
+        </article>
+      </div>
+      <section>
+        <h2>Monthly usage · UTC</h2>
+        <div id="usage"></div>
+      </section>
+      <section>
+        <h2 id="capacity"></h2>
+        <div id="resources"></div>
+        <pre hidden id="inventory"></pre>
+      </section>
+      <section>
+        <h2>Runs</h2>
+        <small id="archive"></small>
+        <div class="bar" id="filters">
+          <input id="find" placeholder="Project, path, branch or SHA" aria-label="Project, path, branch or SHA" />
+          <select id="provider" aria-label="Provider"></select
+          ><select id="tool" aria-label="Tool"></select
+          ><select id="status" aria-label="Status"></select>
+          <label>From <input id="from" type="datetime-local" /></label
+          ><label>To <input id="to" type="datetime-local" /></label>
+          <input id="query" type="search" placeholder="Search all logs" aria-label="Search all logs" />
+        </div>
+        <div class="scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Tool</th>
+                <th>Status</th>
+                <th>Provider</th>
+                <th>Branch / worktree</th>
+                <th>Started</th>
+                <th>Duration</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody id="rows"></tbody>
+          </table>
+        </div>
+        <p id="empty">No matching runs</p>
+      </section>
+      <section id="detail" hidden>
+        <h2 id="title"></h2>
+        <div id="steps" class="bar"></div>
+        <div id="links"></div>
+        <details>
+          <summary>Run metadata and timings</summary>
+          <pre id="metadata"></pre>
+        </details>
+        <div class="bar">
+          <input id="filter" placeholder="Filter log lines" aria-label="Filter log lines" /><button id="clear">
+            Show all
+          </button>
+        </div>
+        <pre id="log"></pre>
+      </section>
+    </div>
+  </main>
+  <script>
+    const $ = (id) => document.getElementById(id);
+    let offset = 0,
+      logId,
+      reading = false;
+    let token = "",
+      data,
+      selected,
+      matches,
+      logText = "",
+      serial = 0;
+    function add(parent, tag, text = "", cls = "") {
+      const e = document.createElement(tag);
+      e.textContent = text;
+      e.className = cls;
+      parent.append(e);
+      return e;
+    }
+    async function request(path, root) {
+      const headers = { Authorization: "Bearer " + token };
+      if (root) headers["X-Agenthaul-Workspace"] = root;
+      const r = await fetch(path, { headers, method: root ? "POST" : "GET", cache: "no-store" });
+      if (!r.ok) throw Error("Request failed (" + r.status + ")");
+      return r;
+    }
+    function error(e) {
+      $("notice").textContent = e.message;
+    }
+    function action(parent, label, kind, owner) {
+      add(parent, "button", label).onclick = async () => {
+        if (kind !== "inventory" && !confirm(label + " on " + owner.root + "?")) return;
+        try {
+          const r = await request("/api/action?" + new URLSearchParams({ action: kind, id: owner.id || "" }), owner.root);
+          $("inventory").hidden = false;
+          $("inventory").textContent = JSON.stringify(await r.json(), null, 2);
+        } catch (e) {
+          error(e);
+        }
+      };
+    }
+    const colors = ["#54dac2", "#9485ff", "#62adff", "#f6ba72", "#f183b1", "#7f92ab"];
+    const icons = [
+      "M4 4h16v12H4z M8 20h8 M12 16v4",
+      "M7 2h10v20H7z M11 18h2",
+      "M5 5h14v14H5z M9 9h6v6H9z M9 2v3 M15 2v3 M9 19v3 M15 19v3 M2 9h3 M2 15h3 M19 9h3 M19 15h3",
+      "M21 12a9 9 0 1 1-9-9 M8 11l4 4L21 5",
+    ];
+    let period = 14;
+    const dayLabel = (d) =>
+      new Date(d + "T00:00:00Z").toLocaleDateString("en-US", { timeZone: "UTC", month: "short", day: "numeric" });
+    const fmt = (n) => n.toLocaleString("en-US", { maximumFractionDigits: 2 });
+    const sum = (values) => values.reduce((a, b) => a + b, 0);
+    function svg(parent, tag, attrs) {
+      const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
+      for (const [key, value] of Object.entries(attrs)) el.setAttribute(key, value);
+      parent.append(el);
+      return el;
+    }
+    function metric(index, label, unit, values, total, caption) {
+      const card = add($("charts"), "article"),
+        color = colors[index];
+      const heading = add(card, "div", "", "metric");
+      const icon = svg(heading, "svg", {
+        viewBox: "0 0 24 24",
+        fill: "none",
+        stroke: color,
+        "stroke-width": 1.8,
+        "stroke-linecap": "round",
+        "stroke-linejoin": "round",
+      });
+      svg(icon, "path", { d: icons[index] });
+      add(heading, "span", label);
+      const value = add(card, "div", total == null ? "—" : fmt(total), "value");
+      if (total != null) add(value, "span", " " + unit);
+      add(card, "small", caption);
+      if (!values.some((v) => v != null)) return;
+      const spark = svg(card, "svg", {
+        class: "spark",
+        viewBox: "0 0 120 44",
+        preserveAspectRatio: "none",
+        "aria-hidden": true,
+      });
+      const max = Math.max(...values, 0.01);
+      const gradient = svg(svg(spark, "defs", {}), "linearGradient", { id: "fill" + index, x1: 0, x2: 0, y1: 0, y2: 1 });
+      for (const [offset, opacity] of [
+        [0, 0.32],
+        [1, 0],
+      ])
+        svg(gradient, "stop", { offset, "stop-color": color, "stop-opacity": opacity });
+      const points = values
+        .map((v, i) => [2 + (i * 116) / (values.length - 1), 40 - (36 * v) / max])
+        .filter((_, i) => values[i] != null);
+      const line = "M" + points.map((p) => p.join(",")).join(" L");
+      svg(spark, "path", {
+        d: line + " L" + points.at(-1)[0] + ",44 L" + points[0][0] + ",44 Z",
+        fill: "url(#fill" + index + ")",
+      });
+      svg(spark, "path", { d: line, fill: "none", stroke: color, "stroke-width": 2, "stroke-linejoin": "round" });
+      if (index === 3) for (const [cx, cy] of points) svg(spark, "circle", { cx, cy, r: 2.4, fill: color });
+    }
+    function key(el, label, color) {
+      add(el, "i", "", "dot").style.background = color;
+      add(el, "span", label);
+    }
+    function plot(days, groups, palette) {
+      const container = $("series"),
+        legend = $("seriesKey");
+      container.replaceChildren();
+      legend.replaceChildren();
+      const names = Object.keys(groups);
+      for (const [index, name] of names.entries()) key(add(legend, "span"), name, palette[index % palette.length]);
+      const maximum = Math.max(...days.map((_, i) => sum(Object.values(groups).map((series) => series[i]))));
+      if (!maximum && !names.length) {
+        add(container, "small", "No measurements in this period");
+        return;
+      }
+      const step = Math.pow(10, Math.floor(Math.log10((maximum || 1) / 4)));
+      const tick = Math.ceil((maximum || 1) / 4 / step) * step;
+      for (let i = 0; i <= 4; i++) {
+        const rule = add(container, "div", "", "rule");
+        rule.style.bottom = i * 25 + "%";
+        add(rule, "span", fmt(i * tick));
+      }
+      const bars = add(container, "div");
+      bars.id = "bars";
+      const tip = add(container, "div");
+      tip.id = "tooltip";
+      tip.hidden = true;
+      const stride = Math.ceil((days.length - 1) / (window.innerWidth < 550 ? 3 : 6));
+      days.forEach((day, i) => {
+        const col = add(bars, "div", "", "column");
+        const text = [dayLabel(day)];
+        names.forEach((name, j) => {
+          const v = groups[name][i];
+          text.push(name + "  " + (v == null ? "—" : fmt(v)));
+          if (!v) return;
+          const part = add(col, "i");
+          part.style.height = (v / tick) * 25 + "%";
+          part.style.background = palette[j % palette.length];
+        });
+        if (i === days.length - 1 || (i % stride === 0 && days.length - 1 - i >= stride * 0.65))
+          add(col, "small", dayLabel(day));
+        col.tabIndex = 0;
+        col.setAttribute("aria-label", text.join(", "));
+        col.onmouseenter = col.onfocus = () => {
+          tip.textContent = text.join("\n");
+          tip.hidden = false;
+          tip.style.left =
+            Math.max(
+              0,
+              Math.min(container.clientWidth - tip.offsetWidth, col.offsetLeft - tip.offsetWidth / 2 + col.offsetWidth / 2),
+            ) + "px";
+        };
+        col.onmouseleave = col.onblur = () => {
+          tip.hidden = true;
+        };
+      });
+    }
+    function charts() {
+      const days = Array.from({ length: period }, (_, i) =>
+        new Date(Date.now() - (period - i - 1) * 86400000).toISOString().slice(0, 10),
+      );
+      $("range").textContent = dayLabel(days[0]) + " – " + dayLabel(days.at(-1)) + " · UTC";
+      const sessions = data.daily.filter((r) => days.includes(r.day));
+      const daily = days.map((day) => sessions.filter((s) => s.day === day));
+      const outcomes = days.map((day) =>
+        data.runs.filter(
+          (r) => new Date(r.started).toISOString().slice(0, 10) === day && ["done", "failed"].includes(r.status),
+        ),
+      );
+      const known = outcomes.flat(),
+        rate = (rs) => (rs.length ? (100 * rs.filter((r) => r.status === "done").length) / rs.length : null);
+      const providers = [...new Set(sessions.map((s) => s.provider))].sort();
+      const series = (key, provider) =>
+        daily.map((rows) => sum(rows.filter((r) => !provider || r.provider === provider).map((r) => r[key] || 0)));
+      const count = sum(series("count"));
+      $("charts").replaceChildren();
+      metric(0, "Machine time", "min", series("machineMinutes"), sum(series("machineMinutes")), count + " sessions");
+      metric(
+        1,
+        "Phone time",
+        "h",
+        series("phoneHours"),
+        sum(series("phoneHours")),
+        sum(sessions.filter((s) => s.purpose === "phone").map((s) => s.count)) + " phone sessions",
+      );
+      metric(
+        2,
+        "Compute",
+        "vCPU-h",
+        series("vcpuHours"),
+        sessions.some((r) => r.vcpuHours != null) ? sum(series("vcpuHours")) : null,
+        "Estimated usage",
+      );
+      metric(
+        3,
+        "Success rate",
+        "%",
+        outcomes.map(rate),
+        rate(known),
+        known.length
+          ? known.filter((r) => r.status === "done").length + " of " + known.length + " known"
+          : "No known results",
+      );
+      const mode = $("measure").value;
+      if (mode === "outcomes") {
+        const results = Object.fromEntries(
+          ["done", "failed"].map((status) => [status, outcomes.map((rs) => rs.filter((r) => r.status === status).length)]),
+        );
+        plot(days, known.length ? results : {}, [colors[0], "#ff8196"]);
+      } else if (mode === "steps") {
+        const steps = outcomes.map((rs) => rs.flatMap((r) => r.details?.steps ?? []));
+        plot(
+          days,
+          steps.flat().length
+            ? {
+                "Average seconds": steps.map((list) =>
+                  list.length ? sum(list.map((s) => s.ms)) / list.length / 1000 : null,
+                ),
+              }
+            : {},
+          [colors[2]],
+        );
+      } else {
+        plot(
+          days,
+          Object.fromEntries(
+            providers
+              .filter((p) => sessions.some((r) => r.provider === p && r[mode] != null))
+              .map((p) => [p, series(mode, p)]),
+          ),
+          colors,
+        );
+      }
+      const tasks = new Map();
+      for (const s of sessions) tasks.set(s.purpose, (tasks.get(s.purpose) || 0) + s.count);
+      const top = [...tasks].sort((a, b) => b[1] - a[1]);
+      if (top.length > 4) top.push(["Other", sum(top.splice(3).map((t) => t[1]))]);
+      const ring = $("ring"),
+        mix = $("mix");
+      ring.replaceChildren();
+      mix.replaceChildren();
+      const center = add(ring, "div");
+      add(center, "strong", count);
+      add(center, "small", "sessions");
+      let at = 0;
+      const segments = [];
+      top.forEach(([label, n], i) => {
+        const portion = (n / count) * 100;
+        const gap = Math.min(0.12, portion / 2);
+        segments.push(
+          colors[i] + " " + at + "% " + (at + portion - gap) + "%",
+          "var(--card) " + (at + portion - gap) + "% " + (at + portion) + "%",
+        );
+        at += portion;
+        const row = add(mix, "div");
+        key(row, label, colors[i]);
+        add(row, "b", n);
+        add(row, "small", portion.toFixed(1) + "%");
+      });
+      ring.style.background = count ? "conic-gradient(" + segments.join(",") + ")" : "var(--edge)";
+    }
+    $("measure").onchange = charts;
+    $("period").onclick = (e) => {
+      if (!e.target.dataset.days) return;
+      period = Number(e.target.dataset.days);
+      for (const b of $("period").children) b.setAttribute("aria-pressed", String(b === e.target));
+      charts();
+    };
+    function draw() {
+      const { runs, phones, usage, plans, projects } = data;
+      charts();
+      $("usage").replaceChildren();
+      for (const name of new Set([...Object.keys(plans), ...usage.providers.map((p) => p.provider)])) {
+        const p = usage.providers.find((p) => p.provider === name),
+          b = p?.budget || plans[name] || {},
+          row = add($("usage"), "div", "", "bar");
+        add(row, "b", name);
+        add(row, "span", b.label || "");
+        if (b.limit) {
+          const meter = add(row, "progress");
+          meter.max = b.limit;
+          meter.value = b.used || 0;
+          add(
+            row,
+            "span",
+            (b.used || 0) +
+              " / " +
+              b.limit +
+              " " +
+              ({ vcpuHours: "vCPU-h", machineMinutes: "min", phoneHours: "phone-h", usd: "USD" }[b.unit] || b.unit) +
+              " · " +
+              (b.remaining ?? b.limit) +
+              " left · warn at " +
+              100 * (b.warnAt || 0.8) +
+              "%",
+            p?.status,
+          );
+          add(
+            row,
+            "small",
+            "Projected " +
+              (
+                ((b.used || 0) *
+                  new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth() + 1, 0)).getUTCDate()) /
+                new Date().getUTCDate()
+              ).toFixed(2) +
+              " by month end",
+          );
+        } else {
+          if (p) add(row, "span", fmt(p.machineMinutes) + " min");
+          if (b.note) add(row, "small", b.note);
+        }
+      }
+      $("capacity").textContent = "Resources · " + phones.length + " / " + data.maxPhones + " phone slots";
+      $("resources").replaceChildren();
+      for (const r of runs.filter((r) => !r.ended && r.machine)) {
+        add(
+          $("resources"),
+          "div",
+          [r.provider, r.machine, r.owned ? "ephemeral" : "attached / runner", r.stages.at(-1)?.name]
+            .filter(Boolean)
+            .join(" · "),
+          "bar",
+        );
+      }
+      for (const p of phones) {
+        const row = add($("resources"), "div", (p.id || "Booting") + " · " + p.root, "bar");
+        if (p.id) action(row, "Close phone", "down", p);
+      }
+      for (const root of projects) {
+        const row = add($("resources"), "div", root, "bar");
+        action(row, "Inspect machines", "inventory", { root });
+        action(row, "Reap expired", "reap", { root });
+      }
+      for (const [key, label] of [
+        ["provider", "All providers"],
+        ["tool", "All tools"],
+        ["status", "All statuses"],
+      ]) {
+        const el = $(key),
+          v = el.value;
+        el.replaceChildren(new Option(label, ""));
+        for (const name of new Set(runs.map((r) => r[key]).filter(Boolean))) el.add(new Option(name, name));
+        el.value = v;
+      }
+      render();
+    }
+    function render() {
+      if (!data) return;
+      const rows = $("rows");
+      rows.replaceChildren();
+      for (const r of data.runs) {
+        if (["provider", "tool", "status"].some((k) => $(k).value && $(k).value !== r[k])) continue;
+        if (![r.project, r.root, r.branch, r.sha].join(" ").toLowerCase().includes($("find").value.toLowerCase())) continue;
+        if (
+          r.started < Date.parse($("from").value) ||
+          r.started > Date.parse($("to").value) ||
+          (matches && !matches.has(r.id))
+        )
+          continue;
+        const row = add(rows, "tr", "", r.id === selected ? "active" : "");
+        add(add(row, "td"), "button", r.tool.replace(/^agenthaul_/, "")).onclick = () => {
+          selected = r.id;
+          $("filter").value = $("query").value;
+          render();
+          $("detail").scrollIntoView();
+        };
+        add(row, "td", r.status, r.status);
+        add(row, "td", r.provider || "—");
+        add(row, "td", r.root ? (r.branch || r.sha.slice(0, 7)) + " · " + r.root : "Legacy · checkout unknown");
+        add(row, "td", new Date(r.started).toLocaleString());
+        add(row, "td", (((r.ended || Date.now()) - r.started) / 1000).toFixed(1) + "s");
+        if (!r.ended && r.cancellable) action(add(row, "td"), "Cancel", "cancel", r);
+      }
+      $("empty").hidden = !!rows.children.length;
+      $("archive").textContent =
+        rows.children.length +
+        " matching runs" +
+        (data.runs.some((r) => !r.root) ? " · Older records have no checkout attribution." : "");
+      const r = data.runs.find((r) => r.id === selected);
+      $("detail").hidden = !r;
+      if (!r) return;
+      $("title").textContent = r.tool + " · " + (r.root || "Legacy session");
+      $("metadata").textContent = JSON.stringify(r, null, 2);
+      $("steps").replaceChildren();
+      if (!r.root && r.details?.association) add($("steps"), "small", r.details.association);
+      for (const stage of r.stages.filter((s) => s.durationMs != null && !r.details?.steps)) {
+        add(
+          $("steps"),
+          "button",
+          stage.name + " · " + fmt(stage.durationMs / 1000) + "s",
+          stage.status === "failed" ? "failed" : "",
+        ).onclick = () => {
+          $("filter").value = stage.name;
+          filterLog();
+        };
+      }
+      for (const step of r.details?.steps || [])
+        add(
+          $("steps"),
+          "button",
+          (step.ok ? "✓ " : "Failed · ") + step.name + " " + step.ms + " ms",
+          step.ok ? "done" : "failed",
+        ).onclick = () => {
+          $("filter").value = "check-" + step.name + "-";
+          filterLog();
+        };
+      $("links").replaceChildren();
+      for (const url of [r.details?.url, r.details?.prCommentUrl, ...(r.details?.published || []).map((p) => p.url)]) {
+        if (/^https?:\/\//i.test(url)) {
+          const a = add($("links"), "a", url);
+          a.href = url;
+          a.target = "_blank";
+          a.rel = "noopener noreferrer";
+        }
+      }
+      readLog().catch(error);
+    }
+    async function readLog() {
+      const id = selected;
+      if (!id || reading) return;
+      if (logId !== id) {
+        logId = id;
+        offset = 0;
+        logText = "";
+        filterLog();
+      }
+      reading = true;
+      try {
+        const bytes = await (await request("/api/logs/" + id + "?offset=" + offset)).arrayBuffer();
+        if (selected === id) {
+          offset += bytes.byteLength;
+          logText += new TextDecoder().decode(bytes);
+          filterLog();
+        }
+      } finally {
+        reading = false;
+        if (selected !== id) readLog().catch(error);
+      }
+    }
+    function filterLog() {
+      const q = $("filter").value.toLowerCase(),
+        el = $("log"),
+        bottom = el.scrollHeight - el.scrollTop <= el.clientHeight + 10;
+      el.textContent =
+        logText
+          .split("\n")
+          .filter((l) => l.toLowerCase().includes(q))
+          .join("\n") || (q ? "No matching output" : "No output recorded");
+      if (bottom) el.scrollTop = el.scrollHeight;
+    }
+    $("clear").onclick = () => {
+      $("filter").value = "";
+      filterLog();
+    };
+    $("filter").oninput = filterLog;
+    $("filters").oninput = async (e) => {
+      if (e.target.id === "query") {
+        const n = ++serial,
+          q = e.target.value;
+        try {
+          const ids = q ? await (await request("/api/search?q=" + encodeURIComponent(q))).json() : null;
+          if (n !== serial) return;
+          matches = ids && new Set(ids);
+        } catch (err) {
+          error(err);
+        }
+      }
+      render();
+    };
+    $("login").onsubmit = async (e) => {
+      e.preventDefault();
+      token = $("token").value;
+      $("token").value = "";
+      $("notice").textContent = "";
+      try {
+        const stream = await request("/api/events");
+        $("login").hidden = true;
+        $("app").hidden = false;
+        $("state").textContent = "● Live";
+        $("state").className = "live";
+        let buffer = "";
+        for await (const chunk of stream.body.pipeThrough(new TextDecoderStream())) {
+          buffer += chunk;
+          const parts = buffer.split("\n\n");
+          buffer = parts.pop();
+          for (const event of parts)
+            if (event.startsWith("data: ")) {
+              data = JSON.parse(event.slice(6));
+              draw();
+            } else if (selected) await readLog();
+        }
+      } catch (err) {
+        error(err);
+      } finally {
+        token = "";
+        $("login").hidden = false;
+        $("app").hidden = true;
+        $("state").textContent = "Disconnected";
+        $("state").className = "";
+      }
+    };
+  </script>
+</html>

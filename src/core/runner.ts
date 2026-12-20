@@ -85,6 +85,7 @@ export interface BatchRunner {
 }
 
 export interface WaitOptions {
+  signal?: AbortSignal;
   timeoutMs?: number;
   pollMs?: number;
   onStatus?: (status: RunStatus) => void;
@@ -111,7 +112,7 @@ export async function waitForRun(runner: BatchRunner, id: string, options: WaitO
 
   try {
     for (;;) {
-      if (interrupted) {
+      if (interrupted || options.signal?.aborted) {
         log(`Interrupted; cancelling ${runner.name} run ${id}...`);
         await runner.cancel(id).catch(() => undefined);
         return { id, status: "cancelled", message: "Interrupted by signal" };

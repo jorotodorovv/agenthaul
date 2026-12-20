@@ -31,7 +31,7 @@ export function parseEnvFile(text: string): Record<string, string> {
  * The .env.local files to read, in order: the checkout's own, then the main checkout's when this
  * is a linked git worktree, so worktrees work without copying secrets around.
  */
-function envFiles(root: string): string[] {
+export function envFiles(root: string): string[] {
   const files = [join(root, ".env.local")];
   const common = git(root, ["rev-parse", "--git-common-dir"], { allowFail: true }).trim();
   if (common) {

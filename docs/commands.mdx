@@ -74,7 +74,8 @@ See [Remote cache](/docs/cache).
 | `tool <name> [--json <json>]` | Runs a custom tool defined under `tools` in the config, with Zod validation. |
 | `mcp` | Start the stdio MCP server for the selected config. |
 | `mcp --global` | Select one trusted checkout from MCP roots or the launch directory. |
-| `mcp serve [--port n] [--project name=path]... [--max-phones n]` | Start the [shared HTTP server](/docs/mcp#shared-http-server) on loopback. Requires `AGENTHAUL_MCP_TOKEN`. |
+| `mcp serve [--port n] [--global] [--project name=path]... [--max-phones n] [--budgets file] [--retention-days n]` | Start the [shared HTTP server](/docs/mcp#shared-http-server) on loopback. Requires `AGENTHAUL_MCP_TOKEN`. |
+| `mcp install`, `mcp status`, `mcp uninstall` | Manage the [user service](/docs/mcp#start-automatically) on Linux or macOS. |
 | `mcp trust` / `mcp untrust` | Grant or revoke access for this checkout, then reconnect global stdio or restart the HTTP server. |
 | `mcp init [--path file] [--command cmd] [--force]` | Writes or merges an `agenthaul` server entry into `.mcp.json` (`--path -` prints the JSON snippet). Works before `agenthaul.config.ts` exists. |
 

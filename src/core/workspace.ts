@@ -1,3 +1,4 @@
+import { observer } from "../core/telemetry.js";
 import { createHash } from "node:crypto";
 import { lstatSync, readFileSync, readlinkSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
@@ -108,5 +109,6 @@ export async function uploadTree(machine: Machine, root: string, sync?: SyncOpti
   }
 
   await machine.write(manifestPath, JSON.stringify({ version: 1, files: localManifest }));
+  observer.getStore()?.sync(toUpload.length, bytes);
   return { dir, home, files: files.length, bytes };
 }

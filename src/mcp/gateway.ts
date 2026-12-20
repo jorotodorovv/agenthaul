@@ -2,14 +2,14 @@ import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { McpServer, ProtocolError } from "@modelcontextprotocol/server";
-import { packageVersion, registerSkills, runStdio } from "./server.js";
+import { type McpToolResult, packageVersion, registerSkills, runStdio } from "./server.js";
 import { trustedConfig } from "./workspace.js";
 
 const info = { name: "agenthaul", version: packageVersion() };
 type Project = NonNullable<ReturnType<typeof trustedConfig>>;
 
 /** One child per checkout owns its cwd, module cache, job history and open phones. */
-export function worker(project: Project, maxPhones?: number) {
+export function worker(project: Project, maxPhones?: number, extra: Record<string,string> = {}) {
   const cli = fileURLToPath(new URL(import.meta.url.endsWith(".ts") ? "../cli.ts" : "../cli.js", import.meta.url));
   const args = [cli, "--config", project.file, "mcp"];
   if (maxPhones !== undefined) args.push("--max-phones", String(maxPhones));
@@ -23,7 +23,7 @@ export function worker(project: Project, maxPhones?: number) {
     const next = new Client(info);
     client = next;
     next.onclose = () => { ready = undefined; };
-    const transport = new StdioClientTransport({ command: process.execPath, args, env, cwd: project.root, maxBufferSize: 128 * 1024 * 1024 });
+    const transport = new StdioClientTransport({ command: process.execPath, args, env: { ...env, ...extra }, cwd: project.root, maxBufferSize: 128 * 1024 * 1024 });
     return next.connect(transport).then(() => next);
   }
   return {
@@ -34,7 +34,9 @@ export function worker(project: Project, maxPhones?: number) {
 }
 
 /** Both transports use the SDK for negotiation, dispatch, cancellation and progress routing. */
-export function gateway(current: (call: boolean) => Promise<Client | undefined>, dynamic = false) {
+export function gateway(current: (call: boolean) => Promise<Client | undefined>, dynamic = false,
+  dispatch?: (name: string, args: Record<string, unknown>) => Promise<Client | McpToolResult | undefined>,
+) {
   const mcp = new McpServer(info, { capabilities: { tools: { listChanged: dynamic } } });
   registerSkills(mcp);
   const { server } = mcp;
@@ -43,7 +45,9 @@ export function gateway(current: (call: boolean) => Promise<Client | undefined>,
     return client?.getServerCapabilities()?.tools ? client.listTools() : { tools: [] };
   });
   server.setRequestHandler("tools/call", async ({ params }, { mcpReq }) => {
-    const client = await current(true);
+    const selected = await dispatch?.(params.name, params.arguments ?? {});
+    if (selected && !(selected instanceof Client)) return selected;
+    const client = selected ?? await current(true);
     if (!client) throw new ProtocolError(-32602, "No single trusted Agenthaul project.");
     const progressToken = params["_meta"]?.progressToken;
     return client.callTool({ name: params.name, arguments: params.arguments ?? {} }, {

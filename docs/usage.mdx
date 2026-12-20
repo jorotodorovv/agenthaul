@@ -5,9 +5,22 @@ description: "Track monthly machine-minutes and phone-hours against free-tier bu
 
 ## Usage ledger
 
-Every machine lifecycle, including cross-process `phone up` and `phone down` sessions and crashed VMs cleaned up by `reap`, appends a session record to `~/.agenthaul/usage.jsonl`. A record holds the provider, purpose, start and end timestamps, duration, and estimated resource units. It never holds secrets, env values, commands, or custom labels.
+Every machine lifecycle, including cross-process `phone up` and `phone down` sessions and crashed VMs cleaned up by `reap`, writes a session record to `~/.agenthaul/agenthaul.db`. A record holds the provider, purpose, start and end timestamps, duration, and estimated resource units. It never holds secrets, env values, commands, or custom labels.
 
 Override the ledger path with `AGENTHAUL_USAGE_LEDGER` or `usage.ledgerPath`; the config value wins when both are set. Set `AGENTHAUL_USAGE_LEDGER` to `off`, `none`, `0`, or `false` to stop recording.
+
+### SQLite storage
+
+Agenthaul uses the SQLite driver built into Node or Bun. The default database imports existing `usage.jsonl`, `phone-timings.jsonl` and active session markers in the same directory once, leaving the source files untouched. Run `agenthaul usage` to initialize it. The daemon also imports previous run files for the served repositories. Legacy usage rows do not identify the checkout or command result. When a phone trace overlaps exactly one phone allocation, the dashboard associates them by time and labels the match.
+
+For custom paths, use a `.db`, `.sqlite` or `.sqlite3` extension. Explicit JSONL paths retain the previous standalone CLI format. When a daemon is pointed at a JSONL file it imports it once into a sibling database with `.db` appended. Point all writers at the same database for ongoing updates.
+
+SQLite uses write-ahead logging. Keep the database on local storage and use the SQLite backup command for a consistent copy while a daemon is running. Backups can include sensitive logs. Protect them like the original.
+
+```sh
+umask 077
+sqlite3 "$HOME/.agenthaul/agenthaul.db" ".backup 'agenthaul-backup.db'"
+```
 
 ## Check usage
 

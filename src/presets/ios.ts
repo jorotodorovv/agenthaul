@@ -1,3 +1,5 @@
+import { recordUsageSession } from "../core/usage.js";
+import { observer } from "../core/telemetry.js";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import type { Ctx, IosConfig } from "../config.js";
@@ -102,6 +104,8 @@ async function runBatchWorkflow(
     sync?: SyncOptions;
   },
 ): Promise<IosBatchResult> {
+  const run = observer.getStore();
+  run?.admit(runner.name);
   const started = Date.now();
   const outDir = resolve(options.out);
   mkdirSync(outDir, { recursive: true });
@@ -122,11 +126,17 @@ async function runBatchWorkflow(
       log(
         `Triggered ${runner.name} run ${triggered.id} on ${ref}${triggered.url ? ` (${triggered.url})` : ""}`,
       );
+      run?.machine(runner.name, triggered.id, false);
       const final = await waitForRun(runner, triggered.id, {
+        ...(run && { signal: run.signal, handleSignals: false }),
         timeoutMs: options.timeoutMinutes * 60_000,
         ...(options.pollMs !== undefined ? { pollMs: options.pollMs } : {}),
       });
 
+      if (run) recordUsageSession({
+        provider: runner.name, machineId: triggered.id, mode: "ephemeral", purpose: "ios",
+        outcome: "closed", startedAt: new Date(started),
+      });
       const files: string[] = [];
       const artifacts = await runner.artifacts(triggered.id).catch((err: unknown) => {
         log(`Warning: could not list artifacts for ${triggered.id}: ${err instanceof Error ? err.message : String(err)}`);
@@ -145,6 +155,7 @@ async function runBatchWorkflow(
       if (final.status !== "succeeded" && runner.logs) {
         const text = await runner.logs(triggered.id).catch(() => "");
         if (text) {
+          run?.line("stderr", text, "runner");
           const logFile = join(outDir, "runner.log");
           writeFileSync(logFile, text);
           files.push(logFile);

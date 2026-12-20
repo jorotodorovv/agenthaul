@@ -1,3 +1,4 @@
+import { observer } from "../core/telemetry.js";
 import { randomUUID } from "node:crypto";
 import type { Provider } from "./provider.js";
 import { exportsFor, quote } from "./shell.js";
@@ -119,6 +120,7 @@ export class Machine {
     readonly owned: boolean,
     session: MachineSessionOptions = {},
   ) {
+    observer.getStore()?.machine(provider.name, id, owned);
     this.#now = session.now ?? (() => new Date());
     this.#sessionId = session.sessionId ?? randomUUID();
     this.#purpose = session.purpose ?? "session";
@@ -163,8 +165,13 @@ export class Machine {
     const deadline = Date.now() + (options.timeoutMs ?? 30 * 60_000);
     const quick = Math.min(this.provider.maxExecMs, 60_000);
     const onLine = options.onLine ?? (() => undefined);
-    const out = new LineSplitter(onLine);
-    const err = new LineSplitter(onLine);
+    const run = observer.getStore();
+    const lines = (stream: string) => new LineSplitter(line => {
+      run?.line(stream, line, options.name);
+      onLine(line);
+    });
+    const out = lines("stdout");
+    const err = lines("stderr");
     const kept = { out: [] as string[], err: [] as string[], bytes: 0 };
     const keep = (stream: "out" | "err", text: string) => {
       if (kept.bytes >= KEEP_BYTES || !text) return;
@@ -180,6 +187,11 @@ export class Machine {
     const started = await this.provider.exec(this.id, startScript(id, prefix(options) + script), { timeoutMs: quick });
     if (started.code !== 0) throw new Error(`Could not start a job on ${this.id}: ${(started.stderr || started.stdout).trim().slice(-500)}`);
 
+    const abort = () => {
+      void this.provider.exec(this.id, killScript(id), { timeoutMs: quick }).catch(() => undefined);
+    };
+    if (run?.signal.aborted) abort();
+    else run?.signal.addEventListener("abort", abort, { once: true });
     let offsets = { out: 0, err: 0 };
     let failures = 0;
     // Long polls while the job runs; the window stays well inside the provider's exec cap.
@@ -215,6 +227,7 @@ export class Machine {
         if (!poll.alive && drained) return result(null, false);
       }
     } finally {
+      run?.signal.removeEventListener("abort", abort);
       await this.provider.exec(this.id, cleanupScript(id), { timeoutMs: quick }).catch(() => undefined);
     }
   }
@@ -325,6 +338,7 @@ export function ephemeralLabels(
 /** Get the machine a spec describes: boot a fresh one, or wake and attach to the persistent one. */
 export async function acquire(spec: MachineSpec, purpose: string, options: AcquireOptions = {}): Promise<Machine> {
   const { provider } = spec;
+  observer.getStore()?.admit(provider.name);
   const now = options.now ?? (() => new Date());
   const startedAt = now();
   const sessionId = randomUUID();

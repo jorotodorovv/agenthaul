@@ -43,7 +43,7 @@ bun add -d agenthaul
 # Freestyle and Modal ship as optional runtime dependencies.
 ```
 
-It needs Node 22+ or Bun. A TypeScript config file (`agenthaul.config.ts`) needs Bun or Node 23.6+; `agenthaul.config.mjs` works everywhere.
+It needs Node 22.13+ (23.4+ on the Node 23 line) or Bun. A TypeScript config file (`agenthaul.config.ts`) needs Bun or Node 23.6+; `agenthaul.config.mjs` works everywhere.
 
 Also mirrored to [GitHub Packages](https://github.com/jorotodorovv/agenthaul/packages) as `@jorotodorovv/agenthaul`. GitHub Packages requires a token with `read:packages` even for public packages — add to `.npmrc` and install:
 
@@ -304,7 +304,7 @@ Need to customize the Worker code yourself? Use `bunx agenthaul cache init [dir]
 | `cache status [--probe] [--json]` | Checks the configured remote cache (`GET /v8/artifacts/status`); `--probe` also runs a `PUT -> HEAD -> GET -> DELETE` roundtrip without printing secrets. |
 | `cache init [dir] [--name worker] [--bucket r2] [--team slug] [--force]` | Eject hatch: scaffolds a customizable standalone Cloudflare Workers + R2 Turborepo Remote Cache project (works before `agenthaul.config.ts` exists). |
 | `reap [--dry-run\|--list] [--all] [--json]` | Lists or deletes agenthaul-labelled ephemeral machines that outlived their lifetime (`--all` deletes unexpired ones too; never touches persistent or unlabelled machines). |
-| `usage [--month YYYY-MM] [--all] [--provider name] [--ledger path] [--json]` | Summarizes monthly machine-minutes, phone-hours, and estimated compute units per provider from `~/.agenthaul/usage.jsonl` against default or configured free-tier budgets, warning when approaching limits. |
+| `usage [--month YYYY-MM] [--all] [--provider name] [--ledger path] [--json]` | Summarizes monthly machine-minutes, phone-hours, and estimated compute units per provider from `~/.agenthaul/agenthaul.db` against default or configured free-tier budgets, warning when approaching limits. |
 | `tool <name> [--json <json>]` | Runs a custom tool defined under `tools` in `agenthaul.config.*` with Zod validation. |
 | `mcp` | Start the stdio MCP server for the selected config. |
 | `mcp --global` | Discover one trusted project from the client workspace. |
@@ -316,7 +316,7 @@ Progress goes to stderr and results to stdout, so `vm=$(agenthaul phone up)` wor
 
 ### Usage Ledger & Free-Tier Budgets
 
-Every `acquire()` / `destroy()` / `close()` lifecycle — including cross-process `phone up` → `phone down` sessions and crashed VMs cleaned up by `agenthaul reap` — appends a lightweight session record (provider, purpose, start/end timestamps, duration, and estimated resource units; never secrets, env values, commands, or custom labels) to `~/.agenthaul/usage.jsonl` (override with `AGENTHAUL_USAGE_LEDGER` or `usage.ledgerPath`).
+Every `acquire()` / `destroy()` / `close()` lifecycle — including cross-process `phone up` → `phone down` sessions and crashed VMs cleaned up by `agenthaul reap` — writes a lightweight session record (provider, purpose, start/end timestamps, duration, and estimated resource units; never secrets, env values, commands, or custom labels) to `~/.agenthaul/agenthaul.db` (override with `AGENTHAUL_USAGE_LEDGER` or `usage.ledgerPath`).
 
 Run `bunx agenthaul usage` (even outside a repo, or with `--month YYYY-MM`, `--provider <name>`, `--all`, `--json`) to check monthly consumption against built-in free-tier defaults (Freestyle 200 vCPU-h, GitHub Codespaces 120 core-h, Modal $30/mo credits) or custom budgets in `agenthaul.config.ts`:
 
@@ -337,7 +337,7 @@ export default defineConfig({
 
 For a single [global registration](docs/mcp.mdx#one-registration-across-repositories), use `agenthaul mcp --global`. Review each checkout before running `agenthaul mcp trust` there and reconnecting your client. Global mode loads one trusted checkout using MCP roots or the client's working directory. Revoke with `agenthaul mcp untrust` and reconnect.
 
-For [shared jobs and phones](docs/mcp.mdx#shared-http-server), set `AGENTHAUL_MCP_TOKEN` and run `agenthaul mcp serve` in a trusted checkout. Connect with Streamable HTTP at `http://127.0.0.1:3100/mcp`. Restart the server after changing trust or configuration.
+For [shared jobs and phones](docs/mcp.mdx#shared-http-server), set `AGENTHAUL_MCP_TOKEN` and run `agenthaul mcp serve` in a trusted checkout. Connect with Streamable HTTP at `http://127.0.0.1:3100/mcp`. Open the [local dashboard](http://127.0.0.1:3100/) with the same bearer token. Set the `X-Agenthaul-Workspace` request header to select a linked worktree. Use `agenthaul mcp serve --global` to require a trusted workspace on every request, or `agenthaul mcp install --global` to start it at login.
 
 All modes expose the bundled skill and Markdown example as resources. To register plain stdio for one project:
 

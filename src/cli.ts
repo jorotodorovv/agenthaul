@@ -2,7 +2,7 @@
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { z } from "zod";
-import { loadConfig, makeCtx, runCustomTool, type AgenthaulConfig, type Ctx } from "./config.js";
+import { validateConfig, loadConfig, makeCtx, runCustomTool, type AgenthaulConfig, type Ctx } from "./config.js";
 import { normalizeCacheUrl, probeCache, resolveCacheConfig, resolveCacheEnv, scaffoldCloudflareCache } from "./core/cache.js";
 import { deployCloudflareCache, writeTokenToEnvLocal } from "./core/cache-deploy.js";
 import { localEnv } from "./core/env.js";
@@ -80,7 +80,8 @@ Usage: agenthaul [--config <file>] <command> [args]
 
   tool <name> [--json <json>]      run a custom tool defined in agenthaul.config.*
   mcp                              start the built-in stdio MCP server backed by agenthaul.config.*
-  mcp serve [--port <n>] [--project <name=path>]... [--max-phones <n>]
+  mcp install | status | uninstall  manage the user service
+  mcp serve [--port <n>] [--global | --project <name=path>...] [--max-phones <n>] [--retention-days <n>] [--budgets <file>]
                                    share trusted project workers over authenticated loopback HTTP
   mcp --global                     discover one trusted checkout using MCP roots or cwd
   mcp trust | mcp untrust          allow or revoke global and HTTP access for this checkout
@@ -557,6 +558,7 @@ function firstCommand(argv: readonly string[]): string | undefined {
 export async function main(argv: readonly string[]): Promise<number> {
   const booleans = [
     "global",
+    "service",
     "full",
     "browser",
     "help",
@@ -610,19 +612,37 @@ export async function main(argv: readonly string[]): Promise<number> {
       throw new Error(`Unknown cache command: ${cacheSub ?? "(none)"}. Run \`agenthaul help\`.`);
     }
   }
-  if (command === "mcp" && positional[0] === "serve") {
-    if (positional.length !== 1 || [...args.flags.keys()].some(key => !["port", "project", "max-phones"].includes(key))) {
-      throw new Error("Use mcp serve [--port <n>] [--project <name=path>]... [--max-phones <n>].");
+  if (command === "mcp" && ["serve","install","status","uninstall"].includes(positional[0] ?? "")) {
+    const { service, settings } = await import("./mcp/service.js");
+    const action = positional[0] ?? "";
+    if (positional.length !== 1) throw new Error("Unexpected service arguments.");
+    if (action === "status" || action === "uninstall") {
+      if (args.flags.size) throw new Error("Unexpected service flags.");
+      service(action);
+      return 0;
+    }
+    const { serve, validateToken } = await import("./mcp/http.js");
+    if (action === "serve" && args.flags.size === 1 && one(args,"service")) {
+      await serve(JSON.parse(readFileSync(settings, "utf8")));
+      return 0;
+    }
+    if ([...args.flags.keys()].some(key => !["global","port","project","max-phones","budgets","retention-days"].includes(key))) {
+      throw new Error("Unknown daemon option. Run agenthaul help.");
     }
     const port = one(args, "port") === "0" ? 0 : parsePositiveInt(one(args, "port") ?? "3100", "--port");
     if (port > 65535) throw new Error("Invalid --port. Expected 0 through 65535.");
-    const { serve } = await import("./mcp/http.js");
-    await serve({
-      port,
+    const file = one(args,"budgets");
+    const policy = file ? validateConfig({ usage: { budgets: JSON.parse(readFileSync(file,"utf8")) } }).usage : {};
+    const options = {
+      port, global: Boolean(one(args,"global")), policy: policy ?? {},
+      retentionDays: parsePositiveInt(one(args,"retention-days") ?? "30","--retention-days"),
       token: process.env.AGENTHAUL_MCP_TOKEN ?? "",
       projects: args.flags.get("project") ?? [],
       maxPhones: parsePositiveInt(one(args, "max-phones") ?? "1", "--max-phones"),
-    });
+    };
+    validateToken(options.token);
+    if (action === "install") service(action, options);
+    else await serve(options);
     return 0;
   }
   if (command === "mcp" && one(args, "global")) {
@@ -665,7 +685,7 @@ export async function main(argv: readonly string[]): Promise<number> {
   const { config, root } = await loadConfig(one(args, "config"));
   const ctx = makeCtx(root);
   const sub: Parsed = { ...args, positional };
-  const configuredLedger = config.usage?.ledgerPath
+  const configuredLedger = process.env.AGENTHAUL_RUN_SCOPE ? process.env.AGENTHAUL_USAGE_LEDGER : config.usage?.ledgerPath
     ? config.usage.ledgerPath === "~" || config.usage.ledgerPath.startsWith("~/")
       ? config.usage.ledgerPath
       : resolve(root, config.usage.ledgerPath)
