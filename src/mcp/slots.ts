@@ -24,6 +24,9 @@ export function startPool(db: Database, scope: string, budgets: Record<string, P
     for (const old of db.all<{ pid: number; id: string }>("SELECT pid,id FROM daemons")) {
       if (!alive(old.pid)) db.run("DELETE FROM daemons WHERE id=?", old.id);
     }
+    db.exec(`CREATE TABLE IF NOT EXISTS job_owners (
+      id TEXT PRIMARY KEY, daemon TEXT REFERENCES daemons(id) ON DELETE CASCADE, root TEXT NOT NULL
+    )`);
     db.run("INSERT INTO daemons VALUES(?,?,?)", daemon, process.pid, scope);
     for (const [provider, budget] of Object.entries(budgets)) {
       db.run("INSERT INTO budgets VALUES(?,?,?)", daemon, provider, JSON.stringify(budget));
@@ -34,6 +37,15 @@ export function startPool(db: Database, scope: string, budgets: Record<string, P
 
 export function phones(db: Database, daemon: string) {
   return db.all<Slot>("SELECT pid,root,id FROM phones WHERE daemon=?", daemon).filter((slot) => alive(slot.pid));
+}
+
+/** Keep only detached jobs still available from this worker. */
+export function jobOwner(id: string, register: boolean) {
+  const daemon = process.env.AGENTHAUL_DAEMON_ID;
+  if (!daemon) return;
+  const db = openLedger(process.env.AGENTHAUL_USAGE_LEDGER ?? "");
+  if (register) db.run("INSERT INTO job_owners VALUES(?,?,?)", id, daemon, process.cwd());
+  else db.run("DELETE FROM job_owners WHERE id=? AND daemon=?", id, daemon);
 }
 
 /** The write lock covers the capacity check and reservation, never a remote boot. */

@@ -11,7 +11,7 @@ Override the ledger path with `AGENTHAUL_USAGE_LEDGER` or `usage.ledgerPath`; th
 
 ### SQLite storage
 
-Agenthaul uses the SQLite driver built into Node or Bun. The default database imports existing `usage.jsonl`, `phone-timings.jsonl` and active session markers in the same directory once, leaving the source files untouched. Run `agenthaul usage` to initialize it. The daemon also imports previous run files for the served repositories. Legacy usage rows do not identify the checkout or command result. When a phone trace overlaps exactly one phone allocation, the dashboard associates them by time and labels the match.
+Agenthaul uses the SQLite driver built into Node or Bun. The default database imports existing `usage.jsonl`, `phone-timings.jsonl` and active session markers in the same directory once, leaving the source files untouched. Run `agenthaul usage` to initialize it. With `--dashboard`, the daemon also imports previous run files for the served repositories. Legacy usage rows do not identify the checkout or command result. When a phone trace overlaps exactly one phone allocation, the dashboard associates them by time and labels the match.
 
 For custom paths, use a `.db`, `.sqlite` or `.sqlite3` extension. Explicit JSONL paths retain the previous standalone CLI format. When a daemon is pointed at a JSONL file it imports it once into a sibling database with `.db` appended. Point all writers at the same database for ongoing updates.
 

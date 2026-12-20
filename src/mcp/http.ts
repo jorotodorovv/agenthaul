@@ -1,14 +1,9 @@
-import { readFileSync } from "node:fs";
-import { Readable } from "node:stream";
 import { isDatabase } from "../core/database.js";
-import { RunStore } from "./store.js";
-import { homedir } from "node:os";
-import { isAbsolute, join, resolve } from "node:path";
+import { dashboardHost, loadDashboard } from "./dashboard.js";
+import { isAbsolute, resolve } from "node:path";
 import { records, totals } from "./history.js";
 import { phones, startPool } from "./slots.js";
 import {
-  collapseSessions,
-  DEFAULT_PROVIDER_BUDGETS,
   defaultLedgerPath,
   openLedger,
   resolveLedgerPath,
@@ -30,6 +25,7 @@ import { trustedConfig } from "./workspace.js";
 
 export interface ServeOptions {
   global?: boolean;
+  dashboard?: boolean;
   retentionDays?: number;
   policy?: UsageConfig;
   port: number;
@@ -48,7 +44,7 @@ export function validateToken(token: string) {
 export async function listen(options: ServeOptions) {
   validateToken(options.token);
 
-  const dashboard = readFileSync(new URL("../../assets/dashboard.html", import.meta.url), "utf8");
+  const addon = options.dashboard ? await loadDashboard() : undefined;
   const expected = Buffer.from(`Bearer ${options.token}`);
   const routes = new Map<string, Project | undefined>();
   const workers = new Map<string, ReturnType<typeof worker>>();
@@ -72,22 +68,19 @@ export async function listen(options: ServeOptions) {
   const scope = createHash("sha256")
     .update(JSON.stringify([...routes.values()].map((p) => p?.key).sort()))
     .digest("hex");
-  const dir = join(homedir(), ".agenthaul", "runs", scope);
   const days = options.retentionDays ?? 30;
   if (![days, options.maxPhones].every((n) => Number.isSafeInteger(n) && n > 0)) throw new Error("Invalid daemon limits.");
   const policy = options.policy ?? {};
   const source = resolve(resolveLedgerPath() ?? defaultLedgerPath());
   const ledger = isDatabase(source) ? source : source + ".db";
   const db = openLedger(ledger, isDatabase(source) ? undefined : source);
-  const store = new RunStore(db, scope);
-  store.migrate(dir);
-  store.prune(days);
   const slots = startPool(db, scope, policy.budgets ?? {});
   function connect(project: Project) {
     let child = workers.get(project.root);
     if (child && child.file !== project.file) throw new Error("Config changed. Restart the server.");
     if (!child) {
       child = worker(project, options.maxPhones, {
+        AGENTHAUL_DASHBOARD: addon ? "1" : "0",
         AGENTHAUL_RUN_SCOPE: scope,
         AGENTHAUL_PROJECT: project.key,
         AGENTHAUL_DAEMON_ID: slots,
@@ -132,7 +125,9 @@ export async function listen(options: ServeOptions) {
               return { content: [{ type: "text", text: JSON.stringify({ ok: true, ...summary }) }] };
             }
             if (typeof args.id !== "string") return;
-            const root = job ? store.owner(args.id) : phones(db, slots).find((p) => p.id === args.id)?.root;
+            const root = job
+              ? db.get<{ root: string }>("SELECT root FROM job_owners WHERE daemon=? AND id=?", slots, args.id)?.root
+              : phones(db, slots).find((p) => p.id === args.id)?.root;
             const target = root && workers.has(root) ? trustedConfig(root) : undefined;
             if (target?.key === project.key) return connect(target);
             return;
@@ -142,85 +137,23 @@ export async function listen(options: ServeOptions) {
     );
   }
 
-  function status(filters: URLSearchParams) {
-    const data = collapseSessions(records(ledger, undefined, Date.now() - 31 * 86400000));
-    const plans = { ...DEFAULT_PROVIDER_BUDGETS };
-    for (const [name, budget] of Object.entries(policy.budgets ?? {})) {
-      plans[name] = { ...plans[name], ...budget };
-    }
-    return {
-      runs: store.list(filters),
-      phones: phones(db, slots),
-      maxPhones: options.maxPhones,
-      projects: [...new Set([...roots, ...workers.keys()])],
-      usage: totals(policy, data),
-      plans,
-      daily: store.daily(data),
-      sessions: data.map(({ provider, startedAt, units }) => ({ provider, startedAt, units })),
-    };
-  }
+  const dashboard = addon?.start({
+    host: dashboardHost, db, scope, ledger, policy, maxPhones: options.maxPhones, days, records, totals,
+    phones: () => phones(db, slots),
+    projects: () => [...new Set([...roots, ...workers.keys()])],
+    connect(header) {
+      const target = (roots.has(header) || workers.has(header)) && trustedConfig(header);
+      if (!target || (!options.global && ![...routes.values()].some((p) => p?.key === target.key))) return;
+      return () => connect(target);
+    },
+  });
+
   async function handle(req: IncomingMessage, res: ServerResponse) {
     const url = new URL(req.url ?? "/", "http://localhost");
     const path = url.pathname;
-    const json = (value: unknown) => res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(value));
-    if (path === "/api/status" && req.method === "GET") return json(status(url.searchParams));
-    if (path === "/api/events" && req.method === "GET") {
-      res.writeHead(200, { "Content-Type": "text/event-stream", "X-Accel-Buffering": "no" });
-      let previous = "";
-      const emit = () => {
-        if (res.writableNeedDrain) return;
-        try {
-          const snapshot = JSON.stringify(status(url.searchParams));
-          if (snapshot !== previous) res.write(`data: ${snapshot}\n\n`);
-          else res.write(": keepalive\n\n");
-          previous = snapshot;
-        } catch {
-          res.end();
-        }
-      };
-      const timer = setInterval(emit, 2000);
-      res.on("close", () => clearInterval(timer));
-      emit();
-      return;
-    }
-    if (path === "/api/search" && req.method === "GET") {
-      const query = url.searchParams.get("q")?.trim().toLowerCase();
-      if (!query || query.length > 512) return res.writeHead(400).end();
-      return json(store.search(query));
-    }
-    const logId = path.match(/^\/api\/logs\/(job-[a-f0-9-]+)$/)?.[1];
-    if (logId && req.method === "GET") {
-      res.setHeader("Content-Type", "text/plain; charset=utf-8");
-
-      const start = Number(url.searchParams.get("offset") ?? 0);
-      if (!Number.isSafeInteger(start) || start < 0) return res.writeHead(400).end();
-      Readable.from(store.logs(logId, start))
-        .on("error", () => res.end())
-        .pipe(res);
-      return;
-    }
     const header = req.headers["x-agenthaul-workspace"];
     if (header !== undefined && (typeof header !== "string" || !isAbsolute(header))) return res.writeHead(400).end();
-    if (path === "/api/action" && req.method === "POST") {
-      const target = header && (roots.has(header) || workers.has(header)) && trustedConfig(header);
-      if (!target || (!options.global && ![...routes.values()].some((p) => p?.key === target.key)))
-        return res.writeHead(403).end();
-      const action = url.searchParams.get("action");
-      const id = url.searchParams.get("id");
-      const call =
-        action === "inventory" || action === "reap"
-          ? { name: "agenthaul_reap", arguments: { dryRun: action === "inventory" } }
-          : action === "down" && phones(db, slots).some((p) => p.root === header && p.id === id)
-            ? { name: "agenthaul_phone_session", arguments: { action, id } }
-            : action === "cancel" && id && store.owner(id, true) === header
-              ? { name: "agenthaul_job", arguments: { action, id } }
-              : undefined;
-      if (!call) return res.writeHead(400).end();
-      const result = await (await connect(target)).callTool(call);
-      const block = result.content[0];
-      if (block?.type !== "text") return res.writeHead(502).end();
-      return json(JSON.parse(block.text));
-    }
+    if (dashboard && path.startsWith("/api/")) return dashboard.handle(req, res, url, header);
     if (!routes.has(path) || url.search) return res.writeHead(404).end();
     const base = routes.get(path);
     const root = header ?? base?.root;
@@ -236,13 +169,13 @@ export async function listen(options: ServeOptions) {
     res.setHeader("Cache-Control", "no-store");
     if (!hostAllowed(req, res) || !originAllowed(req, res)) return;
     if (closing) return void res.writeHead(503).end();
-    if (req.url === "/" && req.method === "GET") {
+    if (dashboard && req.url === "/" && req.method === "GET") {
       res.writeHead(200, {
         "Content-Type": "text/html; charset=utf-8",
         "Content-Security-Policy":
           "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
       });
-      return void res.end(dashboard);
+      return void res.end(dashboard.html);
     }
     const actual = Buffer.from(req.headers.authorization ?? "");
     if (expected.length !== actual.length || !timingSafeEqual(expected, actual)) {
@@ -257,18 +190,17 @@ export async function listen(options: ServeOptions) {
     server.listen(options.port, "127.0.0.1");
     await once(server, "listening");
   } catch (error) {
+    dashboard?.close();
     db.run("DELETE FROM daemons WHERE id=?", slots);
     throw error;
   }
-  const prune = setInterval(() => store.prune(days), 3600000);
-  prune.unref();
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("Missing HTTP address");
   return {
     urls: [...routes.keys()].map((path) => `http://127.0.0.1:${address.port}${path}`),
     async close() {
       closing = true;
-      clearInterval(prune);
+      dashboard?.close();
       server.close();
       server.closeAllConnections();
       await Promise.all([...workers.values()].map((project) => project.close()));

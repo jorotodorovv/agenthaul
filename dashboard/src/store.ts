@@ -1,9 +1,40 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import type { Database } from "../core/database.js";
-import { collapseSessions, type UsageRecord } from "../core/usage.js";
-import { alive } from "./slots.js";
+import type { Database } from "../../src/core/database.js";
+import type { UsageRecord } from "../../src/core/usage.js";
+import type { DashboardHost } from "../../src/mcp/dashboard.js";
+
+const schema = `
+CREATE TABLE projects (path TEXT PRIMARY KEY);
+CREATE TABLE worktrees (root TEXT PRIMARY KEY, project TEXT NOT NULL REFERENCES projects(path));
+CREATE TABLE runs (
+  id TEXT PRIMARY KEY, scope TEXT NOT NULL, root TEXT REFERENCES worktrees(root),
+  started INTEGER NOT NULL, ended INTEGER, status TEXT NOT NULL, tool TEXT NOT NULL,
+  provider TEXT, pid INTEGER, metadata TEXT NOT NULL
+);
+CREATE INDEX run_history ON runs(scope,started DESC);
+CREATE INDEX run_filter ON runs(scope,provider,tool,status);
+CREATE INDEX run_expiry ON runs(scope,ended);
+CREATE TABLE steps (run TEXT REFERENCES runs(id) ON DELETE CASCADE, at INTEGER, name TEXT, duration INTEGER, status TEXT);
+CREATE INDEX step_run ON steps(run,at);
+CREATE TABLE logs (
+  id INTEGER PRIMARY KEY, run TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+  stream TEXT, step TEXT, offset INTEGER NOT NULL, text TEXT NOT NULL
+);
+CREATE INDEX log_run ON logs(run,offset);
+CREATE VIRTUAL TABLE log_search USING fts5(text,content='logs',content_rowid='id',tokenize='trigram');
+CREATE TRIGGER log_add AFTER INSERT ON logs BEGIN
+  INSERT INTO log_search(rowid,text) VALUES(new.id,new.text);
+END;
+CREATE TRIGGER log_remove AFTER DELETE ON logs BEGIN
+  INSERT INTO log_search(log_search,rowid,text) VALUES('delete',old.id,old.text);
+END;
+CREATE TABLE machines (run TEXT REFERENCES runs(id) ON DELETE CASCADE, provider TEXT, machine TEXT, owned INTEGER,
+  PRIMARY KEY(run,provider,machine));
+CREATE TABLE leases (run TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE, state TEXT, ahead INTEGER, updated INTEGER);
+CREATE TABLE snapshots (root TEXT REFERENCES worktrees(root), name TEXT, label TEXT, observed INTEGER, PRIMARY KEY(root,name));
+`;
 
 export interface Run {
   id: string;
@@ -64,7 +95,7 @@ export function appendLog(db: Database, id: string, stream: string, step: string
 
 // Legacy ledgers have no repository field. Preserve that uncertainty and only associate a
 // phone trace when its time window contains exactly one phone allocation.
-function importLedger(db: Database) {
+function importLedger(db: Database, collapseSessions: DashboardHost["collapseSessions"]) {
   const sessions = collapseSessions(db.all<{ record: string }>("SELECT record FROM usage").map((r) => JSON.parse(r.record)));
   const traces = new Map<string, Timing[]>();
   for (const { record } of db.all<{ record: string }>("SELECT record FROM phone_timings ORDER BY at,rowid")) {
@@ -145,11 +176,17 @@ export class RunStore {
   constructor(
     readonly db: Database,
     readonly scope: string,
-  ) {}
+    private readonly host: DashboardHost,
+  ) {
+    db.transaction(() => {
+      // Databases created before the package split already have these tables.
+      if (!db.get("SELECT 1 FROM sqlite_schema WHERE name='runs'")) db.exec(schema);
+    });
+  }
 
   migrate(dir: string) {
     this.db.importOnce("legacy-history-v1", () => {
-      importLedger(this.db);
+      importLedger(this.db, this.host.collapseSessions);
       return 0;
     });
     if (!existsSync(dir)) return;
@@ -193,7 +230,7 @@ export class RunStore {
         "SELECT pid,id FROM runs WHERE scope=? AND ended IS NULL",
         this.scope,
       )) {
-        if (!alive(r.pid))
+        if (!this.host.alive(r.pid))
           this.db.run(
             "UPDATE runs SET status='interrupted',ended=coalesce((SELECT max(at) FROM steps WHERE run=runs.id),started) WHERE id=?",
             r.id,

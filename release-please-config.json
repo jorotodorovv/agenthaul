@@ -8,7 +8,11 @@
   "packages": {
     ".": {
       "include-component-in-tag": false,
-      "exclude-paths": ["sdk"]
+      "exclude-paths": ["sdk", "dashboard"]
+    },
+    "dashboard": {
+      "component": "dashboard",
+      "initial-version": "0.1.0"
     },
     "sdk": {
       "component": "sdk",

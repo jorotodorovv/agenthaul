@@ -2,13 +2,14 @@
   "$schema": "https://unpkg.com/knip@6/schema.json",
   "entry": [
     "src/index.ts",
+    "dashboard/src/index.ts",
     "src/sdk.ts",
     "src/providers/*.ts",
     "src/runners/*.ts",
     "examples/*.ts",
     "conformance/vitest.config.ts"
   ],
-  "project": ["src/**/*.ts", "test/**/*.ts", "conformance/**/*.ts", "examples/**/*.ts"],
+  "project": ["dashboard/src/**/*.ts", "src/**/*.ts", "test/**/*.ts", "conformance/**/*.ts", "examples/**/*.ts"],
   "vitest": {
     "entry": ["conformance/**/*.test.ts"]
   }

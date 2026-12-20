@@ -1,3 +1,4 @@
+import { dashboardHost } from "../src/mcp/dashboard.js";
 import { expect, test } from "bun:test";
 import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -10,7 +11,7 @@ import {
   registerActiveSession,
   summarizeUsage,
 } from "../src/core/usage.js";
-import { RunStore, appendLog, insertRun } from "../src/mcp/store.js";
+import { RunStore, appendLog, insertRun } from "../dashboard/src/store.js";
 import { startPool } from "../src/mcp/slots.js";
 import { tempDir } from "./helpers.js";
 
@@ -35,7 +36,7 @@ test("the legacy ledger, markers and phone traces migrate once without changing 
   const end = { ...trace, at: new Date().toISOString(), status: "failed", durationMs: 60000, elapsedMs: 60000 };
   writeFileSync(join(dir, "phone-timings.jsonl"), JSON.stringify(trace) + "\n" + JSON.stringify(end) + "\n");
   const db = openLedger(dbPath);
-  const store = new RunStore(db, "a");
+  const store = new RunStore(db, "a", dashboardHost);
   store.migrate(dir);
   store.migrate(dir);
   expect(readUsageLedger(dbPath)).toMatchObject({ skippedLines: 1, records: [{ sessionId: "session" }] });
@@ -56,8 +57,8 @@ test("the legacy ledger, markers and phone traces migrate once without changing 
 
 test("FTS handles punctuation, short terms and UTF-8 byte offsets without crossing project scopes", () => {
   const db = openLedger(join(tempDir(), "test.db"));
-  const a = new RunStore(db, "scope-a"),
-    b = new RunStore(db, "scope-b");
+  const a = new RunStore(db, "scope-a", dashboardHost),
+    b = new RunStore(db, "scope-b", dashboardHost);
   const id = "job-abc";
   insertRun(db, "scope-a", {
     id,
@@ -98,6 +99,7 @@ test("workers competing for one SQLite reservation cannot both boot", async () =
   const path = join(tempDir(), "pool.db"),
     db = openLedger(path);
   const pool = startPool(db, "test", {});
+  expect(db.all("SELECT name FROM sqlite_schema WHERE name IN ('runs','logs','log_search')")).toEqual([]);
   const script = `import {reserve} from "./src/mcp/slots.ts";
     const slot=reserve("${pool}",1);
     process.stdout.write(slot?"held":"full");
@@ -126,7 +128,7 @@ test("unrelated and malformed files cannot become runs", () => {
   mkdirSync(join(dir, "other"));
   writeFileSync(join(dir, "job-a.json"), '{"id":"job-b"}');
   writeFileSync(join(dir, "job-b.json"), "malformed");
-  const store = new RunStore(openLedger(join(dir, "db.sqlite")), "test");
+  const store = new RunStore(openLedger(join(dir, "db.sqlite")), "test", dashboardHost);
   store.migrate(dir);
   expect(store.list()).toEqual([]);
 });

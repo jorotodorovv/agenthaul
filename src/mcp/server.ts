@@ -1,5 +1,5 @@
 import { records, track } from "./history.js";
-import { reserve } from "./slots.js";
+import { jobOwner, reserve } from "./slots.js";
 import { iosRun } from "../presets/ios.js";
 import { observer } from "../core/telemetry.js";
 import { randomUUID } from "node:crypto";
@@ -323,6 +323,7 @@ export class McpServer extends SdkServer {
     finished.sort((a, b) => (a.finishedAt ?? 0) - (b.finishedAt ?? 0));
     for (const job of finished.slice(0, finished.length - MAX_RETAINED_FINISHED_JOBS)) {
       this.#jobs.delete(job.id);
+      jobOwner(job.id, false);
     }
   }
 
@@ -410,6 +411,7 @@ export class McpServer extends SdkServer {
         if (signal.aborted) await job.completion;
         if (job.status !== "running") return this.#jobResult(job);
         this.#jobs.set(job.id, job);
+        jobOwner(job.id, true);
         if (!waitMs) return this.#jobResult(job);
         return jsonText({
           ok: true, ...this.#jobSnapshot(job), backgrounded: true,

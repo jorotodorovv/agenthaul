@@ -1,3 +1,4 @@
+import { dashboardHost } from "../src/mcp/dashboard.js";
 import { expect, test } from "bun:test";
 import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -7,7 +8,7 @@ import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { definition } from "../src/mcp/service.js";
-import { RunStore } from "../src/mcp/store.js";
+import { RunStore } from "../dashboard/src/store.js";
 import { openLedger } from "../src/core/usage.js";
 import { listen } from "../src/mcp/http.js";
 import { gitRepo, tempDir } from "./helpers.js";
@@ -79,6 +80,9 @@ test("HTTP requires a secret and trusted checkouts, and rejects unauthenticated 
   const daemon = await launch(repo);
   try {
     const { url } = daemon;
+    for (const path of ["/", "/api/status", "/api/events", "/api/search?q=x"]) {
+      expect((await fetch(new URL(path, url), { headers })).status).toBe(404);
+    }
     expect((await fetch(url)).status).toBe(401);
     expect((await (await daemon.connect()).listTools()).tools).toEqual([]);
     expect((await fetch(url, { headers: { ...headers, Origin: "https://example.org" } })).status).toBe(403);
@@ -193,7 +197,7 @@ test("global mode requires a trusted root and retains redacted, searchable histo
     { ".env.local": "PASSWORD=test-sensitive-value" },
   );
   const untrusted = gitRepo({ "agenthaul.config.mjs": "export default {}" });
-  const first = await start([repo], home, ["--global"]);
+  const first = await start([repo], home, ["--global", "--dashboard"]);
   try {
     for (const workspace of ["", untrusted, "relative"]) {
       expect(
@@ -206,7 +210,7 @@ test("global mode requires a trusted root and retains redacted, searchable histo
   } finally {
     await first.close();
   }
-  const daemon = await start([repo], home, ["--global"]);
+  const daemon = await start([repo], home, ["--global", "--dashboard"]);
   try {
     const base = new URL(daemon.url).origin;
     for (const path of ["/api/status", "/api/events", "/api/search?q=x", "/api/logs/job-abc"]) {
@@ -279,7 +283,7 @@ test("dashboard streams both job channels and cancellation reaches the owning wo
     import { localProvider } from "${new URL("./helpers.ts", import.meta.url).href}";
     export default { run:{ machine:{ provider:localProvider(${JSON.stringify(tempDir())}) } } };`,
   });
-  const daemon = await launch(repo);
+  const daemon = await start([repo], tempDir(), ["--dashboard"]);
   try {
     const client = await daemon.connect();
     const result = await tool(client, "agenthaul_run", {
@@ -334,7 +338,7 @@ test("SQLite migration preserves originals and prunes expired runs and their FTS
   }
   writeFileSync(join(dir, "usage.jsonl"), "unrelated");
   const db = openLedger(join(dir, "agenthaul.db"));
-  const store = new RunStore(db, "test");
+  const store = new RunStore(db, "test", dashboardHost);
   store.migrate(dir);
   expect(store.search("tes").sort()).toEqual(["job-aaa", "job-bbb"]);
   store.prune(1);

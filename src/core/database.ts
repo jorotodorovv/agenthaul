@@ -30,34 +30,6 @@ CREATE TABLE active_sessions (provider TEXT, machine TEXT, record TEXT NOT NULL,
 CREATE TABLE phone_timings (trace TEXT, at TEXT, record TEXT NOT NULL);
 CREATE INDEX phone_trace ON phone_timings(trace,at);
 
-CREATE TABLE projects (path TEXT PRIMARY KEY);
-CREATE TABLE worktrees (root TEXT PRIMARY KEY, project TEXT NOT NULL REFERENCES projects(path));
-CREATE TABLE runs (
-  id TEXT PRIMARY KEY, scope TEXT NOT NULL, root TEXT REFERENCES worktrees(root),
-  started INTEGER NOT NULL, ended INTEGER, status TEXT NOT NULL, tool TEXT NOT NULL,
-  provider TEXT, pid INTEGER, metadata TEXT NOT NULL
-);
-CREATE INDEX run_history ON runs(scope,started DESC);
-CREATE INDEX run_filter ON runs(scope,provider,tool,status);
-CREATE INDEX run_expiry ON runs(scope,ended);
-CREATE TABLE steps (run TEXT REFERENCES runs(id) ON DELETE CASCADE, at INTEGER, name TEXT, duration INTEGER, status TEXT);
-CREATE INDEX step_run ON steps(run,at);
-CREATE TABLE logs (
-  id INTEGER PRIMARY KEY, run TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
-  stream TEXT, step TEXT, offset INTEGER NOT NULL, text TEXT NOT NULL
-);
-CREATE INDEX log_run ON logs(run,offset);
-CREATE VIRTUAL TABLE log_search USING fts5(text,content='logs',content_rowid='id',tokenize='trigram');
-CREATE TRIGGER log_add AFTER INSERT ON logs BEGIN
-  INSERT INTO log_search(rowid,text) VALUES(new.id,new.text);
-END;
-CREATE TRIGGER log_remove AFTER DELETE ON logs BEGIN
-  INSERT INTO log_search(log_search,rowid,text) VALUES('delete',old.id,old.text);
-END;
-CREATE TABLE machines (run TEXT REFERENCES runs(id) ON DELETE CASCADE, provider TEXT, machine TEXT, owned INTEGER,
-  PRIMARY KEY(run,provider,machine));
-CREATE TABLE leases (run TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE, state TEXT, ahead INTEGER, updated INTEGER);
-CREATE TABLE snapshots (root TEXT REFERENCES worktrees(root), name TEXT, label TEXT, observed INTEGER, PRIMARY KEY(root,name));
 CREATE TABLE daemons (id TEXT PRIMARY KEY, pid INTEGER, scope TEXT);
 CREATE TABLE phones (reservation TEXT PRIMARY KEY, daemon TEXT REFERENCES daemons(id) ON DELETE CASCADE,
   pid INTEGER, root TEXT, id TEXT);
@@ -94,6 +66,10 @@ export class Database {
       this.connection.close();
       throw error;
     }
+  }
+
+  exec(sql: string) {
+    this.connection.exec(sql);
   }
 
   private statement(sql: string) {

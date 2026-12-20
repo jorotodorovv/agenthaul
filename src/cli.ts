@@ -81,7 +81,7 @@ Usage: agenthaul [--config <file>] <command> [args]
   tool <name> [--json <json>]      run a custom tool defined in agenthaul.config.*
   mcp                              start the built-in stdio MCP server backed by agenthaul.config.*
   mcp install | status | uninstall  manage the user service
-  mcp serve [--port <n>] [--global | --project <name=path>...] [--max-phones <n>] [--retention-days <n>] [--budgets <file>]
+  mcp serve [--dashboard] [--port <n>] [--global | --project <name=path>...] [--max-phones <n>] [--retention-days <n>] [--budgets <file>]
                                    share trusted project workers over authenticated loopback HTTP
   mcp --global                     discover one trusted checkout using MCP roots or cwd
   mcp trust | mcp untrust          allow or revoke global and HTTP access for this checkout
@@ -557,6 +557,7 @@ function firstCommand(argv: readonly string[]): string | undefined {
 
 export async function main(argv: readonly string[]): Promise<number> {
   const booleans = [
+    "dashboard",
     "global",
     "service",
     "full",
@@ -626,7 +627,7 @@ export async function main(argv: readonly string[]): Promise<number> {
       await serve(JSON.parse(readFileSync(settings, "utf8")));
       return 0;
     }
-    if ([...args.flags.keys()].some(key => !["global","port","project","max-phones","budgets","retention-days"].includes(key))) {
+    if ([...args.flags.keys()].some(key => !["dashboard","global","port","project","max-phones","budgets","retention-days"].includes(key))) {
       throw new Error("Unknown daemon option. Run agenthaul help.");
     }
     const port = one(args, "port") === "0" ? 0 : parsePositiveInt(one(args, "port") ?? "3100", "--port");
@@ -634,6 +635,7 @@ export async function main(argv: readonly string[]): Promise<number> {
     const file = one(args,"budgets");
     const policy = file ? validateConfig({ usage: { budgets: JSON.parse(readFileSync(file,"utf8")) } }).usage : {};
     const options = {
+      dashboard: Boolean(one(args,"dashboard")),
       port, global: Boolean(one(args,"global")), policy: policy ?? {},
       retentionDays: parsePositiveInt(one(args,"retention-days") ?? "30","--retention-days"),
       token: process.env.AGENTHAUL_MCP_TOKEN ?? "",
@@ -641,8 +643,10 @@ export async function main(argv: readonly string[]): Promise<number> {
       maxPhones: parsePositiveInt(one(args, "max-phones") ?? "1", "--max-phones"),
     };
     validateToken(options.token);
-    if (action === "install") service(action, options);
-    else await serve(options);
+    if (action === "install") {
+      if (options.dashboard) await (await import("./mcp/dashboard.js")).loadDashboard();
+      service(action, options);
+    } else await serve(options);
     return 0;
   }
   if (command === "mcp" && one(args, "global")) {

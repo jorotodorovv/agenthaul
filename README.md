@@ -337,7 +337,7 @@ export default defineConfig({
 
 For a single [global registration](docs/mcp.mdx#one-registration-across-repositories), use `agenthaul mcp --global`. Review each checkout before running `agenthaul mcp trust` there and reconnecting your client. Global mode loads one trusted checkout using MCP roots or the client's working directory. Revoke with `agenthaul mcp untrust` and reconnect.
 
-For [shared jobs and phones](docs/mcp.mdx#shared-http-server), set `AGENTHAUL_MCP_TOKEN` and run `agenthaul mcp serve` in a trusted checkout. Connect with Streamable HTTP at `http://127.0.0.1:3100/mcp`. Open the [local dashboard](http://127.0.0.1:3100/) with the same bearer token. Set the `X-Agenthaul-Workspace` request header to select a linked worktree. Use `agenthaul mcp serve --global` to require a trusted workspace on every request, or `agenthaul mcp install --global` to start it at login.
+For [shared jobs and phones](docs/mcp.mdx#shared-http-server), set `AGENTHAUL_MCP_TOKEN` and run `agenthaul mcp serve` in a trusted checkout. Connect with Streamable HTTP at `http://127.0.0.1:3100/mcp`. For the optional [local dashboard](http://127.0.0.1:3100/), install `@agenthaul/dashboard` alongside `agenthaul`, start with `agenthaul mcp serve --dashboard` and enter the same bearer token. Set the `X-Agenthaul-Workspace` request header to select a linked worktree. Use `agenthaul mcp serve --global` to require a trusted workspace on every request, or `agenthaul mcp install --global` to start it at login.
 
 All modes expose the bundled skill and Markdown example as resources. To register plain stdio for one project:
 
