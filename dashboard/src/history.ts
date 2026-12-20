@@ -120,6 +120,9 @@ export const track: Dashboard["track"] = async (host, db, scope, id, tool, signa
     if (block?.type === "text" && !tool.startsWith("agenthaul_tool_")) {
       try {
         const data = JSON.parse(block.text);
+        if (tool === "agenthaul_ios_run" && (data.status === "cancelled" || data.status === "unknown")) {
+          run.status = data.status;
+        }
         if (data.phone?.snapshot && data.phone.image) {
           db.run(
             "INSERT OR REPLACE INTO snapshots VALUES(?,?,?,?)",
@@ -171,7 +174,7 @@ export const track: Dashboard["track"] = async (host, db, scope, id, tool, signa
     line("error", String(error));
     throw error;
   } finally {
-    if (signal.aborted) run.status = "cancelled";
+    if (signal.aborted && !(tool === "agenthaul_ios_run" && run.machine)) run.status = "cancelled";
     flush();
     run.ended = Date.now();
     update();

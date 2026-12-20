@@ -38,6 +38,18 @@ CREATE TABLE budgets (daemon TEXT REFERENCES daemons(id) ON DELETE CASCADE, prov
 PRAGMA application_id=1095257164;
 PRAGMA user_version=1;`;
 
+// Version 1 markers have no checkout attribution. Keep them separate from daemon inventories.
+const scopeMarkers = `
+ALTER TABLE active_sessions RENAME TO old_sessions;
+CREATE TABLE active_sessions (
+  authority TEXT NOT NULL, provider TEXT, machine TEXT, record TEXT NOT NULL,
+  PRIMARY KEY(authority,provider,machine)
+);
+INSERT INTO active_sessions SELECT '',provider,machine,record FROM old_sessions;
+DROP TABLE old_sessions;
+CREATE TABLE imported_sessions (session TEXT PRIMARY KEY);
+PRAGMA user_version=2;`;
+
 export class Database {
   private readonly connection: Connection;
   private readonly statements = new Map<string, ReturnType<Connection["prepare"]>>();
@@ -60,7 +72,8 @@ export class Database {
       this.transaction(() => {
         const version = this.get<{ user_version: number }>("PRAGMA user_version")?.user_version;
         if (version === 0) this.connection.exec(schema);
-        else if (version !== 1) throw new Error("Unsupported Agenthaul database version.");
+        if (version === 0 || version === 1) this.connection.exec(scopeMarkers);
+        else if (version !== 2) throw new Error("Unsupported Agenthaul database version.");
       });
     } catch (error) {
       this.connection.close();

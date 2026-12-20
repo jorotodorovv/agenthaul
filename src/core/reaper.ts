@@ -263,7 +263,7 @@ export async function reapSpecs(specs: readonly MachineSpec[], options: ReapOpti
     liveIdsByProvider.set(providerName, new Set(listed.map((m) => m.id)));
   }
 
-  const staleSessions = listActiveSessions(options.ledgerPath).filter((session) => {
+  const staleSessions = listActiveSessions(options.ledgerPath, true).filter((session) => {
     const liveIds = liveIdsByProvider.get(session.provider);
     return liveIds !== undefined && !liveIds.has(session.machineId);
   });
@@ -275,7 +275,8 @@ export async function reapSpecs(specs: readonly MachineSpec[], options: ReapOpti
       existingRecords.filter((r) => r.outcome === "destroyed" || r.outcome === "reaped").map((r) => r.sessionId),
     );
     for (const stale of staleSessions) {
-      const consumed = consumeActiveSession(stale.provider, stale.machineId, options.ledgerPath) ?? stale;
+      const consumed = consumeActiveSession(stale.provider, stale.machineId, options.ledgerPath, stale.sessionId);
+      if (!consumed) continue;
       prunedSessions.push(consumed);
       if (!terminalSessionIds.has(consumed.sessionId)) {
         const startMs = parseIso(consumed.startedAt);

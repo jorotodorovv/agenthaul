@@ -245,19 +245,28 @@ const timingSchema = z.object({
   reason: z.string().optional(), adbMs: z.number().optional(), androidMs: z.number().optional(), networkMs: z.number().optional(),
 });
 
-/** JSONL stays readable for explicit legacy paths. The default database imports each source once. */
+/** Reconcile legacy writers on each process start. Originals may still be in use. */
 export function openLedger(path: string, source?: string) {
-  const legacy=source ?? join(dirname(path),"usage.jsonl");
+  const legacy = source ?? join(dirname(path), "usage.jsonl");
   const db = database(path);
   if (!migrated.has(db)) {
     if (source || path === defaultLedgerPath() || path.endsWith("/agenthaul.db")) {
-      db.importOnce(legacy, () => {
-        const {records,skippedLines} = readUsageLedger(legacy);
-        for (const record of records) db.run("INSERT OR IGNORE INTO usage(record) VALUES(?)", JSON.stringify(record));
-        for (const marker of listActiveSessions(legacy)) {
-          db.run("INSERT OR IGNORE INTO active_sessions VALUES(?,?,?)",marker.provider,marker.machineId,JSON.stringify(marker));
+      db.transaction(() => {
+        const { records, skippedLines } = readUsageLedger(legacy);
+        for (const record of records) {
+          db.run("INSERT OR IGNORE INTO usage(record) VALUES(?)", JSON.stringify(record));
+          if (record.outcome !== "closed") {
+            db.run(`DELETE FROM active_sessions WHERE authority='' AND provider=? AND machine=?
+              AND json_extract(record,'$.sessionId')=?`, record.provider, record.machineId, record.sessionId);
+          }
         }
-        return skippedLines;
+        db.run("INSERT OR REPLACE INTO imports(source,skipped) VALUES(?,?)", legacy, skippedLines);
+        for (const marker of listActiveSessions(legacy)) {
+          // A marker consumed in SQLite must not come back from an untouched legacy file.
+          if (!db.get("INSERT OR IGNORE INTO imported_sessions VALUES(?) RETURNING session", marker.sessionId)) continue;
+          if (db.get("SELECT 1 FROM usage WHERE session=? AND json_extract(record,'$.outcome')!='closed'", marker.sessionId)) continue;
+          db.run("INSERT OR IGNORE INTO active_sessions VALUES('',?,?,?)", marker.provider, marker.machineId, JSON.stringify(marker));
+        }
       });
       const timings = join(dirname(legacy),"phone-timings.jsonl");
       db.importOnce(timings, () => {
@@ -279,6 +288,11 @@ export function openLedger(path: string, source?: string) {
 }
 
 const migrated = new WeakSet<Database>();
+
+// Only the worker with this checkout's inventory may retire its session markers.
+function inventoryAuthority() {
+  return process.env.AGENTHAUL_INVENTORY_ROOT ?? "";
+}
 
 function activeSessionFile(ledgerPath: string, provider: string, machineId: string): string {
   const key = createHash("sha256").update(`${provider}\0${machineId}`).digest("hex").slice(0, 24);
@@ -337,7 +351,7 @@ export function registerActiveSession(input: RegisterActiveSessionInput): void {
   };
   try {
     if (isDatabase(ledgerPath)) {
-      openLedger(ledgerPath).run("INSERT OR REPLACE INTO active_sessions VALUES(?,?,?)",payload.provider,payload.machineId,JSON.stringify(payload));
+      openLedger(ledgerPath).run("INSERT OR REPLACE INTO active_sessions VALUES(?,?,?,?)",inventoryAuthority(),payload.provider,payload.machineId,JSON.stringify(payload));
       return;
     }
     const file = activeSessionFile(ledgerPath, payload.provider, payload.machineId);
@@ -349,11 +363,15 @@ export function registerActiveSession(input: RegisterActiveSessionInput): void {
 }
 
 /** List all valid active ephemeral session markers stored next to the usage ledger. Best-effort. */
-export function listActiveSessions(ledgerPath?: string): ActiveSession[] {
+export function listActiveSessions(ledgerPath?: string, localInventory = false): ActiveSession[] {
   const resolved = resolveLedgerPath(ledgerPath);
   if (!resolved) return [];
   if (isDatabase(resolved)) {
-    return openLedger(resolved).all<{record:string}>("SELECT record FROM active_sessions").map(r=>ActiveSessionSchema.parse(JSON.parse(r.record)));
+    const db = openLedger(resolved);
+    const rows = localInventory
+      ? db.all<{ record: string }>("SELECT record FROM active_sessions WHERE authority=?", inventoryAuthority())
+      : db.all<{ record: string }>("SELECT record FROM active_sessions");
+    return rows.map(r => ActiveSessionSchema.parse(JSON.parse(r.record)));
   }
   const dir = join(dirname(resolved), "sessions");
   if (!existsSync(dir)) return [];
@@ -378,14 +396,18 @@ export function listActiveSessions(ledgerPath?: string): ActiveSession[] {
 }
 
 /** Read and remove an active session marker if one exists for `(provider, machineId)`. Best-effort. */
-export function consumeActiveSession(provider: string, machineId: string, ledgerPath?: string): ActiveSession | undefined {
+export function consumeActiveSession(provider: string, machineId: string, ledgerPath?: string, expectedSession?: string): ActiveSession | undefined {
   const resolved = resolveLedgerPath(ledgerPath);
   if (!resolved) return undefined;
   const cleanProvider = sanitizeIdentifier(provider, "unknown");
   const cleanMachineId = sanitizeIdentifier(machineId, "unknown");
   if (isDatabase(resolved)) {
     try {
-      const row = openLedger(resolved).get<{record:string}>("DELETE FROM active_sessions WHERE provider=? AND machine=? RETURNING record",cleanProvider,cleanMachineId);
+      const row = openLedger(resolved).get<{ record: string }>(
+        `DELETE FROM active_sessions WHERE authority=? AND provider=? AND machine=?
+          AND (? IS NULL OR json_extract(record,'$.sessionId')=?) RETURNING record`,
+        inventoryAuthority(), cleanProvider, cleanMachineId, expectedSession ?? null, expectedSession ?? null,
+      );
       return row && ActiveSessionSchema.parse(JSON.parse(row.record));
     } catch { return undefined; }
   }
@@ -399,6 +421,7 @@ export function consumeActiveSession(provider: string, machineId: string, ledger
   } catch {
     // Ignore malformed marker files.
   }
+  if (expectedSession && session?.sessionId !== expectedSession) return undefined;
   try {
     rmSync(file, { force: true });
   } catch {

@@ -11,9 +11,11 @@ Override the ledger path with `AGENTHAUL_USAGE_LEDGER` or `usage.ledgerPath`; th
 
 ### SQLite storage
 
-Agenthaul uses the SQLite driver built into Node or Bun. The default database imports existing `usage.jsonl`, `phone-timings.jsonl` and active session markers in the same directory once, leaving the source files untouched. Run `agenthaul usage` to initialize it. With `--dashboard`, the daemon also imports previous run files for the served repositories. Legacy usage rows do not identify the checkout or command result. When a phone trace overlaps exactly one phone allocation, the dashboard associates them by time and labels the match.
+Agenthaul uses the SQLite driver built into Node or Bun. On first use in each process, the default database reconciles `usage.jsonl` and active session markers in the same directory. Repeated imports skip duplicate records and previously imported markers. Legacy phone timings are imported once. The source files are left untouched. Run `agenthaul usage` to initialize it. With `--dashboard`, the daemon also imports previous run files for the served repositories. Legacy usage rows do not identify the checkout or command result. When a phone trace overlaps exactly one phone allocation, the dashboard associates them by time and labels the match.
 
-For custom paths, use a `.db`, `.sqlite` or `.sqlite3` extension. Explicit JSONL paths retain the previous standalone CLI format. When a daemon is pointed at a JSONL file it imports it once into a sibling database with `.db` appended. Point all writers at the same database for ongoing updates.
+For custom paths, use a `.db`, `.sqlite` or `.sqlite3` extension. Explicit JSONL paths retain the previous standalone CLI format. When a daemon is pointed at a JSONL file it reconciles it into a sibling database with `.db` appended. Point all writers at the same database for ongoing updates.
+
+Before switching versions, finish active jobs, close phones and stop older daemons. If a legacy process writes later, restart the daemon after it exits or run `agenthaul usage` against the default database to reconcile the final records. Older JSONL-only releases cannot see SQLite-only usage. Before rolling back, stop all writers, verify there are no active sessions and back up the ledger directory. Export the SQLite `usage.record` column in row order as JSONL to a separate file and point the old release at that file. Keep the database. On re-upgrade, place the updated JSONL at the original import path and restart to merge later writes.
 
 SQLite uses write-ahead logging. Keep the database on local storage and use the SQLite backup command for a consistent copy while a daemon is running. Backups can include sensitive logs. Protect them like the original.
 

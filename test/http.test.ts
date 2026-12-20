@@ -377,3 +377,75 @@ test.skipIf(process.platform !== "linux")(
     expect(readFileSync(join(home, "commands"), "utf8")).toContain("--user enable --now dev.agenthaul.mcp.service");
   },
 );
+
+test("HTTP startup and service installation reject disabled recording before opening SQLite", () => {
+  const home = tempDir();
+  for (const setting of ["off", "none", "0", "false"]) {
+    const env = { ...process.env, HOME: home, AGENTHAUL_USAGE_LEDGER: setting, AGENTHAUL_MCP_TOKEN: token };
+    for (const action of ["serve", "install"]) {
+      const result = spawnSync(process.execPath, [cli, "mcp", action, "--global"], { env, timeout: 3000 });
+      expect(result.stderr.toString()).toContain("AGENTHAUL_USAGE_LEDGER is disabled");
+    }
+  }
+  expect(existsSync(join(home, ".agenthaul", "agenthaul.db"))).toBe(false);
+});
+
+test("detached iOS cancellation retains the provider run until CI confirms termination", async () => {
+  const home = tempDir();
+  const repo = gitRepo({
+    "agenthaul.config.mjs": `let attempts = 0;
+      export default { ios: { runner: {
+        name: "test-ci", trigger: async () => ({ id: "build-42" }),
+        status: async id => ({ id, status: attempts >= 2 ? "cancelled" : "running" }),
+        cancel: async () => { if (++attempts === 1) throw Error("temporary failure"); },
+        artifacts: async () => [], downloadArtifact: async () => new Uint8Array()
+      } } };`,
+  });
+  const daemon = await start([repo], home, ["--dashboard"]);
+  try {
+    const client = await daemon.connect();
+    const { jobId } = await tool(client, "agenthaul_ios_run", { ref: "main", async: true });
+    const base = new URL(daemon.url).origin;
+    const status = async () => (await (await fetch(base + "/api/status", { headers })).json()) as {
+      runs: { status: string; machine?: string }[];
+    };
+    for (let i = 0; i < 50 && !(await status()).runs[0]?.machine; i++) await Bun.sleep(20);
+    expect((await status()).runs[0]).toMatchObject({ machine: "build-42", status: "running" });
+    const cancel = await tool(client, "agenthaul_job", { action: "cancel", id: jobId });
+    if (cancel.status === "running") {
+      expect(cancel).toMatchObject({ cancellationRequested: true, remote: { runner: "test-ci", id: "build-42" } });
+    }
+    const result = await tool(client, "agenthaul_job", { action: "wait", id: jobId, waitSeconds: 8 });
+    expect(result).toMatchObject({ status: "cancelled", runner: "test-ci", id: "build-42" });
+    expect((await status()).runs[0]).toMatchObject({ machine: "build-42", status: "cancelled" });
+  } finally {
+    await daemon.close();
+  }
+}, 20000);
+
+test("failed CI cancellation stays unconfirmed in MCP, history and usage", async () => {
+  const home = tempDir();
+  const repo = gitRepo({
+    "agenthaul.config.mjs": `export default { ios: { runner: {
+      name: "test-ci", trigger: async () => ({ id: "build-99" }),
+      status: async id => ({ id, status: "running" }),
+      cancel: async () => { throw Error("unavailable"); },
+      artifacts: async () => [], downloadArtifact: async () => new Uint8Array()
+    } } };`,
+  });
+  const daemon = await start([repo], home, ["--dashboard"]);
+  try {
+    const client = await daemon.connect();
+    const { jobId } = await tool(client, "agenthaul_ios_run", { ref: "main", async: true });
+    const db = openLedger(join(home, "usage.jsonl.db"));
+    for (let i = 0; i < 50 && !db.get("SELECT 1 FROM machines"); i++) await Bun.sleep(20);
+    const cancel = await tool(client, "agenthaul_job", { action: "cancel", id: jobId });
+    expect(cancel).toMatchObject({ status: "running", cancellationRequested: true, remote: { id: "build-99" } });
+    const result = await tool(client, "agenthaul_job", { action: "wait", id: jobId, waitSeconds: 10 });
+    expect(result).toMatchObject({ ok: false, status: "unknown", runner: "test-ci", id: "build-99" });
+    expect(db.get("SELECT status FROM runs WHERE id=?", String(jobId))).toMatchObject({ status: "unknown" });
+    expect(db.all("SELECT * FROM usage")).toEqual([]);
+  } finally {
+    await daemon.close();
+  }
+}, 20000);

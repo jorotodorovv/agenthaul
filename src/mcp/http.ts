@@ -4,7 +4,6 @@ import { isAbsolute, resolve } from "node:path";
 import { records, totals } from "./history.js";
 import { phones, startPool } from "./slots.js";
 import {
-  defaultLedgerPath,
   openLedger,
   resolveLedgerPath,
   type UsageConfig,
@@ -41,9 +40,16 @@ export function validateToken(token: string) {
   }
 }
 
+export function daemonLedger() {
+  const path = resolveLedgerPath();
+  if (!path) throw new Error("HTTP MCP requires usage recording. AGENTHAUL_USAGE_LEDGER is disabled.");
+  return resolve(path);
+}
+
 export async function listen(options: ServeOptions) {
   validateToken(options.token);
 
+  const source = daemonLedger();
   const addon = options.dashboard ? await loadDashboard() : undefined;
   const expected = Buffer.from(`Bearer ${options.token}`);
   const routes = new Map<string, Project | undefined>();
@@ -71,7 +77,6 @@ export async function listen(options: ServeOptions) {
   const days = options.retentionDays ?? 30;
   if (![days, options.maxPhones].every((n) => Number.isSafeInteger(n) && n > 0)) throw new Error("Invalid daemon limits.");
   const policy = options.policy ?? {};
-  const source = resolve(resolveLedgerPath() ?? defaultLedgerPath());
   const ledger = isDatabase(source) ? source : source + ".db";
   const db = openLedger(ledger, isDatabase(source) ? undefined : source);
   const slots = startPool(db, scope, policy.budgets ?? {});
@@ -83,6 +88,7 @@ export async function listen(options: ServeOptions) {
         AGENTHAUL_DASHBOARD: addon ? "1" : "0",
         AGENTHAUL_RUN_SCOPE: scope,
         AGENTHAUL_PROJECT: project.key,
+        AGENTHAUL_INVENTORY_ROOT: project.root,
         AGENTHAUL_DAEMON_ID: slots,
         AGENTHAUL_USAGE_LEDGER: ledger,
         AGENTHAUL_POLICY: JSON.stringify(policy),

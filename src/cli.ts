@@ -622,7 +622,7 @@ export async function main(argv: readonly string[]): Promise<number> {
       service(action);
       return 0;
     }
-    const { serve, validateToken } = await import("./mcp/http.js");
+    const { serve, validateToken, daemonLedger } = await import("./mcp/http.js");
     if (action === "serve" && args.flags.size === 1 && one(args,"service")) {
       await serve(JSON.parse(readFileSync(settings, "utf8")));
       return 0;
@@ -644,6 +644,7 @@ export async function main(argv: readonly string[]): Promise<number> {
     };
     validateToken(options.token);
     if (action === "install") {
+      daemonLedger();
       if (options.dashboard) await (await import("./mcp/dashboard.js")).loadDashboard();
       service(action, options);
     } else await serve(options);

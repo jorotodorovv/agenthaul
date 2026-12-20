@@ -841,3 +841,26 @@ export default {
     });
   });
 });
+
+test("a shared ledger isolates checkouts even when provider and VM identifiers collide", async () => {
+  const ledgerPath = join(tempDir(), "shared.db");
+  const original = process.env.AGENTHAUL_INVENTORY_ROOT;
+  try {
+    for (const root of ["/account-a", "/account-b"]) {
+      process.env.AGENTHAUL_INVENTORY_ROOT = root;
+      registerActiveSession({
+        ledgerPath, provider: "example", machineId: "vm-1", purpose: "phone", mode: "ephemeral",
+        startedAt: new Date().toISOString(), sessionId: root,
+      });
+    }
+    expect(listActiveSessions(ledgerPath)).toHaveLength(2);
+    const { provider } = makeFakeProvider({ name: "example" });
+    const result = await reapSpecs([{ provider, from: "snapshot" }], { ledgerPath });
+    expect(result.prunedSessions).toMatchObject([{ sessionId: "/account-b" }]);
+    expect(listActiveSessions(ledgerPath)).toMatchObject([{ sessionId: "/account-a" }]);
+    expect(readUsageLedger(ledgerPath).records).toMatchObject([{ sessionId: "/account-b" }]);
+  } finally {
+    if (original === undefined) delete process.env.AGENTHAUL_INVENTORY_ROOT;
+    else process.env.AGENTHAUL_INVENTORY_ROOT = original;
+  }
+});

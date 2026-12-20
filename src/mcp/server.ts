@@ -61,15 +61,23 @@ interface ProgressReporter {
 
 interface ToolCallContext {
   onMachine?: (machine: Machine) => void;
+  onRemote?: (remote: RemoteRun) => void;
   progress: ProgressReporter;
   signal: AbortSignal;
 }
 
-type JobStatus = "running" | "done" | "cancelled";
+type JobStatus = "running" | "done" | "cancelled" | "unknown";
+
+interface RemoteRun {
+  runner: string;
+  id: string;
+  status?: "cancelled" | "unknown";
+}
 
 interface BackgroundJob {
   readonly id: string;
   readonly tool: string;
+  remote?: RemoteRun;
   readonly startedAt: number;
   finishedAt: number | undefined;
   status: JobStatus;
@@ -309,6 +317,7 @@ export class McpServer extends SdkServer {
   #jobSnapshot(job: BackgroundJob) {
     return {
       jobId: job.id,
+      ...(job.remote && { remote: job.remote }),
       tool: job.tool,
       status: job.status,
       stage: job.stage,
@@ -351,12 +360,13 @@ export class McpServer extends SdkServer {
     this.#running.add(job);
     job.completion = track(id, name, controller.signal, true, () => run({
       progress, signal: controller.signal,
+      onRemote: remote => { job.remote = remote; },
       onMachine: machine => { if (machine.owned) job.machines.add(machine); },
     }))
       .catch(error => jsonText(errorMessage(error), true))
       .then(result => {
-        job.status = controller.signal.aborted ? "cancelled" : "done";
-        if (job.status === "done") job.result = result;
+        job.status = job.remote?.status ?? (controller.signal.aborted && !job.remote ? "cancelled" : "done");
+        if (job.remote || job.status === "done") job.result = result;
         job.finishedAt = performance.now();
         this.#running.delete(job);
         job.listeners.clear();
@@ -373,8 +383,9 @@ export class McpServer extends SdkServer {
   }
 
   #jobResult(job: BackgroundJob) {
+    if (job.result) return job.result;
     if (job.status === "cancelled") return jsonText({ ok: false, ...this.#jobSnapshot(job), error: "Job cancelled." }, true);
-    return job.result ?? jsonText({ ok: true, ...this.#jobSnapshot(job) });
+    return jsonText({ ok: true, ...this.#jobSnapshot(job) });
   }
 
   #register<T>(
@@ -666,9 +677,23 @@ export class McpServer extends SdkServer {
       this.#register("agenthaul_ios_run", "Run iOS Simulator checks on a configured CI runner.", z.object({
         runner: text.exactOptional(), ref: text.exactOptional(), device: text.exactOptional(),
         flow: z.string().exactOptional(), ...asyncFields,
-      }), async args => {
-        const result = await iosRun(ios, ctx, { ...args, ...syncOptions() });
-        return jsonText(result, !result.ok);
+      }), async (args, job) => {
+        let remote: RemoteRun | undefined;
+        try {
+          const result = await iosRun(ios, ctx, {
+            ...args, ...syncOptions(),
+            onTriggered(runner, id) {
+              remote = { runner, id };
+              job.onRemote?.(remote);
+            },
+          });
+          if (remote && result.status === "cancelled") remote.status = result.status;
+          return jsonText(result, !result.ok);
+        } catch (error) {
+          if (!remote) throw error;
+          remote.status = "unknown";
+          return jsonText({ ok: false, ...remote, error: errorMessage(error) }, true);
+        }
       }, true);
     }
     const hasMachines = Boolean(runMachine || config.phone);
@@ -698,7 +723,8 @@ export class McpServer extends SdkServer {
               job.controller.abort("cancelled by agenthaul_job");
               await this.#waitForJob(job, JOB_CANCEL_WAIT_MS, signal);
             }
-            return jsonText({ ok: true, jobId: job.id, tool: job.tool, status: job.status === "running" ? "cancelled" : job.status });
+            if (job.remote && job.result) return job.result;
+            return jsonText({ ok: true, ...this.#jobSnapshot(job), cancellationRequested: job.controller.signal.aborted });
           }
           const waitMs = Math.round((args.waitSeconds ?? DEFAULT_JOB_WAIT_SECONDS) * 1000);
           if (job.status === "running" && waitMs > 0) {

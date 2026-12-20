@@ -132,3 +132,24 @@ test("unrelated and malformed files cannot become runs", () => {
   store.migrate(dir);
   expect(store.list()).toEqual([]);
 });
+
+test("restarting imports late legacy writes without resurrecting consumed sessions", () => {
+  const dir = tempDir(), legacy = join(dir, "usage.jsonl"), path = join(dir, "agenthaul.db");
+  const session = {
+    ledgerPath: legacy, startedAt: new Date().toISOString(), sessionId: "before",
+    provider: "test", machineId: "vm", mode: "ephemeral" as const, purpose: "phone",
+  };
+  registerActiveSession(session);
+  registerActiveSession({ ...session, sessionId: "consumed", machineId: "second" });
+  expect(listActiveSessions(path)).toHaveLength(2);
+  consumeActiveSession("test", "second", path);
+  consumeActiveSession("test", "vm", legacy);
+  recordUsageSession({ ...session, outcome: "destroyed" });
+  registerActiveSession({ ...session, sessionId: "later" });
+  const script = `import {openLedger} from "./src/core/usage.ts"; openLedger(${JSON.stringify(path)});`;
+  for (let i = 0; i < 2; i++) {
+    expect(Bun.spawnSync([process.execPath, "-e", script]).exitCode).toBe(0);
+    expect(readUsageLedger(path).records).toMatchObject([{ sessionId: "before", outcome: "destroyed" }]);
+    expect(listActiveSessions(path)).toMatchObject([{ sessionId: "later" }]);
+  }
+});
