@@ -6,7 +6,7 @@ import { raceAbort, throwIfAborted } from "../../core/abort.js";
 import { errorMessage } from "../../core/json.js";
 import { log } from "../../core/log.js";
 import type { Machine } from "../../core/machine.js";
-import { commentOnPr, jobSummary, markdownTable, upload, type Artifact, type Published } from "../../reporters/index.js";
+import { jobSummary, markdownTable, publishPrReport, upload, type Artifact, type Published } from "../../reporters/index.js";
 import { localSink, type Sink } from "../../sinks/index.js";
 import { phoneProgress, timed, timeVerification } from "./timing.js";
 import { phoneUp, type PhoneActResult, type PhoneActStep, type PhoneShot } from "./index.js";
@@ -59,6 +59,7 @@ export interface PhoneVerifyResult {
   shots: PhoneShot[];
   published?: Published[];
   prCommentUrl?: string;
+  prArtifactUrl?: string;
   error?: string;
 }
 
@@ -176,6 +177,7 @@ async function verify(config: PhoneConfig | AgenthaulConfig, ctx: Ctx, options: 
 
     let published: Published[] | undefined;
     let prCommentUrl: string | undefined;
+    let prArtifactUrl: string | undefined;
     if (sink && shots.length > 0) {
       throwIfAborted(signal);
       phoneProgress(`Publishing ${shots.length} screenshot(s)...`);
@@ -184,13 +186,31 @@ async function verify(config: PhoneConfig | AgenthaulConfig, ctx: Ctx, options: 
         ...(s.caption !== undefined ? { description: s.caption } : {}),
       }));
       const prefix = options.prefix ?? (options.pr !== undefined ? `pr-${options.pr}` : "uploads");
-      published = await raceAbort(timed("publish", () => upload(sink, artifacts, prefix)), signal);
-      const table = markdownTable(published, options.title ?? "Screenshots");
       const pr = options.pr;
+      published = await raceAbort(
+        timed("publish", () => upload(sink, artifacts, prefix, pr !== undefined ? { pr } : undefined)),
+        signal,
+      );
+      const table = markdownTable(published, options.title ?? "Screenshots");
       if (pr !== undefined) {
         throwIfAborted(signal);
-        prCommentUrl = await raceAbort(timed("PR comment", () => commentOnPr(pr, table)), signal);
-        log(`Commented: ${prCommentUrl}`);
+        const report = await raceAbort(
+          timed(sink.publishPr ? "PR artifact" : "PR comment", () =>
+            publishPrReport(sink, {
+              pr,
+              body: table,
+              ...(options.title !== undefined ? { title: options.title } : {}),
+            }),
+          ),
+          signal,
+        );
+        if (report.kind === "artifact") {
+          prArtifactUrl = report.url;
+          log(`Published PR artifact: ${prArtifactUrl}`);
+        } else {
+          prCommentUrl = report.url;
+          log(`Commented: ${prCommentUrl}`);
+        }
       }
       if (jobSummary(table)) log("Added to the GitHub job summary.");
     }
@@ -207,6 +227,7 @@ async function verify(config: PhoneConfig | AgenthaulConfig, ctx: Ctx, options: 
       shots,
       ...(published !== undefined ? { published } : {}),
       ...(prCommentUrl !== undefined ? { prCommentUrl } : {}),
+      ...(prArtifactUrl !== undefined ? { prArtifactUrl } : {}),
       ...(errors.length ? { error: errors.join(" ") } : {}),
     };
   } finally {

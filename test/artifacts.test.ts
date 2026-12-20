@@ -1,29 +1,51 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { githubBranchSink, localSink, s3Sink } from "../src/sinks/index.js";
+import { pathToFileURL } from "node:url";
+import { main } from "../src/cli.js";
+import {
+  githubBranchSink,
+  githubPrArtifactSink,
+  localSink,
+  s3Sink,
+  sanitizePrArtifactName,
+} from "../src/sinks/index.js";
 import { contentTypeOf, safePath, type Sink } from "../src/sinks/types.js";
-import { commentOnPr, markdownTable, parseArtifactArg, upload } from "../src/reporters/index.js";
+import {
+  commentOnPr,
+  markdownTable,
+  parseArtifactArg,
+  publishPrArtifact,
+  publishPrReport,
+  upload,
+} from "../src/reporters/index.js";
 import { repoFromRemote } from "../src/core/github.js";
 import { tempDir } from "./helpers.js";
 
-type Call = { url: string; method: string; body?: unknown; headers: Headers };
+type Call = { url: string; method: string; body?: unknown; rawBytes?: Uint8Array; headers: Headers };
 
-function fakeFetch(respond: (call: Call) => { status: number; body?: unknown }): { fetch: typeof fetch; calls: Call[] } {
+function fakeFetch(respond: (call: Call) => { status: number; body?: unknown; headers?: Record<string, string> }): {
+  fetch: typeof fetch;
+  calls: Call[];
+} {
   const calls: Call[] = [];
   const f = async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
     const req = input instanceof Request ? input : new Request(String(input), init);
-    const text = req.method === "GET" ? "" : await req.clone().text();
+    const rawBytes = req.method === "GET" ? undefined : new Uint8Array(await req.clone().arrayBuffer());
+    const text = rawBytes ? new TextDecoder().decode(rawBytes) : "";
     let body: unknown = text;
     try {
       body = text ? JSON.parse(text) : undefined;
     } catch {
-      // Not JSON (e.g. an S3 upload).
+      // Not JSON (e.g. an S3 or binary attachment upload).
     }
-    const call = { url: req.url, method: req.method, body, headers: req.headers };
+    const call: Call = { url: req.url, method: req.method, body, ...(rawBytes ? { rawBytes } : {}), headers: req.headers };
     calls.push(call);
     const r = respond(call);
-    return new Response(r.body === undefined ? null : JSON.stringify(r.body), { status: r.status });
+    return new Response(r.body === undefined ? null : JSON.stringify(r.body), {
+      status: r.status,
+      ...(r.headers ? { headers: r.headers } : {}),
+    });
   };
   return { fetch: f as typeof fetch, calls };
 }
@@ -35,8 +57,18 @@ describe("paths and types", () => {
   });
   test("content types", () => {
     expect(contentTypeOf("x.PNG")).toBe("image/png");
+    expect(contentTypeOf("x.svg")).toBe("image/svg+xml");
     expect(contentTypeOf("x.mp4")).toBe("video/mp4");
+    expect(contentTypeOf("x.mov")).toBe("video/quicktime");
     expect(contentTypeOf("x.bin")).toBe("application/octet-stream");
+  });
+  test("sanitizePrArtifactName follows GitHub artifact name rules", () => {
+    expect(sanitizePrArtifactName("Screenshots")).toBe("Screenshots");
+    expect(sanitizePrArtifactName("Visual Diff (before/after)!")).toBe("Visual Diff beforeafter");
+    expect(sanitizePrArtifactName("  _draft (1).md_  ")).toBe("draft 1.md");
+    expect(sanitizePrArtifactName("12345")).toBe("artifact-12345");
+    expect(sanitizePrArtifactName("!!!")).toBe("Screenshots");
+    expect(sanitizePrArtifactName("a".repeat(300))).toHaveLength(231);
   });
   test("repo from remote URLs", () => {
     expect(repoFromRemote("git@github.com:me/app.git")).toBe("me/app");
@@ -55,6 +87,14 @@ describe("reporters", () => {
     ]);
     expect(md).toContain('| **discover**<br>Dark \\| mode<br>new | <img src="https://u/1.png" width="260"> |');
     expect(md).toContain("[report.html](https://u/r.html)");
+  });
+  test("markdownTable renders bare playable URL paragraphs for videos", () => {
+    const md = markdownTable([
+      { file: "/x/home.png", url: "https://github.com/user-attachments/assets/img1" },
+      { file: "/x/walkthrough.mp4", description: "Checkout flow", url: "https://github.com/user-attachments/assets/vid1" },
+    ]);
+    expect(md).toContain("[walkthrough.mp4](https://github.com/user-attachments/assets/vid1)");
+    expect(md).toContain("#### walkthrough\nCheckout flow\n\nhttps://github.com/user-attachments/assets/vid1\n");
   });
   test("before and after screenshots with the same name get distinct URLs", async () => {
     const files = ["before", "after"].map((state) => {
@@ -159,5 +199,219 @@ describe("sinks", () => {
     const { fetch } = fakeFetch(() => ({ status: 403, body: "denied" }));
     const sink = s3Sink({ endpoint: "https://e", bucket: "b", accessKeyId: "a", secretAccessKey: "s", fetch });
     await expect(sink.put("x.png", new Uint8Array(), "image/png")).rejects.toThrow(/403/);
+  });
+
+  test("github pr artifact: reserves and uploads attachments, caches PR metadata, and publishes/updates artifact", async () => {
+    let assetSeq = 0;
+    let artifactPublished = 0;
+    const { fetch, calls } = fakeFetch((c) => {
+      if (c.method === "GET" && c.url === "https://api.github.com/repos/me/app/pulls/17") {
+        return { status: 200, body: { head: { sha: "abc123def456" }, base: { repo: { id: 9001 } } } };
+      }
+      if (c.method === "POST" && c.url === "https://api.github.com/repositories/9001/pulls/17/artifacts/attachment-uploads") {
+        return { status: 201, body: { upload_token: `tok-${assetSeq + 1}` } };
+      }
+      if (c.method === "POST" && c.url.startsWith("https://uploads.github.com/user-attachments/assets?")) {
+        assetSeq++;
+        return { status: 201, body: { url: `https://github.com/user-attachments/assets/uuid-${assetSeq}` } };
+      }
+      if (c.method === "PUT" && c.url.startsWith("https://api.github.com/repos/me/app/pulls/17/artifacts/")) {
+        artifactPublished++;
+        return {
+          status: artifactPublished === 1 ? 201 : 200,
+          body: { id: 55, number: 3, name: decodeURIComponent(c.url.split("/").at(-1)!), type: (c.body as { type: string }).type },
+        };
+      }
+      return { status: 500 };
+    });
+
+    const sink = githubPrArtifactSink({ repo: "me/app", token: "secret-tok", fetch });
+    const img = await sink.put("pr-17/20261220-home.png", new Uint8Array([1, 2, 3]), "image/png", { pr: 17 });
+    const vid = await sink.put("pr-17/20261220-demo.mp4", new Uint8Array([4, 5]), "video/mp4", { pr: 17 });
+    expect(img.url).toBe("https://github.com/user-attachments/assets/uuid-1");
+    expect(vid.url).toBe("https://github.com/user-attachments/assets/uuid-2");
+
+    // PR metadata was fetched only once across both uploads and publishes.
+    const first = await publishPrReport(sink, { pr: 17, body: "### Screenshots\nv1" });
+    expect(first).toEqual({
+      url: "https://github.com/me/app/pull/17/artifacts/3",
+      kind: "artifact",
+      number: 3,
+      name: "Screenshots",
+      created: true,
+    });
+
+    const second = await publishPrReport(sink, { pr: 17, body: "### Screenshots\nv2", title: "Screenshots" });
+    expect(second.created).toBe(false);
+    expect(second.url).toBe("https://github.com/me/app/pull/17/artifacts/3");
+
+    expect(calls.filter((c) => c.method === "GET" && c.url.endsWith("/pulls/17"))).toHaveLength(1);
+    const reserveCall = calls.find((c) => c.url.endsWith("/attachment-uploads"))!;
+    expect(reserveCall.body).toEqual({ name: "20261220-home.png", size: 3, content_type: "image/png" });
+    const uploadCall = calls.find((c) => c.url.startsWith("https://uploads.github.com/"))!;
+    const uploadUrl = new URL(uploadCall.url);
+    expect(uploadUrl.searchParams.get("name")).toBe("20261220-home.png");
+    expect(uploadUrl.searchParams.get("content_type")).toBe("image/png");
+    expect(uploadUrl.searchParams.get("repository_id")).toBe("9001");
+    expect(uploadUrl.searchParams.get("upload_token")).toBe("tok-1");
+    expect(uploadCall.headers.get("content-type")).toBe("application/octet-stream");
+    expect(uploadCall.headers.get("authorization")).toBe("Bearer secret-tok");
+    expect(uploadCall.rawBytes).toEqual(new Uint8Array([1, 2, 3]));
+
+    const putCall = calls.find((c) => c.method === "PUT")!;
+    expect(putCall.url).toBe("https://api.github.com/repos/me/app/pulls/17/artifacts/Screenshots");
+    expect(putCall.body).toEqual({ type: "generic", body: "### Screenshots\nv1", commit_oid: "abc123def456" });
+  });
+
+  test("github pr artifact: supports custom name, embedded_html, explicit commitOid, and tenant apiUrl", async () => {
+    const { fetch, calls } = fakeFetch((c) => {
+      if (c.method === "PUT") {
+        return {
+          status: 201,
+          body: { number: 7, name: "Visual Diff", type: "embedded_html" },
+        };
+      }
+      return { status: 500 };
+    });
+
+    const res = await publishPrArtifact(12, "<html><body>diff</body></html>", {
+      repo: "acme/web",
+      token: "t",
+      apiUrl: "https://api.acme.ghe.com",
+      title: "Visual Diff!",
+      type: "embedded_html",
+      commitOid: "",
+      fetch,
+    });
+    expect(res).toEqual({
+      url: "https://acme.ghe.com/acme/web/pull/12/artifacts/7",
+      kind: "artifact",
+      number: 7,
+      name: "Visual Diff",
+      created: true,
+    });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.url).toBe("https://api.acme.ghe.com/repos/acme/web/pulls/12/artifacts/Visual%20Diff");
+    expect(calls[0]!.body).toEqual({ type: "embedded_html", body: "<html><body>diff</body></html>" });
+  });
+
+  test("github pr artifact: validates PR number, file types, sizes, empty files, and 50-file cap before network calls", async () => {
+    const { fetch, calls } = fakeFetch(() => ({ status: 500 }));
+    const sink = githubPrArtifactSink({ repo: "me/app", token: "t", fetch });
+
+    await expect(sink.put("a.png", new Uint8Array([1]), "image/png")).rejects.toThrow(/requires a pull request number/);
+    await expect(sink.put("a.png", new Uint8Array(), "image/png", { pr: 1 })).rejects.toThrow(/empty file/);
+    await expect(sink.put("app.apk", new Uint8Array([1]), "application/vnd.android.package-archive", { pr: 1 })).rejects.toThrow(
+      /githubBranchSink or s3Sink/,
+    );
+    await expect(sink.put("huge.png", new Uint8Array(10 * 1024 * 1024 + 1), "image/png", { pr: 1 })).rejects.toThrow(/10 MiB/);
+
+    const dir = tempDir();
+    const imgPath = join(dir, "shot.png");
+    writeFileSync(imgPath, new Uint8Array([1]));
+    const fiftyOne = Array.from({ length: 51 }, () => ({ file: imgPath }));
+    await expect(upload(sink, fiftyOne, "pr-1", { pr: 1 })).rejects.toThrow(/at most 50 files/);
+    expect(calls).toHaveLength(0);
+  });
+
+  test("github pr artifact: surfaces clear 404/429 errors and redacts tokens", async () => {
+    const { fetch: fetch404 } = fakeFetch((c) => {
+      if (c.method === "GET") return { status: 200, body: { head: { sha: "sha1" }, base: { repo: { id: 1 } } } };
+      return { status: 404, body: { message: "Not Found for secret-xyz" } };
+    });
+    const sink404 = githubPrArtifactSink({ repo: "me/app", token: "secret-xyz", fetch: fetch404 });
+    await expect(sink404.put("a.png", new Uint8Array([1]), "image/png", { pr: 5 })).rejects.toThrow(/contents:write and pull-requests:write/);
+
+    const { fetch: fetch429 } = fakeFetch((c) => {
+      if (c.method === "GET") return { status: 200, body: { head: { sha: "sha1" }, base: { repo: { id: 1 } } } };
+      if (c.url.endsWith("/attachment-uploads")) return { status: 201, body: { upload_token: "grant-secret" } };
+      return { status: 429, body: { message: "slow down secret-xyz" }, headers: { "Retry-After": "30" } };
+    });
+    const sink429 = githubPrArtifactSink({ repo: "me/app", token: "secret-xyz", fetch: fetch429 });
+    let errMsg = "";
+    try {
+      await sink429.put("a.png", new Uint8Array([1]), "image/png", { pr: 5 });
+    } catch (err) {
+      errMsg = (err as Error).message;
+    }
+    expect(errMsg).toContain("Retry after 30 seconds");
+    expect(errMsg).not.toContain("secret-xyz");
+    expect(errMsg).not.toContain("grant-secret");
+  });
+
+  test("CLI publish supports --upload-only and --markdown-file (.md and .html) with githubPrArtifactSink", async () => {
+    const dir = tempDir("agenthaul-cli-pr-artifact-");
+    const shotPath = join(dir, "home.png");
+    const mdPath = join(dir, "review.md");
+    const htmlPath = join(dir, "diff.html");
+    const logPath = join(dir, "calls.json");
+    writeFileSync(shotPath, new Uint8Array([0x89, 0x50, 0x4e, 0x47]));
+    writeFileSync(mdPath, "# Review\n\n![](https://github.com/user-attachments/assets/cli-1)\n");
+    writeFileSync(htmlPath, "<html><body>diff</body></html>");
+
+    const indexUrl = pathToFileURL(join(process.cwd(), "src/index.ts")).href;
+    const configPath = join(dir, "agenthaul.config.ts");
+    writeFileSync(
+      configPath,
+      `
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { githubPrArtifactSink } from ${JSON.stringify(indexUrl)};
+
+const logFile = ${JSON.stringify(logPath)};
+const record = (entry: unknown) => {
+  const prev = existsSync(logFile) ? JSON.parse(readFileSync(logFile, "utf8")) : [];
+  prev.push(entry);
+  writeFileSync(logFile, JSON.stringify(prev));
+};
+
+const fakeFetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+  const req = input instanceof Request ? input : new Request(String(input), init);
+  if (req.method === "GET" && req.url.endsWith("/pulls/33")) {
+    return new Response(JSON.stringify({ head: { sha: "cafebabe" }, base: { repo: { id: 404 } } }), { status: 200 });
+  }
+  if (req.method === "POST" && req.url.endsWith("/attachment-uploads")) {
+    return new Response(JSON.stringify({ upload_token: "cli-grant" }), { status: 201 });
+  }
+  if (req.method === "POST" && req.url.startsWith("https://uploads.github.com/user-attachments/assets?")) {
+    record({ op: "upload", url: req.url });
+    return new Response(JSON.stringify({ url: "https://github.com/user-attachments/assets/cli-1" }), { status: 201 });
+  }
+  if (req.method === "PUT" && req.url.includes("/pulls/33/artifacts/")) {
+    const body = await req.json();
+    const name = decodeURIComponent(req.url.split("/").at(-1)!);
+    record({ op: "publish", name, body });
+    return new Response(JSON.stringify({ number: 9, name, type: body.type }), { status: 201 });
+  }
+  return new Response("unexpected", { status: 500 });
+}) as typeof fetch;
+
+export default {
+  sinks: {
+    artifacts: githubPrArtifactSink({ repo: "me/app", token: "t", fetch: fakeFetch }),
+  },
+};
+`,
+    );
+
+    const stdout: string[] = [];
+    const origWrite = process.stdout.write.bind(process.stdout);
+    process.stdout.write = ((chunk: string | Uint8Array) => {
+      stdout.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
+      return true;
+    }) as typeof process.stdout.write;
+
+    try {
+      expect(await main(["--config", configPath, "publish", "--sink", "artifacts", "--pr", "33", "--upload-only", shotPath])).toBe(0);
+      expect(await main(["--config", configPath, "publish", "--sink", "artifacts", "--pr", "33", "--title", "UI Review", "--markdown-file", mdPath])).toBe(0);
+      expect(await main(["--config", configPath, "publish", "--sink", "artifacts", "--pr", "33", "--title", "Visual Diff", "--markdown-file", htmlPath])).toBe(0);
+    } finally {
+      process.stdout.write = origWrite;
+    }
+
+    expect(stdout.join("").trim()).toBe("https://github.com/user-attachments/assets/cli-1");
+    const recorded = JSON.parse(readFileSync(logPath, "utf8")) as Array<{ op: string; name?: string; body?: { type: string; body: string } }>;
+    expect(recorded.map((r) => r.op)).toEqual(["upload", "publish", "publish"]);
+    expect(recorded[1]).toMatchObject({ op: "publish", name: "UI Review", body: { type: "generic" } });
+    expect(recorded[2]).toMatchObject({ op: "publish", name: "Visual Diff", body: { type: "embedded_html" } });
   });
 });

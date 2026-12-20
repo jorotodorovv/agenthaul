@@ -1,38 +1,45 @@
 ---
 title: "Sinks"
-description: "Where publish uploads screenshots: a GitHub branch, an S3-compatible bucket, or a local folder."
+description: "Where publish uploads screenshots and recordings: GitHub PR Artifacts, a GitHub branch, an S3-compatible bucket, or a local folder."
 ---
 
-`publish` uploads files to a sink and, with `--pr`, comments them on the pull request as a table. In GitHub Actions it also writes the job summary.
+`publish` uploads files to a sink and, with `--pr`, posts them as a PR comment table — or directly to the pull request's **Artifacts** tab when using `githubPrArtifactSink`. In GitHub Actions it also writes the job summary.
 
 ```sh
 bunx agenthaul publish --pr 123 home.png::"Home, dark mode" settings.png::"Settings"
 ```
 
-Each argument is `file` or `file::caption`. Files are stored under the prefix `pr-<n>` with `--pr`, otherwise `uploads`; override it with `--prefix <path>`. `--title <text>` sets the table heading (default `Screenshots`). `phone verify --pr` and `phone verify --sink` publish automatically.
+Each argument is `file` or `file::caption`. Files are stored under the prefix `pr-<n>` with `--pr`, otherwise `uploads`; override it with `--prefix <path>`. `--title <text>` sets the table heading and PR artifact name (default `Screenshots`). `phone verify --pr` and `phone verify --sink` publish automatically.
 
-## Custom PR comments
+## Custom PR comments and artifacts
 
 Give the [agent skill](/docs/mcp#agent-skill) a Markdown example from your project or let it use the bundled reference. The agent chooses how to arrange the images and writes the report using the uploaded URLs.
 
 ```sh
+# Branch or S3 sink:
 bunx agenthaul publish before.png after.png
 # Write review.md with the returned URLs, then post it.
 bunx agenthaul publish --pr 123 --markdown-file review.md
+
+# GitHub PR Artifacts sink (PR-scoped attachment uploads):
+bunx agenthaul publish --sink artifacts --pr 123 --upload-only before.png after.png
+# Write review.md (or report.html for embedded_html) with the returned URLs, then publish it.
+bunx agenthaul publish --sink artifacts --pr 123 --title "Visual Diff" --markdown-file review.md
 ```
 
-With MCP, call `agenthaul_publish` with `files` and no `pr`. Use the returned `published` file and URL pairs to compose the comment. Call the same tool with `pr` and the finished `markdown` only. Agenthaul posts the text as supplied, without uploading files again. To update a tagged comment, set `updateComment: true` and keep the same `title` across posts.
+With MCP, call `agenthaul_publish` with `files` and no `pr` (or with `pr` and `uploadOnly: true` for `githubPrArtifactSink`). Use the returned `published` file and URL pairs to compose the report. Call the same tool with `pr` and the finished `markdown` only (plus `sink` when not `default`). Agenthaul posts the text as supplied, without uploading files again. To update a tagged PR comment, set `updateComment: true` and keep the same `title` across posts; `githubPrArtifactSink` always updates artifacts with the same name in place as commit-linked versions.
 
 ## Configure
 
 Define named sinks in the config. The one named `default` is used unless you pass `--sink <name>`:
 
 ```ts agenthaul.config.ts
-import { defineConfig, fromEnv, githubBranchSink, s3Sink } from "agenthaul";
+import { defineConfig, fromEnv, githubBranchSink, githubPrArtifactSink, s3Sink } from "agenthaul";
 
 export default defineConfig({
   sinks: {
     default: githubBranchSink({ branch: "pr-screenshots" }),
+    artifacts: githubPrArtifactSink({ name: "Screenshots" }),
     r2: s3Sink({
       endpoint: "https://<account>.r2.cloudflarestorage.com",
       bucket: "screenshots",
@@ -48,6 +55,7 @@ export default defineConfig({
 
 | Sink | Notes |
 | --- | --- |
+| `githubPrArtifactSink({ name?, type?, commitOid?, repo?, token?, apiUrl?, uploadUrl? })` | Publishes commit-linked Markdown (or `embedded_html`) galleries directly to the pull request's **Artifacts** tab over the GitHub REST API, attaching images (PNG, JPG, GIF, WebP, SVG up to 10 MiB) and videos (MP4, MOV, WebM up to 100 MiB; up to 50 files per publish) without creating an orphan branch. Re-publishing under the same `name` / `--title` updates in place. Requires `contents:write` + `pull-requests:write` in Actions (or `gh auth` locally). **Preview note:** GitHub Pull Request Artifacts is in public preview and viewers must enable it in Feature Preview; keep `githubBranchSink` or `s3Sink` as fallback for inline PR comments and non-media files (such as APKs). |
 | `githubBranchSink({ branch?, repo?, token?, apiUrl? })` | A branch with no shared history, so images never bloat `main`. `branch` defaults to `agenthaul-artifacts`. `repo` defaults to `GITHUB_REPOSITORY` or the `origin` remote, and `token` to `GITHUB_TOKEN`, then `GH_TOKEN`, then `gh auth token`. On a private repository only people with access see them. |
 | `s3Sink({ endpoint, bucket, accessKeyId, secretAccessKey, region?, prefix?, publicUrl? })` | Cloudflare R2, AWS S3, Backblaze B2, Tigris, Supabase Storage, MinIO. `region` defaults to `auto` (R2), so set the bucket's region elsewhere. `prefix` is a key prefix inside the bucket. agenthaul never makes objects public; set `publicUrl` to a domain you control. |
 | `localSink({ dir })` | A folder. When no `default` sink is configured, `publish` uses a `localSink` writing to `agenthaul-published` at the repository root. |

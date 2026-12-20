@@ -2,7 +2,16 @@ import { appendFileSync, readFileSync } from "node:fs";
 import { basename } from "node:path";
 import { z } from "zod";
 import { GitHub, type GitHubOptions } from "../core/github.js";
-import { contentTypeOf, safePath, type Sink } from "../sinks/types.js";
+import { githubPrArtifactSink, type GitHubPrArtifactOptions } from "../sinks/index.js";
+import {
+  contentTypeOf,
+  safePath,
+  type PrArtifactType,
+  type PrReport,
+  type PrReportResult,
+  type Sink,
+  type SinkPutContext,
+} from "../sinks/types.js";
 
 export interface Artifact {
   /** Local file. */
@@ -25,20 +34,42 @@ export function parseArtifactArg(arg: string): Artifact {
 
 const cell = (text: string) => text.replace(/\|/g, "\\|").replace(/\r?\n/g, "<br>");
 
-/** A Markdown table: name and caption on the left, the image (or a link) on the right. */
+/**
+ * A Markdown table: name and caption on the left, the image (or a link) on the right.
+ * Videos also get standalone bare-URL paragraphs below the table so GitHub renders playable players.
+ */
 export function markdownTable(items: readonly Published[], title = "Screenshots"): string {
+  const videos: Array<{ name: string; description?: string; url: string }> = [];
   const rows = items.map((item) => {
     const name = basename(item.file).replace(/\.[^.]+$/, "");
     const label = `**${cell(name)}**${item.description ? `<br>${cell(item.description)}` : ""}`;
-    const isImage = /^image\//.test(contentTypeOf(item.file));
+    const contentType = contentTypeOf(item.file);
+    const isImage = /^image\//.test(contentType);
+    if (/^video\//.test(contentType)) {
+      videos.push({ name, ...(item.description ? { description: item.description } : {}), url: item.url });
+    }
     const preview = isImage ? `<img src="${item.url}" width="260">` : `[${cell(basename(item.file))}](${item.url})`;
     return `| ${label} | ${preview} |`;
   });
-  return [`### ${title}`, "", "| Item | Preview |", "| :--- | :--- |", ...rows, ""].join("\n");
+  const lines = [`### ${title}`, "", "| Item | Preview |", "| :--- | :--- |", ...rows, ""];
+  for (const video of videos) {
+    lines.push(`#### ${video.name}`);
+    if (video.description) lines.push(video.description);
+    lines.push("", video.url, "");
+  }
+  return lines.join("\n");
 }
 
 /** Upload artifacts to a sink under `<prefix>/<timestamp>-<name>`. */
-export async function upload(sink: Sink, items: readonly Artifact[], prefix: string): Promise<Published[]> {
+export async function upload(
+  sink: Sink,
+  items: readonly Artifact[],
+  prefix: string,
+  context?: SinkPutContext,
+): Promise<Published[]> {
+  if (sink.maxFiles !== undefined && items.length > sink.maxFiles) {
+    throw new Error(`Sink "${sink.name}" accepts at most ${sink.maxFiles} files per publish (got ${items.length}).`);
+  }
   const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\..+/, "").replace("T", "-");
   const out: Published[] = [];
   const used = new Set<string>();
@@ -49,7 +80,7 @@ export async function upload(sink: Sink, items: readonly Artifact[], prefix: str
     let path = safePath(prefix, `${stamp}-${name}`);
     for (let n = 2; used.has(path); n++) path = safePath(prefix, `${stamp}-${n}-${name}`);
     used.add(path);
-    const { url } = await sink.put(path, data, contentTypeOf(item.file));
+    const { url } = await sink.put(path, data, contentTypeOf(item.file), context);
     out.push({ ...item, url });
   }
   return out;
@@ -100,6 +131,50 @@ export async function commentOnPr(pr: number, body: string, options: CommentOnPr
   const r = await gh.request("POST", `/repos/{repo}/issues/${pr}/comments`, { body }, { schema: PrCommentResponseSchema });
   if (!r) throw new Error(`GitHub returned no comment payload for PR #${pr}.`);
   return r.html_url;
+}
+
+export interface PublishPrArtifactOptions extends GitHubPrArtifactOptions {
+  /** Artifact name on the PR (alias of `name`). Default `"Screenshots"`. */
+  title?: string;
+  /** Artifact type (`"generic"` Markdown or `"embedded_html"`). Default `"generic"`. */
+  type?: PrArtifactType;
+}
+
+/** Publish a Markdown or HTML document directly to a pull request's Artifacts tab. */
+export async function publishPrArtifact(
+  pr: number,
+  body: string,
+  options: PublishPrArtifactOptions = {},
+): Promise<PrReportResult> {
+  const sink = githubPrArtifactSink(options);
+  if (!sink.publishPr) throw new Error("githubPrArtifactSink does not implement publishPr.");
+  return sink.publishPr({
+    pr,
+    body,
+    ...(options.title !== undefined ? { title: options.title } : {}),
+    ...(options.type !== undefined ? { type: options.type } : {}),
+    ...(options.commitOid !== undefined ? { commitOid: options.commitOid } : {}),
+  });
+}
+
+/**
+ * Publish a PR report using `sink.publishPr` when the sink provides a PR-native destination
+ * (such as GitHub Pull Request Artifacts), otherwise fall back to `commentOnPr`.
+ */
+export async function publishPrReport(
+  sink: Sink | undefined,
+  report: PrReport,
+  commentOptions: CommentOnPrOptions = {},
+): Promise<PrReportResult> {
+  if (sink?.publishPr) {
+    return sink.publishPr(report);
+  }
+  const url = await commentOnPr(report.pr, report.body, {
+    ...commentOptions,
+    ...(report.update !== undefined ? { update: report.update } : {}),
+    ...(report.marker !== undefined ? { marker: report.marker } : {}),
+  });
+  return { url, kind: "comment" };
 }
 
 /** In GitHub Actions, add the table to the job summary. */

@@ -259,7 +259,9 @@ const MachineSpecSchema = z.union([PersistentSpecSchema, EphemeralSpecSchema]);
 
 const SinkShapeSchema = z.looseObject({
   name: z.string().min(1),
+  maxFiles: z.number().int().positive().optional(),
   put: z.custom<(...args: unknown[]) => unknown>((v) => typeof v === "function", "must be a function"),
+  publishPr: z.custom<(...args: unknown[]) => unknown>((v) => typeof v === "function", "must be a function").optional(),
 });
 
 const BatchRunnerShapeSchema = z.looseObject({

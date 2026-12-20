@@ -76,6 +76,28 @@ export class GitHub {
     return path.replace("{repo}", this.repo);
   }
 
+  /** Base web URL derived from `apiUrl` (e.g. `https://api.github.com` → `https://github.com`). */
+  webBaseUrl(): string {
+    const parsed = new URL(this.#api);
+    if (parsed.hostname.startsWith("api.")) {
+      parsed.hostname = parsed.hostname.slice(4);
+      parsed.pathname = "";
+      return parsed.toString().replace(/\/$/, "");
+    }
+    return this.#api.replace(/\/api\/v3$/, "");
+  }
+
+  /** Base upload URL derived from `apiUrl` (e.g. `https://api.github.com` → `https://uploads.github.com`). */
+  uploadBaseUrl(): string {
+    const parsed = new URL(this.#api);
+    if (parsed.hostname.startsWith("api.")) {
+      parsed.hostname = `uploads.${parsed.hostname.slice(4)}`;
+      parsed.pathname = "";
+      return parsed.toString().replace(/\/$/, "");
+    }
+    return this.#api;
+  }
+
   /** Perform an authenticated REST request and return the raw `Response`. */
   async raw(
     method: string,
@@ -97,16 +119,16 @@ export class GitHub {
     });
   }
 
-  /** Call the REST API; `path` may contain `{repo}`. Returns parsed JSON, or undefined for 404 when allow404. */
-  async request<T = Record<string, unknown>>(
+  /** Call the REST API and return both HTTP status and parsed JSON (or undefined for 204 / allow404). */
+  async requestWithStatus<T = Record<string, unknown>>(
     method: string,
     path: string,
     body?: unknown,
     options: { allow404?: boolean; schema?: z.ZodType<T> } = {},
-  ): Promise<T | undefined> {
+  ): Promise<{ status: number; data: T | undefined }> {
     const resolved = this.#resolvePath(path);
     const res = await this.raw(method, path, body !== undefined ? { body } : {});
-    if (res.status === 404 && options.allow404) return undefined;
+    if (res.status === 404 && options.allow404) return { status: 404, data: undefined };
     if (!res.ok) {
       const rawText = await res.text().catch(() => "");
       const safeBody = this.#redact(rawText);
@@ -117,10 +139,56 @@ export class GitHub {
         res.headers,
       );
     }
-    if (res.status === 204) return undefined;
+    if (res.status === 204) return { status: 204, data: undefined };
     const text = await res.text();
     if (options.schema) {
-      return parseJson(text, options.schema, `GitHub ${method} ${path}`);
+      return { status: res.status, data: parseJson(text, options.schema, `GitHub ${method} ${path}`) };
+    }
+    return { status: res.status, data: (text ? JSON.parse(text) : undefined) as T };
+  }
+
+  /** Call the REST API; `path` may contain `{repo}`. Returns parsed JSON, or undefined for 404 when allow404. */
+  async request<T = Record<string, unknown>>(
+    method: string,
+    path: string,
+    body?: unknown,
+    options: { allow404?: boolean; schema?: z.ZodType<T> } = {},
+  ): Promise<T | undefined> {
+    const { data } = await this.requestWithStatus(method, path, body, options);
+    return data;
+  }
+
+  /** Upload raw binary bytes to an absolute GitHub upload URL and parse the JSON response. */
+  async uploadBinary<T = Record<string, unknown>>(
+    url: string,
+    data: Uint8Array,
+    options: { contentType?: string; schema?: z.ZodType<T> } = {},
+  ): Promise<T> {
+    const res = await this.#fetch(url, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${this.#token()}`,
+        Accept: "application/vnd.github+json",
+        "User-Agent": "agenthaul",
+        "Content-Type": options.contentType ?? "application/octet-stream",
+      },
+      body: data,
+    });
+    if (!res.ok) {
+      const rawText = await res.text().catch(() => "");
+      const safeBody = this.#redact(rawText);
+      const safeUrl = new URL(url);
+      safeUrl.search = "";
+      throw new GitHubHttpError(
+        `GitHub POST ${safeUrl.toString()} failed (${res.status}): ${safeBody.slice(0, 300)}`,
+        res.status,
+        safeBody,
+        res.headers,
+      );
+    }
+    const text = await res.text();
+    if (options.schema) {
+      return parseJson(text, options.schema, `GitHub POST ${new URL(url).pathname}`);
     }
     return (text ? JSON.parse(text) : undefined) as T;
   }

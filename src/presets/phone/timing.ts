@@ -12,7 +12,7 @@ type Stage =
   | "VM create" | "first exec (KVM)" | "snapshot lookup" | "Quick Boot" | "emulator stop"
   | "cold boot" | "AVD locks" | "boot UI" | "Expo Go check" | "Expo Go install" | "prepare" | "actions"
   | "Maestro setup" | "Maestro startup" | "Maestro flow" | "download" | "logcat"
-  | "publish" | "PR comment" | "cleanup" | "keep phone";
+  | "publish" | "PR comment" | "PR artifact" | "cleanup" | "keep phone";
 
 interface Outcome {
   failed?: boolean;

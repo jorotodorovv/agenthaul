@@ -1,7 +1,7 @@
 import type * as SDK from "./sdk.js";
 import type { AgenthaulConfig, IosConfig, PhoneConfig } from "./config.js";
 import { phoneAt } from "./presets/phone/index.js";
-import { githubBranchSink, localSink, s3Sink } from "./sinks/index.js";
+import { githubBranchSink, githubPrArtifactSink, localSink, s3Sink } from "./sinks/index.js";
 import { githubActions } from "./runners/github-actions.js";
 import { codemagic } from "./runners/codemagic.js";
 
@@ -23,6 +23,7 @@ async function provider(spec: SDK.Provider) {
 function sink(spec: SDK.Sink) {
   switch (spec.kind) {
     case "github": return githubBranchSink(spec.options);
+    case "github-pr-artifact": return githubPrArtifactSink(spec.options);
     case "local": return localSink(spec.options);
     case "s3": return s3Sink(spec.options);
     default: return unsupported("sink");

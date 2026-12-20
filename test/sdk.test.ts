@@ -12,7 +12,11 @@ test("SDK configs resolve built-ins and preserve callbacks and tool schemas", as
     run: { machine: { provider: sdk.ssh({ hosts: [{ host: "example.org" }] }) } },
     phone: { machine: { provider: sdk.freestyle() }, expoGo: { sdk: ({ root }) => root } },
     ios: { runner: sdk.githubActions(), runners: { mac: sdk.codemagic() } },
-    sinks: { default: sdk.githubBranchSink(), files: sdk.localSink({ dir: "output" }) },
+    sinks: {
+      default: sdk.githubBranchSink(),
+      artifacts: sdk.githubPrArtifactSink({ name: "Visual Evidence" }),
+      files: sdk.localSink({ dir: "output" }),
+    },
     tools: {
       echo: sdk.defineTool({
         description: "Echo a project value",
@@ -29,6 +33,8 @@ test("SDK configs resolve built-ins and preserve callbacks and tool schemas", as
   expect(config.phone?.expoGo?.sdk(ctx)).toBe(ctx.root);
   expect(config.ios?.runners?.mac?.name).toBe("codemagic");
   expect(config.sinks?.default?.put).toBeFunction();
+  expect(config.sinks?.artifacts?.name).toBe("github-pr-artifact");
+  expect(config.sinks?.artifacts?.publishPr).toBeFunction();
   const tool = config.tools!.echo!;
   expect(await runCustomTool(tool, { message: "hi" }, ctx)).toEqual(["HI", "/repo", "function"]);
   await expect(runCustomTool(tool, {}, ctx)).rejects.toThrow("message");
