@@ -20,7 +20,7 @@ import { runCheck } from "../presets/check.js";
 import { Phone, PhoneActStepSchema, phoneAt, phoneUp, type PhoneShot } from "../presets/phone/index.js";
 import { phoneVerify } from "../presets/phone/verify.js";
 import { runRemote } from "../presets/run.js";
-import { commentOnPr, jobSummary, markdownTable, parseArtifactArg, upload, type Artifact } from "../reporters/index.js";
+import { jobSummary, markdownTable, parseArtifactArg, publishPrReport, upload, type Artifact } from "../reporters/index.js";
 import { localSink } from "../sinks/index.js";
 
 const DEFAULT_JOB_WAIT_SECONDS = 60;
@@ -691,15 +691,19 @@ export class McpServer extends SdkServer {
         }),
       ]);
       const publishSchema = z.object({
-        markdown: z.string().regex(/\S/).optional().describe("Finished PR comment with uploaded URLs. Supply pr and omit files and dir."),
+        markdown: z.string().regex(/\S/).optional().describe("Finished PR comment or PR artifact body with uploaded URLs. Supply pr and omit files and dir."),
         files: z.array(publishFileSchema).min(1).optional(),
         dir: text.exactOptional(),
         ...publishFields,
         updateComment: z.boolean().optional(),
+        uploadOnly: z
+          .boolean()
+          .optional()
+          .describe("Upload files and return their URLs without posting a PR comment or PR artifact yet (useful with githubPrArtifactSink before posting custom markdown)."),
       });
       this.#register(
         "agenthaul_publish",
-        "Upload files and optionally comment as a table. For a custom layout, upload without pr, then post the finished markdown with pr.",
+        "Upload files and optionally publish as a PR comment table or GitHub PR artifact (when the sink is githubPrArtifactSink). For a custom layout, upload without pr (or with pr and uploadOnly: true for PR-scoped sinks), then post the finished markdown with pr.",
         publishSchema,
         async (args, { progress }) => {
           const title = args.title ?? "Screenshots";
@@ -707,19 +711,41 @@ export class McpServer extends SdkServer {
             ...this.#options.github,
             ...(args.updateComment ? { update: true, marker: `<!-- agenthaul:publish:${title} -->` } : {}),
           };
+          const sinkName = args.sink ?? "default";
+          const sink =
+            config.sinks?.[sinkName] ?? (sinkName === "default" ? localSink({ dir: resolve(ctx.root, "agenthaul-published") }) : undefined);
           if (args.markdown !== undefined) {
             if (args.pr === undefined || args.files || args.dir) {
               return jsonText({ ok: false, error: 'Use "markdown" with "pr" and without "files" or "dir".' }, true);
             }
-            const prCommentUrl = await commentOnPr(args.pr, args.markdown, commentOptions);
-            return jsonText({ ok: true, markdown: args.markdown, prCommentUrl });
+            if (!sink) {
+              return jsonText({ ok: false, error: `No sink named ${sinkName} in the config.` }, true);
+            }
+            const report = await publishPrReport(
+              sink,
+              {
+                pr: args.pr,
+                body: args.markdown,
+                ...(args.title !== undefined ? { title: args.title } : {}),
+              },
+              commentOptions,
+            );
+            if (report.kind === "artifact") {
+              return jsonText({
+                ok: true,
+                sink: sinkName,
+                markdown: args.markdown,
+                prArtifactUrl: report.url,
+                artifactNumber: report.number,
+                artifactName: report.name,
+                created: report.created,
+              });
+            }
+            return jsonText({ ok: true, markdown: args.markdown, prCommentUrl: report.url });
           }
           if (!args.files?.length && !args.dir) {
             return jsonText({ ok: false, error: 'Provide at least one of "files" or "dir".' }, true);
           }
-          const sinkName = args.sink ?? "default";
-          const sink =
-            config.sinks?.[sinkName] ?? (sinkName === "default" ? localSink({ dir: resolve(ctx.root, "agenthaul-published") }) : undefined);
           if (!sink) {
             return jsonText({ ok: false, error: `No sink named ${sinkName} in the config.` }, true);
           }
@@ -729,15 +755,40 @@ export class McpServer extends SdkServer {
           }
           const prefix = args.prefix ?? (args.pr !== undefined ? `pr-${args.pr}` : "uploads");
           progress.emit(`Uploading ${items.length} file(s) to sink "${sinkName}"...`);
-          const published = await upload(sink, items, prefix);
+          const published = await upload(sink, items, prefix, args.pr !== undefined ? { pr: args.pr } : undefined);
           const markdown = markdownTable(published, title);
           let prCommentUrl: string | undefined;
-          if (args.pr !== undefined) {
-            progress.emit(`${args.updateComment ? "Updating" : "Posting"} comment on PR #${args.pr}...`);
-            prCommentUrl = await commentOnPr(args.pr, markdown, commentOptions);
-            log(`Commented: ${prCommentUrl}`);
+          let prArtifactUrl: string | undefined;
+          let artifactNumber: number | undefined;
+          let artifactName: string | undefined;
+          let created: boolean | undefined;
+          if (args.pr !== undefined && !args.uploadOnly) {
+            progress.emit(
+              sink.publishPr
+                ? `Publishing PR artifact on PR #${args.pr}...`
+                : `${args.updateComment ? "Updating" : "Posting"} comment on PR #${args.pr}...`,
+            );
+            const report = await publishPrReport(
+              sink,
+              {
+                pr: args.pr,
+                body: markdown,
+                ...(args.title !== undefined ? { title: args.title } : {}),
+              },
+              commentOptions,
+            );
+            if (report.kind === "artifact") {
+              prArtifactUrl = report.url;
+              artifactNumber = report.number;
+              artifactName = report.name;
+              created = report.created;
+              log(`Published PR artifact: ${prArtifactUrl}`);
+            } else {
+              prCommentUrl = report.url;
+              log(`Commented: ${prCommentUrl}`);
+            }
           }
-          const addedJobSummary = jobSummary(markdown);
+          const addedJobSummary = args.uploadOnly ? false : jobSummary(markdown);
           if (addedJobSummary) log("Added to the GitHub job summary.");
           return jsonText({
             ok: true,
@@ -746,6 +797,7 @@ export class McpServer extends SdkServer {
             published,
             markdown,
             prCommentUrl,
+            ...(prArtifactUrl !== undefined ? { prArtifactUrl, artifactNumber, artifactName, created } : {}),
             jobSummary: addedJobSummary,
           });
         },

@@ -16,7 +16,7 @@ import {
   type McpServerOptions,
   type McpToolResult,
 } from "../src/mcp/server.js";
-import { localSink } from "../src/sinks/index.js";
+import { githubPrArtifactSink, localSink } from "../src/sinks/index.js";
 import { connectMcp, listTools, FAKE_PNG, fakePhoneProvider, gitRepo, localProvider, tempDir } from "./helpers.js";
 
 type JsonRpcResponse = SdkResponse & { result?: unknown; error?: { code: number; message: string } };
@@ -1344,6 +1344,119 @@ describe("MCP new tools: agenthaul_phone_maestro, agenthaul_publish, agenthaul_u
         expect(((await client.waitResponse(6 + i)).result as McpToolResult).isError).toBe(true);
       }
       expect(githubCalls).toHaveLength(calls);
+    } finally {
+      await client.close();
+    }
+  });
+
+  test("agenthaul_publish publishes attachments and reports to GitHub PR Artifacts tab", async () => {
+    const root = tempDir("agenthaul-mcp-pr-artifact-");
+    writeFileSync(join(root, "before.png"), FAKE_PNG);
+    writeFileSync(join(root, "after.png"), FAKE_PNG);
+
+    let assetSeq = 0;
+    const publishedArtifacts: Array<{ name: string; body: string; commit_oid?: string }> = [];
+    const fakeGitHubFetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      const req = input instanceof Request ? input : new Request(String(input), init);
+      if (req.method === "GET" && req.url === "https://api.github.com/repos/acme/app/pulls/55") {
+        return new Response(JSON.stringify({ head: { sha: "deadbeef" }, base: { repo: { id: 77 } } }), { status: 200 });
+      }
+      if (req.method === "POST" && req.url === "https://api.github.com/repositories/77/pulls/55/artifacts/attachment-uploads") {
+        return new Response(JSON.stringify({ upload_token: `tok-${assetSeq + 1}` }), { status: 201 });
+      }
+      if (req.method === "POST" && req.url.startsWith("https://uploads.github.com/user-attachments/assets?")) {
+        assetSeq++;
+        return new Response(JSON.stringify({ url: `https://github.com/user-attachments/assets/a-${assetSeq}` }), { status: 201 });
+      }
+      if (req.method === "PUT" && req.url.startsWith("https://api.github.com/repos/acme/app/pulls/55/artifacts/")) {
+        const parsed = (await req.json()) as { body: string; commit_oid?: string };
+        const name = decodeURIComponent(req.url.split("/").at(-1)!);
+        publishedArtifacts.push({ name, ...parsed });
+        return new Response(JSON.stringify({ number: 2, name, type: "generic" }), { status: publishedArtifacts.length === 1 ? 201 : 200 });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const config: AgenthaulConfig = {
+      sinks: {
+        default: githubPrArtifactSink({ repo: "acme/app", token: "gh-test", fetch: fakeGitHubFetch }),
+      },
+    };
+
+    const client = startStdioClient(config, root);
+    try {
+      // 1. Upload attachments only (for custom markdown layout)
+      client.send({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "agenthaul_publish",
+          arguments: { files: ["before.png", "after.png"], pr: 55, uploadOnly: true },
+        },
+      });
+      const uploadRes = (await client.waitResponse(1)).result as McpToolResult;
+      expect(uploadRes.isError).toBeUndefined();
+      const uploadBody = JSON.parse((uploadRes.content[0] as { text: string }).text) as {
+        published: Array<{ url: string }>;
+        prArtifactUrl?: string;
+      };
+      expect(uploadBody.published.map((p) => p.url)).toEqual([
+        "https://github.com/user-attachments/assets/a-1",
+        "https://github.com/user-attachments/assets/a-2",
+      ]);
+      expect(uploadBody.prArtifactUrl).toBeUndefined();
+      expect(publishedArtifacts).toHaveLength(0);
+
+      // 2. Publish custom Markdown to the PR Artifacts tab
+      const customMd = `| Before | After |\n| --- | --- |\n| ![](${uploadBody.published[0]!.url}) | ![](${uploadBody.published[1]!.url}) |`;
+      client.send({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "agenthaul_publish",
+          arguments: { pr: 55, title: "Visual Diff", markdown: customMd },
+        },
+      });
+      const customRes = (await client.waitResponse(2)).result as McpToolResult;
+      expect(customRes.isError).toBeUndefined();
+      const customBody = JSON.parse((customRes.content[0] as { text: string }).text) as {
+        prArtifactUrl: string;
+        artifactNumber: number;
+        artifactName: string;
+        created: boolean;
+      };
+      expect(customBody).toMatchObject({
+        prArtifactUrl: "https://github.com/acme/app/pull/55/artifacts/2",
+        artifactNumber: 2,
+        artifactName: "Visual Diff",
+        created: true,
+      });
+      expect(publishedArtifacts).toHaveLength(1);
+      expect(publishedArtifacts[0]!.body).toBe(customMd);
+      expect(publishedArtifacts[0]!.commit_oid).toBe("deadbeef");
+
+      // 3. One-step upload + publish table updates the PR artifact
+      client.send({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: {
+          name: "agenthaul_publish",
+          arguments: { files: ["after.png::Fixed layout"], pr: 55, title: "Visual Diff" },
+        },
+      });
+      const oneStepRes = (await client.waitResponse(3)).result as McpToolResult;
+      expect(oneStepRes.isError).toBeUndefined();
+      const oneStepBody = JSON.parse((oneStepRes.content[0] as { text: string }).text) as {
+        prArtifactUrl: string;
+        created: boolean;
+      };
+      expect(oneStepBody.prArtifactUrl).toBe("https://github.com/acme/app/pull/55/artifacts/2");
+      expect(oneStepBody.created).toBe(false);
+      expect(publishedArtifacts).toHaveLength(2);
+      expect(publishedArtifacts[1]!.body).toContain("Fixed layout");
     } finally {
       await client.close();
     }

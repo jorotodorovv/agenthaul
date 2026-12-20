@@ -397,6 +397,7 @@ For a custom screenshot report, give the [agent skill](skills/agenthaul/SKILL.md
 
 | Sink | Notes |
 |---|---|
+| `githubPrArtifactSink({ name?, type? })` | Commit-linked Markdown/HTML galleries in the GitHub PR Artifacts tab with native image (≤10 MiB) and video (≤100 MiB) attachments, no orphan branch. Preview feature; keep branch or S3 sinks as fallback. |
 | `githubBranchSink({ branch })` | A branch with no shared history, so images never bloat `main`. On a private repository only people with access see them. |
 | `s3Sink({ endpoint, bucket, accessKeyId, secretAccessKey, publicUrl? })` | Cloudflare R2, AWS S3, Backblaze B2, Tigris, Supabase Storage, MinIO. agenthaul never makes objects public; set `publicUrl` to a domain you control. |
 | `localSink({ dir })` | A folder. The default when no sink is configured. |

@@ -7,7 +7,7 @@ import { makeCtx, validateConfig, type AgenthaulConfig, type PhoneConfig } from 
 import { Machine } from "../src/core/machine.js";
 import { Phone, phoneUp } from "../src/presets/phone/index.js";
 import { phoneVerify } from "../src/presets/phone/verify.js";
-import { localSink } from "../src/sinks/index.js";
+import { githubPrArtifactSink, localSink } from "../src/sinks/index.js";
 import { FAKE_PNG, fakePhoneProvider, tempDir } from "./helpers.js";
 
 describe("phone.prepare", () => {
@@ -259,6 +259,52 @@ describe("phoneVerify", () => {
     expect(existsSync(join(outDir, "act-shot.png"))).toBe(true);
     expect(existsSync(join(outDir, "01-home.png"))).toBe(true);
     expect(readFileSync(join(outDir, "01-home.png"))).toEqual(Buffer.from(FAKE_PNG));
+  });
+
+  test("publishes to PR Artifacts tab when sink is githubPrArtifactSink", async () => {
+    const root = tempDir("agenthaul-verify-pr-artifact-");
+    mkdirSync(join(root, ".maestro"), { recursive: true });
+    writeFileSync(join(root, ".maestro/01-smoke.yaml"), "appId: ${APP_ID}\n");
+    const fake = fakePhoneProvider({ maestroExitCode: 0, maestroShots: ["01-home.png"] });
+
+    let publishedBody = "";
+    const fakeFetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      const req = input instanceof Request ? input : new Request(String(input), init);
+      if (req.method === "GET" && req.url.endsWith("/pulls/88")) {
+        return new Response(JSON.stringify({ head: { sha: "feedface" }, base: { repo: { id: 123 } } }), { status: 200 });
+      }
+      if (req.method === "POST" && req.url.endsWith("/attachment-uploads")) {
+        return new Response(JSON.stringify({ upload_token: "grant-1" }), { status: 201 });
+      }
+      if (req.method === "POST" && req.url.startsWith("https://uploads.github.com/user-attachments/assets?")) {
+        return new Response(JSON.stringify({ url: "https://github.com/user-attachments/assets/shot-1" }), { status: 201 });
+      }
+      if (req.method === "PUT" && req.url.endsWith("/pulls/88/artifacts/Android%20Smoke")) {
+        publishedBody = ((await req.json()) as { body: string }).body;
+        return new Response(JSON.stringify({ number: 4, name: "Android Smoke", type: "generic" }), { status: 201 });
+      }
+      return new Response("unexpected", { status: 500 });
+    }) as typeof fetch;
+
+    const config: AgenthaulConfig = {
+      phone: { machine: { provider: fake.provider, from: "snap-1", lifetimeMinutes: 20 } },
+      sinks: {
+        default: githubPrArtifactSink({ repo: "me/app", token: "t", fetch: fakeFetch }),
+      },
+    };
+
+    const r = await phoneVerify(config, makeCtx(root), {
+      flow: ".maestro/01-smoke.yaml",
+      pr: 88,
+      title: "Android Smoke",
+    });
+
+    expect(r.ok).toBe(true);
+    expect(r.published).toHaveLength(1);
+    expect(r.published![0]!.url).toBe("https://github.com/user-attachments/assets/shot-1");
+    expect(r.prArtifactUrl).toBe("https://github.com/me/app/pull/88/artifacts/4");
+    expect(r.prCommentUrl).toBeUndefined();
+    expect(publishedBody).toContain("https://github.com/user-attachments/assets/shot-1");
   });
 
   test("guarantees VM destroy on prepare failure", async () => {

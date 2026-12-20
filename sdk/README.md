@@ -31,6 +31,6 @@ export default defineConfig({
 Run `agenthaul check test` or `agenthaul tool greet --json '{"name":"Sam"}'`.
 Use Node 22.18+ with type stripping or Bun for TypeScript configs. Use explicit extensions for relative imports under Node.
 
-Import built-in factories from this package, including `freestyle`, `modal`, `codespaces`, `ssh`, `githubActions`, `codemagic`, `localSink`, `githubBranchSink` and `s3Sink`. They describe the configuration. The runtime supplies the implementations. Custom tools can call `await ctx.phone.attach(id)` and should close the connection with `await phone.machine.close()` in a `finally` block.
+Import built-in factories from this package, including `freestyle`, `modal`, `codespaces`, `ssh`, `githubActions`, `codemagic`, `localSink`, `githubBranchSink`, `githubPrArtifactSink` and `s3Sink`. They describe the configuration. The runtime supplies the implementations. Custom tools can call `await ctx.phone.attach(id)` and should close the connection with `await phone.machine.close()` in a `finally` block.
 
 The SDK emits config format 1. Upgrade the global runtime if it reports an unsupported format. Repositories using custom provider implementations or the programmatic runtime API can continue installing `agenthaul` locally.

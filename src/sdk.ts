@@ -11,7 +11,7 @@ import type { SshOptions } from "./providers/ssh.js";
 import type { CodemagicOptions } from "./runners/codemagic.js";
 import type { GitHubActionsOptions } from "./runners/github-actions.js";
 import type { GitHubOptions } from "./core/github.js";
-import type { S3Options } from "./sinks/index.js";
+import type { GitHubPrArtifactOptions, S3Options } from "./sinks/index.js";
 
 export { fromEnv } from "./core/env.js";
 export type { Ctx } from "./config.js";
@@ -24,12 +24,13 @@ export const ssh = (options: SshOptions) => ({ kind: "ssh", options } as const);
 export const codemagic = (options: CodemagicOptions = {}) => ({ kind: "codemagic", options } as const);
 export const githubActions = (options: GitHubActionsOptions = {}) => ({ kind: "github-actions", options } as const);
 export const githubBranchSink = (options: GitHubOptions & { branch?: string } = {}) => ({ kind: "github", options } as const);
+export const githubPrArtifactSink = (options: GitHubPrArtifactOptions = {}) => ({ kind: "github-pr-artifact", options } as const);
 export const localSink = (options: { dir: string }) => ({ kind: "local", options } as const);
 export const s3Sink = (options: S3Options) => ({ kind: "s3", options } as const);
 
 export type Provider = ReturnType<typeof instabox | typeof freestyle | typeof modal | typeof codespaces | typeof ssh>;
 export type Runner = ReturnType<typeof codemagic | typeof githubActions>;
-export type Sink = ReturnType<typeof githubBranchSink | typeof localSink | typeof s3Sink>;
+export type Sink = ReturnType<typeof githubBranchSink | typeof githubPrArtifactSink | typeof localSink | typeof s3Sink>;
 type Machine = (Omit<EphemeralSpec, "provider"> | Omit<PersistentSpec, "provider">) & { provider: Provider };
 export type CheckConfig = Omit<Runtime.CheckConfig, "machine"> & { machine: Machine };
 export type RunConfig = Omit<Runtime.RunConfig, "machine"> & { machine: Machine };
