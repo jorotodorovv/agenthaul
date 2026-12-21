@@ -1,6 +1,6 @@
 {
   "name": "@agenthaul/sdk",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Typed project configuration for the Agenthaul CLI and MCP server",
   "type": "module",
   "license": "MIT",
