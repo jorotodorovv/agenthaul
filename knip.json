@@ -3,13 +3,14 @@
   "entry": [
     "src/index.ts",
     "dashboard/src/index.ts",
+    "dashboard/src/ui/main.tsx",
     "src/sdk.ts",
     "src/providers/*.ts",
     "src/runners/*.ts",
     "examples/*.ts",
     "conformance/vitest.config.ts"
   ],
-  "project": ["dashboard/src/**/*.ts", "src/**/*.ts", "test/**/*.ts", "conformance/**/*.ts", "examples/**/*.ts"],
+  "project": ["dashboard/src/**/*.{ts,tsx}", "src/**/*.ts", "test/**/*.ts", "conformance/**/*.ts", "examples/**/*.ts"],
   "vitest": {
     "entry": ["conformance/**/*.test.ts"]
   }
