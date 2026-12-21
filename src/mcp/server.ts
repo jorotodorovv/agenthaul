@@ -1,5 +1,5 @@
 import { records, track } from "./history.js";
-import { jobOwner, reserve } from "./slots.js";
+import { jobOwner, releasePhones, reserve } from "./slots.js";
 import { iosRun } from "../presets/ios.js";
 import { observer } from "../core/telemetry.js";
 import { randomUUID } from "node:crypto";
@@ -18,6 +18,7 @@ import { errorMessage, parseJson } from "../core/json.js";
 import { log } from "../core/log.js";
 import { acquire, type Machine } from "../core/machine.js";
 import { probe } from "../core/probe.js";
+import { isNotFound } from "../core/provider.js";
 import { reap } from "../core/reaper.js";
 import { summarizeUsage } from "../core/usage.js";
 import { runCheck } from "../presets/check.js";
@@ -297,8 +298,14 @@ export class McpServer extends SdkServer {
     }
   }
 
+  #releasePhone(id: string) {
+    this.#activePhones.delete(id);
+    this.#releases.get(id)?.();
+    this.#releases.delete(id);
+  }
+
   #recordJobStage(job: BackgroundJob, message: string, isDetail: boolean): void {
-    if (!isDetail) observer.getStore()?.line("stage", message);
+    if (!isDetail) observer.getStore()?.line?.("stage", message);
     const cleaned = message.trim().slice(0, 200);
     if (!cleaned) return;
     job.stage = cleaned;
@@ -472,7 +479,7 @@ export class McpServer extends SdkServer {
             ...syncOptions(args.skipSecretScan),
             ...job,
             onOutput: (output) => {
-              if (!observer.getStore()) process.stderr.write(output);
+              if (!observer.getStore()?.line) process.stderr.write(output);
               for (const line of output.split(/\r?\n/)) {
                 const trimmed = line.trim();
                 if (!trimmed || line.startsWith("    ")) continue;
@@ -516,7 +523,7 @@ export class McpServer extends SdkServer {
             ...job,
             onLine: (line) => {
               lines.push(line);
-              if (!observer.getStore()) process.stderr.write(`${line}\n`);
+              if (!observer.getStore()?.line) process.stderr.write(`${line}\n`);
               progress.detail(line);
             },
           });
@@ -614,14 +621,23 @@ export class McpServer extends SdkServer {
             return jsonText({ ok: false, error: 'Missing required "id" for action "down".' }, true);
           }
           const id = args.id;
-          return usePhone(id, job.signal, async phone => {
-            progress.emit(`Destroying cloud phone (${id})...`);
-            await phone.machine.destroy();
-            this.#activePhones.delete(id);
-            this.#releases.get(id)?.();
-            this.#releases.delete(id);
-            return jsonText({ ok: true, action: "down", id });
-          });
+          try {
+            return await usePhone(id, job.signal, async phone => {
+              progress.emit(`Destroying cloud phone (${id})...`);
+              await phone.machine.destroy();
+              this.#releasePhone(id);
+              releasePhones([id]);
+              return jsonText({ ok: true, action: "down", id });
+            });
+          } catch (error) {
+            if (isNotFound(error)) {
+              const tracked = this.#releases.has(id) || this.#activePhones.has(id);
+              this.#releasePhone(id);
+              releasePhones([id]);
+              if (tracked) return jsonText({ ok: true, action: "down", id });
+            }
+            throw error;
+          }
         },
         true,
       );
@@ -824,6 +840,15 @@ export class McpServer extends SdkServer {
         async (args, { progress }) => {
           progress.emit(args.dryRun ? "Listing agenthaul machines..." : "Reaping agenthaul machines...");
           const r = await reap(config, args);
+          const phoneProvider = config.phone?.machine.provider.name;
+          if (!args.dryRun && phoneProvider) {
+            const gone = new Set([
+              ...r.deleted.filter((m) => m.provider === phoneProvider).map((m) => m.id),
+              ...r.prunedSessions.filter((s) => s.provider === phoneProvider).map((s) => s.machineId),
+            ]);
+            for (const id of gone) this.#releasePhone(id);
+            releasePhones([...gone]);
+          }
           if (process.env.AGENTHAUL_RUN_SCOPE && args.dryRun) {
             const phone = config.phone;
             const image = phone?.image;
@@ -936,6 +961,8 @@ export class McpServer extends SdkServer {
       const destroyMachine = async (machine: Machine): Promise<void> => {
         try {
           await machine.destroy();
+          this.#releases.get(machine.id)?.();
+          this.#releases.delete(machine.id);
         } catch (error) {
           log(`Failed to destroy machine ${machine.id}: ${errorMessage(error)}`);
         }

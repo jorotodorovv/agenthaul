@@ -2,25 +2,52 @@ import { existsSync, readFileSync } from "node:fs";
 import { appendLog, insertRun, type Run } from "./store.js";
 import type { Dashboard, DashboardHost } from "../../src/mcp/dashboard.js";
 
-function redactor(root: string, { envFiles, parseEnvFile, scanContent }: DashboardHost) {
+interface SecretRedactor {
+  clean(line: string): string;
+  multiline: readonly (readonly string[])[];
+}
+
+function redactor(root: string, { envFiles, parseEnvFile, scanContent }: DashboardHost): SecretRedactor {
   const secrets = Object.entries(process.env)
     .filter(([name]) => /secret|password|token|key|credential|auth/i.test(name))
     .map(([, value]) => value);
   for (const file of envFiles(root)) {
     if (existsSync(file)) secrets.push(...Object.values(parseEnvFile(readFileSync(file, "utf8"))));
   }
-  const values = [...new Set(secrets.filter((s): s is string => !!s))].sort((a, b) => b.length - a.length);
-  return (line: string) => {
-    for (const value of values) line = line.replaceAll(value, "[redacted]");
-    line = line.replace(/Bearer\s+\S+|https?:\/\/[^\s/]+@|[?][^\s"]+/gi, "[redacted]");
-    return scanContent("output", line).length ? "[redacted]" : line;
+  const expanded = new Set<string>();
+  const multi = new Set<string>();
+  for (const raw of secrets) {
+    if (!raw) continue;
+    expanded.add(raw);
+    const normalized = raw.replace(/\r\n/g, "\n");
+    expanded.add(normalized);
+    const trimmed = normalized.replace(/^\n+|\n+$/g, "");
+    if (trimmed) expanded.add(trimmed);
+    for (const candidate of [normalized, trimmed]) {
+      if (candidate.includes("\n")) {
+        multi.add(candidate);
+        expanded.add(candidate.replaceAll("\n", "\r\n"));
+      }
+    }
+  }
+  const values = [...expanded].sort((a, b) => b.length - a.length);
+  const multiline = [...multi]
+    .sort((a, b) => b.length - a.length)
+    .map((s) => s.split("\n"));
+  return {
+    multiline,
+    clean(line: string) {
+      for (const value of values) line = line.replaceAll(value, "[redacted]");
+      line = line.replace(/Bearer\s+\S+|https?:\/\/[^\s/]+@|[?][^\s"]+/gi, "[redacted]");
+      return scanContent("output", line).length ? "[redacted]" : line;
+    },
   };
 }
 
 export const track: Dashboard["track"] = async (host, db, scope, id, tool, signal, cancellable, admit, fn) => {
   const root = process.cwd();
   const { git, observer } = host;
-  const clean = redactor(root, host);
+  const { clean, multiline } = redactor(root, host);
   let offset = 0;
   const run: Run = {
     id,
@@ -67,17 +94,95 @@ export const track: Dashboard["track"] = async (host, db, scope, id, tool, signa
     }
     pending.length = 0;
   }
+  type BufferedLine = { at: string; text: string };
+  const buffers = new Map<string, { stream: string; step: string; lines: BufferedLine[] }>();
+  function emit(stream: string, step: string, at: string, message: string) {
+    const text = clean(message);
+    if (stream === "stage") {
+      db.run("INSERT INTO steps(run,at,name) VALUES(?,?,?)", id, Date.now(), text.slice(0, 200));
+    }
+    const label = clean(step);
+    pending.push({ stream, label, text: `${at} [${stream}] ${label} ${text}\n` });
+    if (stream === "stage" || pending.length >= 128) flush();
+    else timer ??= setTimeout(flush, 100);
+  }
+  function couldPrefixAt(lines: readonly BufferedLine[], i: number) {
+    const len = lines.length - i;
+    const head = lines[i];
+    if (!head) return false;
+    for (const parts of multiline) {
+      const firstPart = parts[0];
+      if (firstPart === undefined || len >= parts.length || !head.text.endsWith(firstPart)) continue;
+      let ok = true;
+      for (let m = 1; m < len; m++) {
+        if (lines[i + m]?.text !== parts[m]) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) return true;
+    }
+    return false;
+  }
+  function matchAt(lines: readonly BufferedLine[], i: number, parts: readonly string[]) {
+    if (i + parts.length > lines.length) return false;
+    const firstPart = parts[0];
+    const lastPart = parts[parts.length - 1];
+    if (firstPart === undefined || lastPart === undefined) return false;
+    if (!lines[i]?.text.endsWith(firstPart)) return false;
+    for (let m = 1; m < parts.length - 1; m++) {
+      if (lines[i + m]?.text !== parts[m]) return false;
+    }
+    return Boolean(lines[i + parts.length - 1]?.text.startsWith(lastPart));
+  }
+  function drainBuffer(entry: { stream: string; step: string; lines: BufferedLine[] }, final: boolean) {
+    const { stream, step, lines } = entry;
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (let i = 0; i < lines.length; i++) {
+        if (!final && couldPrefixAt(lines, i)) break;
+        for (const parts of multiline) {
+          if (!matchAt(lines, i, parts)) continue;
+          const first = lines[i];
+          const last = lines[i + parts.length - 1];
+          const firstPart = parts[0];
+          const lastPart = parts[parts.length - 1];
+          if (!first || !last || firstPart === undefined || lastPart === undefined) continue;
+          const before = first.text.slice(0, first.text.length - firstPart.length);
+          const after = last.text.slice(lastPart.length);
+          lines.splice(i, parts.length, { at: first.at, text: `${before}[redacted]${after}` });
+          changed = true;
+          break;
+        }
+        if (changed) break;
+      }
+    }
+    while (lines.length > 0) {
+      if (!final && couldPrefixAt(lines, 0)) break;
+      const item = lines.shift();
+      if (item) emit(stream, step, item.at, item.text);
+    }
+  }
   function line(stream: string, message: string, step = "") {
     if (failed || run.ended) return;
     try {
-      const text = clean(message);
-      if (stream === "stage") {
-        db.run("INSERT INTO steps(run,at,name) VALUES(?,?,?)", id, Date.now(), text.slice(0, 200));
+      const at = new Date().toISOString();
+      if (!multiline.length) {
+        emit(stream, step, at, message);
+        return;
       }
-      const label = clean(step);
-      pending.push({ stream, label, text: `${new Date().toISOString()} [${stream}] ${label} ${text}\n` });
-      if (stream === "stage" || pending.length >= 128) flush();
-      else timer ??= setTimeout(flush, 100);
+      const key = `${stream}\0${step}`;
+      let entry = buffers.get(key);
+      if (!entry) {
+        entry = { stream, step, lines: [] };
+        buffers.set(key, entry);
+      }
+      for (const part of message.replace(/\r\n/g, "\n").split("\n")) {
+        entry.lines.push({ at, text: part });
+      }
+      drainBuffer(entry, false);
+      if (!entry.lines.length) buffers.delete(key);
     } catch {
       failed = true;
     }
@@ -175,6 +280,14 @@ export const track: Dashboard["track"] = async (host, db, scope, id, tool, signa
     throw error;
   } finally {
     if (signal.aborted && !(tool === "agenthaul_ios_run" && run.machine)) run.status = "cancelled";
+    for (const entry of buffers.values()) {
+      try {
+        drainBuffer(entry, true);
+      } catch {
+        failed = true;
+      }
+    }
+    buffers.clear();
     flush();
     run.ended = Date.now();
     update();

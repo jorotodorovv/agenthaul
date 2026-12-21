@@ -671,6 +671,7 @@
     const $ = (id) => document.getElementById(id);
     let offset = 0,
       logId,
+      logSerial = 0,
       reading = false;
     let token = "",
       data,
@@ -1088,24 +1089,27 @@
     }
     async function readLog() {
       const id = selected;
-      if (!id || reading) return;
+      if (!id) return;
       if (logId !== id) {
         logId = id;
+        logSerial++;
         offset = 0;
         logText = "";
         filterLog();
       }
+      if (reading) return;
+      const reqSerial = logSerial;
       reading = true;
       try {
         const bytes = await (await request("/api/logs/" + id + "?offset=" + offset)).arrayBuffer();
-        if (selected === id) {
+        if (selected === id && reqSerial === logSerial) {
           offset += bytes.byteLength;
           logText += new TextDecoder().decode(bytes);
           filterLog();
         }
       } finally {
         reading = false;
-        if (selected !== id) readLog().catch(error);
+        if (selected && (selected !== id || reqSerial !== logSerial)) readLog().catch(error);
       }
     }
     function filterLog() {
@@ -1124,18 +1128,21 @@
       filterLog();
     };
     $("filter").oninput = filterLog;
-    $("filters").oninput = async (e) => {
-      if (e.target.id === "query") {
-        const n = ++serial,
-          q = e.target.value;
-        try {
-          const ids = q ? await (await request("/api/search?q=" + encodeURIComponent(q))).json() : null;
-          if (n !== serial) return;
-          matches = ids && new Set(ids);
-        } catch (err) {
-          error(err);
-        }
+    async function refreshSearch() {
+      const n = ++serial,
+        q = $("query").value.trim();
+      try {
+        const ids = q ? await (await request("/api/search?q=" + encodeURIComponent(q))).json() : null;
+        if (n !== serial) return;
+        matches = ids && new Set(ids);
+      } catch (err) {
+        if (n === serial) error(err);
+        return;
       }
+      render();
+    }
+    $("filters").oninput = async (e) => {
+      if (e.target.id === "query") return refreshSearch();
       render();
     };
     $("login").onsubmit = async (e) => {
@@ -1158,7 +1165,11 @@
             if (event.startsWith("data: ")) {
               data = JSON.parse(event.slice(6));
               draw();
-            } else if (selected) await readLog();
+              if ($("query").value.trim()) await refreshSearch();
+            } else {
+              if (selected) await readLog();
+              if ($("query").value.trim()) await refreshSearch();
+            }
         }
       } catch (err) {
         error(err);

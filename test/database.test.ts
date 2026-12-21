@@ -11,9 +11,11 @@ import {
   registerActiveSession,
   summarizeUsage,
 } from "../src/core/usage.js";
+import { track } from "../dashboard/src/history.js";
 import { RunStore, appendLog, insertRun } from "../dashboard/src/store.js";
+import { records } from "../src/mcp/history.js";
 import { startPool } from "../src/mcp/slots.js";
-import { tempDir } from "./helpers.js";
+import { gitRepo, tempDir } from "./helpers.js";
 
 test("the legacy ledger, markers and phone traces migrate once without changing the source", () => {
   const dir = tempDir(),
@@ -33,13 +35,22 @@ test("the legacy ledger, markers and phone traces migrate once without changing 
   const source = readFileSync(legacy, "utf8") + "garbled\n";
   writeFileSync(legacy, source);
   const trace = { runId: "trace", stage: "verify", at: startedAt, status: "start", elapsedMs: 0 };
-  const end = { ...trace, at: new Date().toISOString(), status: "failed", durationMs: 60000, elapsedMs: 60000 };
+  const end = {
+    ...trace,
+    at: new Date().toISOString(),
+    status: "failed",
+    durationMs: 60000,
+    elapsedMs: 60000,
+    unlockMs: 1234,
+  };
   writeFileSync(join(dir, "phone-timings.jsonl"), JSON.stringify(trace) + "\n" + JSON.stringify(end) + "\n");
   const db = openLedger(dbPath);
   const store = new RunStore(db, "a", dashboardHost);
   store.migrate(dir);
   store.migrate(dir);
   expect(readUsageLedger(dbPath)).toMatchObject({ skippedLines: 1, records: [{ sessionId: "session" }] });
+  const timingRows = db.all<{ record: string }>("SELECT record FROM phone_timings ORDER BY at,rowid").map((r) => JSON.parse(r.record));
+  expect(timingRows[1]).toMatchObject({ unlockMs: 1234 });
   expect(store.list()).toMatchObject([
     { status: "failed", tool: "phone_verify", root: "", stages: [{ status: "start" }, { durationMs: 60000 }] },
   ]);
@@ -131,6 +142,160 @@ test("unrelated and malformed files cannot become runs", () => {
   const store = new RunStore(openLedger(join(dir, "db.sqlite")), "test", dashboardHost);
   store.migrate(dir);
   expect(store.list()).toEqual([]);
+});
+
+test("malformed stage entries are skipped without aborting run import", () => {
+  const dir = tempDir();
+  const base = { root: dir, project: dir, tool: "check", status: "done", started: Date.now(), pid: process.pid };
+  writeFileSync(join(dir, "job-a.json"), JSON.stringify({ ...base, id: "job-a", stages: [null] }));
+  writeFileSync(join(dir, "job-b.json"), JSON.stringify({ ...base, id: "job-b", stages: [{ at: "bad", name: "x" }] }));
+  writeFileSync(join(dir, "job-c.json"), JSON.stringify({ ...base, id: "job-c", stages: [{ at: 1, name: "ok" }] }));
+  const db = openLedger(join(dir, "db.sqlite"));
+  const store = new RunStore(db, "test", dashboardHost);
+  store.migrate(dir);
+  expect(store.list().map((r) => r.id)).toEqual(["job-c"]);
+  expect(db.get<{ skipped: number }>("SELECT skipped FROM imports WHERE source=?", dir)?.skipped).toBe(2);
+});
+
+test("short and full searches fold uppercase non-ASCII in logs and details", () => {
+  const db = openLedger(join(tempDir(), "unicode.db"));
+  const store = new RunStore(db, "scope", dashboardHost);
+  insertRun(db, "scope", {
+    id: "job-1",
+    root: "/p",
+    project: "/p",
+    branch: "main",
+    sha: "1",
+    pid: process.pid,
+    cancellable: false,
+    started: 10,
+    status: "done",
+    stages: [],
+    tool: "test",
+    details: { error: "ΔΕΖ failure" },
+  });
+  insertRun(db, "scope", {
+    id: "job-2",
+    root: "/p",
+    project: "/p",
+    branch: "main",
+    sha: "2",
+    pid: process.pid,
+    cancellable: false,
+    started: 20,
+    status: "done",
+    stages: [],
+    tool: "test",
+  });
+  appendLog(db, "job-2", "stdout", "s", 0, "ΑΒΓ output\n");
+  expect(store.search("αβ")).toEqual(["job-2"]);
+  expect(store.search("ΑΒ")).toEqual(["job-2"]);
+  expect(store.search("αβγ")).toEqual(["job-2"]);
+  expect(store.search("δε")).toEqual(["job-1"]);
+  expect(store.search("δεζ")).toEqual(["job-1"]);
+});
+
+test("concurrent first-time database opens serialize validation and schema initialization", async () => {
+  const path = join(tempDir(), "race.db");
+  const script = `import { Database } from "./src/core/database.ts"; new Database(${JSON.stringify(path)});`;
+  const procs = Array.from({ length: 6 }, () => Bun.spawn([process.execPath, "-e", script], { stderr: "pipe" }));
+  const codes = await Promise.all(procs.map((p) => p.exited));
+  expect(codes).toEqual([0, 0, 0, 0, 0, 0]);
+});
+
+test("listActiveSessions returns empty array on unreadable or invalid SQLite database", () => {
+  const dir = tempDir();
+  const notADir = join(dir, "blocker");
+  writeFileSync(notADir, "file");
+  expect(listActiveSessions(join(notADir, "agenthaul.db"))).toEqual([]);
+  const corrupt = join(dir, "corrupt.db");
+  writeFileSync(corrupt, "not a sqlite file");
+  expect(listActiveSessions(corrupt)).toEqual([]);
+});
+
+test("history records retain accrued usage for expired active sessions until superseded", () => {
+  const dir = tempDir();
+  const dbPath = join(dir, "agenthaul.db");
+  const now = Date.now();
+  const startedAt = new Date(now - 90 * 60_000).toISOString();
+  const expiresAt = new Date(now - 30 * 60_000).toISOString();
+  registerActiveSession({
+    sessionId: "expired-1",
+    provider: "freestyle",
+    machineId: "vm-exp",
+    purpose: "check",
+    mode: "ephemeral",
+    startedAt,
+    expiresAt,
+    ledgerPath: dbPath,
+  });
+  const live = records(dbPath, "freestyle");
+  expect(live).toHaveLength(1);
+  expect(live[0]).toMatchObject({ sessionId: "expired-1", durationMs: 60 * 60_000, endedAt: expiresAt });
+  expect(live[0]!.units.machineMinutes).toBeCloseTo(60, 2);
+
+  // Terminal record supersedes the active estimate.
+  recordUsageSession({
+    sessionId: "expired-1",
+    provider: "freestyle",
+    machineId: "vm-exp",
+    purpose: "check",
+    mode: "ephemeral",
+    outcome: "reaped",
+    startedAt,
+    endedAt: expiresAt,
+    ledgerPath: dbPath,
+  });
+  const collapsed = summarizeUsage({ records: records(dbPath, "freestyle"), all: true });
+  expect(collapsed.totalSessions).toBe(1);
+  expect(collapsed.totalMachineMinutes).toBeCloseTo(60, 2);
+});
+
+test("dashboard tracker redacts multiline secrets split across streamed lines", async () => {
+  const repo = gitRepo(
+    { "index.ts": "export {};\n" },
+    {
+      ".env.local":
+        'PEM_KEY="-----BEGIN PRIVATE KEY-----\\nMIIE-sensitive-body-line-1\\nMIIE-sensitive-body-line-2\\n-----END PRIVATE KEY-----"\nSINGLE="top-secret-token-99"\n',
+    },
+  );
+  const db = openLedger(join(tempDir(), "redact.db"));
+  const store = new RunStore(db, "scope", dashboardHost);
+  const prevCwd = process.cwd();
+  process.chdir(repo);
+  try {
+    await track(
+      dashboardHost,
+      db,
+      "scope",
+      "job-redact",
+      "agenthaul_run",
+      new AbortController().signal,
+      false,
+      () => {},
+      async () => {
+        const obs = dashboardHost.observer.getStore()!;
+        obs.line?.("stdout", "before key", "cmd");
+        obs.line?.("stdout", "prefix -----BEGIN PRIVATE KEY-----", "cmd");
+        obs.line?.("stdout", "MIIE-sensitive-body-line-1", "cmd");
+        obs.line?.("stdout", "MIIE-sensitive-body-line-2", "cmd");
+        obs.line?.("stdout", "-----END PRIVATE KEY----- suffix", "cmd");
+        obs.line?.("stdout", "single top-secret-token-99 here", "cmd");
+        obs.line?.("stdout", "after key", "cmd");
+        return { content: [{ type: "text", text: JSON.stringify({ ok: true }) }] };
+      },
+    );
+  } finally {
+    process.chdir(prevCwd);
+  }
+  const output = Buffer.concat([...store.logs("job-redact", 0)]).toString("utf8");
+  expect(output).toContain("before key");
+  expect(output).toContain("prefix [redacted] suffix");
+  expect(output).toContain("single [redacted] here");
+  expect(output).toContain("after key");
+  expect(output).not.toContain("MIIE-sensitive-body-line-1");
+  expect(output).not.toContain("MIIE-sensitive-body-line-2");
+  expect(output).not.toContain("top-secret-token-99");
 });
 
 test("restarting imports late legacy writes without resurrecting consumed sessions", () => {

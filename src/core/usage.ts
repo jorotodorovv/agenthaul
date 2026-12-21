@@ -242,7 +242,7 @@ function sanitizeIdentifier(value: string, fallback: string): string {
 const timingSchema = z.object({
   runId: z.string().min(1), at: z.iso.datetime(), elapsedMs: z.number().nonnegative(),
   stage: z.string(), status: z.enum(["start","ok","failed"]), durationMs: z.number().optional(),
-  reason: z.string().optional(), adbMs: z.number().optional(), androidMs: z.number().optional(), networkMs: z.number().optional(),
+  reason: z.string().optional(), adbMs: z.number().optional(), androidMs: z.number().optional(), networkMs: z.number().optional(), unlockMs: z.number().optional(),
 });
 
 /** Reconcile legacy writers on each process start. Originals may still be in use. */
@@ -367,11 +367,24 @@ export function listActiveSessions(ledgerPath?: string, localInventory = false):
   const resolved = resolveLedgerPath(ledgerPath);
   if (!resolved) return [];
   if (isDatabase(resolved)) {
-    const db = openLedger(resolved);
-    const rows = localInventory
-      ? db.all<{ record: string }>("SELECT record FROM active_sessions WHERE authority=?", inventoryAuthority())
-      : db.all<{ record: string }>("SELECT record FROM active_sessions");
-    return rows.map(r => ActiveSessionSchema.parse(JSON.parse(r.record)));
+    try {
+      const db = openLedger(resolved);
+      const rows = localInventory
+        ? db.all<{ record: string }>("SELECT record FROM active_sessions WHERE authority=?", inventoryAuthority())
+        : db.all<{ record: string }>("SELECT record FROM active_sessions");
+      const sessions: ActiveSession[] = [];
+      for (const r of rows) {
+        try {
+          const parsed = ActiveSessionSchema.safeParse(JSON.parse(r.record));
+          if (parsed.success) sessions.push(parsed.data);
+        } catch {
+          // Ignore malformed marker rows.
+        }
+      }
+      return sessions;
+    } catch {
+      return [];
+    }
   }
   const dir = join(dirname(resolved), "sessions");
   if (!existsSync(dir)) return [];

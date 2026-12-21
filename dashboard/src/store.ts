@@ -60,6 +60,53 @@ export interface Run {
 type Timing = { runId: string; at: string; stage: string; status: string; durationMs?: number; reason?: string };
 type Row = { metadata: string; ended: number | null; status: string; stages: string };
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isValidStage(value: unknown): value is Run["stages"][number] {
+  if (!isPlainObject(value)) return false;
+  return (
+    typeof value.at === "number" &&
+    Number.isFinite(value.at) &&
+    typeof value.name === "string" &&
+    (value.durationMs === undefined || (typeof value.durationMs === "number" && Number.isFinite(value.durationMs))) &&
+    (value.status === undefined || typeof value.status === "string")
+  );
+}
+
+function isValidRun(value: unknown, file: string): value is Run {
+  if (!isPlainObject(value)) return false;
+  return (
+    typeof value.id === "string" &&
+    file === value.id + ".json" &&
+    typeof value.root === "string" &&
+    value.root.length > 0 &&
+    typeof value.project === "string" &&
+    value.project.length > 0 &&
+    typeof value.tool === "string" &&
+    value.tool.length > 0 &&
+    typeof value.status === "string" &&
+    value.status.length > 0 &&
+    typeof value.started === "number" &&
+    Number.isFinite(value.started) &&
+    typeof value.pid === "number" &&
+    Number.isSafeInteger(value.pid) &&
+    (value.ended === undefined || (typeof value.ended === "number" && Number.isFinite(value.ended))) &&
+    (value.provider === undefined || typeof value.provider === "string") &&
+    (value.branch === undefined || typeof value.branch === "string") &&
+    (value.sha === undefined || typeof value.sha === "string") &&
+    (value.machine === undefined || typeof value.machine === "string") &&
+    (value.cancellable === undefined || typeof value.cancellable === "boolean") &&
+    (value.owned === undefined || typeof value.owned === "boolean") &&
+    (value.files === undefined || (typeof value.files === "number" && Number.isFinite(value.files))) &&
+    (value.bytes === undefined || (typeof value.bytes === "number" && Number.isFinite(value.bytes))) &&
+    (value.details === undefined || isPlainObject(value.details)) &&
+    Array.isArray(value.stages) &&
+    value.stages.every(isValidStage)
+  );
+}
+
 export function insertRun(db: Database, scope: string, run: Run) {
   if (run.root) {
     db.run("INSERT OR IGNORE INTO projects VALUES(?)", run.project);
@@ -194,27 +241,18 @@ export class RunStore {
       let skipped = 0;
       for (const file of readdirSync(dir)) {
         if (!/^job-[a-f0-9-]+\.json$/.test(file)) continue;
-        let run: Run;
+        let parsed: unknown;
         try {
-          run = JSON.parse(readFileSync(join(dir, file), "utf8"));
+          parsed = JSON.parse(readFileSync(join(dir, file), "utf8"));
         } catch {
           skipped++;
           continue;
         }
-        if (
-          !run ||
-          file !== run.id + ".json" ||
-          !run.root ||
-          !run.project ||
-          !run.tool ||
-          !Array.isArray(run.stages) ||
-          !Number.isFinite(run.started) ||
-          !run.status ||
-          !Number.isSafeInteger(run.pid)
-        ) {
+        if (!isValidRun(parsed, file)) {
           skipped++;
           continue;
         }
+        const run = parsed;
         if (this.db.get("SELECT 1 FROM runs WHERE id=?", run.id)) continue;
         insertRun(this.db, this.scope, run);
         const log = join(dir, run.id + ".log");
@@ -307,21 +345,47 @@ export class RunStore {
   }
 
   search(q: string) {
-    // Quote FTS operators as literal text. Trigrams cannot match one- or two-character terms.
-    const short = Array.from(q).length < 3;
-    const match = short
-      ? "SELECT run FROM logs WHERE instr(lower(text),lower(?))"
-      : "SELECT logs.run FROM log_search JOIN logs ON logs.id=log_search.rowid WHERE log_search MATCH ?";
-    const query = short ? q : '"' + q.replaceAll('"', '""') + '"';
-    return this.db
-      .all<{ id: string }>(
-        `SELECT id FROM runs WHERE scope IN (?,'legacy') AND
-      (id IN (${match}) OR instr(lower(json_extract(metadata,'$.details')),lower(?))) ORDER BY started DESC`,
+    // Quote FTS operators as literal text. Trigrams cannot match one- or two-character terms,
+    // and SQLite lower() only folds ASCII, so fold case in JavaScript for details and short queries.
+    const needle = q.toLowerCase();
+    const runs = this.db.all<{ id: string; details: string | null }>(
+      "SELECT id, json_extract(metadata,'$.details') AS details FROM runs WHERE scope IN (?,'legacy') ORDER BY started DESC",
+      this.scope,
+    );
+    const matched = new Set<string>();
+    for (const run of runs) {
+      if (typeof run.details === "string" && run.details.toLowerCase().includes(needle)) matched.add(run.id);
+    }
+    if (Array.from(needle).length < 3) {
+      if (matched.size < runs.length) {
+        let cursor = 0;
+        for (;;) {
+          const rows = this.db.all<{ id: number; run: string; text: string }>(
+            `SELECT logs.id, logs.run, logs.text FROM logs JOIN runs ON runs.id=logs.run
+             WHERE runs.scope IN (?,'legacy') AND logs.id>? ORDER BY logs.id LIMIT 512`,
+            this.scope,
+            cursor,
+          );
+          if (!rows.length) break;
+          for (const row of rows) {
+            cursor = row.id;
+            if (!matched.has(row.run) && row.text.toLowerCase().includes(needle)) matched.add(row.run);
+          }
+          if (rows.length < 512 || matched.size >= runs.length) break;
+        }
+      }
+    } else {
+      const query = '"' + needle.replaceAll('"', '""') + '"';
+      for (const row of this.db.all<{ id: string }>(
+        `SELECT DISTINCT logs.run AS id FROM log_search JOIN logs ON logs.id=log_search.rowid
+         JOIN runs ON runs.id=logs.run WHERE runs.scope IN (?,'legacy') AND log_search MATCH ?`,
         this.scope,
         query,
-        q,
-      )
-      .map((r) => r.id);
+      )) {
+        matched.add(row.id);
+      }
+    }
+    return runs.filter((r) => matched.has(r.id)).map((r) => r.id);
   }
 
   *logs(id: string, start: number) {

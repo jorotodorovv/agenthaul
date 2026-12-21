@@ -5,7 +5,7 @@ interface RunObserver {
   admit(provider: string): void;
   machine(provider: string, id: string, owned: boolean): void;
   sync(files: number, bytes: number): void;
-  line(stream: string, message: string, step?: string): void;
+  line?: (stream: string, message: string, step?: string) => void;
   signal: AbortSignal;
 }
 

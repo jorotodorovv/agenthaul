@@ -64,17 +64,20 @@ export class Database {
     this.connection = new Driver(path);
     try {
       this.connection.exec("PRAGMA busy_timeout=10000; PRAGMA foreign_keys=ON;");
-      const app = this.get<{ application_id: number }>("PRAGMA application_id")?.application_id;
-      if (app !== 1095257164 && (app !== 0 || this.get("SELECT 1 FROM sqlite_schema LIMIT 1"))) {
-        throw new Error("The selected file is not an Agenthaul database.");
-      }
-      this.connection.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;");
       this.transaction(() => {
+        const app = this.get<{ application_id: number }>("PRAGMA application_id")?.application_id;
+        if (app !== 1095257164 && (app !== 0 || this.get("SELECT 1 FROM sqlite_schema LIMIT 1"))) {
+          throw new Error("The selected file is not an Agenthaul database.");
+        }
         const version = this.get<{ user_version: number }>("PRAGMA user_version")?.user_version;
         if (version === 0) this.connection.exec(schema);
         if (version === 0 || version === 1) this.connection.exec(scopeMarkers);
         else if (version !== 2) throw new Error("Unsupported Agenthaul database version.");
       });
+      if (this.get<{ journal_mode: string }>("PRAGMA journal_mode")?.journal_mode !== "wal") {
+        this.connection.exec("PRAGMA journal_mode=WAL;");
+      }
+      this.connection.exec("PRAGMA synchronous=NORMAL;");
     } catch (error) {
       this.connection.close();
       throw error;
