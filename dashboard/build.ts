@@ -17,7 +17,7 @@ const result = await Bun.build({
 });
 
 if (!result.success) {
-  for (const log of result.logs) console.error(log);
+  for (const log of result.logs) process.stderr.write(`${String(log)}\n`);
   process.exit(1);
 }
 
@@ -27,4 +27,4 @@ const html = template
   .replace("/*__APP_JS__*/", () => appJs);
 
 writeFileSync(resolve(root, "dashboard.html"), html, "utf8");
-console.log(`Built dashboard.html (${(html.length / 1024).toFixed(1)} KB)`);
+process.stderr.write(`Built dashboard.html (${(html.length / 1024).toFixed(1)} KB)\n`);

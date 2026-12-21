@@ -95,7 +95,7 @@ export function DailyChart({
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const names = Object.keys(groups);
-  const hasData = names.length > 0 && days.some((_, i) => names.some((n) => groups[n][i] != null && groups[n][i]! > 0));
+  const hasData = names.length > 0 && days.some((_, i) => names.some((n) => (groups[n]?.[i] ?? 0) > 0));
 
   useEffect(() => {
     const el = ref.current;

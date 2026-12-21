@@ -145,13 +145,14 @@ export function App() {
       const stream = await request("/api/events", authToken);
       setConnected(true);
       let buffer = "";
-      const reader = stream.body!.pipeThrough(new TextDecoderStream()).getReader();
+      if (!stream.body) throw Error("Empty event stream");
+      const reader = stream.body.pipeThrough(new TextDecoderStream()).getReader();
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
         buffer += value;
         const parts = buffer.split("\n\n");
-        buffer = parts.pop()!;
+        buffer = parts.pop() ?? "";
         for (const event of parts) {
           if (event.startsWith("data: ")) {
             setData(JSON.parse(event.slice(6)));

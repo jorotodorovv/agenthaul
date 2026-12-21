@@ -1,16 +1,14 @@
 import { useMemo, useState } from "preact/hooks";
 import {
-  constructTable,
   createColumnHelper,
-  rowSortingFeature,
-  tableFeatures,
-  type ColumnDef,
+  createTable,
+  getCoreRowModel,
+  getSortedRowModel,
   type SortingState,
 } from "@tanstack/table-core";
 import type { Run } from "./types.js";
 
-const features = tableFeatures({ rowSortingFeature });
-const col = createColumnHelper<typeof features, Run>();
+const col = createColumnHelper<Run>();
 
 const columns = [
   col.accessor((r) => r.tool.replace(/^agenthaul_/, ""), { id: "tool", header: "Tool" }),
@@ -22,7 +20,7 @@ const columns = [
   }),
   col.accessor("started", { id: "started", header: "Started" }),
   col.accessor((r) => (r.ended || Date.now()) - r.started, { id: "duration", header: "Duration" }),
-] as ColumnDef<typeof features, Run>[];
+];
 
 export function RunsTable({
   runs,
@@ -38,14 +36,38 @@ export function RunsTable({
   const [sorting, setSorting] = useState<SortingState>([{ id: "started", desc: true }]);
 
   const view = useMemo(() => {
-    const table = constructTable<typeof features, Run>({
-      features,
+    const table = createTable({
       data: runs,
       columns,
-      state: { sorting },
+      state: {
+        sorting,
+        columnPinning: { left: [], right: [] },
+        columnVisibility: {},
+        columnOrder: [],
+        rowPinning: { top: [], bottom: [] },
+        expanded: {},
+        grouping: [],
+        columnFilters: [],
+        globalFilter: "",
+        pagination: { pageIndex: 0, pageSize: Math.max(runs.length, 1) },
+        rowSelection: {},
+        columnSizing: {},
+        columnSizingInfo: {
+          startOffset: null,
+          startSize: null,
+          deltaOffset: null,
+          deltaPercentage: null,
+          isResizingColumn: false,
+          columnSizingStart: [],
+        },
+      },
+      onStateChange: () => {},
       onSortingChange: (updater) => {
         setSorting((prev) => (typeof updater === "function" ? updater(prev) : updater));
       },
+      getCoreRowModel: getCoreRowModel(),
+      getSortedRowModel: getSortedRowModel(),
+      renderFallbackValue: null,
     });
     return { headers: table.getFlatHeaders(), rows: table.getRowModel().rows };
   }, [runs, sorting]);
