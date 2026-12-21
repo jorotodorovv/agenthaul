@@ -69,22 +69,22 @@ export async function takeLease(
   const script = tryScript(name, ticket, token, options.leaseMinutes * 60);
   const run = observer.getStore();
   const release = async () => {
-    run?.lease("released");
-    run?.line("stage", "Releasing machine lease");
-    await machine.sh(releaseScript(name, ticket, token)).catch(() => undefined);
+    run?.line?.("stage", "Releasing machine lease");
+    const result = await machine.sh(releaseScript(name, ticket, token)).catch(() => undefined);
+    if (result?.ok) run?.lease("released");
   };
   let last = "";
   for (;;) {
     const out = (await machine.must(script)).trim();
     if (out === "acquired") {
       run?.lease("acquired");
-      run?.line("stage", "Machine lease acquired");
+      run?.line?.("stage", "Machine lease acquired");
       return { release };
     }
     const ahead = out.replace(/^wait /, "");
     if (ahead !== last) {
       run?.lease("queued",Number(ahead));
-      run?.line("stage", `Queued · ${ahead} ahead`);
+      run?.line?.("stage", `Queued · ${ahead} ahead`);
       log(`Waiting for machine ${machine.id}: ${ahead} run(s) ahead in the queue.`);
       last = ahead;
     }

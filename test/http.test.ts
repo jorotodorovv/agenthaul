@@ -38,7 +38,9 @@ async function start(repos: string[], home = tempDir(), extra: string[] = []) {
   );
   const closed = new Promise((resolve) => child.on("close", resolve));
   const urls: string[] = [];
+  const stderr: string[] = [];
   const lines = createInterface({ input: child.stderr });
+  lines.on("line", (line) => stderr.push(line));
   for await (const line of lines) {
     if (line.startsWith("Agenthaul MCP listening at ")) urls.push(line.split(" ").at(-1)!);
     if (urls.length === repos.length) break;
@@ -47,6 +49,7 @@ async function start(repos: string[], home = tempDir(), extra: string[] = []) {
   const clients: Client[] = [];
   return {
     url: urls[0]!,
+    stderr,
     async connect(index = 0, workspace?: string) {
       const client = new Client({ name: "test", version: "1" });
       clients.push(client);
@@ -445,7 +448,103 @@ test("failed CI cancellation stays unconfirmed in MCP, history and usage", async
     expect(result).toMatchObject({ ok: false, status: "unknown", runner: "test-ci", id: "build-99" });
     expect(db.get("SELECT status FROM runs WHERE id=?", String(jobId))).toMatchObject({ status: "unknown" });
     expect(db.all("SELECT * FROM usage")).toEqual([]);
+    expect(db.all("SELECT * FROM active_sessions")).toHaveLength(1);
   } finally {
     await daemon.close();
   }
 }, 20000);
+
+test("daemon without dashboard preserves stderr output while keeping admission active", async () => {
+  const home = tempDir();
+  const repo = gitRepo({
+    "agenthaul.config.mjs": `
+    import { localProvider } from "${new URL("./helpers.ts", import.meta.url).href}";
+    export default { run: { machine: { provider: localProvider(${JSON.stringify(tempDir())}) } } };`,
+  });
+  const daemon = await start([repo], home);
+  try {
+    const client = await daemon.connect();
+    const res = await tool(client, "agenthaul_run", { command: "echo stderr-passthrough-marker" });
+    expect(res).toMatchObject({ ok: true, code: 0 });
+    for (let i = 0; i < 40 && !daemon.stderr.some((l) => l.includes("stderr-passthrough-marker")); i++) {
+      await Bun.sleep(25);
+    }
+    expect(daemon.stderr.some((l) => l.includes("stderr-passthrough-marker"))).toBe(true);
+  } finally {
+    await daemon.close();
+  }
+}, 15000);
+
+test("reap releases retained phone reservations for both interactive and keepOnFailure phones", async () => {
+  const home = tempDir();
+  const repo = gitRepo({
+    "agenthaul.config.mjs": `
+    import { fakePhoneProvider } from "${new URL("./helpers.ts", import.meta.url).href}";
+    const fake = fakePhoneProvider({ uiXml: '<hierarchy><node text="Home" bounds="[0,0][100,100]" /></hierarchy>' });
+    const origList = fake.provider.list;
+    fake.provider.list = async () => (await origList()).map((m) => ({ ...m, labels: { agenthaul: "phone" } }));
+    export default { phone: { machine: { provider: fake.provider, from: "snap", lifetimeMinutes: 15 } } };`,
+  });
+  const daemon = await start([repo], home, ["--max-phones", "1"]);
+  try {
+    const client = await daemon.connect();
+    // 1. Keep a failed verification phone, then verify capacity is full until reaped.
+    const failed = await tool(client, "agenthaul_phone_verify", {
+      steps: [{ action: "tap", label: "MissingButton", retries: 1, delayMs: 1 }],
+      keepOnFailure: true,
+    });
+    expect(failed.ok).toBe(false);
+    expect(failed.kept).toBe(true);
+    expect(typeof failed.machineId).toBe("string");
+    const blocked1 = await tool(client, "agenthaul_phone_session", { action: "up" });
+    expect(blocked1.ok).toBe(false);
+    expect(String(blocked1.error)).toContain("Phone limit reached");
+
+    const reaped1 = await tool(client, "agenthaul_reap", { all: true });
+    expect(reaped1.deleted).toHaveLength(1);
+
+    // 2. Boot an interactive phone, reap it, then boot another under maxPhones=1.
+    const up1 = await tool(client, "agenthaul_phone_session", { action: "up" });
+    expect(up1.ok).toBe(true);
+    const blocked2 = await tool(client, "agenthaul_phone_session", { action: "up" });
+    expect(blocked2.ok).toBe(false);
+    const reaped2 = await tool(client, "agenthaul_reap", { all: true });
+    expect(reaped2.deleted).toHaveLength(1);
+
+    const up2 = await tool(client, "agenthaul_phone_session", { action: "up" });
+    expect(up2.ok).toBe(true);
+    expect(await tool(client, "agenthaul_phone_session", { action: "down", id: up2.id })).toMatchObject({ ok: true });
+  } finally {
+    await daemon.close();
+  }
+}, 20000);
+
+test("iOS run preserves active usage when status polling fails without falsely closing the workflow", async () => {
+  const home = tempDir();
+  const budgets = join(home, "budgets.json");
+  writeFileSync(budgets, JSON.stringify({ "flaky-ci": { limit: 0.01, unit: "machineMinutes" } }));
+  const repo = gitRepo({
+    "agenthaul.config.mjs": `export default { ios: { runner: {
+      name: "flaky-ci",
+      trigger: async () => ({ id: "ci-77" }),
+      status: async () => { await new Promise((r) => setTimeout(r, 650)); throw new Error("poll transport failed"); },
+      cancel: async () => {},
+      artifacts: async () => [],
+      downloadArtifact: async () => new Uint8Array(),
+    } } };`,
+  });
+  const daemon = await start([repo], home, ["--budgets", budgets]);
+  try {
+    const client = await daemon.connect();
+    const first = await tool(client, "agenthaul_ios_run", { ref: "main" });
+    expect(first).toMatchObject({ ok: false, status: "unknown", runner: "flaky-ci", id: "ci-77" });
+    const db = openLedger(join(home, "usage.jsonl.db"));
+    expect(db.all("SELECT * FROM usage")).toEqual([]);
+    expect(db.all("SELECT * FROM active_sessions")).toHaveLength(1);
+    const second = await client.callTool({ name: "agenthaul_ios_run", arguments: { ref: "main" } });
+    expect(second.isError).toBe(true);
+    expect(JSON.stringify(second.content)).toContain("budget exhausted");
+  } finally {
+    await daemon.close();
+  }
+}, 15000);

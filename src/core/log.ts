@@ -2,7 +2,7 @@ import { observer } from "../core/telemetry.js";
 /** Progress goes to stderr so stdout stays machine-readable (`vm=$(agenthaul phone up)`). */
 export const log = (message: string) => {
   const run = observer.getStore();
-  if (run) { run.line("stderr", message); return true; }
+  if (run?.line) { run.line("stderr", message); return true; }
   return process.stderr.write(`${message}\n`);
 };
 

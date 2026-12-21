@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { type Database } from "../core/database.js";
 import { openLedger, type ProviderBudget } from "../core/usage.js";
+import { trustedConfig } from "./workspace.js";
 
 interface Slot {
   pid: number;
@@ -68,5 +69,25 @@ export function reserve(daemon: string, limit: number) {
       release: () => db.run("DELETE FROM phones WHERE reservation=?", reservation),
       open: (id: string) => db.run("UPDATE phones SET id=? WHERE reservation=?", id, reservation),
     };
+  });
+}
+
+/** Release persisted phone reservations for confirmed-deleted machines in this daemon project. */
+export function releasePhones(ids: readonly string[]) {
+  const daemon = process.env.AGENTHAUL_DAEMON_ID;
+  if (!daemon || !ids.length) return;
+  const project = process.env.AGENTHAUL_PROJECT;
+  const db = openLedger(process.env.AGENTHAUL_USAGE_LEDGER ?? "");
+  const targets = new Set(ids);
+  db.transaction(() => {
+    for (const row of db.all<{ reservation: string; root: string; id: string | null }>(
+      "SELECT reservation,root,id FROM phones WHERE daemon=? AND id IS NOT NULL",
+      daemon,
+    )) {
+      if (!row.id || !targets.has(row.id)) continue;
+      if (row.root === process.cwd() || (project && trustedConfig(row.root)?.key === project)) {
+        db.run("DELETE FROM phones WHERE reservation=?", row.reservation);
+      }
+    }
   });
 }

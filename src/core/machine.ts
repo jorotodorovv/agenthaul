@@ -167,7 +167,7 @@ export class Machine {
     const onLine = options.onLine ?? (() => undefined);
     const run = observer.getStore();
     const lines = (stream: string) => new LineSplitter(line => {
-      run?.line(stream, line, options.name);
+      run?.line?.(stream, line, options.name);
       onLine(line);
     });
     const out = lines("stdout");

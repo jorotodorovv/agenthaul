@@ -1,4 +1,5 @@
-import { recordUsageSession } from "../core/usage.js";
+import { randomUUID } from "node:crypto";
+import { consumeActiveSession, recordUsageSession, registerActiveSession } from "../core/usage.js";
 import { observer } from "../core/telemetry.js";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -108,6 +109,7 @@ async function runBatchWorkflow(
 ): Promise<IosBatchResult> {
   const run = observer.getStore();
   run?.admit(runner.name);
+  const started = Date.now();
   const outDir = resolve(options.out);
   mkdirSync(outDir, { recursive: true });
 
@@ -119,13 +121,26 @@ async function runBatchWorkflow(
     },
     async (ref) => {
       run?.signal.throwIfAborted();
-      const started = Date.now();
+      const triggeredAt = new Date();
       const triggered = await runner.trigger({
         ref,
         workflow,
         env,
         ...(options.machine !== undefined ? { machine: options.machine } : {}),
       });
+      const sessionId = randomUUID();
+      if (run) {
+        registerActiveSession({
+          sessionId,
+          provider: runner.name,
+          machineId: triggered.id,
+          purpose: "ios",
+          mode: "ephemeral",
+          startedAt: triggeredAt.toISOString(),
+          lifetimeMinutes: options.timeoutMinutes,
+          expiresAt: new Date(triggeredAt.getTime() + options.timeoutMinutes * 60_000).toISOString(),
+        });
+      }
       log(
         `Triggered ${runner.name} run ${triggered.id} on ${ref}${triggered.url ? ` (${triggered.url})` : ""}`,
       );
@@ -137,10 +152,18 @@ async function runBatchWorkflow(
         ...(options.pollMs !== undefined ? { pollMs: options.pollMs } : {}),
       });
 
-      if (run) recordUsageSession({
-        provider: runner.name, machineId: triggered.id, mode: "ephemeral", purpose: "ios",
-        outcome: "closed", startedAt: new Date(started),
-      });
+      if (run) {
+        consumeActiveSession(runner.name, triggered.id, undefined, sessionId);
+        recordUsageSession({
+          sessionId,
+          provider: runner.name,
+          machineId: triggered.id,
+          mode: "ephemeral",
+          purpose: "ios",
+          outcome: "destroyed",
+          startedAt: triggeredAt,
+        });
+      }
       const files: string[] = [];
       const artifacts = await runner.artifacts(triggered.id).catch((err: unknown) => {
         log(`Warning: could not list artifacts for ${triggered.id}: ${err instanceof Error ? err.message : String(err)}`);
@@ -159,7 +182,7 @@ async function runBatchWorkflow(
       if (final.status !== "succeeded" && runner.logs) {
         const text = await runner.logs(triggered.id).catch(() => "");
         if (text) {
-          run?.line("stderr", text, "runner");
+          run?.line?.("stderr", text, "runner");
           const logFile = join(outDir, "runner.log");
           writeFileSync(logFile, text);
           files.push(logFile);

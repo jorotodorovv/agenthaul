@@ -29,15 +29,19 @@ export function records(ledger?: string, provider?: string, since?: number) {
             .all<{ record: string }>("SELECT record FROM usage WHERE ended>=?", since / 1000)
             .map((r) => JSON.parse(r.record))
         : readUsageLedger(ledger).records;
-  const now = new Date();
+  const nowMs = Date.now();
   for (const active of listActiveSessions(ledger)) {
     if (provider && active.provider !== provider) continue;
-    if (active.expiresAt && Date.parse(active.expiresAt) <= now.getTime()) continue;
-    const durationMs = Math.max(0, now.getTime() - Date.parse(active.startedAt));
+    const startedMs = Date.parse(active.startedAt);
+    const expiresMs = active.expiresAt ? Date.parse(active.expiresAt) : Number.NaN;
+    const cappedMs = Number.isFinite(expiresMs) ? Math.min(nowMs, expiresMs) : nowMs;
+    const endedMs = Number.isFinite(startedMs) ? Math.max(startedMs, cappedMs) : cappedMs;
+    if (since !== undefined && endedMs < since) continue;
+    const durationMs = Number.isFinite(startedMs) ? Math.max(0, endedMs - startedMs) : 0;
     data.push({
       ...active,
       durationMs,
-      endedAt: now.toISOString(),
+      endedAt: new Date(endedMs).toISOString(),
       outcome: "closed",
       units: estimateUnits(active.provider, active.purpose, durationMs),
     });
@@ -78,5 +82,5 @@ export async function track(
     const dashboard = await loadDashboard();
     return dashboard.track(dashboardHost, db, scope, id, tool, signal, cancellable, admit, fn);
   }
-  return observer.run({ signal, admit, line() {}, lease() {}, machine() {}, sync() {} }, fn);
+  return observer.run({ signal, admit, lease() {}, machine() {}, sync() {} }, fn);
 }
