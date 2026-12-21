@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.4.2](https://github.com/jorotodorovv/agenthaul/compare/v0.4.1...v0.4.2) (2026-12-21)
+
+
+### Features
+
+* **dashboard,mcp:** extract optional @agenthaul/dashboard package ([a60a12f](https://github.com/jorotodorovv/agenthaul/commit/a60a12f6175234f17c3ae51a8dace562a81caa4e))
+* **mcp:** add local dashboard, SQLite store, and global service ([a6ca9cc](https://github.com/jorotodorovv/agenthaul/commit/a6ca9cc18e340b5608bbd78e86f1f4fef0af908f))
+* **mcp:** add local dashboard, SQLite store, and global service ([c72368b](https://github.com/jorotodorovv/agenthaul/commit/c72368bfc2bf380035970a45e45dcd9698aa2fdc))
+* **publish:** add GitHub PR Artifacts sink ([eff47c0](https://github.com/jorotodorovv/agenthaul/commit/eff47c0bf2228d1bb762740f6955d9eeff4a7eac))
+* **publish:** add GitHub PR Artifacts sink ([060eb11](https://github.com/jorotodorovv/agenthaul/commit/060eb111010621ba6e30b638f4c6e1e57f16f338))
+
+
+### Bug Fixes
+
+* **dashboard,mcp,core:** harden store validation, redaction, leases, and usage tracking ([5743c03](https://github.com/jorotodorovv/agenthaul/commit/5743c035830a574df9cb1588a5bbd0e9e12d59ca))
+* **dashboard,mcp:** harden store, redaction, leases, and usage tracking ([ad6d0c5](https://github.com/jorotodorovv/agenthaul/commit/ad6d0c567d4d61572ed8b560985ba95ab484be71))
+* **mcp,usage:** confirm iOS cancellations and scope ledger sessions ([9193249](https://github.com/jorotodorovv/agenthaul/commit/919324929dacfee9208a01cd7090ada925a04c9e))
+
 ## [0.4.1](https://github.com/jorotodorovv/agenthaul/compare/v0.4.0...v0.4.1) (2026-12-18)
 
 
