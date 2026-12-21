@@ -1,6 +1,6 @@
 {
   "name": "@agenthaul/dashboard",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Optional local dashboard and searchable run history for Agenthaul MCP",
   "type": "module",
   "license": "MIT",
@@ -10,7 +10,14 @@
     "directory": "dashboard"
   },
   "exports": "./dist/index.js",
-  "files": ["dist", "dashboard.html"],
-  "engines": { "node": ">=22.13.0 <23 || >=23.4.0" },
-  "publishConfig": { "access": "public" }
+  "files": [
+    "dist",
+    "dashboard.html"
+  ],
+  "engines": {
+    "node": ">=22.13.0 <23 || >=23.4.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
 }
