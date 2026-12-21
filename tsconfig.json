@@ -40,5 +40,8 @@
     "test",
     "conformance",
     "examples"
+  ],
+  "exclude": [
+    "dashboard/src/ui"
   ]
 }

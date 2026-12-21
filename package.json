@@ -88,7 +88,7 @@
     "test:conformance": "vitest run --root conformance",
     "dev": "bun src/cli.ts",
     "prepublishOnly": "bun run build",
-    "build:dashboard": "rm -rf dashboard/dist && bun build dashboard/src/index.ts --target=node --packages=external --outfile=dashboard/dist/index.js && cp LICENSE dashboard/dist/LICENSE",
+    "build:dashboard": "rm -rf dashboard/dist && bun dashboard/build.ts && bun build dashboard/src/index.ts --target=node --packages=external --outfile=dashboard/dist/index.js && cp LICENSE dashboard/dist/LICENSE",
     "build:sdk": "rm -rf sdk/dist && tsc -p sdk/tsconfig.json && bun build src/sdk.ts --target=node --packages=external --outfile=sdk/dist/sdk.js && cp LICENSE sdk/dist/LICENSE"
   },
   "dependencies": {
@@ -99,12 +99,15 @@
     "zod": "^4.3.0"
   },
   "devDependencies": {
+    "@tanstack/table-core": "^9.3.3",
     "@types/node": "^22.16.5",
     "bun-types": "^1.4.3",
     "knip": "^6.53.0",
     "oxlint": "^1.97.0",
+    "preact": "^11.3.0",
     "publint": "^0.3.25",
     "typescript": "^5.8.3",
+    "uplot": "^1.6.32",
     "vitest": "^3.2.7"
   },
   "publishConfig": {
