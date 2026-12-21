@@ -221,7 +221,9 @@ test("global mode requires a trusted root and retains redacted, searchable histo
     }
     const shell = await (await fetch(base)).text();
     expect(shell).not.toContain(token);
-    expect(() => new Function(shell.split("<script>")[1]!.split("</script>")[0]!)).not.toThrow();
+    const script = shell.match(/<script(?:\s+type="module")?>([\s\S]*?)<\/script>/)?.[1];
+    expect(script).toBeTruthy();
+    expect(() => new Function(script!)).not.toThrow();
     const status = (await (await fetch(base + "/api/status", { headers })).json()) as { runs: { id: string }[] };
     expect(status.runs).toMatchObject([{ root: repo, status: "failed", tool: "agenthaul_tool_fail", branch: "main" }]);
     const id = status.runs[0]!.id;
