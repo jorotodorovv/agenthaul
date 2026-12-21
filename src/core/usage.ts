@@ -4,10 +4,11 @@ import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSyn
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { z } from "zod";
+import { database, isDatabase, type Database } from "./database.js";
 import { errorMessage } from "./json.js";
 import { log } from "./log.js";
 
-/** Environment variable overriding the default local usage ledger path (`~/.agenthaul/usage.jsonl`). */
+/** Environment variable overriding the default local usage ledger path (`~/.agenthaul/agenthaul.db`). */
 export const USAGE_LEDGER_ENV = "AGENTHAUL_USAGE_LEDGER";
 
 /** Default fraction (80%) of a monthly free-tier budget at which a warning is raised. */
@@ -33,7 +34,7 @@ export interface ProviderBudget {
 }
 
 export interface UsageConfig {
-  /** Override the local JSONL ledger path (relative paths resolve from repo root). Default `~/.agenthaul/usage.jsonl`. */
+  /** Override the local ledger path (relative paths resolve from repo root). Default `~/.agenthaul/agenthaul.db`. */
   ledgerPath?: string;
   /** Default warning threshold fraction (0..1] across providers. Default `0.8`. */
   warnAt?: number;
@@ -192,9 +193,9 @@ export function scopedLedgerPath(): string | undefined {
   return ledgerScope.getStore();
 }
 
-/** Default path for the local usage ledger (`~/.agenthaul/usage.jsonl`). */
+/** Default path for the local usage ledger (`~/.agenthaul/agenthaul.db`). */
 export function defaultLedgerPath(): string {
-  return join(homedir(), ".agenthaul", "usage.jsonl");
+  return join(homedir(), ".agenthaul", "agenthaul.db");
 }
 
 function expandTilde(path: string): string {
@@ -205,7 +206,7 @@ function expandTilde(path: string): string {
 
 /**
  * Resolve the active ledger path in priority order:
- * explicit argument -> scoped `config.usage.ledgerPath` -> `AGENTHAUL_USAGE_LEDGER` env -> `~/.agenthaul/usage.jsonl`.
+ * explicit argument -> scoped `config.usage.ledgerPath` -> `AGENTHAUL_USAGE_LEDGER` env -> `~/.agenthaul/agenthaul.db`.
  * Returns `undefined` when explicitly disabled via `AGENTHAUL_USAGE_LEDGER=off|none|0|false`.
  */
 export function resolveLedgerPath(explicit?: string): string | undefined {
@@ -236,6 +237,61 @@ function sanitizeIdentifier(value: string, fallback: string): string {
   }
   const stripped = cleaned.trim().slice(0, 128);
   return stripped || fallback;
+}
+
+const timingSchema = z.object({
+  runId: z.string().min(1), at: z.iso.datetime(), elapsedMs: z.number().nonnegative(),
+  stage: z.string(), status: z.enum(["start","ok","failed"]), durationMs: z.number().optional(),
+  reason: z.string().optional(), adbMs: z.number().optional(), androidMs: z.number().optional(), networkMs: z.number().optional(),
+});
+
+/** Reconcile legacy writers on each process start. Originals may still be in use. */
+export function openLedger(path: string, source?: string) {
+  const legacy = source ?? join(dirname(path), "usage.jsonl");
+  const db = database(path);
+  if (!migrated.has(db)) {
+    if (source || path === defaultLedgerPath() || path.endsWith("/agenthaul.db")) {
+      db.transaction(() => {
+        const { records, skippedLines } = readUsageLedger(legacy);
+        for (const record of records) {
+          db.run("INSERT OR IGNORE INTO usage(record) VALUES(?)", JSON.stringify(record));
+          if (record.outcome !== "closed") {
+            db.run(`DELETE FROM active_sessions WHERE authority='' AND provider=? AND machine=?
+              AND json_extract(record,'$.sessionId')=?`, record.provider, record.machineId, record.sessionId);
+          }
+        }
+        db.run("INSERT OR REPLACE INTO imports(source,skipped) VALUES(?,?)", legacy, skippedLines);
+        for (const marker of listActiveSessions(legacy)) {
+          // A marker consumed in SQLite must not come back from an untouched legacy file.
+          if (!db.get("INSERT OR IGNORE INTO imported_sessions VALUES(?) RETURNING session", marker.sessionId)) continue;
+          if (db.get("SELECT 1 FROM usage WHERE session=? AND json_extract(record,'$.outcome')!='closed'", marker.sessionId)) continue;
+          db.run("INSERT OR IGNORE INTO active_sessions VALUES('',?,?,?)", marker.provider, marker.machineId, JSON.stringify(marker));
+        }
+      });
+      const timings = join(dirname(legacy),"phone-timings.jsonl");
+      db.importOnce(timings, () => {
+        if (!existsSync(timings)) return 0;
+        let skipped = 0;
+        for (const line of readFileSync(timings,"utf8").split(/\r?\n/)) {
+          if (!line.trim()) continue;
+          let row;
+          try { row = timingSchema.parse(JSON.parse(line)); }
+          catch { skipped++; continue; }
+          db.run("INSERT INTO phone_timings VALUES(?,?,?)",row.runId,row.at,JSON.stringify(row));
+        }
+        return skipped;
+      });
+    }
+    migrated.add(db);
+  }
+  return db;
+}
+
+const migrated = new WeakSet<Database>();
+
+// Only the worker with this checkout's inventory may retire its session markers.
+function inventoryAuthority() {
+  return process.env.AGENTHAUL_INVENTORY_ROOT ?? "";
 }
 
 function activeSessionFile(ledgerPath: string, provider: string, machineId: string): string {
@@ -294,6 +350,10 @@ export function registerActiveSession(input: RegisterActiveSessionInput): void {
     ...(input.expiresAt ? { expiresAt: input.expiresAt } : {}),
   };
   try {
+    if (isDatabase(ledgerPath)) {
+      openLedger(ledgerPath).run("INSERT OR REPLACE INTO active_sessions VALUES(?,?,?,?)",inventoryAuthority(),payload.provider,payload.machineId,JSON.stringify(payload));
+      return;
+    }
     const file = activeSessionFile(ledgerPath, payload.provider, payload.machineId);
     mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
     writeFileSync(file, `${JSON.stringify(payload)}\n`, { encoding: "utf8", mode: 0o600 });
@@ -303,9 +363,16 @@ export function registerActiveSession(input: RegisterActiveSessionInput): void {
 }
 
 /** List all valid active ephemeral session markers stored next to the usage ledger. Best-effort. */
-export function listActiveSessions(ledgerPath?: string): ActiveSession[] {
+export function listActiveSessions(ledgerPath?: string, localInventory = false): ActiveSession[] {
   const resolved = resolveLedgerPath(ledgerPath);
   if (!resolved) return [];
+  if (isDatabase(resolved)) {
+    const db = openLedger(resolved);
+    const rows = localInventory
+      ? db.all<{ record: string }>("SELECT record FROM active_sessions WHERE authority=?", inventoryAuthority())
+      : db.all<{ record: string }>("SELECT record FROM active_sessions");
+    return rows.map(r => ActiveSessionSchema.parse(JSON.parse(r.record)));
+  }
   const dir = join(dirname(resolved), "sessions");
   if (!existsSync(dir)) return [];
   let entries: string[];
@@ -329,11 +396,21 @@ export function listActiveSessions(ledgerPath?: string): ActiveSession[] {
 }
 
 /** Read and remove an active session marker if one exists for `(provider, machineId)`. Best-effort. */
-export function consumeActiveSession(provider: string, machineId: string, ledgerPath?: string): ActiveSession | undefined {
+export function consumeActiveSession(provider: string, machineId: string, ledgerPath?: string, expectedSession?: string): ActiveSession | undefined {
   const resolved = resolveLedgerPath(ledgerPath);
   if (!resolved) return undefined;
   const cleanProvider = sanitizeIdentifier(provider, "unknown");
   const cleanMachineId = sanitizeIdentifier(machineId, "unknown");
+  if (isDatabase(resolved)) {
+    try {
+      const row = openLedger(resolved).get<{ record: string }>(
+        `DELETE FROM active_sessions WHERE authority=? AND provider=? AND machine=?
+          AND (? IS NULL OR json_extract(record,'$.sessionId')=?) RETURNING record`,
+        inventoryAuthority(), cleanProvider, cleanMachineId, expectedSession ?? null, expectedSession ?? null,
+      );
+      return row && ActiveSessionSchema.parse(JSON.parse(row.record));
+    } catch { return undefined; }
+  }
   const file = activeSessionFile(resolved, cleanProvider, cleanMachineId);
   if (!existsSync(file)) return undefined;
   let session: ActiveSession | undefined;
@@ -344,6 +421,7 @@ export function consumeActiveSession(provider: string, machineId: string, ledger
   } catch {
     // Ignore malformed marker files.
   }
+  if (expectedSession && session?.sessionId !== expectedSession) return undefined;
   try {
     rmSync(file, { force: true });
   } catch {
@@ -371,7 +449,7 @@ function toIsoDate(value: Date | string): Date {
 }
 
 /**
- * Append a completed (or handed-off) machine session record to the local JSONL usage ledger.
+ * Append a completed (or handed-off) machine session record to the local usage ledger.
  * Never stores secrets, env vars, commands, or custom labels. Best-effort: never throws.
  */
 export function recordUsageSession(input: RecordUsageInput): UsageRecord | undefined {
@@ -401,6 +479,10 @@ export function recordUsageSession(input: RecordUsageInput): UsageRecord | undef
   };
 
   try {
+    if (isDatabase(ledgerPath)) {
+      openLedger(ledgerPath).run("INSERT OR IGNORE INTO usage(record) VALUES(?)",JSON.stringify(record));
+      return record;
+    }
     mkdirSync(dirname(ledgerPath), { recursive: true, mode: 0o700 });
     appendFileSync(ledgerPath, `${JSON.stringify(record)}\n`, { encoding: "utf8", mode: 0o600 });
     return record;
@@ -410,9 +492,15 @@ export function recordUsageSession(input: RecordUsageInput): UsageRecord | undef
   }
 }
 
-/** Read and validate records from a JSONL usage ledger file, skipping blank or malformed lines. */
+/** Read and validate records from a usage ledger, skipping blank or malformed lines. */
 export function readUsageLedger(ledgerPath?: string): { records: UsageRecord[]; skippedLines: number; ledgerPath: string } {
   const resolved = resolveLedgerPath(ledgerPath) ?? defaultLedgerPath();
+  if (isDatabase(resolved)) {
+    const db = openLedger(resolved);
+    const records = db.all<{record:string}>("SELECT record FROM usage ORDER BY rowid").map(r=>UsageRecordSchema.parse(JSON.parse(r.record)));
+    const skippedLines = db.get<{skipped:number}>("SELECT sum(skipped) AS skipped FROM imports WHERE source LIKE '%.jsonl' AND source NOT LIKE '%phone-timings.jsonl'")?.skipped ?? 0;
+    return { records,skippedLines,ledgerPath:resolved };
+  }
   if (!existsSync(resolved)) {
     return { records: [], skippedLines: 0, ledgerPath: resolved };
   }

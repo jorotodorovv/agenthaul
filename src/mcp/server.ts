@@ -1,3 +1,7 @@
+import { records, track } from "./history.js";
+import { jobOwner, reserve } from "./slots.js";
+import { iosRun } from "../presets/ios.js";
+import { observer } from "../core/telemetry.js";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -57,15 +61,23 @@ interface ProgressReporter {
 
 interface ToolCallContext {
   onMachine?: (machine: Machine) => void;
+  onRemote?: (remote: RemoteRun) => void;
   progress: ProgressReporter;
   signal: AbortSignal;
 }
 
-type JobStatus = "running" | "done" | "cancelled";
+type JobStatus = "running" | "done" | "cancelled" | "unknown";
+
+interface RemoteRun {
+  runner: string;
+  id: string;
+  status?: "cancelled" | "unknown";
+}
 
 interface BackgroundJob {
   readonly id: string;
   readonly tool: string;
+  remote?: RemoteRun;
   readonly startedAt: number;
   finishedAt: number | undefined;
   status: JobStatus;
@@ -222,6 +234,7 @@ export class McpServer extends SdkServer {
   readonly #options: McpServerOptions;
   readonly #syncWaitMs: number;
   #bootingPhones = 0;
+  readonly #releases = new Map<string, () => void>();
   readonly #activePhones = new Map<string, Phone>();
   // Foreground calls also own machines, but only detached jobs belong in the client-visible history.
   readonly #running = new Set<BackgroundJob>();
@@ -263,19 +276,29 @@ export class McpServer extends SdkServer {
     }
   }
 
-  async #withPhoneSlot(fn: () => Promise<McpToolResult>): Promise<McpToolResult> {
-    if (this.#activePhones.size + this.#bootingPhones >= (this.#options.maxPhones ?? Infinity)) {
+  async #withPhoneSlot(fn: (keep: (id: string) => void) => Promise<McpToolResult>): Promise<McpToolResult> {
+    const daemon = process.env.AGENTHAUL_DAEMON_ID;
+    const slot = daemon ? reserve(daemon, this.#options.maxPhones ?? 1) : undefined;
+    if (daemon ? !slot : this.#activePhones.size + this.#bootingPhones >= (this.#options.maxPhones ?? Infinity)) {
       return jsonText({ ok: false, error: "Phone limit reached. List open phones with agenthaul_phone_session (action: list), reuse one or wait." }, true);
     }
     this.#bootingPhones++;
+    let held = false;
     try {
-      return await fn();
+      return await fn(id => {
+        if (!slot) return;
+        slot.open(id);
+        this.#releases.set(id, slot.release);
+        held = true;
+      });
     } finally {
+      if (!held) slot?.release();
       this.#bootingPhones--;
     }
   }
 
   #recordJobStage(job: BackgroundJob, message: string, isDetail: boolean): void {
+    if (!isDetail) observer.getStore()?.line("stage", message);
     const cleaned = message.trim().slice(0, 200);
     if (!cleaned) return;
     job.stage = cleaned;
@@ -294,6 +317,7 @@ export class McpServer extends SdkServer {
   #jobSnapshot(job: BackgroundJob) {
     return {
       jobId: job.id,
+      ...(job.remote && { remote: job.remote }),
       tool: job.tool,
       status: job.status,
       stage: job.stage,
@@ -308,11 +332,12 @@ export class McpServer extends SdkServer {
     finished.sort((a, b) => (a.finishedAt ?? 0) - (b.finishedAt ?? 0));
     for (const job of finished.slice(0, finished.length - MAX_RETAINED_FINISHED_JOBS)) {
       this.#jobs.delete(job.id);
+      jobOwner(job.id, false);
     }
   }
 
   #createBackgroundJob(name: string, run: (ctx: ToolCallContext) => Promise<McpToolResult>, listener: ProgressReporter): BackgroundJob {
-    const id = `job-${randomUUID().slice(0, 8)}`;
+    const id = `job-${randomUUID()}`;
     const controller = new AbortController();
     const job: BackgroundJob = {
       id,
@@ -333,14 +358,15 @@ export class McpServer extends SdkServer {
       detail: (line: string) => this.#recordJobStage(job, line, true),
     };
     this.#running.add(job);
-    job.completion = run({
+    job.completion = track(id, name, controller.signal, true, () => run({
       progress, signal: controller.signal,
+      onRemote: remote => { job.remote = remote; },
       onMachine: machine => { if (machine.owned) job.machines.add(machine); },
-    })
+    }))
       .catch(error => jsonText(errorMessage(error), true))
       .then(result => {
-        job.status = controller.signal.aborted ? "cancelled" : "done";
-        if (job.status === "done") job.result = result;
+        job.status = job.remote?.status ?? (controller.signal.aborted && !job.remote ? "cancelled" : "done");
+        if (job.remote || job.status === "done") job.result = result;
         job.finishedAt = performance.now();
         this.#running.delete(job);
         job.listeners.clear();
@@ -357,8 +383,9 @@ export class McpServer extends SdkServer {
   }
 
   #jobResult(job: BackgroundJob) {
+    if (job.result) return job.result;
     if (job.status === "cancelled") return jsonText({ ok: false, ...this.#jobSnapshot(job), error: "Job cancelled." }, true);
-    return job.result ?? jsonText({ ok: true, ...this.#jobSnapshot(job) });
+    return jsonText({ ok: true, ...this.#jobSnapshot(job) });
   }
 
   #register<T>(
@@ -380,7 +407,7 @@ export class McpServer extends SdkServer {
       signal.throwIfAborted();
       const progress = reportProgress(mcpReq, name, this.#options);
       try {
-        if (!supportsAsync) return await handler(args, { progress, signal });
+        if (!supportsAsync) return await track(`job-${randomUUID()}`, name, signal, false, () => handler(args, { progress, signal }));
         const { async, waitSeconds } = args as { async?: boolean; waitSeconds?: number };
         const waitMs = async ? 0 : waitSeconds === undefined ? this.#syncWaitMs : Math.round(waitSeconds * 1000);
         const job = this.#createBackgroundJob(name, ctx => handler(args, ctx), progress);
@@ -395,6 +422,7 @@ export class McpServer extends SdkServer {
         if (signal.aborted) await job.completion;
         if (job.status !== "running") return this.#jobResult(job);
         this.#jobs.set(job.id, job);
+        jobOwner(job.id, true);
         if (!waitMs) return this.#jobResult(job);
         return jsonText({
           ok: true, ...this.#jobSnapshot(job), backgrounded: true,
@@ -444,7 +472,7 @@ export class McpServer extends SdkServer {
             ...syncOptions(args.skipSecretScan),
             ...job,
             onOutput: (output) => {
-              process.stderr.write(output);
+              if (!observer.getStore()) process.stderr.write(output);
               for (const line of output.split(/\r?\n/)) {
                 const trimmed = line.trim();
                 if (!trimmed || line.startsWith("    ")) continue;
@@ -488,7 +516,7 @@ export class McpServer extends SdkServer {
             ...job,
             onLine: (line) => {
               lines.push(line);
-              process.stderr.write(`${line}\n`);
+              if (!observer.getStore()) process.stderr.write(`${line}\n`);
               progress.detail(line);
             },
           });
@@ -527,8 +555,9 @@ export class McpServer extends SdkServer {
         "Atomically boot a cloud Android phone, run prepare/act/Maestro/logcat checks, optionally publish screenshots, and destroy the VM (unless `keepOnFailure` is true and verification fails). Prefer `async: true` on slower providers, image rebuilds, or multi-flow suites.",
         phoneVerifySchema,
         async (args, { progress, ...job }) =>
-          this.#withPhoneSlot(async () => {
+          this.#withPhoneSlot(async keep => {
             const { shots, act, ...summary } = await phoneVerify(config, ctx, { ...args, onProgress: progress.emit, ...job });
+            if (summary.machineId) keep(summary.machineId);
             return phoneResult({
               ...summary,
               act: act && { ok: act.ok, completed: act.completed, ui: act.ui, error: act.error },
@@ -541,7 +570,10 @@ export class McpServer extends SdkServer {
         this.#withPhoneLock(id, async () => {
           signal.throwIfAborted();
           const tracked = this.#activePhones.get(id);
-          if (tracked) return run(tracked);
+          if (tracked) {
+            observer.getStore()?.machine(tracked.machine.provider.name,id,tracked.machine.owned);
+            return run(tracked);
+          }
           const phone = await raceResource(phoneAt(phoneConfig, ctx, id), signal, p => p.machine.close());
           try {
             return await run(phone);
@@ -565,7 +597,7 @@ export class McpServer extends SdkServer {
             return jsonText({ ok: true, ids: this.activePhoneIds(), booting: this.#bootingPhones });
           }
           if (args.action === "up") {
-            return this.#withPhoneSlot(async () => {
+            return this.#withPhoneSlot(async keep => {
               progress.emit("Booting cloud phone...");
               const phone = await phoneUp(phoneConfig, ctx, { ...args, ...job });
               if (this.#shuttingDown || job.signal.aborted) {
@@ -573,6 +605,7 @@ export class McpServer extends SdkServer {
                 return jsonText({ ok: false, action: "up", error: "MCP server is shutting down." }, true);
               }
               this.#activePhones.set(phone.machine.id, phone);
+              keep(phone.machine.id);
               progress.emit(`Phone ready (${phone.machine.id})`);
               return jsonText({ ok: true, action: "up", id: phone.machine.id });
             });
@@ -585,6 +618,8 @@ export class McpServer extends SdkServer {
             progress.emit(`Destroying cloud phone (${id})...`);
             await phone.machine.destroy();
             this.#activePhones.delete(id);
+            this.#releases.get(id)?.();
+            this.#releases.delete(id);
             return jsonText({ ok: true, action: "down", id });
           });
         },
@@ -637,8 +672,32 @@ export class McpServer extends SdkServer {
       );
     }
 
+    const ios = config.ios;
+    if (ios && process.env.AGENTHAUL_RUN_SCOPE) {
+      this.#register("agenthaul_ios_run", "Run iOS Simulator checks on a configured CI runner.", z.object({
+        runner: text.exactOptional(), ref: text.exactOptional(), device: text.exactOptional(),
+        flow: z.string().exactOptional(), ...asyncFields,
+      }), async (args, job) => {
+        let remote: RemoteRun | undefined;
+        try {
+          const result = await iosRun(ios, ctx, {
+            ...args, ...syncOptions(),
+            onTriggered(runner, id) {
+              remote = { runner, id };
+              job.onRemote?.(remote);
+            },
+          });
+          if (remote && result.status === "cancelled") remote.status = result.status;
+          return jsonText(result, !result.ok);
+        } catch (error) {
+          if (!remote) throw error;
+          remote.status = "unknown";
+          return jsonText({ ok: false, ...remote, error: errorMessage(error) }, true);
+        }
+      }, true);
+    }
     const hasMachines = Boolean(runMachine || config.phone);
-    if (hasMachines) {
+    if (hasMachines || (ios && process.env.AGENTHAUL_RUN_SCOPE)) {
       const jobSchema = z.object({
         action: z.enum(["wait", "cancel", "list"]),
         id: text.exactOptional(),
@@ -655,7 +714,7 @@ export class McpServer extends SdkServer {
           if (!args.id) {
             return jsonText({ ok: false, error: `Missing required "id" for action "${args.action}".` }, true);
           }
-          const job = this.#jobs.get(args.id);
+          const job = this.#jobs.get(args.id) ?? [...this.#running].find(j => j.id === args.id);
           if (!job) {
             return jsonText({ ok: false, error: `Unknown job: ${args.id}` }, true);
           }
@@ -664,7 +723,8 @@ export class McpServer extends SdkServer {
               job.controller.abort("cancelled by agenthaul_job");
               await this.#waitForJob(job, JOB_CANCEL_WAIT_MS, signal);
             }
-            return jsonText({ ok: true, jobId: job.id, tool: job.tool, status: job.status === "running" ? "cancelled" : job.status });
+            if (job.remote && job.result) return job.result;
+            return jsonText({ ok: true, ...this.#jobSnapshot(job), cancellationRequested: job.controller.signal.aborted });
           }
           const waitMs = Math.round((args.waitSeconds ?? DEFAULT_JOB_WAIT_SECONDS) * 1000);
           if (job.status === "running" && waitMs > 0) {
@@ -804,7 +864,7 @@ export class McpServer extends SdkServer {
       );
     }
 
-    if (hasMachines) {
+    if (hasMachines || (ios && process.env.AGENTHAUL_RUN_SCOPE)) {
       const reapSchema = z.object({
         dryRun: z.boolean().exactOptional(),
         all: z.boolean().exactOptional(),
@@ -816,10 +876,22 @@ export class McpServer extends SdkServer {
         async (args, { progress }) => {
           progress.emit(args.dryRun ? "Listing agenthaul machines..." : "Reaping agenthaul machines...");
           const r = await reap(config, args);
+          if (process.env.AGENTHAUL_RUN_SCOPE && args.dryRun) {
+            const phone = config.phone;
+            const image = phone?.image;
+            const snapshot = image && await phone.machine.provider.images?.get(image.snapshot);
+            return jsonText({ ...r, phone: phone && {
+              avd: phone.avd ?? "agenthaul_pixel", snapshot, image: image?.snapshot,
+              maestro: phone.maestro?.version ?? "2.13.0", expoSdk: image?.expoSdk?.(ctx) ?? phone.expoGo?.sdk(ctx),
+            }, runners: Object.keys(config.ios?.runners ?? {}), runner: config.ios?.runner?.name }, r.errors.length > 0);
+          }
           return jsonText(r, r.errors.length > 0);
         },
       );
 
+    }
+
+    if (hasMachines) {
       const machines = { check: config.check?.machine, run: runMachine, phone: config.phone?.machine };
       const probeJobs = (["check", "run", "phone"] as const).filter(job => machines[job]);
       this.#register(
@@ -840,7 +912,7 @@ export class McpServer extends SdkServer {
       );
     }
 
-    if (hasMachines || config.usage !== undefined) {
+    if (hasMachines || config.usage !== undefined || (ios && process.env.AGENTHAUL_RUN_SCOPE)) {
       const usageSchema = z.object({
         month: text.exactOptional(),
         all: z.boolean().exactOptional(),
@@ -853,6 +925,9 @@ export class McpServer extends SdkServer {
         usageSchema,
         async (args) => {
           const { ledger = config.usage?.ledgerPath, ...filters } = args;
+          if (process.env.AGENTHAUL_RUN_SCOPE) return jsonText(summarizeUsage({
+            ...filters, config: JSON.parse(process.env.AGENTHAUL_POLICY ?? "{}"), records: records(),
+          }));
           return jsonText(summarizeUsage({
             ...filters,
             ...(ledger && { ledgerPath: resolveConfiguredPath(ledger, ctx.root) }),

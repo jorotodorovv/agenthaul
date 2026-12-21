@@ -25,6 +25,7 @@ jobs:
     outputs:
       releases_created: ${{ steps.release.outputs.releases_created }}
       paths_released: ${{ steps.release.outputs.paths_released }}
+      dashboard_tag_name: ${{ steps.release.outputs['dashboard--tag_name'] }}
       sdk_tag_name: ${{ steps.release.outputs['sdk--tag_name'] }}
       tag_name: ${{ steps.release.outputs.tag_name }}
     steps:
@@ -49,7 +50,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ matrix.path == 'sdk' && needs.release.outputs.sdk_tag_name || needs.release.outputs.tag_name }}
+          ref: ${{ matrix.path == 'dashboard' && needs.release.outputs.dashboard_tag_name || matrix.path == 'sdk' && needs.release.outputs.sdk_tag_name || needs.release.outputs.tag_name }}
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.5

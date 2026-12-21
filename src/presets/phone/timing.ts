@@ -3,7 +3,8 @@ import { randomUUID } from "node:crypto";
 import { appendFileSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { log } from "../../core/log.js";
-import { resolveLedgerPath } from "../../core/usage.js";
+import { isDatabase } from "../../core/database.js";
+import { openLedger, resolveLedgerPath } from "../../core/usage.js";
 
 // Only fixed names and numeric measurements cross this boundary. In particular,
 // never persist commands, hook arguments, tool output or exception messages.
@@ -38,7 +39,7 @@ export function timeVerification<T extends { ok: boolean }>(
   fn: (runId: string) => Promise<T>,
 ): Promise<T> {
   const ledger = resolveLedgerPath();
-  const file = ledger && join(dirname(ledger), "phone-timings.jsonl");
+  const file = ledger && (isDatabase(ledger) ? ledger : join(dirname(ledger), "phone-timings.jsonl"));
   const run = { id: randomUUID(), start: performance.now(), file, progress };
   return scope.run(run, () => timed("verify", () => fn(run.id), (r) => ({ failed: !r.ok })));
 }
@@ -66,8 +67,12 @@ export function startStage(stage: Stage): (outcome?: Outcome) => void {
         stage, status, durationMs, reason, ...metrics,
       };
       try {
-        mkdirSync(dirname(run.file), { recursive: true, mode: 0o700 });
-        appendFileSync(run.file, JSON.stringify(row) + "\n", { mode: 0o600 });
+        if (isDatabase(run.file)) {
+          openLedger(run.file).run("INSERT INTO phone_timings VALUES(?,?,?)",run.id,row.at,JSON.stringify(row));
+        } else {
+          mkdirSync(dirname(run.file), { recursive: true, mode: 0o700 });
+          appendFileSync(run.file, JSON.stringify(row) + "\n", { mode: 0o600 });
+        }
       } catch {
         run.file = undefined;
         log("Could not write phone timings. Continuing without a local trace.");

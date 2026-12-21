@@ -43,11 +43,64 @@ For multiple checkouts, trust each one separately and name the routes at startup
 agenthaul mcp serve --project "app=$HOME/code/app" --project "api=$HOME/code/api"
 ```
 
-These routes are `/mcp/app` and `/mcp/api`. Each runs a separate worker with its own config and working directory. **One token grants access to every route** and all clients on a route share its tools, job results and phones. Only connect trusted clients. Use separate processes with different tokens and ports for separate access. Restart after config or trust changes.
+These routes are `/mcp/app` and `/mcp/api`. **One bearer token grants access to every route, the dashboard and its controls.** Use separate user accounts for independent trust boundaries. Restart the daemon after editing a loaded config.
 
-- Start long work with `async: true`. After reconnecting to the same route, use `agenthaul_job({ action: "list" })` and `agenthaul_job({ action: "wait", id })`. Job history lives in worker memory and is lost on restart.
-- Use `agenthaul_phone_session({ action: "list" })` to find open phones. Disconnecting leaves them running. Close your phone with `{ action: "down", id }` when finished. Each worker allows one phone boot, verification or open interactive phone at a time by default. Change this with `--max-phones`.
-- On SIGINT or SIGTERM, workers attempt to destroy their tracked phones. Provider lifetime limits still apply. A failed verification retained with `keepOnFailure` is outside the worker limit and requires manual cleanup.
+### Select a worktree
+
+Send `X-Agenthaul-Workspace` on **every request**, including initialization, discovery and tool calls. Set it to the canonical absolute path of the caller's Git checkout root on the daemon host. For example, a client running inside a worktree can obtain this value with `git rev-parse --show-toplevel`.
+
+```http
+X-Agenthaul-Workspace: /home/alex/code/app-fix
+```
+
+By default, omitting the header uses the checkout selected at startup. Each route accepts its own repository's registered linked worktrees. To serve any trusted repository, use `agenthaul mcp serve --global` at `/mcp`. In this mode the header is mandatory, and `--project` is unavailable. Trust is checked on each request. Only use global mode with clients you trust to execute code in **all** trusted checkouts.
+
+Each checkout has its own process, working directory and config. Within a repository, clients can list and collect detached jobs with `agenthaul_job` and reuse open phones with `agenthaul_phone_session`, even from another worktree. Phone operations run in the worker that opened the phone. Disconnecting leaves it running. Use `{ action: "down", id }` to close it. On SIGINT or SIGTERM, workers attempt to destroy their interactive phones. Close phones retained with `keepOnFailure` explicitly. Provider lifetime limits still apply.
+
+### Dashboard and limits
+
+The CLI and MCP server work independently of the dashboard. By default the server keeps usage and coordinates jobs and phones, without recording run logs or serving the web UI and its API.
+
+Install `@agenthaul/dashboard` alongside the CLI and pass `--dashboard` to `mcp serve` or `mcp install`. For a global installation with the token and trusted checkout configured above, run
+
+```sh
+npm install -g agenthaul @agenthaul/dashboard
+agenthaul mcp serve --dashboard
+```
+
+For a project installation, use `npm install -D agenthaul @agenthaul/dashboard` and `npx agenthaul mcp serve --dashboard`. Stopping the dashboard leaves its existing data in place.
+
+Open [the local dashboard](http://127.0.0.1:3100/) and enter the bearer token. The page keeps the credential in memory. Choose a 7-, 14- or 30-day chart range and switch the daily graph between machine minutes, sessions, phone hours, estimated compute, outcomes and step durations. Usage is grouped by the UTC start date. Success rates count only recorded successes and failures. Filter runs by provider, project, branch, worktree, commit, tool, status or time. Select a run for its output, step timings, failure details and artifact references. Select **Inspect machines** to query the project's providers and configured phone image. **Reap expired** uses the existing reaper and protects persistent hosts. With an iOS config the daemon also offers `agenthaul_ios_run` for batch CI runs.
+
+Cancelling a detached iOS job requests cancellation from CI. While confirmation is pending, the job can still report `running` with `cancellationRequested`. If the runner cannot confirm termination after three checks, the job reports `unknown`. Use the runner name and run ID to check or stop the build directly in CI. The build may still incur charges.
+
+- `--max-phones` limits boots, verifications and open phones across the daemon. The default is one.
+- `--retention-days` sets the lifetime of completed run metadata and logs, defaulting to 30 days. SQLite history is grouped by the set of served repositories, with a separate group for global mode. Restart with the same scope to see it again. Restarting ends live worker sessions. MCP result objects and inline image bytes stay in worker memory.
+- HTTP serving and service installation reject a disabled `AGENTHAUL_USAGE_LEDGER`. The daemon uses one usage ledger, `~/.agenthaul/agenthaul.db` or `AGENTHAUL_USAGE_LEDGER`, across workers. Run pruning removes expired steps, logs and their search index entries. It leaves the [usage ledger](/docs/usage#sqlite-storage) intact. Use `--budgets /absolute/path/budgets.json` for daemon-wide overrides in the same format as `usage.budgets`. Project-specific ledger paths and budget overrides apply to standalone commands. Budgets include active sessions across checkouts. Each worker can retire only its own checkout's markers.
+- The daemon checks estimated UTC monthly usage before acquiring a machine or triggering a runner. It includes active ephemeral session markers. Existing work can exceed the limit. Persistent sessions and CI jobs contribute when they finish. Provider billing can differ from these estimates.
+
+For example, the following file caps one provider in machine-minutes and another in estimated dollars.
+
+```json
+{
+  "instabox": { "unit": "machineMinutes", "limit": 900, "warnAt": 0.8 },
+  "modal": { "unit": "usd", "limit": 25, "usdPerHour": 0.063 }
+}
+```
+
+With `--dashboard`, the authenticated endpoints include `GET /api/status`, `GET /api/events` (SSE snapshots), `GET /api/logs/<id>?offset=<byte>` and `GET /api/search?q=<text>`. Status and event feeds support `provider`, `root`, `tool`, `status`, `from` and `to` filters for runs. Times are Unix milliseconds. Log searches use SQLite FTS5 with literal substring matching. The dashboard uses `POST /api/action?action=inventory|reap|down|cancel` with the workspace header and an `id` query parameter for down or cancel. Run history covers daemon calls. Standalone commands contribute usage through the shared ledger. Treat logs as sensitive. The recorder filters known local secrets and common credential patterns, but tools and scripts should never print credentials.
+
+### Start automatically
+
+Install from a stable Agenthaul installation. Set `AGENTHAUL_MCP_TOKEN` before installing. The installer stores the token and options in a private, mode-0600 `~/.agenthaul/service.json` file. It retains the installation's executable path and PATH. Supply provider credentials via the user service environment or checkout-local configuration.
+
+```sh
+agenthaul mcp install --global --max-phones 2
+agenthaul mcp status
+agenthaul mcp uninstall
+```
+
+Install accepts the serve options with a fixed port. Uninstall and reinstall to change settings or rotate the token. On Linux, systemd starts the service with the user manager. For unattended startup before login, enable lingering for the account if allowed by the host. On macOS, the launchd agent starts at GUI login. For remote sessions, forward the loopback port over SSH and use checkout paths from the remote host. Uninstall leaves run history and usage in place.
 
 ## Project-specific setup
 

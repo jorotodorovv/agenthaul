@@ -1,3 +1,5 @@
+import { recordUsageSession } from "../core/usage.js";
+import { observer } from "../core/telemetry.js";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import type { Ctx, IosConfig } from "../config.js";
@@ -12,6 +14,7 @@ import {
 import type { SyncOptions } from "../core/sync.js";
 
 export interface IosRunOptions {
+  onTriggered?: (runner: string, id: string) => void;
   /** Select a runner by name when `ios.runners` is configured. */
   runner?: string;
   /** Existing Git branch/ref to run on (skips temporary working-tree snapshot). */
@@ -98,11 +101,13 @@ async function runBatchWorkflow(
     machine?: string;
     out: string;
     timeoutMinutes: number;
+    onTriggered?: (runner: string, id: string) => void;
     pollMs?: number;
     sync?: SyncOptions;
   },
 ): Promise<IosBatchResult> {
-  const started = Date.now();
+  const run = observer.getStore();
+  run?.admit(runner.name);
   const outDir = resolve(options.out);
   mkdirSync(outDir, { recursive: true });
 
@@ -113,6 +118,8 @@ async function runBatchWorkflow(
       ...(options.sync !== undefined ? { sync: options.sync } : {}),
     },
     async (ref) => {
+      run?.signal.throwIfAborted();
+      const started = Date.now();
       const triggered = await runner.trigger({
         ref,
         workflow,
@@ -122,11 +129,18 @@ async function runBatchWorkflow(
       log(
         `Triggered ${runner.name} run ${triggered.id} on ${ref}${triggered.url ? ` (${triggered.url})` : ""}`,
       );
+      options.onTriggered?.(runner.name, triggered.id);
+      run?.machine(runner.name, triggered.id, false);
       const final = await waitForRun(runner, triggered.id, {
+        ...(run && { signal: run.signal, handleSignals: false, confirmCancellation: true }),
         timeoutMs: options.timeoutMinutes * 60_000,
         ...(options.pollMs !== undefined ? { pollMs: options.pollMs } : {}),
       });
 
+      if (run) recordUsageSession({
+        provider: runner.name, machineId: triggered.id, mode: "ephemeral", purpose: "ios",
+        outcome: "closed", startedAt: new Date(started),
+      });
       const files: string[] = [];
       const artifacts = await runner.artifacts(triggered.id).catch((err: unknown) => {
         log(`Warning: could not list artifacts for ${triggered.id}: ${err instanceof Error ? err.message : String(err)}`);
@@ -145,6 +159,7 @@ async function runBatchWorkflow(
       if (final.status !== "succeeded" && runner.logs) {
         const text = await runner.logs(triggered.id).catch(() => "");
         if (text) {
+          run?.line("stderr", text, "runner");
           const logFile = join(outDir, "runner.log");
           writeFileSync(logFile, text);
           files.push(logFile);
@@ -199,6 +214,7 @@ export async function iosRun(config: IosConfig, ctx: Ctx, options: IosRunOptions
     ...(options.ref !== undefined ? { ref: options.ref } : {}),
     ...(options.machine ?? config.machine ? { machine: options.machine ?? config.machine } : {}),
     out: options.out ?? "agenthaul-ios-artifacts",
+    ...(options.onTriggered && { onTriggered: options.onTriggered }),
     timeoutMinutes: options.timeoutMinutes ?? config.timeoutMinutes ?? 45,
     ...(options.pollMs !== undefined ? { pollMs: options.pollMs } : {}),
     ...(options.sync !== undefined ? { sync: options.sync } : {}),

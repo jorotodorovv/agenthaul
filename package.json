@@ -75,19 +75,20 @@
     "LICENSE"
   ],
   "engines": {
-    "node": ">=22"
+    "node": ">=22.13.0 <23 || >=23.4.0"
   },
   "scripts": {
-    "build": "rm -rf dist && tsc -p tsconfig.build.json && tsc -p tsconfig.worker.json && mv dist/workers/index.js dist/workers/cloudflare-turbo-cache.mjs && chmod +x dist/cli.js && bun run build:sdk",
+    "build": "rm -rf dist && tsc -p tsconfig.build.json && tsc -p tsconfig.worker.json && mv dist/workers/index.js dist/workers/cloudflare-turbo-cache.mjs && chmod +x dist/cli.js && bun run build:sdk && bun run build:dashboard",
     "typecheck": "tsc --noEmit",
     "lint": "oxlint",
     "knip": "knip",
-    "publint": "publint && publint sdk",
+    "publint": "publint && publint sdk && publint dashboard",
     "verify": "bun run typecheck && bun run lint && bun run knip && bun test test/ && bun run build && bun run publint",
     "test": "bun test test/",
     "test:conformance": "vitest run --root conformance",
     "dev": "bun src/cli.ts",
     "prepublishOnly": "bun run build",
+    "build:dashboard": "rm -rf dashboard/dist && bun build dashboard/src/index.ts --target=node --packages=external --outfile=dashboard/dist/index.js && cp LICENSE dashboard/dist/LICENSE",
     "build:sdk": "rm -rf sdk/dist && tsc -p sdk/tsconfig.json && bun build src/sdk.ts --target=node --packages=external --outfile=sdk/dist/sdk.js && cp LICENSE sdk/dist/LICENSE"
   },
   "dependencies": {

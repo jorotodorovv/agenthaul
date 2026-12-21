@@ -60,7 +60,7 @@ export function trustedConfig(cwd: string) {
     if (!file) return;
     const path = relative(root, realpathSync(file));
     if (isAbsolute(path) || path === ".." || path.startsWith(`..${sep}`)) return;
-    return { root, file };
+    return { root, file, key };
   } catch {
     // Missing checkout, missing trust grant, or an inaccessible path.
     return undefined;

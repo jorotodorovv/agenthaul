@@ -1,26 +1,42 @@
+import { dashboardHost } from "../src/mcp/dashboard.js";
 import { expect, test } from "bun:test";
 import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
+import { definition } from "../src/mcp/service.js";
+import { RunStore } from "../dashboard/src/store.js";
+import { openLedger } from "../src/core/usage.js";
 import { listen } from "../src/mcp/http.js";
 import { gitRepo, tempDir } from "./helpers.js";
 
 const token = randomBytes(32).toString("hex");
-const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json", Accept: "application/json, text/event-stream" };
+const headers = {
+  Authorization: `Bearer ${token}`,
+  "Content-Type": "application/json",
+  Accept: "application/json, text/event-stream",
+};
 const cli = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
 
 async function launch(...repos: string[]) {
-  const env = { ...process.env, HOME: tempDir(), AGENTHAUL_MCP_TOKEN: token };
+  return start(repos);
+}
+
+async function start(repos: string[], home = tempDir(), extra: string[] = []) {
+  const env = { ...process.env, HOME: home, AGENTHAUL_USAGE_LEDGER: join(home, "usage.jsonl"), AGENTHAUL_MCP_TOKEN: token };
   for (const cwd of repos) {
     expect(spawnSync(process.execPath, [cli, "mcp", "trust"], { cwd, env }).status).toBe(0);
   }
   const projects = repos.flatMap((root, index) => ["--project", `repo${index}=${root}`]);
-  const child = spawn(process.execPath, [cli, "mcp", "serve", "--port", "0", ...projects], { env });
-  const closed = new Promise(resolve => child.on("close", resolve));
+  const child = spawn(
+    process.execPath,
+    [cli, "mcp", "serve", "--port", "0", ...(extra.includes("--global") ? [] : projects), ...extra],
+    { env },
+  );
+  const closed = new Promise((resolve) => child.on("close", resolve));
   const urls: string[] = [];
   const lines = createInterface({ input: child.stderr });
   for await (const line of lines) {
@@ -31,14 +47,18 @@ async function launch(...repos: string[]) {
   const clients: Client[] = [];
   return {
     url: urls[0]!,
-    async connect(index = 0) {
+    async connect(index = 0, workspace?: string) {
       const client = new Client({ name: "test", version: "1" });
       clients.push(client);
-      await client.connect(new StreamableHTTPClientTransport(new URL(urls[index]!), { requestInit: { headers } }));
+      await client.connect(
+        new StreamableHTTPClientTransport(new URL(urls[index]!), {
+          requestInit: { headers: { ...headers, ...(workspace && { "X-Agenthaul-Workspace": workspace }) } },
+        }),
+      );
       return client;
     },
     async close() {
-      await Promise.all(clients.map(client => client.close()));
+      await Promise.all(clients.map((client) => client.close()));
       child.kill("SIGTERM");
       expect(await closed).toBe(0);
     },
@@ -60,13 +80,18 @@ test("HTTP requires a secret and trusted checkouts, and rejects unauthenticated 
   const daemon = await launch(repo);
   try {
     const { url } = daemon;
+    for (const path of ["/", "/api/status", "/api/events", "/api/search?q=x"]) {
+      expect((await fetch(new URL(path, url), { headers })).status).toBe(404);
+    }
     expect((await fetch(url)).status).toBe(401);
     expect((await (await daemon.connect()).listTools()).tools).toEqual([]);
     expect((await fetch(url, { headers: { ...headers, Origin: "https://example.org" } })).status).toBe(403);
     expect((await fetch(url + "/other", { headers })).status).toBe(404);
     expect((await fetch(url, { headers, method: "POST", body: "{" })).status).toBe(400);
     expect((await fetch(url, { headers, method: "POST", body: "x".repeat(4 * 1024 * 1024 + 1) })).status).toBe(413);
-  } finally { await daemon.close(); }
+  } finally {
+    await daemon.close();
+  }
 });
 
 test("concurrent clients can reuse request ids and project workers isolate cwd and credentials", async () => {
@@ -78,20 +103,24 @@ test("concurrent clients can reuse request ids and project workers isolate cwd a
   const daemon = await launch(a, b);
   try {
     const clients = await Promise.all([daemon.connect(), daemon.connect(), daemon.connect(1)]);
-    const results = await Promise.all(clients.map(client => tool(client, "agenthaul_tool_echo")));
-    expect(results).toEqual([a, a, b].map(root => ({ root, hasToken: false })));
-  } finally { await daemon.close(); }
+    const results = await Promise.all(clients.map((client) => tool(client, "agenthaul_tool_echo")));
+    expect(results).toEqual([a, a, b].map((root) => ({ root, hasToken: false })));
+  } finally {
+    await daemon.close();
+  }
 }, 15000);
 
 test("a fresh client can collect a detached job, reuse its phone, observe limits and shut it down", async () => {
   const helpers = new URL("./helpers.ts", import.meta.url).href;
-  const repo = gitRepo({ "agenthaul.config.mjs": `
+  const repo = gitRepo({
+    "agenthaul.config.mjs": `
     import { fakePhoneProvider } from "${helpers}";
     import { writeFileSync } from "node:fs";
     const { provider } = fakePhoneProvider();
     provider.destroy = async id => writeFileSync(id + ".destroyed", "");
     export default { phone: { machine: { provider, from: "snap" }, prepare: () => new Promise(resolve => setTimeout(resolve, 150)) } };
-  ` });
+  `,
+  });
   const daemon = await launch(repo);
   try {
     const first = await daemon.connect();
@@ -101,19 +130,322 @@ test("a fresh client can collect a detached job, reuse its phone, observe limits
     const next = await daemon.connect();
     const jobs = await tool(next, "agenthaul_job", { action: "list" });
     expect(jobs.jobs).toMatchObject([{ jobId: job.jobId }]);
-    expect(await tool(next, "agenthaul_phone_session", { action: "up" })).toMatchObject({ ok: false, error: expect.stringContaining("limit") });
+    expect(await tool(next, "agenthaul_phone_session", { action: "up" })).toMatchObject({
+      ok: false,
+      error: expect.stringContaining("limit"),
+    });
     const phone = await tool(next, "agenthaul_job", { action: "wait", id: job.jobId, waitSeconds: 5 });
     expect(phone.id).toBe("phone-vm-1");
     expect(await tool(next, "agenthaul_phone_session", { action: "list" })).toMatchObject({ ids: [phone.id] });
     expect(await tool(next, "agenthaul_phone_act", { id: phone.id, steps: [{ action: "ui" }] })).toMatchObject({ ok: true });
     const messages: string[] = [];
-    await next.callTool({ name: "agenthaul_phone_session", arguments: { action: "down", id: phone.id } },
-      { onprogress: p => messages.push(p.message ?? "") });
+    await next.callTool(
+      { name: "agenthaul_phone_session", arguments: { action: "down", id: phone.id } },
+      { onprogress: (p) => messages.push(p.message ?? "") },
+    );
     expect(messages.join(" ")).toContain("Destroying cloud phone");
     expect(existsSync(join(repo, "phone-vm-1.destroyed"))).toBe(true);
     expect(await tool(next, "agenthaul_phone_session", { action: "up" })).toMatchObject({ id: "phone-vm-2" });
     await next.close();
     expect(existsSync(join(repo, "phone-vm-2.destroyed"))).toBe(false);
-  } finally { await daemon.close(); }
+  } finally {
+    await daemon.close();
+  }
   expect(existsSync(join(repo, "phone-vm-2.destroyed"))).toBe(true);
 }, 15000);
+
+test("linked worktrees share phones and jobs, named routes reject other checkouts", async () => {
+  const helpers = new URL("./helpers.ts", import.meta.url).href;
+  const config = `import { fakePhoneProvider } from "${helpers}";
+    const { provider } = fakePhoneProvider();
+    export default { phone: { machine: { provider, from: "snap" } },
+      tools: { cwd: { description: 'cwd', run: () => ({ root: process.cwd() }) } } };`;
+  const a = gitRepo({ "agenthaul.config.mjs": config });
+  const b = gitRepo({ "agenthaul.config.mjs": config });
+  const worktree = join(tempDir(), "linked");
+  expect(spawnSync("git", ["worktree", "add", "-b", "topic", worktree], { cwd: a }).status).toBe(0);
+  const daemon = await launch(a, b);
+  try {
+    const main = await daemon.connect();
+    const linked = await daemon.connect(0, worktree);
+    const other = await daemon.connect(1);
+    expect(await tool(linked, "agenthaul_tool_cwd")).toEqual({ root: worktree });
+    expect((await fetch(daemon.url, { headers: { ...headers, "X-Agenthaul-Workspace": b } })).status).toBe(403);
+    const up = await tool(linked, "agenthaul_phone_session", { action: "up", async: true });
+    const phone = await tool(main, "agenthaul_job", { action: "wait", id: up.jobId });
+    expect(phone.id).toBe("phone-vm-1");
+    expect(await tool(main, "agenthaul_phone_session", { action: "list" })).toMatchObject({ ids: [phone.id] });
+    expect(await tool(other, "agenthaul_phone_session", { action: "up" })).toMatchObject({
+      ok: false,
+      error: expect.stringContaining("limit"),
+    });
+    expect(await tool(main, "agenthaul_phone_session", { action: "down", id: phone.id })).toMatchObject({ ok: true });
+    expect(await tool(other, "agenthaul_phone_session", { action: "up" })).toMatchObject({ ok: true });
+  } finally {
+    await daemon.close();
+  }
+}, 15000);
+
+test("global mode requires a trusted root and retains redacted, searchable history across restarts", async () => {
+  const home = tempDir();
+  const repo = gitRepo(
+    {
+      "agenthaul.config.mjs": `export default { tools: { fail: {
+    description:'fail', run:()=>{throw Error('diagnostic '+ 'test-sensitive-value')}
+  } } }`,
+    },
+    { ".env.local": "PASSWORD=test-sensitive-value" },
+  );
+  const untrusted = gitRepo({ "agenthaul.config.mjs": "export default {}" });
+  const first = await start([repo], home, ["--global", "--dashboard"]);
+  try {
+    for (const workspace of ["", untrusted, "relative"]) {
+      expect(
+        (await fetch(first.url, { headers: { ...headers, ...(workspace && { "X-Agenthaul-Workspace": workspace }) } }))
+          .status,
+      ).toBeGreaterThanOrEqual(400);
+    }
+    const client = await first.connect(0, repo);
+    expect((await client.callTool({ name: "agenthaul_tool_fail", arguments: {} })).isError).toBe(true);
+  } finally {
+    await first.close();
+  }
+  const daemon = await start([repo], home, ["--global", "--dashboard"]);
+  try {
+    const base = new URL(daemon.url).origin;
+    for (const path of ["/api/status", "/api/events", "/api/search?q=x", "/api/logs/job-abc"]) {
+      expect((await fetch(base + path)).status).toBe(401);
+    }
+    const shell = await (await fetch(base)).text();
+    expect(shell).not.toContain(token);
+    expect(() => new Function(shell.split("<script>")[1]!.split("</script>")[0]!)).not.toThrow();
+    const status = (await (await fetch(base + "/api/status", { headers })).json()) as { runs: { id: string }[] };
+    expect(status.runs).toMatchObject([{ root: repo, status: "failed", tool: "agenthaul_tool_fail", branch: "main" }]);
+    const id = status.runs[0]!.id;
+    const output = await (await fetch(base + "/api/logs/" + id, { headers })).text();
+    expect(output).toContain("diagnostic");
+    expect(output).not.toContain("test-sensitive-value");
+    expect(await (await fetch(base + "/api/search?q=diagnostic", { headers })).json()).toEqual([id]);
+    const events = await fetch(base + "/api/events", { headers });
+    const reader = events.body!.getReader();
+    expect(new TextDecoder().decode((await reader.read()).value)).toContain(id);
+    await reader.cancel();
+  } finally {
+    await daemon.close();
+  }
+}, 15000);
+
+test("daemon policy checks the shared ledger before provisioning", async () => {
+  const home = tempDir();
+  const file = join(home, "budgets.json");
+  writeFileSync(file, JSON.stringify({ "fake-phone": { limit: 1, unit: "machineMinutes" } }));
+  writeFileSync(
+    join(home, "usage.jsonl"),
+    JSON.stringify({
+      version: 1,
+      sessionId: "session",
+      machineId: "vm",
+      provider: "fake-phone",
+      mode: "ephemeral",
+      purpose: "phone",
+      outcome: "destroyed",
+      startedAt: new Date(Date.now() - 120000).toISOString(),
+      endedAt: new Date().toISOString(),
+      durationMs: 120000,
+      units: { machineMinutes: 2, phoneHours: 0.033 },
+    }) + "\n",
+  );
+  const repo = gitRepo({
+    "agenthaul.config.mjs": `
+    import { fakePhoneProvider } from "${new URL("./helpers.ts", import.meta.url).href}";
+    export default { usage:{ ledgerPath:"ignore.jsonl" },phone:{ machine:{ provider:fakePhoneProvider().provider,from:"snap" } } };`,
+  });
+  const daemon = await start([repo], home, ["--budgets", file]);
+  try {
+    const result = await (await daemon.connect()).callTool({ name: "agenthaul_phone_session", arguments: { action: "up" } });
+    expect(result.isError).toBe(true);
+    expect(JSON.stringify(result.content)).toContain("budget exhausted");
+  } finally {
+    await daemon.close();
+  }
+});
+
+test("service definitions escape paths for systemd and launchd", () => {
+  const command = ["/opt/node", "/dir with spaces/100%/$cli&.js", "mcp", "serve", "--service"];
+  expect(definition("linux", command, "/tmp", "/bin")).toContain('"/dir with spaces/100%%/$$cli&.js"');
+  expect(definition("darwin", command, "/tmp", "/bin")).toContain("cli&amp;.js</string>");
+  expect(() => definition("linux", command, "/tmp\nExecStart=bad", "/bin")).toThrow();
+});
+
+test("dashboard streams both job channels and cancellation reaches the owning worker", async () => {
+  const repo = gitRepo({
+    "agenthaul.config.mjs": `
+    import { localProvider } from "${new URL("./helpers.ts", import.meta.url).href}";
+    export default { run:{ machine:{ provider:localProvider(${JSON.stringify(tempDir())}) } } };`,
+  });
+  const daemon = await start([repo], tempDir(), ["--dashboard"]);
+  try {
+    const client = await daemon.connect();
+    const result = await tool(client, "agenthaul_run", {
+      command: "echo hello-out; echo hello-err >&2; sleep 6",
+      async: true,
+    });
+    const base = new URL(daemon.url).origin;
+    const url = base + "/api/logs/" + result.jobId;
+    let logs = "";
+    for (let i = 0; i < 80; i++) {
+      logs = await (await fetch(url, { headers })).text();
+      if (logs.includes("hello-err")) break;
+      await Bun.sleep(50);
+    }
+    expect(logs).toContain("[stdout] run hello-out");
+    expect(logs).toContain("[stderr] run hello-err");
+    const byteOffset = logs.indexOf("hello-err");
+    expect(await (await fetch(url + "?offset=" + byteOffset, { headers })).text()).toStartWith("hello-err");
+    const action = base + "/api/action?action=cancel&id=" + result.jobId;
+    expect((await fetch(action, { method: "POST", headers })).status).toBe(403);
+    const cancelled = await fetch(action, {
+      method: "POST",
+      headers: { ...headers, "X-Agenthaul-Workspace": repo, Origin: base },
+    });
+    expect(await cancelled.json()).toMatchObject({ status: "cancelled" });
+    const state = await (await fetch(base + "/api/status", { headers })).json();
+    expect(state).toMatchObject({ runs: [{ status: "cancelled", machine: "local", provider: "local", files: 1 }] });
+  } finally {
+    await daemon.close();
+  }
+}, 15000);
+
+test("SQLite migration preserves originals and prunes expired runs and their FTS entries", () => {
+  const dir = tempDir();
+  const started = Date.now() - 3 * 86400000;
+  for (const id of ["job-aaa", "job-bbb"]) {
+    writeFileSync(
+      join(dir, id + ".json"),
+      JSON.stringify({
+        id,
+        started,
+        root: dir,
+        project: dir,
+        tool: "check",
+        status: "running",
+        pid: process.pid,
+        stages: [],
+        ...(id === "job-aaa" && { ended: started + 1 }),
+      }),
+    );
+    writeFileSync(join(dir, id + ".log"), "test");
+  }
+  writeFileSync(join(dir, "usage.jsonl"), "unrelated");
+  const db = openLedger(join(dir, "agenthaul.db"));
+  const store = new RunStore(db, "test", dashboardHost);
+  store.migrate(dir);
+  expect(store.search("tes").sort()).toEqual(["job-aaa", "job-bbb"]);
+  store.prune(1);
+  store.migrate(dir);
+  expect(store.list().map((r) => r.id)).toEqual(["job-bbb"]);
+  expect(store.search("tes")).toEqual(["job-bbb"]);
+  expect(existsSync(join(dir, "job-aaa.log"))).toBe(true);
+  expect(existsSync(join(dir, "job-bbb.log"))).toBe(true);
+  expect(existsSync(join(dir, "usage.jsonl"))).toBe(true);
+});
+
+test.skipIf(process.platform !== "linux")(
+  "user service installs private settings and uninstalls without deleting history",
+  () => {
+    const home = tempDir();
+    const env = {
+      ...process.env,
+      HOME: home,
+      XDG_CONFIG_HOME: home,
+      PATH: home + ":" + process.env.PATH,
+      AGENTHAUL_MCP_TOKEN: token,
+    };
+    writeFileSync(join(home, "systemctl"), '#!/bin/sh\necho "$@" >> "$HOME/commands"\n', { mode: 0o700 });
+    const invoke = (...args: string[]) => spawnSync(process.execPath, [cli, "mcp", ...args], { env });
+    expect(invoke("install", "--global").status).toBe(0);
+    const settings = join(home, ".agenthaul/service.json");
+    const unit = join(home, "systemd/user/dev.agenthaul.mcp.service");
+    expect(statSync(settings).mode & 0o777).toBe(0o600);
+    expect(readFileSync(unit, "utf8")).not.toContain(token);
+    expect(invoke("status").status).toBe(0);
+    writeFileSync(join(home, ".agenthaul/usage.jsonl"), "test");
+    expect(invoke("uninstall").status).toBe(0);
+    expect(existsSync(settings)).toBe(false);
+    expect(existsSync(unit)).toBe(false);
+    expect(existsSync(join(home, ".agenthaul/usage.jsonl"))).toBe(true);
+    expect(readFileSync(join(home, "commands"), "utf8")).toContain("--user enable --now dev.agenthaul.mcp.service");
+  },
+);
+
+test("HTTP startup and service installation reject disabled recording before opening SQLite", () => {
+  const home = tempDir();
+  for (const setting of ["off", "none", "0", "false"]) {
+    const env = { ...process.env, HOME: home, AGENTHAUL_USAGE_LEDGER: setting, AGENTHAUL_MCP_TOKEN: token };
+    for (const action of ["serve", "install"]) {
+      const result = spawnSync(process.execPath, [cli, "mcp", action, "--global"], { env, timeout: 3000 });
+      expect(result.stderr.toString()).toContain("AGENTHAUL_USAGE_LEDGER is disabled");
+    }
+  }
+  expect(existsSync(join(home, ".agenthaul", "agenthaul.db"))).toBe(false);
+});
+
+test("detached iOS cancellation retains the provider run until CI confirms termination", async () => {
+  const home = tempDir();
+  const repo = gitRepo({
+    "agenthaul.config.mjs": `let attempts = 0;
+      export default { ios: { runner: {
+        name: "test-ci", trigger: async () => ({ id: "build-42" }),
+        status: async id => ({ id, status: attempts >= 2 ? "cancelled" : "running" }),
+        cancel: async () => { if (++attempts === 1) throw Error("temporary failure"); },
+        artifacts: async () => [], downloadArtifact: async () => new Uint8Array()
+      } } };`,
+  });
+  const daemon = await start([repo], home, ["--dashboard"]);
+  try {
+    const client = await daemon.connect();
+    const { jobId } = await tool(client, "agenthaul_ios_run", { ref: "main", async: true });
+    const base = new URL(daemon.url).origin;
+    const status = async () => (await (await fetch(base + "/api/status", { headers })).json()) as {
+      runs: { status: string; machine?: string }[];
+    };
+    for (let i = 0; i < 50 && !(await status()).runs[0]?.machine; i++) await Bun.sleep(20);
+    expect((await status()).runs[0]).toMatchObject({ machine: "build-42", status: "running" });
+    const cancel = await tool(client, "agenthaul_job", { action: "cancel", id: jobId });
+    if (cancel.status === "running") {
+      expect(cancel).toMatchObject({ cancellationRequested: true, remote: { runner: "test-ci", id: "build-42" } });
+    }
+    const result = await tool(client, "agenthaul_job", { action: "wait", id: jobId, waitSeconds: 8 });
+    expect(result).toMatchObject({ status: "cancelled", runner: "test-ci", id: "build-42" });
+    expect((await status()).runs[0]).toMatchObject({ machine: "build-42", status: "cancelled" });
+  } finally {
+    await daemon.close();
+  }
+}, 20000);
+
+test("failed CI cancellation stays unconfirmed in MCP, history and usage", async () => {
+  const home = tempDir();
+  const repo = gitRepo({
+    "agenthaul.config.mjs": `export default { ios: { runner: {
+      name: "test-ci", trigger: async () => ({ id: "build-99" }),
+      status: async id => ({ id, status: "running" }),
+      cancel: async () => { throw Error("unavailable"); },
+      artifacts: async () => [], downloadArtifact: async () => new Uint8Array()
+    } } };`,
+  });
+  const daemon = await start([repo], home, ["--dashboard"]);
+  try {
+    const client = await daemon.connect();
+    const { jobId } = await tool(client, "agenthaul_ios_run", { ref: "main", async: true });
+    const db = openLedger(join(home, "usage.jsonl.db"));
+    for (let i = 0; i < 50 && !db.get("SELECT 1 FROM machines"); i++) await Bun.sleep(20);
+    const cancel = await tool(client, "agenthaul_job", { action: "cancel", id: jobId });
+    expect(cancel).toMatchObject({ status: "running", cancellationRequested: true, remote: { id: "build-99" } });
+    const result = await tool(client, "agenthaul_job", { action: "wait", id: jobId, waitSeconds: 10 });
+    expect(result).toMatchObject({ ok: false, status: "unknown", runner: "test-ci", id: "build-99" });
+    expect(db.get("SELECT status FROM runs WHERE id=?", String(jobId))).toMatchObject({ status: "unknown" });
+    expect(db.all("SELECT * FROM usage")).toEqual([]);
+  } finally {
+    await daemon.close();
+  }
+}, 20000);

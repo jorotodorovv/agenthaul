@@ -252,3 +252,20 @@ describe("ios preset", () => {
     expect(r.code).toBe(0);
   });
 });
+
+test("a cancellation request is retried and only the runner can confirm termination", async () => {
+  let attempts = 0;
+  const runner = fakeRunner({
+    async cancel() {
+      if (++attempts === 1) throw new Error("unavailable");
+    },
+    async status(id) {
+      return { id, status: attempts < 2 ? "running" : "succeeded" };
+    },
+  });
+  const options = { signal: AbortSignal.abort(), confirmCancellation: true, handleSignals: false, pollMs: 1 };
+  expect(await waitForRun(runner, "finished", options)).toMatchObject({ status: "succeeded" });
+  expect(attempts).toBe(2);
+  const stuck = fakeRunner({ async status(id) { return { id, status: "running" }; } });
+  await expect(waitForRun(stuck, "ci-42", options)).rejects.toThrow("Cancellation unconfirmed for fake-ci run ci-42");
+});

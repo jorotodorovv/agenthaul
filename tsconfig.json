@@ -36,6 +36,7 @@
   },
   "include": [
     "src",
+    "dashboard/src",
     "test",
     "conformance",
     "examples"

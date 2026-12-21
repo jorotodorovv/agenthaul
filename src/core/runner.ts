@@ -1,3 +1,4 @@
+import { setTimeout as delay } from "node:timers/promises";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
@@ -85,11 +86,36 @@ export interface BatchRunner {
 }
 
 export interface WaitOptions {
+  signal?: AbortSignal;
+  /** Require a terminal provider status before reporting cancellation or timeout. */
+  confirmCancellation?: boolean;
   timeoutMs?: number;
   pollMs?: number;
   onStatus?: (status: RunStatus) => void;
   /** Attach SIGINT/SIGTERM handlers to cancel the remote run cleanly. Default true. */
   handleSignals?: boolean;
+}
+
+async function confirmStop(runner: BatchRunner, id: string, pollMs: number): Promise<RunStatus> {
+  let requested = false;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (!requested) {
+      try {
+        await runner.cancel(id);
+        requested = true;
+      } catch {
+        log(`Cancellation request failed for ${runner.name} run ${id}. Checking provider status.`);
+      }
+    }
+    try {
+      const current = await runner.status(id);
+      if (isTerminalStatus(current.status)) return current;
+    } catch {
+      log(`Could not confirm status for ${runner.name} run ${id}.`);
+    }
+    if (attempt < 2) await sleep(pollMs);
+  }
+  throw new RunnerError(`Cancellation unconfirmed for ${runner.name} run ${id}. Check the provider and cancel there if still active.`, "provider", runner.name);
 }
 
 /** Poll a batch runner until a terminal status is reached; cancels on timeout or interrupt. */
@@ -111,17 +137,25 @@ export async function waitForRun(runner: BatchRunner, id: string, options: WaitO
 
   try {
     for (;;) {
-      if (interrupted) {
+      if (interrupted || options.signal?.aborted) {
         log(`Interrupted; cancelling ${runner.name} run ${id}...`);
+        if (options.confirmCancellation) return await confirmStop(runner, id, pollMs);
         await runner.cancel(id).catch(() => undefined);
         return { id, status: "cancelled", message: "Interrupted by signal" };
       }
       if (Date.now() >= deadline) {
         log(`Timed out after ${seconds(timeoutMs)}; cancelling ${runner.name} run ${id}...`);
+        if (options.confirmCancellation) return await confirmStop(runner, id, pollMs);
         await runner.cancel(id).catch(() => undefined);
         return { id, status: "timed_out", message: `Timed out after ${seconds(timeoutMs)}` };
       }
-      const s = await runner.status(id);
+      let s: RunStatus;
+      try {
+        s = await runner.status(id);
+      } catch (error) {
+        if (options.confirmCancellation && (options.signal?.aborted || interrupted || Date.now() >= deadline)) continue;
+        throw error;
+      }
       if (s.status !== lastStatus) {
         lastStatus = s.status;
         options.onStatus?.(s);
@@ -129,7 +163,13 @@ export async function waitForRun(runner: BatchRunner, id: string, options: WaitO
       }
       if (isTerminalStatus(s.status)) return s;
       const wait = Math.min(pollMs, Math.max(0, deadline - Date.now()));
-      if (wait > 0) await sleep(wait);
+      if (wait > 0) {
+        try {
+          await delay(wait, undefined, { signal: options.signal });
+        } catch (error) {
+          if (!options.signal?.aborted) throw error;
+        }
+      }
     }
   } finally {
     if (options.handleSignals !== false) {
