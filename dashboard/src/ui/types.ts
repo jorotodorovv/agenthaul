@@ -1,11 +1,11 @@
-export interface Stage {
+interface Stage {
   at: number;
   name: string;
   durationMs?: number;
   status?: string;
 }
 
-export interface CheckStep {
+interface CheckStep {
   name: string;
   ok: boolean;
   ms: number;
@@ -37,7 +37,7 @@ export interface Run {
   };
 }
 
-export interface DailyRow {
+interface DailyRow {
   day: string;
   provider: string;
   purpose: string;
@@ -47,12 +47,12 @@ export interface DailyRow {
   vcpuHours?: number | null;
 }
 
-export interface Phone {
+interface Phone {
   id?: string;
   root: string;
 }
 
-export interface Budget {
+interface Budget {
   label?: string;
   limit?: number;
   used?: number;
@@ -62,7 +62,7 @@ export interface Budget {
   note?: string;
 }
 
-export interface ProviderUsage {
+interface ProviderUsage {
   provider: string;
   machineMinutes: number;
   status?: string;

@@ -2,7 +2,7 @@ import { useEffect, useRef } from "preact/hooks";
 import uPlot from "uplot";
 
 export const COLORS = ["#54dac2", "#9485ff", "#62adff", "#f6ba72", "#f183b1", "#7f92ab"];
-export const ICONS = [
+const ICONS = [
   "M4 4h16v12H4z M8 20h8 M12 16v4",
   "M7 2h10v20H7z M11 18h2",
   "M5 5h14v14H5z M9 9h6v6H9z M9 2v3 M15 2v3 M9 19v3 M15 19v3 M2 9h3 M2 15h3 M19 9h3 M19 15h3",
