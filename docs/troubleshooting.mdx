@@ -5,7 +5,7 @@ description: "Fixes for common agenthaul problems: missing KVM, secret-scan abor
 
 <AccordionGroup>
   <Accordion title="No agenthaul config found">
-    agenthaul looks for `agenthaul.config.ts`, `.mts`, `.js`, or `.mjs` at the repository root. Create one, or pass `--config <file>`. The file must use `export default defineConfig({...})`.
+    agenthaul looks for `agenthaul.config.ts`, `.mts`, `.js`, or `.mjs` in the Git checkout root, `.agenthaul/`, then `tools/agenthaul/`, and uses the first match. Create one in any of those locations, or pass `--config <file>`. The file must use `export default defineConfig({...})`.
 
     A `.ts` config needs Bun or Node 23.6+. On older Node, use `agenthaul.config.mjs`.
   </Accordion>
