@@ -1,0 +1,270 @@
+import { quote } from "../../core/shell.js";
+
+export const EXPO_GO_PACKAGE = "host.exp.exponent";
+
+export interface NormalizedExpoSdk {
+  major: string;
+  full: string;
+}
+
+export interface ExpoGoStatus {
+  installed: boolean;
+  valid: boolean;
+  brokenPkg: boolean;
+  packagePath?: string;
+  versionName?: string;
+  sdkMajor?: string;
+}
+
+/** Normalize an Expo SDK string like `"58"`, `"58.0.0"`, or `"^58.0.7"` to `{ major: "58", full: "58.0.0" }`. */
+export function normalizeExpoSdk(raw: string | undefined): NormalizedExpoSdk | undefined {
+  if (!raw) return undefined;
+  const major = raw.trim().match(/(\d+)/)?.[1];
+  if (!major) return undefined;
+  return { major, full: `${major}.0.0` };
+}
+
+/** Parse combined `pm path` + `dumpsys package host.exp.exponent` output (or raw dumpsys output). */
+export function parseExpoGoStatus(output: string): ExpoGoStatus {
+  const pmMarker = "===AGENTHAUL-PM-PATH===";
+  const dumpMarker = "===AGENTHAUL-DUMPSYS===";
+  const hasMarkers = output.includes(pmMarker) && output.includes(dumpMarker);
+
+  let pmSection = "";
+  let dumpSection = output;
+  if (hasMarkers) {
+    const pmStart = output.indexOf(pmMarker) + pmMarker.length;
+    const dumpStart = output.indexOf(dumpMarker);
+    pmSection = output.slice(pmStart, dumpStart);
+    dumpSection = output.slice(dumpStart + dumpMarker.length);
+  }
+
+  const packagePath = pmSection.match(/^package:(.+)$/m)?.[1]?.trim();
+  const brokenPkg = /^\s*pkg=null\b/m.test(dumpSection);
+  const versionName = dumpSection.match(/versionName=([^\s]+)/)?.[1]?.trim();
+  const sdkMajor = versionName?.match(/^(\d+)/)?.[1];
+
+  const installed = Boolean(packagePath) || Boolean(versionName);
+  const valid = hasMarkers
+    ? Boolean(packagePath) && !brokenPkg && Boolean(sdkMajor)
+    : !brokenPkg && Boolean(sdkMajor);
+
+  return {
+    installed,
+    valid,
+    brokenPkg,
+    ...(packagePath ? { packagePath } : {}),
+    ...(versionName ? { versionName } : {}),
+    ...(sdkMajor ? { sdkMajor } : {}),
+  };
+}
+
+/** Single-roundtrip script inspecting both `pm path` and `dumpsys package` for Expo Go. */
+export function expoGoInspectScript(adb: string): string {
+  return `a=${quote(adb)}
+printf '===AGENTHAUL-PM-PATH===\\n'
+timeout 15 "$a" shell pm path ${EXPO_GO_PACKAGE} 2>/dev/null || true
+printf '===AGENTHAUL-DUMPSYS===\\n'
+timeout 15 "$a" shell dumpsys package ${EXPO_GO_PACKAGE} 2>/dev/null || true`;
+}
+
+/** Bash expression resolving the Expo Go offline APK cache directory inside the phone user's home. */
+function expoGoCacheDirExpr(user: string): string {
+  return `"$(getent passwd ${quote(user)} | cut -d: -f6)/.cache/agenthaul/expo-go"`;
+}
+
+/**
+ * Verify a cached Expo Go APK + metadata JSON on the remote machine.
+ * Prints one status line:
+ *   `AGENTHAUL-CACHE valid <sha256> <size>`
+ *   `AGENTHAUL-CACHE missing`
+ *   `AGENTHAUL-CACHE stale <reason>`
+ *   `AGENTHAUL-CACHE corrupt <reason>`
+ */
+export function expoGoVerifyCacheScript(user: string, sdkMajor: string): string {
+  return `cache_dir=${expoGoCacheDirExpr(user)}
+sdk=${quote(sdkMajor)}
+python3 - "$cache_dir" "$sdk" <<'PY'
+import hashlib, json, os, re, sys, zipfile
+
+cache_dir, sdk = sys.argv[1], sys.argv[2]
+apk = os.path.join(cache_dir, f"sdk-{sdk}.apk")
+meta_path = os.path.join(cache_dir, f"sdk-{sdk}.json")
+
+if not os.path.isfile(apk) and not os.path.isfile(meta_path):
+    print("AGENTHAUL-CACHE missing")
+    sys.exit(0)
+if not os.path.isfile(apk) or not os.path.isfile(meta_path):
+    print("AGENTHAUL-CACHE corrupt incomplete-pair")
+    sys.exit(0)
+
+try:
+    with open(meta_path, "r", encoding="utf-8") as f:
+        meta = json.load(f)
+except Exception:
+    print("AGENTHAUL-CACHE corrupt invalid-json")
+    sys.exit(0)
+
+if not isinstance(meta, dict):
+    print("AGENTHAUL-CACHE corrupt invalid-meta")
+    sys.exit(0)
+
+if str(meta.get("sdk", "")) != sdk:
+    print("AGENTHAUL-CACHE stale sdk-mismatch")
+    sys.exit(0)
+
+expected_sha = str(meta.get("sha256", ""))
+expected_size = meta.get("size")
+if not re.fullmatch(r"[0-9a-f]{64}", expected_sha) or not isinstance(expected_size, int) or expected_size <= 0:
+    print("AGENTHAUL-CACHE corrupt invalid-fields")
+    sys.exit(0)
+
+actual_size = os.path.getsize(apk)
+if actual_size != expected_size:
+    print("AGENTHAUL-CACHE corrupt size-mismatch")
+    sys.exit(0)
+
+h = hashlib.sha256()
+with open(apk, "rb") as f:
+    for chunk in iter(lambda: f.read(1024 * 1024), b""):
+        h.update(chunk)
+if h.hexdigest() != expected_sha:
+    print("AGENTHAUL-CACHE corrupt sha256-mismatch")
+    sys.exit(0)
+
+try:
+    with zipfile.ZipFile(apk, "r") as zf:
+        if "AndroidManifest.xml" not in zf.namelist():
+            print("AGENTHAUL-CACHE corrupt missing-manifest")
+            sys.exit(0)
+except Exception:
+    print("AGENTHAUL-CACHE corrupt invalid-zip")
+    sys.exit(0)
+
+print(f"AGENTHAUL-CACHE valid {expected_sha} {actual_size}")
+PY`;
+}
+
+/**
+ * Install Expo Go for `sdkMajor`: try the verified offline APK cache first, then fall back to
+ * downloading from Expo's versions API, updating the cache, and verifying the installed package.
+ */
+export function expoGoInstallScript(
+  adb: string,
+  user: string,
+  sdkMajor: string,
+  options: { offlineOnly?: boolean } = {},
+): string {
+  return `set -euo pipefail
+a=${quote(adb)}
+user=${quote(user)}
+sdk=${quote(sdkMajor)}
+offline_only=${quote(options.offlineOnly ? "1" : "0")}
+cache_dir=${expoGoCacheDirExpr(user)}
+apk="$cache_dir/sdk-$sdk.apk"
+meta="$cache_dir/sdk-$sdk.json"
+
+verify_installed() {
+  local pm_out dump_out ver
+  pm_out="$(timeout 15 "$a" shell pm path ${EXPO_GO_PACKAGE} 2>/dev/null || true)"
+  printf '%s\n' "$pm_out" | grep -q '^package:' || return 1
+  dump_out="$(timeout 15 "$a" shell dumpsys package ${EXPO_GO_PACKAGE} 2>/dev/null || true)"
+  if printf '%s\n' "$dump_out" | grep -qE '^[[:space:]]*pkg=null([[:space:]]|$)'; then
+    return 1
+  fi
+  ver="$(printf '%s\n' "$dump_out" | sed -n 's/.*versionName=\\([0-9][0-9]*\\).*/\\1/p' | head -n 1)"
+  [ "$ver" = "$sdk" ]
+}
+
+install_apk() {
+  local file="$1"
+  "$a" install -r -d "$file" >/dev/null 2>&1 || {
+    "$a" uninstall ${EXPO_GO_PACKAGE} >/dev/null 2>&1 || true
+    "$a" install "$file" >/dev/null
+  }
+  verify_installed
+}
+
+cache_status="$(
+${expoGoVerifyCacheScript(user, sdkMajor)}
+)"
+printf '%s\n' "$cache_status" >&2
+
+if printf '%s\n' "$cache_status" | grep -q '^AGENTHAUL-CACHE valid '; then
+  if install_apk "$apk"; then
+    echo "AGENTHAUL-EXPO-INSTALL offline-cache"
+    exit 0
+  fi
+  echo "Cached Expo Go APK for SDK $sdk failed to install or verify; falling back to network download." >&2
+elif printf '%s\n' "$cache_status" | grep -q '^AGENTHAUL-CACHE corrupt '; then
+  echo "Removing corrupt cached Expo Go APK for SDK $sdk." >&2
+  rm -f "$apk" "$meta" 2>/dev/null || sudo -n rm -f "$apk" "$meta" 2>/dev/null || true
+fi
+
+if [ "$offline_only" = "1" ]; then
+  echo "Offline Expo Go cache for SDK $sdk is unavailable or invalid." >&2
+  exit 1
+fi
+
+info="$(curl -fsSL https://api.expo.dev/v2/versions/latest | python3 -c "
+import json, sys
+data = json.load(sys.stdin)['data']['sdkVersions']
+entry = data.get('${sdkMajor}.0.0') or {}
+url = entry.get('androidClientUrl') or ''
+ver = entry.get('androidClientVersion') or ''
+if not url:
+    sys.stderr.write('No Android Expo Go APK published for SDK ${sdkMajor}.0.0\\n')
+    sys.exit(1)
+print(url)
+print(ver)
+")"
+apk_url="$(printf '%s\n' "$info" | sed -n '1p')"
+apk_ver="$(printf '%s\n' "$info" | sed -n '2p')"
+tmp_apk="/tmp/agenthaul-expo-go-$sdk-$$.apk"
+trap 'rm -f "$tmp_apk"' EXIT
+curl -fsSL -o "$tmp_apk" "$apk_url"
+python3 - "$tmp_apk" <<'PY'
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1], "r") as zf:
+    if "AndroidManifest.xml" not in zf.namelist():
+        raise SystemExit("Downloaded Expo Go APK is missing AndroidManifest.xml")
+PY
+
+if ! install_apk "$tmp_apk"; then
+  echo "Expo Go APK for SDK $sdk installed but failed verification." >&2
+  exit 1
+fi
+
+mkdir -p "$cache_dir" 2>/dev/null || sudo -n mkdir -p "$cache_dir" 2>/dev/null || true
+if [ -d "$cache_dir" ]; then
+  tmp_cached="$cache_dir/.sdk-$sdk.$$.apk"
+  tmp_meta="$cache_dir/.sdk-$sdk.$$.json"
+  if cp "$tmp_apk" "$tmp_cached" 2>/dev/null; then
+    python3 - "$tmp_cached" "$tmp_meta" "$sdk" "$apk_ver" "$apk_url" <<'PY'
+import datetime, hashlib, json, os, sys
+apk_path, meta_path, sdk, ver, url = sys.argv[1:6]
+h = hashlib.sha256()
+with open(apk_path, "rb") as f:
+    for chunk in iter(lambda: f.read(1024 * 1024), b""):
+        h.update(chunk)
+meta = {
+    "sdk": sdk,
+    "sdkFull": f"{sdk}.0.0",
+    "versionName": ver or f"{sdk}.0.0",
+    "androidClientVersion": ver or f"{sdk}.0.0",
+    "url": url,
+    "sha256": h.hexdigest(),
+    "size": os.path.getsize(apk_path),
+    "cachedAt": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+}
+with open(meta_path, "w", encoding="utf-8") as f:
+    json.dump(meta, f, indent=2)
+PY
+    mv -f "$tmp_cached" "$apk"
+    mv -f "$tmp_meta" "$meta"
+    chown -R "$user:$user" "$cache_dir" 2>/dev/null || sudo -n chown -R "$user:$user" "$cache_dir" 2>/dev/null || true
+  fi
+fi
+
+echo "AGENTHAUL-EXPO-INSTALL network"`;
+}

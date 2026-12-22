@@ -80,12 +80,13 @@ See [Providers](/docs/providers) for the `provider` value.
 | Field | Description |
 | --- | --- |
 | `machine` | Ephemeral machine spec on a KVM host (required; a `persistent` spec is rejected). `lifetimeMinutes` defaults to 60. See [Cloud Android phone](/docs/phone). |
-| `image` | Phone image: `snapshot` name, `label` function, and optional `autoRebuild`, `expoSdk`, `warm`, `reuse`. Leave it out on an SSH host. |
-| `expoGo` | `{ sdk: () => "58" }` selects the Expo Go version. |
+| `image` | Phone image: `snapshot` name, `label` function, and optional `autoRebuild`, `expoSdk` (falls back to `expoGo.sdk`), `warm`, `reuse`, `validate` (default `true` — validates staged snapshot on a fresh VM before promotion), and `recovery` (`quarantineThreshold` default `2`, `maxAutoRebuilds` default `2`, `rebuildCooldownMinutes` default `15`). Leave it out on an SSH host. |
+| `expoGo` | `{ sdk: () => "58" }` selects the Expo Go version; the verified APK is cached inside the image for fast offline reinstall fallback. |
+| `reuse` | Optional bounds for opt-in phone reuse (`--reuse-phone` / `reusePhone`): `maxLifetimeMinutes` (default `45`, capped by `machine.lifetimeMinutes`), `idleTimeoutMinutes` (default `15`), `maxReuses` (default `10`), and `clearPackages` (extra Android packages cleared via `pm clear` between previews). |
 | `prepare` | Async hook run after boot, for example to open an app URL or sign in. See [MCP server and tools](/docs/mcp#phone-prepare-and-phone-act). |
 | `maestro` | `dir`, `version`, `appId`, and `env` for Maestro flows. |
 | `avd`, `sdkDir`, `user`, `quickBoot` | Emulator location overrides. Defaults: `agenthaul_pixel`, `/home/ubuntu/Android/Sdk`, `ubuntu`, `ready`. Set `quickBoot: false` to skip Quick Boot and cold boot directly. |
-| `quickBootTimeoutSeconds`, `bootTimeoutSeconds` | Boot wait limits in seconds. Defaults: `90` (Quick Boot before cold-boot fallback) and `300` (cold boot). During Quick Boot, reaching the `adb` or `android` milestone extends the deadline (by up to `min(quickBootTimeoutSeconds, 60)` seconds, capped at `bootTimeoutSeconds`) so an actively booting snapshot is not cut off early. |
+| `quickBootTimeoutSeconds`, `bootTimeoutSeconds` | Boot wait limits in seconds. Defaults: `20` (Quick Boot before immediate cold-boot fallback, with early fatal exit and snapshot-load-failure detection) and `300` (cold boot with full ADB, Android, PackageManager, and network readiness checks). During Quick Boot, reaching the `adb` or `android` milestone extends the deadline (by up to `min(quickBootTimeoutSeconds, 60)` seconds, capped at `bootTimeoutSeconds`) so an actively booting snapshot is not cut off early. |
 
 ## ios
 

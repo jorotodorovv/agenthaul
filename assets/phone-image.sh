@@ -8,6 +8,7 @@ set -euo pipefail
 
 AVD="${AVD:-agenthaul_pixel}"
 EXPO_SDK="${EXPO_SDK:-}"
+QUICK_BOOT_SNAPSHOT="${QUICK_BOOT_SNAPSHOT:-ready}"
 MAESTRO_VERSION="${MAESTRO_VERSION:-2.13.0}"
 SDK="${HOME}/Android/Sdk"
 IMAGE="${ANDROID_SYSTEM_IMAGE:-system-images;android-35;google_apis;x86_64}"
@@ -15,6 +16,17 @@ DEVICE="${ANDROID_DEVICE:-pixel_7}"
 ANDROID_RAM_MB="${ANDROID_RAM_MB:-3072}"
 ANDROID_CORES="${ANDROID_CORES:-2}"
 CMDLINE_TOOLS_URL="${CMDLINE_TOOLS_URL:-https://dl.google.com/android/repository/commandlinetools-linux-13114758_latest.zip}"
+
+EXPO_SDK_MAJOR=""
+EXPO_SDK_FULL=""
+if [ -n "${EXPO_SDK}" ]; then
+  EXPO_SDK_MAJOR="$(printf '%s' "${EXPO_SDK}" | sed -n 's/[^0-9]*\([0-9][0-9]*\).*/\1/p')"
+  if [ -z "${EXPO_SDK_MAJOR}" ]; then
+    echo "Error: invalid EXPO_SDK '${EXPO_SDK}'." >&2
+    exit 1
+  fi
+  EXPO_SDK_FULL="${EXPO_SDK_MAJOR}.0.0"
+fi
 
 if [ ! -e /dev/kvm ]; then
   echo "Error: /dev/kvm is missing. The emulator needs a machine with (nested) KVM." >&2
@@ -51,9 +63,10 @@ printf 'hw.ramSize = %s\nhw.cpu.ncore = %s\nhw.keyboard = yes\nhw.gpu.enabled = 
   "${ANDROID_RAM_MB}" "${ANDROID_CORES}" >> "${config}"
 
 adb="${SDK}/platform-tools/adb"
-rm -f "${HOME}/.android/avd/${AVD}.avd/"*.lock
+avd_dir="${HOME}/.android/avd/${AVD}.avd"
+rm -f "${avd_dir}/"*.lock
 # Boot cold without overwriting default_boot, keeping `adb emu avd snapshot save` available.
-sg kvm -c "nohup ${SDK}/emulator/emulator -avd ${AVD} -no-window -no-audio -no-boot-anim -no-snapshot-load -no-snapshot-save -gpu swangle_indirect >/tmp/emulator.log 2>&1 &"
+sg kvm -c "nohup ${SDK}/emulator/emulator -avd ${AVD} -no-window -no-audio -no-boot-anim -no-metrics -no-snapshot-load -no-snapshot-save -gpu swangle_indirect >/tmp/emulator.log 2>&1 &"
 timeout 300 "${adb}" wait-for-device
 until [ "$(timeout 10 "${adb}" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ]; do sleep 2; done
 until timeout 10 "${adb}" shell pm path android >/dev/null 2>&1; do sleep 2; done
@@ -62,28 +75,101 @@ until timeout 10 "${adb}" shell pm path android >/dev/null 2>&1; do sleep 2; don
 "${adb}" shell settings put global animator_duration_scale 0
 "${adb}" shell input keyevent KEYCODE_WAKEUP
 "${adb}" shell wm dismiss-keyguard
-# Let System UI finish initial startup before saving the Quick Boot snapshot.
+# Let System UI and PackageManager finish initial first-boot setup.
 sleep 5
 
-if [ -n "${EXPO_SDK}" ]; then
-  apk_url="$(curl -fsSL https://api.expo.dev/v2/versions/latest | python3 -c \
-    "import json,sys; print(json.load(sys.stdin)['data']['sdkVersions']['${EXPO_SDK}']['androidClientUrl'])")"
-  curl -fsSL -o /tmp/expo-go.apk "${apk_url}"
-  "${adb}" install -r /tmp/expo-go.apk
-  rm -f /tmp/expo-go.apk
+if [ -n "${EXPO_SDK_MAJOR}" ]; then
+  cache_dir="${HOME}/.cache/agenthaul/expo-go"
+  mkdir -p "${cache_dir}"
+  expo_info="$(curl -fsSL https://api.expo.dev/v2/versions/latest | python3 -c "
+import json, sys
+entry = json.load(sys.stdin)['data']['sdkVersions'].get('${EXPO_SDK_FULL}') or {}
+url = entry.get('androidClientUrl') or ''
+ver = entry.get('androidClientVersion') or ''
+if not url:
+    sys.stderr.write('No Android Expo Go APK found for SDK ${EXPO_SDK_FULL}\n')
+    sys.exit(1)
+print(url)
+print(ver)
+")"
+  apk_url="$(printf '%s\n' "${expo_info}" | sed -n '1p')"
+  apk_ver="$(printf '%s\n' "${expo_info}" | sed -n '2p')"
+  apk_tmp="${cache_dir}/.sdk-${EXPO_SDK_MAJOR}.tmp.apk"
+  meta_tmp="${cache_dir}/.sdk-${EXPO_SDK_MAJOR}.tmp.json"
+  apk_final="${cache_dir}/sdk-${EXPO_SDK_MAJOR}.apk"
+  meta_final="${cache_dir}/sdk-${EXPO_SDK_MAJOR}.json"
+  curl -fsSL -o "${apk_tmp}" "${apk_url}"
+  python3 - "${apk_tmp}" "${meta_tmp}" "${EXPO_SDK_MAJOR}" "${EXPO_SDK_FULL}" "${apk_ver}" "${apk_url}" <<'PY'
+import datetime, hashlib, json, os, sys, zipfile
+apk_path, meta_path, sdk, sdk_full, ver, url = sys.argv[1:7]
+with zipfile.ZipFile(apk_path, "r") as zf:
+    if "AndroidManifest.xml" not in zf.namelist():
+        raise SystemExit("Downloaded Expo Go APK is missing AndroidManifest.xml")
+h = hashlib.sha256()
+with open(apk_path, "rb") as f:
+    for chunk in iter(lambda: f.read(1024 * 1024), b""):
+        h.update(chunk)
+meta = {
+    "sdk": sdk,
+    "sdkFull": sdk_full,
+    "versionName": ver or sdk_full,
+    "androidClientVersion": ver or sdk_full,
+    "url": url,
+    "sha256": h.hexdigest(),
+    "size": os.path.getsize(apk_path),
+    "cachedAt": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+}
+with open(meta_path, "w", encoding="utf-8") as f:
+    json.dump(meta, f, indent=2)
+PY
+  mv -f "${apk_tmp}" "${apk_final}"
+  mv -f "${meta_tmp}" "${meta_final}"
+
+  "${adb}" install -r "${apk_final}"
+  pm_out="$("${adb}" shell pm path host.exp.exponent 2>/dev/null | tr -d '\r')"
+  dump_out="$("${adb}" shell dumpsys package host.exp.exponent 2>/dev/null | tr -d '\r')"
+  installed_major="$(printf '%s\n' "${dump_out}" | sed -n 's/.*versionName=\([0-9][0-9]*\).*/\1/p' | head -n 1)"
+  if ! printf '%s\n' "${pm_out}" | grep -q '^package:' \
+    || printf '%s\n' "${dump_out}" | grep -qE '^[[:space:]]*pkg=null([[:space:]]|$)' \
+    || [ "${installed_major}" != "${EXPO_SDK_MAJOR}" ]; then
+    echo "Error: Expo Go verification after install failed (want SDK ${EXPO_SDK_MAJOR}, got '${installed_major:-none}', pm='${pm_out}')." >&2
+    "${adb}" emu kill || true
+    exit 1
+  fi
+  echo "Verified Expo Go SDK ${EXPO_SDK_MAJOR} (${apk_ver:-unknown}) and cached APK at ${apk_final}."
 fi
 
-snap_rc=0
-snap_out="$("${adb}" emu avd snapshot save ready 2>&1)" || snap_rc=$?
-printf '%s\n' "${snap_out}"
-if [ "${snap_rc}" -ne 0 ] || ! printf '%s\n' "${snap_out}" | tr -d '\r' | grep -qx 'OK' \
-  || [ ! -f "${HOME}/.android/avd/${AVD}.avd/snapshots/ready/snapshot.pb" ]; then
-  echo "Error: failed to save the Quick Boot snapshot 'ready' (exit ${snap_rc})." >&2
-  "${adb}" emu kill || true
-  exit 1
+# Flush guest /data before taking the Quick Boot snapshot so disk state and RAM state agree.
+"${adb}" shell sync || true
+sleep 5
+"${adb}" shell sync || true
+
+if [ -n "${QUICK_BOOT_SNAPSHOT}" ]; then
+  snap_rc=0
+  snap_out="$("${adb}" emu avd snapshot save "${QUICK_BOOT_SNAPSHOT}" 2>&1)" || snap_rc=$?
+  printf '%s\n' "${snap_out}"
+  if [ "${snap_rc}" -ne 0 ] || ! printf '%s\n' "${snap_out}" | tr -d '\r' | grep -qx 'OK' \
+    || [ ! -s "${avd_dir}/snapshots/${QUICK_BOOT_SNAPSHOT}/snapshot.pb" ] \
+    || [ ! -s "${avd_dir}/snapshots/${QUICK_BOOT_SNAPSHOT}/ram.bin" ]; then
+    echo "Error: failed to save the Quick Boot snapshot '${QUICK_BOOT_SNAPSHOT}' (exit ${snap_rc})." >&2
+    "${adb}" emu kill || true
+    exit 1
+  fi
 fi
-"${adb}" emu kill || true
+
+# Power off Android cleanly so /data (including Expo Go) flushes cleanly to userdata-qemu.img.qcow2
+# for cold-boot fallback while leaving the saved internal qcow2 Quick Boot snapshot intact.
+"${adb}" shell sync || true
+"${adb}" shell reboot -p >/dev/null 2>&1 || true
 end=$((SECONDS + 30))
+while pgrep -f '[q]emu-system' >/dev/null; do
+  if [ "$SECONDS" -ge "$end" ]; then
+    "${adb}" emu kill || true
+    break
+  fi
+  sleep 1
+done
+end=$((SECONDS + 20))
 while pgrep -f '[q]emu-system' >/dev/null; do
   if [ "$SECONDS" -ge "$end" ]; then
     pkill -9 -f '[q]emu-system' || true
@@ -93,11 +179,12 @@ while pgrep -f '[q]emu-system' >/dev/null; do
 done
 while pgrep -f '[q]emu-system' >/dev/null; do sleep 1; done
 "${adb}" kill-server >/dev/null 2>&1 || true
-rm -f "${HOME}/.android/avd/${AVD}.avd/"*.lock
+rm -f "${avd_dir}/"*.lock
+sync
 
 if [ ! -x "${HOME}/.maestro/bin/maestro" ]; then
   curl -fsSL "https://get.maestro.mobile.dev" | MAESTRO_VERSION="${MAESTRO_VERSION}" bash
 fi
 "${HOME}/.maestro/bin/maestro" --version
 
-echo "Phone image ready (AVD ${AVD}${EXPO_SDK:+, Expo Go ${EXPO_SDK}}, Quick Boot snapshot 'ready', Maestro)."
+echo "Phone image ready (AVD ${AVD}${EXPO_SDK_MAJOR:+, Expo Go ${EXPO_SDK_MAJOR}}, Quick Boot snapshot '${QUICK_BOOT_SNAPSHOT:-none}', Maestro)."

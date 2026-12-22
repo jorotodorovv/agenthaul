@@ -2,14 +2,27 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { AgenthaulConfig, Ctx, PhoneConfig } from "../../config.js";
-import { raceAbort, throwIfAborted } from "../../core/abort.js";
+import { raceAbort, raceResource, throwIfAborted } from "../../core/abort.js";
 import { errorMessage } from "../../core/json.js";
 import { log } from "../../core/log.js";
 import type { Machine } from "../../core/machine.js";
 import { jobSummary, markdownTable, publishPrReport, upload, type Artifact, type Published } from "../../reporters/index.js";
 import { localSink, type Sink } from "../../sinks/index.js";
+import {
+  claimExplicitPhone,
+  claimPooledPhone,
+  destroyRetiredPhones,
+  poolCriteria,
+  PROJECT_LABEL,
+  registerPooledPhone,
+  releasePooledPhone,
+  removePooledPhone,
+  REUSABLE_LABEL,
+  reuseBounds,
+  type PooledPhone,
+} from "./pool.js";
 import { phoneProgress, timed, timeVerification } from "./timing.js";
-import { phoneUp, type PhoneActResult, type PhoneActStep, type PhoneShot } from "./index.js";
+import { phoneAt, phoneUp, type Phone, type PhoneActResult, type PhoneActStep, type PhoneShot } from "./index.js";
 
 export interface PhoneVerifyOptions {
   /** Maestro flow file or directory (relative to repo root). */
@@ -32,6 +45,14 @@ export interface PhoneVerifyOptions {
   skipPrepare?: boolean;
   /** Keep the phone VM running when verification fails instead of destroying it (useful for debugging selectors). Default false. */
   keepOnFailure?: boolean;
+  /** Opt-in: reuse a healthy idle phone from this trusted project's bounded pool (or boot one into the pool). Default false (disposable). */
+  reusePhone?: boolean;
+  /** Opt-in: explicitly reuse a specific running phone VM belonging to this trusted project. */
+  phoneId?: string;
+  /** Optional isolation scope tag for `reusePhone` (e.g. a PR or workflow group). Default `"default"`. */
+  reuseScope?: string;
+  /** Keep a newly booted phone alive in the reusable pool after verification succeeds too. Implied by `reusePhone: true`. */
+  keepPhone?: boolean;
   /** Optional key-value arguments forwarded to `phone.prepare(phone, { ...ctx, args })`. */
   args?: Record<string, string>;
   /** Sinks map used when `config` is a `PhoneConfig` instead of an `AgenthaulConfig`. */
@@ -42,6 +63,8 @@ export interface PhoneVerifyOptions {
   signal?: AbortSignal;
   /** Called as soon as an ephemeral machine is acquired so callers can track it for shutdown cleanup. */
   onMachine?: (machine: Machine) => void;
+  /** Internal hook for MCP workers to reuse an already-tracked Phone instance by ID. */
+  resolveTrackedPhone?: (id: string) => Phone | undefined;
 }
 
 export interface PhoneVerifyResult {
@@ -49,10 +72,14 @@ export interface PhoneVerifyResult {
   runId?: string;
   ok: boolean;
   outDir: string;
-  /** Set when `keepOnFailure` kept the phone VM alive after a failed verification. */
+  /** Set when the phone VM remains running after verification (`kept`, `reused`, or `pooled`). */
   machineId?: string;
   /** True when the phone VM was kept running because verification failed with `keepOnFailure`. */
   kept?: boolean;
+  /** True when this verification reused an already-running phone instead of booting a fresh VM. */
+  reused?: boolean;
+  /** True when the phone VM was returned healthy and reset to the reusable pool for subsequent opted-in verifications. */
+  pooled?: boolean;
   act?: PhoneActResult;
   maestro?: { code: number | null; files: string[] };
   logcat?: { text: string; hits: string[] };
@@ -78,8 +105,9 @@ function resolvePhoneAndSinks(
 
 /**
  * Atomic phone verification flow:
- * `phoneUp` (including `prepare` unless `skipPrepare`) -> `act` / `maestro` -> `logcat` (`failOn`) ->
- * `publish` (when `pr` or `sink` is set and screenshots exist) -> cleanup in `finally`, honoring `keepOnFailure`.
+ * `phoneUp` (or opt-in healthy phone reuse + state reset) -> `prepare` -> `act` / `maestro` ->
+ * `logcat` (`failOn`) -> `publish` (when `pr` or `sink` is set and screenshots exist) ->
+ * cleanup in `finally` (destroying disposable VMs, or resetting & releasing healthy pooled phones).
  */
 export async function phoneVerify(
   config: PhoneConfig | AgenthaulConfig,
@@ -92,8 +120,164 @@ export async function phoneVerify(
   }));
 }
 
+interface AcquiredPhone {
+  phone: Phone;
+  reused: boolean;
+  pooled: boolean;
+  explicit: boolean;
+  leaseId?: string;
+  entry?: PooledPhone;
+  tracked: boolean;
+}
+
+async function acquireForVerify(
+  phoneConfig: PhoneConfig,
+  ctx: Ctx,
+  options: PhoneVerifyOptions,
+): Promise<AcquiredPhone> {
+  const { signal, onMachine, phoneId, reusePhone, keepPhone, reuseScope, resolveTrackedPhone } = options;
+  const wantPool = Boolean(reusePhone || keepPhone);
+
+  // Default disposable flow: boot a fresh VM (including prepare), destroy when done.
+  if (!phoneId && !wantPool) {
+    phoneProgress("Booting cloud phone...");
+    const phone = await phoneUp(phoneConfig, ctx, {
+      ...(options.skipPrepare !== undefined ? { skipPrepare: options.skipPrepare } : {}),
+      ...(options.args !== undefined ? { args: options.args } : {}),
+      ...(signal !== undefined ? { signal } : {}),
+      ...(onMachine !== undefined ? { onMachine } : {}),
+    });
+    return { phone, reused: false, pooled: false, explicit: false, tracked: false };
+  }
+
+  const criteria = poolCriteria(phoneConfig, ctx, reuseScope ?? "default");
+  const bounds = reuseBounds(phoneConfig);
+
+  // Explicit phoneId reuse: acquire exclusive lease, health-check, and reset state.
+  if (phoneId) {
+    const claimed = await timed("phone reuse", () => claimExplicitPhone(phoneId, criteria), () => ({ reason: "reused" }));
+    let phone: Phone | undefined;
+    let tracked = false;
+    try {
+      const existing = resolveTrackedPhone?.(phoneId);
+      if (existing) {
+        phone = existing;
+        tracked = true;
+      } else {
+        phone = await raceResource(phoneAt(phoneConfig, ctx, phoneId), signal, (p) => p.machine.close());
+      }
+      const currentPhone = phone;
+      const health = await raceAbort(
+        timed("phone health", () => currentPhone.healthCheck(), (h) => ({ failed: !h.ok, ...(h.ok ? {} : { reason: "unhealthy" as const }) })),
+        signal,
+      );
+      if (!health.ok) {
+        throw new Error(`Phone ${phoneId} is unhealthy (${health.reason ?? "unknown"}) and cannot be reused.`);
+      }
+      await raceAbort(timed("phone reset", () => currentPhone.resetState()), signal);
+      await raceAbort(currentPhone.ensureExpoGo(), signal);
+      return {
+        phone: currentPhone,
+        reused: true,
+        pooled: claimed.entry.managed,
+        explicit: true,
+        leaseId: claimed.leaseId,
+        entry: claimed.entry,
+        tracked,
+      };
+    } catch (error) {
+      releasePooledPhone(phoneId, claimed.leaseId, { retire: claimed.entry.managed });
+      if (phone && !tracked) await phone.machine.close().catch(() => {});
+      throw error;
+    }
+  }
+
+  // Opt-in pool reuse: try healthy idle phone(s) from this trusted project first.
+  if (reusePhone) {
+    for (;;) {
+      throwIfAborted(signal);
+      const { claimed, retired } = claimPooledPhone(criteria);
+      if (retired.length) {
+        await destroyRetiredPhones(phoneConfig, retired);
+      }
+      if (!claimed) break;
+
+      const candidateId = claimed.entry.machineId;
+      let phone: Phone | undefined;
+      let tracked = false;
+      try {
+        const existing = resolveTrackedPhone?.(candidateId);
+        if (existing) {
+          phone = existing;
+          tracked = true;
+        } else {
+          phone = await raceResource(phoneAt(phoneConfig, ctx, candidateId), signal, (p) => p.machine.close());
+        }
+        const currentPhone = phone;
+        const health = await raceAbort(
+          timed("phone health", () => currentPhone.healthCheck(), (h) => ({ failed: !h.ok, ...(h.ok ? {} : { reason: "unhealthy" as const }) })),
+          signal,
+        );
+        if (!health.ok) {
+          log(`Retiring unhealthy pooled phone ${candidateId} (${health.reason ?? "unhealthy"}).`);
+          removePooledPhone(candidateId);
+          await currentPhone.machine.destroy().catch(() => {});
+          continue;
+        }
+        await raceAbort(timed("phone reset", () => currentPhone.resetState()), signal);
+        await raceAbort(currentPhone.ensureExpoGo(), signal);
+        await timed("phone reuse", () => Promise.resolve(), () => ({ reason: "reused" }));
+        return {
+          phone: currentPhone,
+          reused: true,
+          pooled: true,
+          explicit: false,
+          leaseId: claimed.leaseId,
+          entry: claimed.entry,
+          tracked,
+        };
+      } catch (error) {
+        if (signal?.aborted) {
+          removePooledPhone(candidateId);
+          if (phone) await phone.machine.destroy().catch(() => {});
+          throw error;
+        }
+        log(`Pooled phone ${candidateId} failed reuse checks (${errorMessage(error)}); retiring and trying another.`);
+        removePooledPhone(candidateId);
+        if (phone) {
+          await phone.machine.destroy().catch(() => {});
+        }
+      }
+    }
+  }
+
+  // No reusable phone available: boot a new phone with bounded lifetime and register it in the pool.
+  phoneProgress("Booting reusable cloud phone...");
+  await timed("phone reuse", () => Promise.resolve(), () => ({ reason: "booted" }));
+  const phone = await phoneUp(phoneConfig, ctx, {
+    skipPrepare: true,
+    lifetimeMinutes: bounds.lifetimeMinutes,
+    labels: {
+      [PROJECT_LABEL]: criteria.projectKey,
+      [REUSABLE_LABEL]: "1",
+    },
+    ...(signal !== undefined ? { signal } : {}),
+    ...(onMachine !== undefined ? { onMachine } : {}),
+  });
+  const registered = registerPooledPhone(phone.machine.id, criteria, bounds);
+  return {
+    phone,
+    reused: false,
+    pooled: true,
+    explicit: false,
+    leaseId: registered.leaseId,
+    entry: registered.entry,
+    tracked: false,
+  };
+}
+
 async function verify(config: PhoneConfig | AgenthaulConfig, ctx: Ctx, options: PhoneVerifyOptions): Promise<PhoneVerifyResult> {
-  const { signal, onMachine } = options;
+  const { signal } = options;
   throwIfAborted(signal);
   const { phoneConfig, sinks } = resolvePhoneAndSinks(config, options.sinks);
 
@@ -108,17 +292,33 @@ async function verify(config: PhoneConfig | AgenthaulConfig, ctx: Ctx, options: 
   const outDir = options.out ? resolve(options.out) : mkdtempSync(join(tmpdir(), "agenthaul-phone-verify-"));
   mkdirSync(outDir, { recursive: true });
 
-  phoneProgress("Booting cloud phone...");
-  const phone = await phoneUp(phoneConfig, ctx, {
-    ...(options.skipPrepare !== undefined ? { skipPrepare: options.skipPrepare } : {}),
-    ...(options.args !== undefined ? { args: options.args } : {}),
-    ...(signal !== undefined ? { signal } : {}),
-    ...(onMachine !== undefined ? { onMachine } : {}),
-  });
-  phoneProgress(`Phone ready (${phone.machine.id})`);
+  const acquired = await acquireForVerify(phoneConfig, ctx, options);
+  const { phone, reused, explicit, tracked } = acquired;
+  phoneProgress(`Phone ready (${phone.machine.id}${reused ? ", reused" : ""})`);
 
   let verified = false;
+  let keptForReuse = false;
+  let shouldDestroyInFinally = !acquired.pooled && !explicit;
+  let completedOk = false;
+  let resultPayload: PhoneVerifyResult | undefined;
+
   try {
+    // Reused or newly pooled phones skipped `prepare` during acquisition so state resets happen first.
+    const prepare = phoneConfig.prepare;
+    if ((acquired.pooled || explicit) && prepare && !options.skipPrepare) {
+      throwIfAborted(signal);
+      log("Running phone.prepare...");
+      await raceAbort(
+        timed("prepare", () =>
+          prepare(phone, {
+            ...ctx,
+            ...(options.args !== undefined ? { args: options.args } : {}),
+          }),
+        ),
+        signal,
+      );
+    }
+
     let ok = true;
     const errors: string[] = [];
     const shots: PhoneShot[] = [];
@@ -216,11 +416,13 @@ async function verify(config: PhoneConfig | AgenthaulConfig, ctx: Ctx, options: 
     }
 
     verified = ok;
-    const kept = Boolean(options.keepOnFailure && !ok);
-    return {
+    completedOk = true;
+    const keptOnFailure = Boolean(options.keepOnFailure && !ok);
+    resultPayload = {
       ok,
       outDir,
-      ...(kept ? { kept: true, machineId: phone.machine.id } : {}),
+      ...(keptOnFailure ? { kept: true, machineId: phone.machine.id } : {}),
+      ...(reused ? { reused: true } : {}),
       ...(act !== undefined ? { act } : {}),
       ...(maestro !== undefined ? { maestro } : {}),
       ...(logcat !== undefined ? { logcat } : {}),
@@ -231,13 +433,49 @@ async function verify(config: PhoneConfig | AgenthaulConfig, ctx: Ctx, options: 
       ...(errors.length ? { error: errors.join(" ") } : {}),
     };
   } finally {
-    if (options.keepOnFailure && !verified && !signal?.aborted) {
-      await timed("keep phone", () => phone.machine.close());
+    const aborted = Boolean(signal?.aborted);
+    if (options.keepOnFailure && !verified && !aborted) {
+      shouldDestroyInFinally = false;
+      if (acquired.leaseId) removePooledPhone(phone.machine.id);
+      if (!tracked) await timed("keep phone", () => phone.machine.close());
       phoneProgress(`Keeping cloud phone (${phone.machine.id}) running after verification failure.`);
       log(
         `Keeping phone VM ${phone.machine.id} running (--keep-on-failure). Inspect with \`agenthaul phone ui ${phone.machine.id}\` and delete with \`agenthaul phone down ${phone.machine.id}\`.`,
       );
+    } else if ((acquired.pooled || explicit) && !aborted) {
+      // Scrub app/session/browser/clipboard/logcat state before returning the phone so credentials never sit idle.
+      let resetOk = false;
+      try {
+        await timed("phone reset", () => phone.resetState());
+        resetOk = true;
+      } catch (resetError) {
+        log(`Post-verification state reset failed on ${phone.machine.id} (${errorMessage(resetError)}); retiring phone.`);
+      }
+
+      if (!resetOk) {
+        removePooledPhone(phone.machine.id);
+        shouldDestroyInFinally = true;
+      } else if (acquired.leaseId) {
+        const released = releasePooledPhone(phone.machine.id, acquired.leaseId, { incrementReuse: true });
+        if (released.shouldDestroy) {
+          log(`Retiring pooled phone ${phone.machine.id} (reached reuse or lifetime limit).`);
+          shouldDestroyInFinally = true;
+        } else {
+          keptForReuse = acquired.pooled;
+          if (!tracked) await phone.machine.close();
+        }
+      } else if (!tracked) {
+        await phone.machine.close();
+      }
     } else {
+      if (acquired.leaseId) removePooledPhone(phone.machine.id);
+      shouldDestroyInFinally = !explicit || acquired.pooled;
+      if (!shouldDestroyInFinally && !tracked) {
+        await phone.machine.close().catch(() => {});
+      }
+    }
+
+    if (shouldDestroyInFinally) {
       phoneProgress(`Destroying cloud phone (${phone.machine.id})...`);
       try {
         await timed("cleanup", () => phone.machine.destroy());
@@ -248,4 +486,15 @@ async function verify(config: PhoneConfig | AgenthaulConfig, ctx: Ctx, options: 
       }
     }
   }
+
+  if (completedOk && resultPayload) {
+    if (keptForReuse) {
+      resultPayload.pooled = true;
+      resultPayload.machineId = phone.machine.id;
+    } else if (explicit && !shouldDestroyInFinally) {
+      resultPayload.machineId = phone.machine.id;
+    }
+    return resultPayload;
+  }
+  throw new Error("Verification ended without a result.");
 }

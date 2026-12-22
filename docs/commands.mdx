@@ -21,7 +21,8 @@ Flags for agenthaul itself go before `--`. Everything after `--` belongs to the 
 | --- | --- |
 | `phone up [--no-prepare] [--arg k=v]` | Boots a phone (Quick Boot snapshot, cold boot fallback, then optional `phone.prepare`) and prints its id. |
 | `phone down <id>` | Deletes the phone. |
-| `phone verify [flow] [--pr n] [--sink name] [--title text] [--prefix path] [--fail-on text]... [--out dir] [--no-prepare] [--keep-on-failure] [--arg k=v]...` | Atomic verification: `phone up` (with `prepare`), Maestro, `logcat --fail-on`, `publish` (when `--pr` or `--sink` is set and screenshots exist), and a guaranteed `phone down` on every path (unless `--keep-on-failure` keeps the VM running on failure for debugging). |
+| `phone verify [flow] [--pr n] [--sink name] [--title text] [--prefix path] [--fail-on text]... [--out dir] [--no-prepare] [--keep-on-failure] [--reuse-phone] [--phone id] [--reuse-scope scope] [--keep-phone] [--arg k=v]...` | Atomic verification: `phone up` (or opt-in reuse of a healthy running phone with state reset), `prepare`, Maestro, `logcat --fail-on`, `publish` (when `--pr` or `--sink` is set and screenshots exist), and guaranteed cleanup (disposable by default; `--reuse-phone` / `--phone` keeps healthy phones in the project's bounded reuse pool after scrubbing state; `--keep-on-failure` preserves failed VMs for inspection). |
+| `phone pool [list\|clear] [--scope scope] [--all] [--json]` | Lists or destroys opt-in reusable phones in this project's bounded pool (`--all` forces removal of leased phones). |
 | `phone open <id> <url>` | Opens an `exp://` or deep link in Expo Go (`--browser` for the default handler). |
 | `phone ui <id>` | Lists labels with tap points. Password fields read `[password]`. |
 | `phone tap <id> <label> [n] [--retries n] [--retry-delay-ms ms]` | Taps the nth exact match, waiting for it and dismissing "isn't responding" dialogs. Retries 5 times, 1000 ms apart, by default. |

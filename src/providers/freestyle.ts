@@ -49,7 +49,7 @@ export interface FreestyleClient {
     ref(vmIdOrSlug: string): FreestyleVm;
     snapshots: {
       get(snapshotIdOrSlug: string): Promise<{ id: string; displayName?: string | null }>;
-      update(snapshotId: string, options: { slug?: string }): Promise<unknown>;
+      update(snapshotId: string, options: { slug?: string; displayName?: string }): Promise<unknown>;
       delete(snapshotId: string): Promise<void>;
     };
   };
@@ -193,7 +193,44 @@ export function freestyle(options: FreestyleOptions = {}): Provider & { images: 
         if (!replacing) throw error;
         // A snapshot cannot take a slug another one holds: free it (the old one keeps its id), then retry.
         await run("snapshot rename", () => sdk().vms.snapshots.update(replacing.id, { slug: "" }));
-        await take();
+        try {
+          await take();
+        } catch (retryError) {
+          await run("snapshot restore", () => sdk().vms.snapshots.update(replacing.id, { slug: name })).catch(() => {});
+          throw retryError;
+        }
+      }
+    },
+    async stage(machineId, label) {
+      const created = await run(
+        "snapshot stage",
+        () => vm(machineId).snapshot({ displayName: `${label} (staging)` }),
+        "rate_limit",
+      );
+      const parsed = z
+        .object({
+          snapshotId: z.string().min(1).optional(),
+          id: z.string().min(1).optional(),
+          snapshot: z.object({ id: z.string().min(1) }).optional(),
+        })
+        .safeParse(created);
+      const id = parsed.success ? (parsed.data.snapshotId ?? parsed.data.snapshot?.id ?? parsed.data.id) : undefined;
+      if (!id) throw fail("Freestyle snapshot stage did not return a snapshotId.", "provider");
+      return { id, label };
+    },
+    async promote(stagedId, name, label, replacing) {
+      const assign = () => run("snapshot promote", () => sdk().vms.snapshots.update(stagedId, { slug: name, displayName: label }));
+      try {
+        await assign();
+      } catch (error) {
+        if (!replacing) throw error;
+        await run("snapshot rename", () => sdk().vms.snapshots.update(replacing.id, { slug: "" }));
+        try {
+          await assign();
+        } catch (promoteError) {
+          await run("snapshot restore", () => sdk().vms.snapshots.update(replacing.id, { slug: name })).catch(() => {});
+          throw promoteError;
+        }
       }
     },
     async remove(id) {

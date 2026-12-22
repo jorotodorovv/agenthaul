@@ -61,6 +61,16 @@ export interface ImageStore {
    * name now, it loses the name first and keeps existing (delete it with `remove`).
    */
   save(machineId: string, name: string, label: string, replacing?: { id: string }): Promise<void>;
+  /**
+   * Optional staged capture without claiming a live slug, so callers can validate the new image on
+   * a fresh machine before calling `promote()` (preserving any existing known-good image on failure).
+   */
+  stage?(machineId: string, label: string): Promise<{ id: string; label: string }>;
+  /**
+   * Promote a previously staged snapshot `stagedId` to the live `name` and `label`. If `replacing`
+   * currently holds `name`, it loses `name` atomically and is restored if promotion fails.
+   */
+  promote?(stagedId: string, name: string, label: string, replacing?: { id: string }): Promise<void>;
   remove(id: string): Promise<void>;
 }
 

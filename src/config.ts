@@ -51,12 +51,27 @@ export interface PhoneConfig {
   user?: string;
   /** Quick Boot snapshot saved in the image, or `false` to skip Quick Boot and cold boot directly. Default `ready`. */
   quickBoot?: string | false;
-  /** Seconds to wait for Quick Boot before falling back to cold boot. Default `90`. */
+  /** Seconds to wait for Quick Boot before falling back to cold boot. Default `20`. */
   quickBootTimeoutSeconds?: number;
   /** Seconds to wait for a cold boot before failing. Default `300`. */
   bootTimeoutSeconds?: number;
   /** Expo Go: keep the phone's Expo Go on the app's Expo SDK major version. */
   expoGo?: { sdk: (ctx: Ctx) => string | undefined };
+  /**
+   * Optional settings for opt-in reuse of a healthy running phone across related verifications
+   * (`phone verify --reuse-phone` / `--phone <id>`, or MCP `reusePhone` / `phoneId`).
+   * Disposable per-run VMs remain the default unless opted in.
+   */
+  reuse?: {
+    /** Hard ceiling in minutes for a pooled reusable phone VM lifetime. Default `45` (capped by `machine.lifetimeMinutes`). */
+    maxLifetimeMinutes?: number;
+    /** Idle timeout in minutes after which an unused pooled phone is retired and destroyed. Default `15`. */
+    idleTimeoutMinutes?: number;
+    /** Maximum number of verifications executed on one pooled phone before retiring it. Default `10`. */
+    maxReuses?: number;
+    /** Extra Android package names cleared (`pm clear`) between reused verifications. */
+    clearPackages?: string[];
+  };
   /**
    * Optional hook run after the phone boots and Expo Go is ensured (e.g. open an app URL,
    * dismiss onboarding, or sign in). Skipped when `skipPrepare` / `--no-prepare` is set.
@@ -91,6 +106,17 @@ export interface PhoneConfig {
      * label and the wanted one. Default: never (always build from plain Ubuntu).
      */
     reuse?: (currentLabel: string, wantLabel: string) => boolean;
+    /** Validate a newly built snapshot on a fresh VM (Quick Boot + cold boot + Expo Go) before promoting. Default `true`. */
+    validate?: boolean;
+    /** Quarantine and bounded auto-recovery limits for repeatedly failing Quick Boot snapshots. */
+    recovery?: {
+      /** Consecutive Quick Boot failures on the same snapshot ID before quarantining it. Default `2`. */
+      quarantineThreshold?: number;
+      /** Maximum automatic recovery rebuild attempts per failing snapshot ID. Default `2`. */
+      maxAutoRebuilds?: number;
+      /** Initial cooldown in minutes between failed automatic recovery rebuilds (doubles on failure, capped at 60m). Default `15`. */
+      rebuildCooldownMinutes?: number;
+    };
   };
 }
 
@@ -351,6 +377,14 @@ const AgenthaulConfigSchema = z.object({
       quickBootTimeoutSeconds: z.number().int().positive().optional(),
       bootTimeoutSeconds: z.number().int().positive().optional(),
       expoGo: z.object({ sdk: FnSchema }).optional(),
+      reuse: z
+        .object({
+          maxLifetimeMinutes: z.number().positive().optional(),
+          idleTimeoutMinutes: z.number().positive().optional(),
+          maxReuses: z.number().int().positive().optional(),
+          clearPackages: z.array(z.string().min(1)).optional(),
+        })
+        .optional(),
       prepare: FnSchema.optional(),
       maestro: z
         .object({
@@ -368,6 +402,14 @@ const AgenthaulConfigSchema = z.object({
           expoSdk: FnSchema.optional(),
           warm: FnSchema.optional(),
           reuse: FnSchema.optional(),
+          validate: z.boolean().optional(),
+          recovery: z
+            .object({
+              quarantineThreshold: z.number().int().positive().optional(),
+              maxAutoRebuilds: z.number().int().positive().optional(),
+              rebuildCooldownMinutes: z.number().positive().optional(),
+            })
+            .optional(),
         })
         .optional(),
     })

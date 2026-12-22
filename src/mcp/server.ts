@@ -23,6 +23,7 @@ import { reap } from "../core/reaper.js";
 import { summarizeUsage } from "../core/usage.js";
 import { runCheck } from "../presets/check.js";
 import { Phone, PhoneActStepSchema, phoneAt, phoneUp, type PhoneShot } from "../presets/phone/index.js";
+import { listPooledPhones, projectIsolationKey, removePooledPhone } from "../presets/phone/pool.js";
 import { phoneVerify } from "../presets/phone/verify.js";
 import { runRemote } from "../presets/run.js";
 import { jobSummary, markdownTable, parseArtifactArg, publishPrReport, upload, type Artifact } from "../reporters/index.js";
@@ -237,6 +238,7 @@ export class McpServer extends SdkServer {
   #bootingPhones = 0;
   readonly #releases = new Map<string, () => void>();
   readonly #activePhones = new Map<string, Phone>();
+  readonly #pooledMachines = new Map<string, Machine>();
   // Foreground calls also own machines, but only detached jobs belong in the client-visible history.
   readonly #running = new Set<BackgroundJob>();
   readonly #jobs = new Map<string, BackgroundJob>();
@@ -300,6 +302,8 @@ export class McpServer extends SdkServer {
 
   #releasePhone(id: string) {
     this.#activePhones.delete(id);
+    this.#pooledMachines.delete(id);
+    removePooledPhone(id);
     this.#releases.get(id)?.();
     this.#releases.delete(id);
   }
@@ -553,23 +557,94 @@ export class McpServer extends SdkServer {
         failOn: strings.exactOptional(),
         out: text.exactOptional(),
         keepOnFailure: z.boolean().exactOptional(),
+        reusePhone: z
+          .boolean()
+          .exactOptional()
+          .describe("Opt-in: reuse a healthy idle phone in this trusted project's bounded pool (or boot one into the pool), resetting app/session state between previews. Disposable per-run VMs remain the default."),
+        phoneId: text
+          .exactOptional()
+          .describe("Opt-in: explicitly reuse a specific running phone VM belonging to this trusted project (health-checked and reset between runs)."),
+        reuseScope: text.exactOptional().describe("Optional isolation scope tag for reusePhone (default: 'default')."),
+        keepPhone: z
+          .boolean()
+          .exactOptional()
+          .describe("Keep a newly booted phone alive in the reusable pool after verification succeeds (implied by reusePhone: true)."),
         includeImages: z.boolean().optional(),
         ...prepareFields,
         ...asyncFields,
       });
+      const projectKey = projectIsolationKey(ctx.root);
+      const listProjectPooled = () =>
+        listPooledPhones({ projectKey, provider: phoneConfig.machine.provider.name }).map((p) => ({
+          id: p.machineId,
+          scope: p.scope,
+          status: p.status,
+          reuseCount: p.reuseCount,
+          maxReuses: p.maxReuses,
+          expiresAt: p.expiresAt,
+        }));
+
       this.#register(
         "agenthaul_phone_verify",
-        "Atomically boot a cloud Android phone, run prepare/act/Maestro/logcat checks, optionally publish screenshots, and destroy the VM (unless `keepOnFailure` is true and verification fails). Prefer `async: true` on slower providers, image rebuilds, or multi-flow suites.",
+        "Atomically boot a cloud Android phone (or opt in to reuse a healthy running phone via `reusePhone`/`phoneId` with state reset), run prepare/act/Maestro/logcat checks, optionally publish screenshots, and clean up. Disposable VMs are the default. Prefer `async: true` on slower providers, image rebuilds, or multi-flow suites.",
         phoneVerifySchema,
-        async (args, { progress, ...job }) =>
-          this.#withPhoneSlot(async keep => {
-            const { shots, act, ...summary } = await phoneVerify(config, ctx, { ...args, onProgress: progress.emit, ...job });
-            if (summary.machineId) keep(summary.machineId);
-            return phoneResult({
-              ...summary,
-              act: act && { ok: act.ok, completed: act.completed, ui: act.ui, error: act.error },
-            }, shots, args.includeImages);
-          }),
+        async (args, { progress, ...job }) => {
+          const runVerify = async (keep?: (id: string) => void) => {
+            const seenMachines = new Map<string, Machine>();
+            const { shots, act, ...summary } = await phoneVerify(config, ctx, {
+              ...args,
+              onProgress: progress.emit,
+              ...job,
+              onMachine: (m) => {
+                seenMachines.set(m.id, m);
+                job.onMachine?.(m);
+              },
+              resolveTrackedPhone: (id) => this.#activePhones.get(id),
+            });
+            if (summary.pooled && summary.machineId) {
+              const created = seenMachines.get(summary.machineId);
+              if (created) this.#pooledMachines.set(summary.machineId, created);
+              keep?.(summary.machineId);
+            } else if (summary.kept && summary.machineId) {
+              this.#pooledMachines.delete(summary.machineId);
+              keep?.(summary.machineId);
+            } else if (args.phoneId && !summary.machineId) {
+              this.#releasePhone(args.phoneId);
+              releasePhones([args.phoneId]);
+            }
+            return phoneResult(
+              {
+                ...summary,
+                act: act && { ok: act.ok, completed: act.completed, ui: act.ui, error: act.error },
+              },
+              shots,
+              args.includeImages,
+            );
+          };
+
+          if (args.phoneId) {
+            return this.#withPhoneLock(args.phoneId, () => runVerify());
+          }
+          if (args.reusePhone) {
+            const candidate = listPooledPhones({
+              projectKey,
+              provider: phoneConfig.machine.provider.name,
+              scope: args.reuseScope ?? "default",
+            }).find((p) => p.status === "idle");
+            if (candidate) {
+              return this.#withPhoneLock(candidate.machineId, async () => {
+                const res = await runVerify();
+                if (!listPooledPhones({ projectKey, provider: phoneConfig.machine.provider.name }).some((p) => p.machineId === candidate.machineId)) {
+                  this.#pooledMachines.delete(candidate.machineId);
+                  this.#releases.get(candidate.machineId)?.();
+                  this.#releases.delete(candidate.machineId);
+                }
+                return res;
+              });
+            }
+          }
+          return this.#withPhoneSlot((keep) => runVerify(keep));
+        },
         true,
       );
 
@@ -601,7 +676,7 @@ export class McpServer extends SdkServer {
         phoneSessionSchema,
         async (args, { progress, ...job }) => {
           if (args.action === "list") {
-            return jsonText({ ok: true, ids: this.activePhoneIds(), booting: this.#bootingPhones });
+            return jsonText({ ok: true, ids: this.activePhoneIds(), booting: this.#bootingPhones, pooled: listProjectPooled() });
           }
           if (args.action === "up") {
             return this.#withPhoneSlot(async keep => {
@@ -1008,11 +1083,14 @@ export class McpServer extends SdkServer {
     });
     const phones = [...this.#activePhones.values()];
     this.#activePhones.clear();
-    if (!phones.length && !runningJobs.length) return;
+    const pooledMachines = [...this.#pooledMachines.values()];
+    this.#pooledMachines.clear();
+    if (!phones.length && !pooledMachines.length && !runningJobs.length) return;
     this.#cleanupPromise = (async () => {
       const destroyMachine = async (machine: Machine): Promise<void> => {
         try {
           await machine.destroy();
+          removePooledPhone(machine.id);
           this.#releases.get(machine.id)?.();
           this.#releases.delete(machine.id);
         } catch (error) {
@@ -1020,11 +1098,14 @@ export class McpServer extends SdkServer {
         }
       };
       const jobWait = raceAbort(Promise.allSettled(runningJobs), AbortSignal.timeout(JOB_CANCEL_WAIT_MS));
-      if (phones.length) {
-        log(`Cleaning up ${phones.length} open phone session(s)...`);
+      const allMachines = new Map<string, Machine>();
+      for (const phone of phones) allMachines.set(phone.machine.id, phone.machine);
+      for (const machine of pooledMachines) allMachines.set(machine.id, machine);
+      if (allMachines.size) {
+        log(`Cleaning up ${allMachines.size} open/pooled phone session(s)...`);
       }
-      await Promise.allSettled([...phones.map((phone) => destroyMachine(phone.machine)), jobWait]);
-      const activeIds = new Set(phones.map((phone) => phone.machine.id));
+      await Promise.allSettled([...[...allMachines.values()].map((machine) => destroyMachine(machine)), jobWait]);
+      const activeIds = new Set(allMachines.keys());
       const remaining = [...this.#running].flatMap(job => [...job.machines]).filter(machine => !activeIds.has(machine.id));
       for (const job of this.#running) job.machines.clear();
       if (remaining.length) {

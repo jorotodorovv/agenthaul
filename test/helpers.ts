@@ -182,17 +182,35 @@ export function fakePhoneProvider(options: FakePhoneOptions = {}): FakePhoneHand
       if (script.includes("snapshot.pb")) {
         return { code: 0, stdout: "", stderr: "", timedOut: false };
       }
-      if (script.includes("agenthaul-emulator")) {
-        events.push("boot:emulator");
+      if (script.includes("AGENTHAUL-HEALTH")) {
+        events.push("phone:health");
+        return { code: 0, stdout: "AGENTHAUL-HEALTH ok\n", stderr: "", timedOut: false };
+      }
+      if (script.includes("AGENTHAUL-CACHE") && !script.includes("AGENTHAUL-EXPO-INSTALL")) {
+        events.push("expo:cache-check");
+        return { code: 0, stdout: "AGENTHAUL-CACHE valid 0000000000000000000000000000000000000000000000000000000000000000 1024\n", stderr: "", timedOut: false };
+      }
+      if (script.includes("pm clear")) {
+        events.push("phone:reset");
         return { code: 0, stdout: "", stderr: "", timedOut: false };
       }
       if (script.includes("sys.boot_completed")) {
         events.push("boot:ready");
         return { code: 0, stdout: "", stderr: "", timedOut: false };
       }
+      if (script.includes("agenthaul-emulator")) {
+        events.push("boot:emulator");
+        return { code: 0, stdout: "", stderr: "", timedOut: false };
+      }
       if (script.includes("dumpsys") && script.includes("host.exp.exponent")) {
         events.push("ensureExpoGo");
-        return { code: 0, stdout: `versionName=${options.expoGoSdk ?? "58"}.0.0\n`, stderr: "", timedOut: false };
+        const sdk = options.expoGoSdk ?? "58";
+        return {
+          code: 0,
+          stdout: `===AGENTHAUL-PM-PATH===\npackage:/data/app/host.exp.exponent/base.apk\n===AGENTHAUL-DUMPSYS===\nversionName=${sdk}.0.0\n`,
+          stderr: "",
+          timedOut: false,
+        };
       }
       if (script.includes("screencap -p")) {
         events.push("adb:shot");

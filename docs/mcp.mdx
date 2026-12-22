@@ -131,7 +131,7 @@ To avoid schema bloat, the server only registers tools backed by your config. In
 | --- | --- |
 | `agenthaul_check` | `check` is configured |
 | `agenthaul_run` | `run` or `check` is configured |
-| `agenthaul_phone_verify`, `agenthaul_phone_session`, `agenthaul_phone_act`, `agenthaul_phone_maestro` | `phone` is configured |
+| `agenthaul_phone_verify`, `agenthaul_phone_session`, `agenthaul_phone_act`, `agenthaul_phone_maestro` | `phone` is configured (`agenthaul_phone_verify` supports opt-in `reusePhone`, `phoneId`, `reuseScope`, and `keepPhone` with health checks and state resets; `agenthaul_phone_session` `list` includes `pooled` reusable phones) |
 | `agenthaul_job` | `check`, `run`, or `phone` is configured |
 | `agenthaul_publish` | `sinks`, `phone`, or `ios` is configured |
 | `agenthaul_reap`, `agenthaul_probe` | any machine is configured |

@@ -232,6 +232,7 @@ function fakeFreestyle(
     async snapshot(o) {
       log.push(["snapshot", id, o]);
       if (o.slug === "taken" && !log.some((l) => l[0] === "update")) throw Object.assign(new Error("slug in use"), { status: 409 });
+      return { snapshotId: "sh-staged-1" };
     },
     fs: {
       async writeFile(path, data) {
@@ -348,6 +349,55 @@ describe("freestyle provider", () => {
     await expect(fakeFreestyle().provider.images.save("vm1", "taken", "x")).rejects.toBeInstanceOf(ProviderError);
     await provider.images.remove("sh-old");
     expect(log.at(-1)).toEqual(["deleteSnapshot", "sh-old"]);
+  });
+
+  test("images: stage captures without slug, promote claims slug and rolls back old slug on failure", async () => {
+    const { provider, log } = fakeFreestyle();
+    const staged = await provider.images.stage!("vm1", "Expo SDK 58");
+    expect(staged).toEqual({ id: "sh-staged-1", label: "Expo SDK 58" });
+    expect(log.at(-1)).toEqual(["snapshot", "vm1", { displayName: "Expo SDK 58 (staging)" }]);
+
+    await provider.images.promote!("sh-staged-1", "my-android", "Expo SDK 58", { id: "sh-old" });
+    expect(log.at(-1)).toEqual(["update", "sh-staged-1", { slug: "my-android", displayName: "Expo SDK 58" }]);
+
+    // If promote fails after freeing replacing.id's slug, restore replacing.id's slug so known-good is preserved.
+    const events: unknown[][] = [];
+    let stageUpdateCalls = 0;
+    const rollbackProvider = freestyle({
+      retryDelayMs: 0,
+      client: {
+        vms: {
+          create: async () => ({ vmId: "vm1" }),
+          get: async () => ({ id: "vm1", state: "running" }),
+          list: async () => ({ vms: [], totalCount: 0 }),
+          ref: () => ({
+            exec: async () => ({ stdout: "", stderr: "", statusCode: 0 }),
+            start: async () => {},
+            delete: async () => {},
+            snapshot: async () => ({ snapshotId: "sh-new" }),
+            fs: { writeFile: async () => {}, readFile: async () => new Uint8Array() },
+          }),
+          snapshots: {
+            get: async () => ({ id: "sh-old", displayName: "old" }),
+            update: async (id, opts) => {
+              events.push(["update", id, opts]);
+              if (id === "sh-new") {
+                stageUpdateCalls += 1;
+                throw Object.assign(new Error(stageUpdateCalls === 1 ? "slug in use" : "promote boom"), { status: 409 });
+              }
+            },
+            delete: async () => {},
+          },
+        },
+      },
+    });
+    await expect(rollbackProvider.images.promote!("sh-new", "live-slug", "new label", { id: "sh-old" })).rejects.toThrow(/promote boom/);
+    expect(events).toEqual([
+      ["update", "sh-new", { slug: "live-slug", displayName: "new label" }],
+      ["update", "sh-old", { slug: "" }],
+      ["update", "sh-new", { slug: "live-slug", displayName: "new label" }],
+      ["update", "sh-old", { slug: "live-slug" }],
+    ]);
   });
 
   test("states", () => {
