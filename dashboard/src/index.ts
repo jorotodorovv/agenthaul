@@ -20,6 +20,7 @@ export const start: Dashboard["start"] = ({
 
   function status(filters: URLSearchParams) {
     const data = collapseSessions(records(ledger, undefined, Date.now() - 31 * 86400000));
+    store.syncLedger(data);
     const plans = { ...DEFAULT_PROVIDER_BUDGETS };
     for (const [name, budget] of Object.entries(policy.budgets ?? {})) {
       plans[name] = { ...plans[name], ...budget };

@@ -278,6 +278,60 @@ export class RunStore {
     });
   }
 
+  /**
+   * Insert usage ledger sessions that did not come through the MCP daemon's `track()`
+   * (for example CLI invocations) so they remain visible in the dashboard Runs table.
+   */
+  syncLedger(sessions: readonly UsageRecord[]) {
+    this.db.transaction(() => {
+      for (const record of sessions) {
+        const started = Date.parse(record.startedAt);
+        const ended = Date.parse(record.endedAt);
+        if (!Number.isFinite(started) || !Number.isFinite(ended)) continue;
+        const id = "job-" + createHash("sha256").update(record.sessionId).digest("hex").slice(0, 32);
+        if (this.db.get("SELECT 1 FROM runs WHERE id=?", id)) continue;
+        if (
+          record.machineId &&
+          this.db.get(
+            `SELECT 1 FROM runs
+             WHERE scope=? AND provider=? AND json_extract(metadata,'$.machine')=?
+               AND started <= ? AND coalesce(ended, ?) >= ?`,
+            this.scope,
+            record.provider,
+            record.machineId,
+            ended + 2000,
+            ended,
+            started - 2000,
+          )
+        ) {
+          continue;
+        }
+        insertRun(this.db, "legacy", {
+          id,
+          root: "",
+          project: "",
+          branch: "",
+          sha: "",
+          pid: 0,
+          cancellable: false,
+          started,
+          ended,
+          status: "unknown",
+          tool: record.purpose ?? "phone",
+          provider: record.provider,
+          machine: record.machineId,
+          owned: record.mode === "ephemeral",
+          stages: [],
+          details: {
+            source: "Usage ledger · checkout unrecorded",
+            outcome: record.outcome,
+            units: record.units,
+          },
+        });
+      }
+    });
+  }
+
   owner(id: string, active = false) {
     return this.db.get<{ root: string }>(
       "SELECT root FROM runs WHERE scope=? AND id=? AND (?=0 OR (ended IS NULL AND json_extract(metadata,'$.cancellable')=1))",

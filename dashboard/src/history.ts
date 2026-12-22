@@ -7,24 +7,31 @@ interface SecretRedactor {
   multiline: readonly (readonly string[])[];
 }
 
+const SECRET_NAME_RE = /secret|password|token|key|credential|auth/i;
+const MIN_SECRET_LENGTH = 4;
+
 function redactor(root: string, { envFiles, parseEnvFile, scanContent }: DashboardHost): SecretRedactor {
-  const secrets = Object.entries(process.env)
-    .filter(([name]) => /secret|password|token|key|credential|auth/i.test(name))
-    .map(([, value]) => value);
+  const secrets: string[] = [];
+  for (const [name, value] of Object.entries(process.env)) {
+    if (value && SECRET_NAME_RE.test(name)) secrets.push(value);
+  }
   for (const file of envFiles(root)) {
-    if (existsSync(file)) secrets.push(...Object.values(parseEnvFile(readFileSync(file, "utf8"))));
+    if (!existsSync(file)) continue;
+    for (const value of Object.values(parseEnvFile(readFileSync(file, "utf8")))) {
+      if (value) secrets.push(value);
+    }
   }
   const expanded = new Set<string>();
   const multi = new Set<string>();
   for (const raw of secrets) {
     if (!raw) continue;
-    expanded.add(raw);
+    if (raw.length >= MIN_SECRET_LENGTH) expanded.add(raw);
     const normalized = raw.replace(/\r\n/g, "\n");
-    expanded.add(normalized);
+    if (normalized.length >= MIN_SECRET_LENGTH) expanded.add(normalized);
     const trimmed = normalized.replace(/^\n+|\n+$/g, "");
-    if (trimmed) expanded.add(trimmed);
+    if (trimmed.length >= MIN_SECRET_LENGTH) expanded.add(trimmed);
     for (const candidate of [normalized, trimmed]) {
-      if (candidate.includes("\n")) {
+      if (candidate.includes("\n") && candidate.length >= MIN_SECRET_LENGTH) {
         multi.add(candidate);
         expanded.add(candidate.replaceAll("\n", "\r\n"));
       }
