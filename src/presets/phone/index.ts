@@ -17,10 +17,13 @@ import {
   expoGoInspectScript,
   expoGoInstallScript,
   expoGoVerifyCacheScript,
+  matchesExpoGoVersion,
   normalizeExpoSdk,
   parseExpoGoStatus,
   type ExpoGoStatus,
+  type NormalizedExpoSdk,
 } from "./expo.js";
+import { PROJECT_LABEL, projectIsolationKey } from "./pool.js";
 import { isSnapshotQuarantined, recordQuickBootFailure, recordQuickBootSuccess } from "./snapshot-health.js";
 import { startStage, timed } from "./timing.js";
 import { ensureImage } from "./image.js";
@@ -378,21 +381,47 @@ sudo -n rm -f "$avd_dir"/*.lock >/dev/null 2>&1 || rm -f "$avd_dir"/*.lock >/dev
   }
 
   /** Verify whether the offline cached Expo Go APK for `sdkMajor` exists and passes sha256/size/zip checks. */
-  async verifyExpoGoCache(sdkMajor: string): Promise<{ status: "valid" | "missing" | "stale" | "corrupt"; detail?: string }> {
+  async verifyExpoGoCache(sdkMajor: string): Promise<{ status: "valid" | "missing" | "stale" | "corrupt"; detail?: string; versionName?: string }> {
     const r = await this.machine.sh(expoGoVerifyCacheScript(this.d.user, sdkMajor), { timeoutMs: 30_000 });
     const match = r.stdout.match(/^AGENTHAUL-CACHE (valid|missing|stale|corrupt)(?: (.*))?$/m);
     if (!match) return { status: "corrupt", detail: "unparseable cache check output" };
     const status = match[1] as "valid" | "missing" | "stale" | "corrupt";
     const detail = match[2]?.trim();
-    return detail ? { status, detail } : { status };
+    const versionName = status === "valid" && detail ? detail.split(/\s+/)[2] : undefined;
+    return {
+      status,
+      ...(detail ? { detail } : {}),
+      ...(versionName ? { versionName } : {}),
+    };
   }
 
-  /** Install the Expo Go that matches the app's Expo SDK when missing, broken, or on another major version. */
+  /**
+   * Check whether the installed Expo Go package is valid and matches `want`.
+   * For Expo SDK 54+, validates against the SDK major; for SDK <= 53 (`2.x` client versioning),
+   * validates against the cached `androidClientVersion` metadata so 2.x APKs are matched accurately.
+   */
+  async checkExpoGo(want: NormalizedExpoSdk): Promise<{ ok: boolean; status: ExpoGoStatus; expectedVersion?: string }> {
+    const status = await this.inspectExpoGo();
+    if (!status.valid) return { ok: false, status };
+    if (Number(want.major) >= 54) {
+      return { ok: matchesExpoGoVersion(status, want.major), status };
+    }
+    const cache = await this.verifyExpoGoCache(want.major);
+    const expectedVersion = cache.status === "valid" ? cache.versionName : undefined;
+    return {
+      ok: matchesExpoGoVersion(status, want.major, expectedVersion),
+      status,
+      ...(expectedVersion ? { expectedVersion } : {}),
+    };
+  }
+
+  /** Install the Expo Go that matches the app's Expo SDK when missing, broken, or on another version. */
   async ensureExpoGo(): Promise<void> {
     const want = normalizeExpoSdk(this.config.expoGo?.sdk(this.ctx));
     if (!want) return;
-    const status = await timed("Expo Go check", () => this.inspectExpoGo());
-    if (status.valid && status.sdkMajor === want.major) return;
+    const checked = await timed("Expo Go check", () => this.checkExpoGo(want));
+    if (checked.ok) return;
+    const { status } = checked;
     const haveDesc = status.brokenPkg
       ? "broken package (pkg=null)"
       : status.versionName ?? (status.installed ? "unverified package" : "none");
@@ -435,13 +464,13 @@ echo "AGENTHAUL-HEALTH ok"`;
       return { ok: false, reason: healthMatch[2]?.trim() || "unhealthy" };
     }
     if (want) {
-      const expo = await this.inspectExpoGo();
-      if (!expo.valid || expo.sdkMajor !== want.major) {
+      const checked = await this.checkExpoGo(want);
+      if (!checked.ok) {
         return {
           ok: false,
-          reason: expo.brokenPkg
+          reason: checked.status.brokenPkg
             ? "expo-go-broken"
-            : `expo-go-mismatch (want ${want.major}, got ${expo.versionName ?? "none"})`,
+            : `expo-go-mismatch (want ${checked.expectedVersion ?? want.major}, got ${checked.status.versionName ?? "none"})`,
         };
       }
     }
@@ -451,6 +480,7 @@ echo "AGENTHAUL-HEALTH ok"`;
   /**
    * Reset app, browser/auth session, clipboard, logcat, and temporary artifacts between reused
    * verifications so previews stay isolated and credentials never leak across runs.
+   * Fails closed if package inspection or any state-scrub step fails so the caller retires the VM.
    */
   async resetState(options: { clearPackages?: readonly string[] } = {}): Promise<void> {
     const primary = new Set<string>([EXPO_GO]);
@@ -462,32 +492,44 @@ echo "AGENTHAUL-HEALTH ok"`;
 
     const browsers = ["com.android.chrome", "org.chromium.webview_shell", "com.android.browser"].filter((p) => !primary.has(p));
     const safePkg = (pkg: string) => /^[a-zA-Z0-9._-]+$/.test(pkg);
-    const primaryList = [...primary].filter(safePkg);
-    const browserList = browsers.filter(safePkg);
+    const allPackages = [...primary, ...browsers].filter(safePkg);
 
     const script = `set -euo pipefail
 a=${quote(this.adb)}
+installed_pkgs="$(timeout 15 "$a" shell pm list packages 2>/dev/null | tr -d '\\r' || true)"
+if ! printf '%s\\n' "$installed_pkgs" | grep -Fxq 'package:android'; then
+  echo "Failed to inspect installed packages via pm list packages" >&2
+  exit 1
+fi
 clear_pkg() {
   local pkg="$1"
-  local required="$2"
-  if timeout 10 "$a" shell pm path "$pkg" >/dev/null 2>&1; then
-    timeout 15 "$a" shell am force-stop "$pkg" >/dev/null 2>&1 || true
+  if printf '%s\\n' "$installed_pkgs" | grep -Fxq "package:$pkg"; then
+    if ! timeout 15 "$a" shell am force-stop "$pkg" >/dev/null 2>&1; then
+      echo "Failed to force-stop package $pkg" >&2
+      return 1
+    fi
     if ! timeout 20 "$a" shell pm clear "$pkg" >/dev/null 2>&1; then
-      if [ "$required" = "1" ]; then
-        echo "Failed to clear package $pkg" >&2
-        return 1
-      fi
+      echo "Failed to clear package $pkg" >&2
+      return 1
     fi
   fi
 }
-${primaryList.map((pkg) => `clear_pkg ${quote(pkg)} 1`).join("\n")}
-${browserList.map((pkg) => `clear_pkg ${quote(pkg)} 0`).join("\n")}
-timeout 10 "$a" shell cmd clipboard set "" >/dev/null 2>&1 || true
+${allPackages.map((pkg) => `clear_pkg ${quote(pkg)}`).join("\n")}
+clip_err=""
+if ! clip_err="$(timeout 10 "$a" shell cmd clipboard set "" 2>&1)"; then
+  if ! printf '%s' "$clip_err" | grep -qiE 'unknown command|no shell command|unrecognized'; then
+    echo "Failed to clear clipboard: $clip_err" >&2
+    exit 1
+  fi
+fi
 timeout 10 "$a" shell input keyevent KEYCODE_HOME >/dev/null 2>&1 || true
 timeout 10 "$a" shell input keyevent KEYCODE_WAKEUP >/dev/null 2>&1 || true
 timeout 10 "$a" shell wm dismiss-keyguard >/dev/null 2>&1 || true
-timeout 10 "$a" logcat -c >/dev/null 2>&1 || true
-rm -rf /tmp/agenthaul-shot.png /tmp/agenthaul-flows /tmp/agenthaul-flows.tgz /tmp/agenthaul-maestro-out /tmp/agenthaul-maestro-out.tgz 2>/dev/null || true`;
+if ! timeout 10 "$a" logcat -c >/dev/null 2>&1; then
+  echo "Failed to clear logcat" >&2
+  exit 1
+fi
+rm -rf /tmp/agenthaul-shot.png /tmp/agenthaul-flows /tmp/agenthaul-flows.tgz /tmp/agenthaul-maestro-out /tmp/agenthaul-maestro-out.tgz`;
     await this.machine.must(script, { timeoutMs: 60_000 });
     await this.dismissAnr();
   }
@@ -770,8 +812,10 @@ export async function phoneUp(config: PhoneConfig, ctx: Ctx, options: PhoneUpOpt
   const { signal, onMachine } = options;
   throwIfAborted(signal);
   if (isPersistent(config.machine)) throw new Error("The phone needs an ephemeral machine spec (from + lifetimeMinutes).");
+  const explicitFrom = config.machine.from;
+  const usesConfiguredImage = Boolean(config.image && (!explicitFrom || explicitFrom === config.image.snapshot));
   let resolvedSnapshot: { id: string; label: string } | undefined;
-  if (config.image) {
+  if (usesConfiguredImage && config.image) {
     resolvedSnapshot = await ensureImage(config, ctx, {
       onlyIfStale: true,
       auto: config.image.autoRebuild ?? false,
@@ -779,13 +823,21 @@ export async function phoneUp(config: PhoneConfig, ctx: Ctx, options: PhoneUpOpt
       ...(onMachine !== undefined ? { onMachine } : {}),
     });
   }
-  const from = config.machine.from ?? config.image?.snapshot;
+  // Boot directly from the resolved immutable snapshot ID when using `config.image` so health
+  // accounting always matches the exact snapshot booted (even if the slug moves or rollback failed).
+  const from = usesConfiguredImage
+    ? (resolvedSnapshot?.id ?? config.image?.snapshot)
+    : explicitFrom;
   const lifetimeMinutes = options.lifetimeMinutes ?? config.machine.lifetimeMinutes ?? 60;
-  const labels = options.labels ? { ...config.machine.labels, ...options.labels } : config.machine.labels;
+  const labels = {
+    ...config.machine.labels,
+    [PROJECT_LABEL]: projectIsolationKey(ctx.root),
+    ...options.labels,
+  };
   const spec = {
     ...config.machine,
     ...(from !== undefined ? { from } : {}),
-    ...(labels !== undefined ? { labels } : {}),
+    labels,
     lifetimeMinutes,
   };
   const machine = await raceResource(
@@ -797,8 +849,9 @@ export async function phoneUp(config: PhoneConfig, ctx: Ctx, options: PhoneUpOpt
   try {
     const phone = new Phone(machine, config, ctx);
     await phone.boot(signal, {
-      ...(resolvedSnapshot ? { snapshotId: resolvedSnapshot.id } : {}),
-      ...(config.image?.snapshot ? { snapshotSlug: config.image.snapshot } : {}),
+      ...(usesConfiguredImage && resolvedSnapshot && config.image?.snapshot
+        ? { snapshotId: resolvedSnapshot.id, snapshotSlug: config.image.snapshot }
+        : {}),
     });
     throwIfAborted(signal);
     await raceAbort(phone.ensureExpoGo(), signal);

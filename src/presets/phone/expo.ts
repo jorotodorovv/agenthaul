@@ -59,6 +59,25 @@ export function parseExpoGoStatus(output: string): ExpoGoStatus {
   };
 }
 
+/**
+ * Expo SDK 54+ versions Expo Go with the SDK major (`54.x`, `58.x`), whereas SDK 33–53 used `2.x`
+ * `androidClientVersion` strings. Validate against the known client version when provided, and
+ * compare against SDK major only for SDK 54+.
+ */
+export function matchesExpoGoVersion(
+  status: ExpoGoStatus,
+  sdkMajor: string,
+  expectedClientVersion?: string,
+): boolean {
+  if (!status.valid || !status.versionName) return false;
+  if (expectedClientVersion && status.versionName === expectedClientVersion) return true;
+  const numericSdk = Number(sdkMajor);
+  if (Number.isFinite(numericSdk) && numericSdk >= 54) {
+    return status.sdkMajor === sdkMajor;
+  }
+  return false;
+}
+
 /** Single-roundtrip script inspecting both `pm path` and `dumpsys package` for Expo Go. */
 export function expoGoInspectScript(adb: string): string {
   return `a=${quote(adb)}
@@ -141,7 +160,8 @@ except Exception:
     print("AGENTHAUL-CACHE corrupt invalid-zip")
     sys.exit(0)
 
-print(f"AGENTHAUL-CACHE valid {expected_sha} {actual_size}")
+ver_field = str(meta.get("androidClientVersion") or meta.get("versionName") or "").strip()
+print(f"AGENTHAUL-CACHE valid {expected_sha} {actual_size}" + (f" {ver_field}" if ver_field else ""))
 PY`;
 }
 
@@ -165,24 +185,36 @@ apk="$cache_dir/sdk-$sdk.apk"
 meta="$cache_dir/sdk-$sdk.json"
 
 verify_installed() {
-  local pm_out dump_out ver
+  local expected_ver="\${1:-}"
+  local pm_out dump_out full_ver major_ver
   pm_out="$(timeout 15 "$a" shell pm path ${EXPO_GO_PACKAGE} 2>/dev/null || true)"
   printf '%s\n' "$pm_out" | grep -q '^package:' || return 1
   dump_out="$(timeout 15 "$a" shell dumpsys package ${EXPO_GO_PACKAGE} 2>/dev/null || true)"
   if printf '%s\n' "$dump_out" | grep -qE '^[[:space:]]*pkg=null([[:space:]]|$)'; then
     return 1
   fi
-  ver="$(printf '%s\n' "$dump_out" | sed -n 's/.*versionName=\\([0-9][0-9]*\\).*/\\1/p' | head -n 1)"
-  [ "$ver" = "$sdk" ]
+  full_ver="$(printf '%s\n' "$dump_out" | sed -n 's/.*versionName=\\([^[:space:]]*\\).*/\\1/p' | head -n 1 | tr -d '\\r')"
+  [ -n "$full_ver" ] || return 1
+  if [ -n "$expected_ver" ] && [ "$full_ver" = "$expected_ver" ]; then
+    return 0
+  fi
+  if [ "$sdk" -ge 54 ] 2>/dev/null; then
+    major_ver="$(printf '%s' "$full_ver" | sed -n 's/^\\([0-9][0-9]*\\).*/\\1/p')"
+    [ "$major_ver" = "$sdk" ] && return 0
+  elif [ -z "$expected_ver" ]; then
+    printf '%s' "$full_ver" | grep -qE '^2\\.' && return 0
+  fi
+  return 1
 }
 
 install_apk() {
   local file="$1"
+  local expected_ver="\${2:-}"
   "$a" install -r -d "$file" >/dev/null 2>&1 || {
     "$a" uninstall ${EXPO_GO_PACKAGE} >/dev/null 2>&1 || true
     "$a" install "$file" >/dev/null
   }
-  verify_installed
+  verify_installed "$expected_ver"
 }
 
 cache_status="$(
@@ -191,7 +223,8 @@ ${expoGoVerifyCacheScript(user, sdkMajor)}
 printf '%s\n' "$cache_status" >&2
 
 if printf '%s\n' "$cache_status" | grep -q '^AGENTHAUL-CACHE valid '; then
-  if install_apk "$apk"; then
+  cached_ver="$(printf '%s\n' "$cache_status" | awk '/^AGENTHAUL-CACHE valid / { print $5; exit }')"
+  if install_apk "$apk" "$cached_ver"; then
     echo "AGENTHAUL-EXPO-INSTALL offline-cache"
     exit 0
   fi
@@ -230,7 +263,7 @@ with zipfile.ZipFile(sys.argv[1], "r") as zf:
         raise SystemExit("Downloaded Expo Go APK is missing AndroidManifest.xml")
 PY
 
-if ! install_apk "$tmp_apk"; then
+if ! install_apk "$tmp_apk" "$apk_ver"; then
   echo "Expo Go APK for SDK $sdk installed but failed verification." >&2
   exit 1
 fi
@@ -247,11 +280,12 @@ h = hashlib.sha256()
 with open(apk_path, "rb") as f:
     for chunk in iter(lambda: f.read(1024 * 1024), b""):
         h.update(chunk)
+fallback_ver = f"{sdk}.0.0" if int(sdk) >= 54 else ""
 meta = {
     "sdk": sdk,
     "sdkFull": f"{sdk}.0.0",
-    "versionName": ver or f"{sdk}.0.0",
-    "androidClientVersion": ver or f"{sdk}.0.0",
+    "versionName": ver or fallback_ver,
+    "androidClientVersion": ver or fallback_ver,
     "url": url,
     "sha256": h.hexdigest(),
     "size": os.path.getsize(apk_path),

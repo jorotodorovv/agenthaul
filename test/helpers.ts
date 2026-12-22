@@ -139,6 +139,7 @@ export function fakePhoneProvider(options: FakePhoneOptions = {}): FakePhoneHand
   const scripts: string[] = [];
   const events: string[] = [];
   const files = new Map<string, Uint8Array>();
+  const labelsById = new Map<string, Record<string, string>>();
 
   const makeMaestroTarball = (names: readonly string[]): Uint8Array => {
     const dir = tempDir("agenthaul-fake-maestro-");
@@ -155,10 +156,11 @@ export function fakePhoneProvider(options: FakePhoneOptions = {}): FakePhoneHand
   const provider: import("../src/core/provider.js").Provider = {
     name: "fake-phone",
     maxExecMs: 10 * 60_000,
-    async create() {
+    async create(input) {
       seq += 1;
       const id = `phone-vm-${seq}`;
       created.push(id);
+      labelsById.set(id, { ...input.labels });
       events.push(`create:${id}`);
       return id;
     },
@@ -285,7 +287,7 @@ export function fakePhoneProvider(options: FakePhoneOptions = {}): FakePhoneHand
         .map((id) => ({
           id,
           state: "running" as const,
-          labels: { "agenthaul.purpose": "phone" },
+          labels: { "agenthaul.purpose": "phone", ...labelsById.get(id) },
         }));
     },
   };

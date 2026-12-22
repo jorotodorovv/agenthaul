@@ -1,5 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync } from "node:fs";
 import { isDatabase } from "../../core/database.js";
 import { openLedger, resolveLedgerPath } from "../../core/usage.js";
 
@@ -59,11 +58,15 @@ function defaultRecord(key: SnapshotHealthKey): SnapshotHealthRecord {
   };
 }
 
-function storeTarget(ledgerOverride?: string): { kind: "db"; path: string } | { kind: "json"; path: string } | { kind: "memory" } {
+/**
+ * Resolve the persistent SQLite database backing snapshot health state.
+ * JSONL usage ledgers share `<ledger>.db` (matching HTTP MCP daemon workers) so all processes
+ * coordinate via SQLite `BEGIN IMMEDIATE` transactions with OS-enforced locking.
+ */
+function storeTarget(ledgerOverride?: string): { kind: "db"; path: string } | { kind: "memory" } {
   const ledger = ledgerOverride !== undefined ? ledgerOverride : resolveLedgerPath();
   if (!ledger) return { kind: "memory" };
-  if (isDatabase(ledger)) return { kind: "db", path: ledger };
-  return { kind: "json", path: join(dirname(ledger), "phone-snapshot-health.json") };
+  return { kind: "db", path: isDatabase(ledger) ? ledger : `${ledger}.db` };
 }
 
 function ensureTable(path: string) {
@@ -78,53 +81,58 @@ function ensureTable(path: string) {
   return db;
 }
 
-function readJsonMap(path: string): Record<string, SnapshotHealthRecord> {
-  if (!existsSync(path)) return {};
-  try {
-    const parsed = JSON.parse(readFileSync(path, "utf8")) as unknown;
-    return typeof parsed === "object" && parsed !== null ? (parsed as Record<string, SnapshotHealthRecord>) : {};
-  } catch {
-    return {};
-  }
-}
-
-function writeJsonMap(path: string, data: Record<string, SnapshotHealthRecord>): void {
-  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-  const tmp = `${path}.${process.pid}.${Date.now()}.tmp`;
-  writeFileSync(tmp, JSON.stringify(data, null, 2), { mode: 0o600 });
-  renameSync(tmp, path);
-}
-
 function readRecord(key: SnapshotHealthKey, ledgerOverride?: string): SnapshotHealthRecord | undefined {
   const target = storeTarget(ledgerOverride);
   try {
     if (target.kind === "memory") return memoryStore.get(compositeKey(key));
-    if (target.kind === "db") {
-      const db = ensureTable(target.path);
+    if (!existsSync(target.path)) return undefined;
+    const db = ensureTable(target.path);
+    const row = db.get<{ record: string }>(
+      "SELECT record FROM phone_snapshot_health WHERE provider=? AND snapshot=? AND snapshot_id=?",
+      key.provider,
+      key.snapshot,
+      key.snapshotId,
+    );
+    return row ? (JSON.parse(row.record) as SnapshotHealthRecord) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Atomically read, modify, and persist a snapshot health record within a single SQLite
+ * `BEGIN IMMEDIATE` transaction so concurrent boots cannot overwrite newer state.
+ */
+function mutateRecord<T>(
+  key: SnapshotHealthKey,
+  ledgerOverride: string | undefined,
+  fn: (prev: SnapshotHealthRecord) => { record: SnapshotHealthRecord; value: T },
+): { value: T; persisted: boolean } {
+  const target = storeTarget(ledgerOverride);
+  if (target.kind === "memory") {
+    const prev = memoryStore.get(compositeKey(key)) ?? defaultRecord(key);
+    const { record, value } = fn(prev);
+    memoryStore.set(compositeKey(key), record);
+    return { value, persisted: true };
+  }
+  try {
+    const db = ensureTable(target.path);
+    const result = db.transaction(() => {
       const row = db.get<{ record: string }>(
         "SELECT record FROM phone_snapshot_health WHERE provider=? AND snapshot=? AND snapshot_id=?",
         key.provider,
         key.snapshot,
         key.snapshotId,
       );
-      return row ? (JSON.parse(row.record) as SnapshotHealthRecord) : undefined;
-    }
-    return readJsonMap(target.path)[compositeKey(key)];
-  } catch {
-    return undefined;
-  }
-}
-
-function writeRecord(record: SnapshotHealthRecord, ledgerOverride?: string): void {
-  const target = storeTarget(ledgerOverride);
-  const key = compositeKey(record);
-  try {
-    if (target.kind === "memory") {
-      memoryStore.set(key, record);
-      return;
-    }
-    if (target.kind === "db") {
-      const db = ensureTable(target.path);
+      let prev = defaultRecord(key);
+      if (row) {
+        try {
+          prev = JSON.parse(row.record) as SnapshotHealthRecord;
+        } catch {
+          prev = defaultRecord(key);
+        }
+      }
+      const { record, value } = fn(prev);
       db.run(
         "INSERT OR REPLACE INTO phone_snapshot_health(provider, snapshot, snapshot_id, record) VALUES(?,?,?,?)",
         record.provider,
@@ -132,13 +140,13 @@ function writeRecord(record: SnapshotHealthRecord, ledgerOverride?: string): voi
         record.snapshotId,
         JSON.stringify(record),
       );
-      return;
-    }
-    const map = readJsonMap(target.path);
-    map[key] = record;
-    writeJsonMap(target.path, map);
+      return value;
+    });
+    return { value: result, persisted: true };
   } catch {
-    // Health persistence is best-effort and must never crash phone boots or cleanup.
+    const fallbackPrev = readRecord(key, ledgerOverride) ?? defaultRecord(key);
+    const { value } = fn(fallbackPrev);
+    return { value, persisted: false };
   }
 }
 
@@ -158,12 +166,13 @@ export function recordQuickBootSuccess(
   options: Pick<SnapshotRecoveryOptions, "now" | "ledgerPath"> = {},
 ): SnapshotHealthRecord {
   const nowIso = new Date((options.now ?? Date.now)()).toISOString();
-  const next: SnapshotHealthRecord = {
-    ...defaultRecord(key),
-    lastSuccessAt: nowIso,
-  };
-  writeRecord(next, options.ledgerPath);
-  return next;
+  return mutateRecord(key, options.ledgerPath, () => {
+    const next: SnapshotHealthRecord = {
+      ...defaultRecord(key),
+      lastSuccessAt: nowIso,
+    };
+    return { record: next, value: next };
+  }).value;
 }
 
 /**
@@ -177,24 +186,24 @@ export function recordQuickBootFailure(
 ): { record: SnapshotHealthRecord; newlyQuarantined: boolean } {
   const threshold = Math.max(1, options.quarantineThreshold ?? DEFAULT_QUARANTINE_THRESHOLD);
   const nowIso = new Date((options.now ?? Date.now)()).toISOString();
-  const prev = readRecord(key, options.ledgerPath) ?? defaultRecord(key);
-  const consecutiveFailures = prev.consecutiveFailures + 1;
-  const wasQuarantined = Boolean(prev.quarantinedAt);
-  const shouldQuarantine = wasQuarantined || consecutiveFailures >= threshold;
-  const next: SnapshotHealthRecord = {
-    ...prev,
-    consecutiveFailures,
-    lastFailureAt: nowIso,
-    lastFailureReason: reason,
-    ...(shouldQuarantine
-      ? {
-          quarantinedAt: prev.quarantinedAt ?? nowIso,
-          quarantineReason: prev.quarantineReason ?? reason,
-        }
-      : {}),
-  };
-  writeRecord(next, options.ledgerPath);
-  return { record: next, newlyQuarantined: !wasQuarantined && shouldQuarantine };
+  return mutateRecord(key, options.ledgerPath, (prev) => {
+    const consecutiveFailures = prev.consecutiveFailures + 1;
+    const wasQuarantined = Boolean(prev.quarantinedAt);
+    const shouldQuarantine = wasQuarantined || consecutiveFailures >= threshold;
+    const next: SnapshotHealthRecord = {
+      ...prev,
+      consecutiveFailures,
+      lastFailureAt: nowIso,
+      lastFailureReason: reason,
+      ...(shouldQuarantine
+        ? {
+            quarantinedAt: prev.quarantinedAt ?? nowIso,
+            quarantineReason: prev.quarantineReason ?? reason,
+          }
+        : {}),
+    };
+    return { record: next, value: { record: next, newlyQuarantined: !wasQuarantined && shouldQuarantine } };
+  }).value;
 }
 
 /** Decide whether a quarantined snapshot is eligible for a bounded automatic recovery rebuild. */
@@ -219,24 +228,28 @@ export function canAttemptAutoRecovery(
   return { allowed: true, record };
 }
 
-/** Record the start of an automatic recovery rebuild attempt, applying an immediate cooldown guard against rebuild storms. */
+/**
+ * Record the start of an automatic recovery rebuild attempt, applying an immediate cooldown guard
+ * against rebuild storms. `persisted` is false when the guard could not be saved to durable storage.
+ */
 export function recordRecoveryAttempt(
   key: SnapshotHealthKey,
   options: SnapshotRecoveryOptions = {},
-): SnapshotHealthRecord {
+): SnapshotHealthRecord & { persisted: boolean } {
   const nowMs = (options.now ?? Date.now)();
   const baseMinutes = options.rebuildCooldownMinutes ?? DEFAULT_REBUILD_COOLDOWN_MINUTES;
-  const prev = readRecord(key, options.ledgerPath) ?? defaultRecord(key);
-  const attempts = prev.rebuildAttempts + 1;
-  const backoffMinutes = Math.min(MAX_COOLDOWN_MINUTES, baseMinutes * 2 ** (attempts - 1));
-  const next: SnapshotHealthRecord = {
-    ...prev,
-    rebuildAttempts: attempts,
-    lastRebuildAttemptAt: new Date(nowMs).toISOString(),
-    cooldownUntil: new Date(nowMs + Math.round(backoffMinutes * 60_000)).toISOString(),
-  };
-  writeRecord(next, options.ledgerPath);
-  return next;
+  const { value, persisted } = mutateRecord(key, options.ledgerPath, (prev) => {
+    const attempts = prev.rebuildAttempts + 1;
+    const backoffMinutes = Math.min(MAX_COOLDOWN_MINUTES, baseMinutes * 2 ** (attempts - 1));
+    const next: SnapshotHealthRecord = {
+      ...prev,
+      rebuildAttempts: attempts,
+      lastRebuildAttemptAt: new Date(nowMs).toISOString(),
+      cooldownUntil: new Date(nowMs + Math.round(backoffMinutes * 60_000)).toISOString(),
+    };
+    return { record: next, value: next };
+  });
+  return { ...value, persisted };
 }
 
 /** Record a failed automatic recovery rebuild so cooldown/retry limits stay enforced. */
@@ -246,16 +259,16 @@ export function recordRecoveryFailure(
 ): SnapshotHealthRecord {
   const nowMs = (options.now ?? Date.now)();
   const baseMinutes = options.rebuildCooldownMinutes ?? DEFAULT_REBUILD_COOLDOWN_MINUTES;
-  const prev = readRecord(key, options.ledgerPath) ?? defaultRecord(key);
-  const attempts = Math.max(1, prev.rebuildAttempts);
-  const backoffMinutes = Math.min(MAX_COOLDOWN_MINUTES, baseMinutes * 2 ** (attempts - 1));
-  const next: SnapshotHealthRecord = {
-    ...prev,
-    lastRebuildFailedAt: new Date(nowMs).toISOString(),
-    cooldownUntil: new Date(nowMs + Math.round(backoffMinutes * 60_000)).toISOString(),
-  };
-  writeRecord(next, options.ledgerPath);
-  return next;
+  return mutateRecord(key, options.ledgerPath, (prev) => {
+    const attempts = Math.max(1, prev.rebuildAttempts);
+    const backoffMinutes = Math.min(MAX_COOLDOWN_MINUTES, baseMinutes * 2 ** (attempts - 1));
+    const next: SnapshotHealthRecord = {
+      ...prev,
+      lastRebuildFailedAt: new Date(nowMs).toISOString(),
+      cooldownUntil: new Date(nowMs + Math.round(backoffMinutes * 60_000)).toISOString(),
+    };
+    return { record: next, value: next };
+  }).value;
 }
 
 /** Clear any quarantine state for a newly promoted snapshot ID. */

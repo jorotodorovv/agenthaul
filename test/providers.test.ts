@@ -398,6 +398,42 @@ describe("freestyle provider", () => {
       ["update", "sh-new", { slug: "live-slug", displayName: "new label" }],
       ["update", "sh-old", { slug: "live-slug" }],
     ]);
+
+    // If rollback restoration ALSO fails, propagate the rollback failure clearly naming the retained old snapshot ID.
+    let failedRollbackStageCalls = 0;
+    const brokenRollbackProvider = freestyle({
+      retryDelayMs: 0,
+      client: {
+        vms: {
+          create: async () => ({ vmId: "vm1" }),
+          get: async () => ({ id: "vm1", state: "running" }),
+          list: async () => ({ vms: [], totalCount: 0 }),
+          ref: () => ({
+            exec: async () => ({ stdout: "", stderr: "", statusCode: 0 }),
+            start: async () => {},
+            delete: async () => {},
+            snapshot: async () => ({ snapshotId: "sh-new" }),
+            fs: { writeFile: async () => {}, readFile: async () => new Uint8Array() },
+          }),
+          snapshots: {
+            get: async () => ({ id: "sh-old", displayName: "old" }),
+            update: async (id, opts) => {
+              if (id === "sh-new") {
+                failedRollbackStageCalls += 1;
+                throw Object.assign(new Error(failedRollbackStageCalls === 1 ? "slug in use" : "promote boom"), { status: 409 });
+              }
+              if (id === "sh-old" && opts.slug === "live-slug") {
+                throw Object.assign(new Error("restore boom"), { status: 500 });
+              }
+            },
+            delete: async () => {},
+          },
+        },
+      },
+    });
+    await expect(brokenRollbackProvider.images.promote!("sh-new", "live-slug", "new label", { id: "sh-old" })).rejects.toThrow(
+      /restoring previous snapshot sh-old to slug "live-slug" also failed.*restore boom/,
+    );
   });
 
   test("states", () => {

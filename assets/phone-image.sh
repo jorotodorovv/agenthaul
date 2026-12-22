@@ -8,7 +8,7 @@ set -euo pipefail
 
 AVD="${AVD:-agenthaul_pixel}"
 EXPO_SDK="${EXPO_SDK:-}"
-QUICK_BOOT_SNAPSHOT="${QUICK_BOOT_SNAPSHOT:-ready}"
+QUICK_BOOT_SNAPSHOT="${QUICK_BOOT_SNAPSHOT-ready}"
 MAESTRO_VERSION="${MAESTRO_VERSION:-2.13.0}"
 RESET_AVD="${RESET_AVD:-0}"
 SDK="${HOME}/Android/Sdk"
@@ -139,7 +139,7 @@ try:
     with zipfile.ZipFile(apk, "r") as zf:
         if "AndroidManifest.xml" not in zf.namelist():
             sys.exit(0)
-    print(str(meta.get("versionName") or meta.get("androidClientVersion") or f"{sdk}.0.0"))
+    print(str(meta.get("androidClientVersion") or meta.get("versionName") or ""))
 except Exception:
     pass
 PY
@@ -178,8 +178,8 @@ with open(apk_path, "rb") as f:
 meta = {
     "sdk": sdk,
     "sdkFull": sdk_full,
-    "versionName": ver or sdk_full,
-    "androidClientVersion": ver or sdk_full,
+    "versionName": ver or (sdk_full if int(sdk) >= 54 else ""),
+    "androidClientVersion": ver or (sdk_full if int(sdk) >= 54 else ""),
     "url": url,
     "sha256": h.hexdigest(),
     "size": os.path.getsize(apk_path),
@@ -204,11 +204,20 @@ PY
   "${adb}" install -r "${apk_final}"
   pm_out="$("${adb}" shell pm path host.exp.exponent 2>/dev/null | tr -d '\r')"
   dump_out="$("${adb}" shell dumpsys package host.exp.exponent 2>/dev/null | tr -d '\r')"
-  installed_major="$(printf '%s\n' "${dump_out}" | sed -n 's/.*versionName=\([0-9][0-9]*\).*/\1/p' | head -n 1)"
+  installed_ver="$(printf '%s\n' "${dump_out}" | sed -n 's/.*versionName=\([^[:space:]]*\).*/\1/p' | head -n 1)"
+  installed_major="$(printf '%s' "${installed_ver}" | sed -n 's/^\([0-9][0-9]*\).*/\1/p')"
+  ver_ok=0
+  if [ -n "${apk_ver}" ] && [ "${installed_ver}" = "${apk_ver}" ]; then
+    ver_ok=1
+  elif [ "${EXPO_SDK_MAJOR}" -ge 54 ] 2>/dev/null && [ "${installed_major}" = "${EXPO_SDK_MAJOR}" ]; then
+    ver_ok=1
+  elif [ -z "${apk_ver}" ] && printf '%s' "${installed_ver}" | grep -qE '^2\.'; then
+    ver_ok=1
+  fi
   if ! printf '%s\n' "${pm_out}" | grep -q '^package:' \
     || printf '%s\n' "${dump_out}" | grep -qE '^[[:space:]]*pkg=null([[:space:]]|$)' \
-    || [ "${installed_major}" != "${EXPO_SDK_MAJOR}" ]; then
-    echo "Error: Expo Go verification after install failed (want SDK ${EXPO_SDK_MAJOR}, got '${installed_major:-none}', pm='${pm_out}')." >&2
+    || [ "${ver_ok}" != "1" ]; then
+    echo "Error: Expo Go verification after install failed (want SDK ${EXPO_SDK_MAJOR}${apk_ver:+ / ${apk_ver}}, got '${installed_ver:-none}', pm='${pm_out}')." >&2
     "${adb}" emu kill || true
     exit 1
   fi

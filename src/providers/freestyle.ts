@@ -196,7 +196,15 @@ export function freestyle(options: FreestyleOptions = {}): Provider & { images: 
         try {
           await take();
         } catch (retryError) {
-          await run("snapshot restore", () => sdk().vms.snapshots.update(replacing.id, { slug: name })).catch(() => {});
+          try {
+            await run("snapshot restore", () => sdk().vms.snapshots.update(replacing.id, { slug: name }));
+          } catch (restoreError) {
+            throw fail(
+              `Freestyle snapshot save failed (${errorMessage(retryError)}) and restoring previous snapshot ${replacing.id} to slug "${name}" also failed (${errorMessage(restoreError)}); snapshot ${replacing.id} remains available by ID without slug "${name}".`,
+              "provider",
+              retryError,
+            );
+          }
           throw retryError;
         }
       }
@@ -228,7 +236,15 @@ export function freestyle(options: FreestyleOptions = {}): Provider & { images: 
         try {
           await assign();
         } catch (promoteError) {
-          await run("snapshot restore", () => sdk().vms.snapshots.update(replacing.id, { slug: name })).catch(() => {});
+          try {
+            await run("snapshot restore", () => sdk().vms.snapshots.update(replacing.id, { slug: name }));
+          } catch (restoreError) {
+            throw fail(
+              `Freestyle snapshot promote failed (${errorMessage(promoteError)}) and restoring previous snapshot ${replacing.id} to slug "${name}" also failed (${errorMessage(restoreError)}); snapshot ${replacing.id} remains available by ID without slug "${name}".`,
+              "provider",
+              promoteError,
+            );
+          }
           throw promoteError;
         }
       }

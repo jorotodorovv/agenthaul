@@ -141,7 +141,13 @@ export async function ensureImage(
           ? `Phone image ${image.snapshot} (${again.id}) is quarantined; attempting clean recovery rebuild from Ubuntu...`
           : `Phone image ${image.snapshot} (${again.id}) is quarantined; attempting incremental in-place AVD/snapshot refresh...`,
       );
-      recordRecoveryAttempt(againKey, image.recovery);
+      const attempt = recordRecoveryAttempt(againKey, image.recovery);
+      if (!attempt.persisted) {
+        log(
+          `Could not persist automatic recovery guard for ${image.snapshot} (${again.id}); skipping automatic recovery rebuild and falling back to cold boot.`,
+        );
+        return again;
+      }
       try {
         const rebuilt = await timed(
           "image rebuild",
@@ -152,10 +158,16 @@ export async function ensureImage(
       } catch (error) {
         if (signal?.aborted) throw error;
         recordRecoveryFailure(againKey, image.recovery);
+        const live = await lookup().catch(() => undefined);
+        if (!live) {
+          log(
+            `WARNING: Live slug "${image.snapshot}" is unavailable after failed recovery rebuild; falling back directly to retained snapshot ID ${again.id}.`,
+          );
+        }
         log(
           `Automatic recovery rebuild for ${image.snapshot} failed (${errorMessage(error)}); preserving existing image ${again.id} and falling back to cold boot.`,
         );
-        return again;
+        return live ?? again;
       }
     }, signal);
   }
@@ -205,10 +217,11 @@ async function validateStagedSnapshot(
 
   const assertExpoGo = async (phase: string) => {
     if (!expectedExpo) return;
-    const status = await raceAbort(phone.inspectExpoGo(), signal);
-    if (!status.valid || status.sdkMajor !== expectedExpo.major) {
+    const ready = await raceAbort(phone.checkExpoGo(expectedExpo), signal);
+    if (!ready.ok) {
+      const { status } = ready;
       throw new Error(
-        `Staged snapshot validation (${phase}) failed: expected valid Expo Go SDK ${expectedExpo.major}, got ${
+        `Staged snapshot validation (${phase}) failed: expected valid Expo Go SDK ${expectedExpo.major}${ready.expectedVersion ? ` (${ready.expectedVersion})` : ""}, got ${
           status.brokenPkg
             ? "broken package (pkg=null)"
             : status.versionName ?? "none"
@@ -325,7 +338,14 @@ async function buildImage(
 
     if (shouldStage && store.stage) {
       const stageFn = store.stage.bind(store);
-      staged = await raceAbort(timed("image stage", () => stageFn(machine.id, label)), signal);
+      staged = await raceResource(
+        timed("image stage", () => stageFn(machine.id, label)),
+        signal,
+        (snapshot) =>
+          store.remove(snapshot.id).catch((removeErr) => {
+            log(`WARNING: Failed to delete cancelled staged snapshot ${snapshot.id}: ${errorMessage(removeErr)}.`);
+          }),
+      );
     } else {
       await raceAbort(store.save(machine.id, image.snapshot, label, old), signal);
       if (old) {
@@ -352,15 +372,39 @@ async function buildImage(
   if (!staged || !store.promote) return undefined;
   const stagedSnapshot = staged;
   const promoteFn = store.promote.bind(store);
+  let promotePromise: Promise<void> | undefined;
   try {
     await timed("image validate", () => validateStagedSnapshot(config, ctx, stagedSnapshot.id, expectedExpo, signal, onMachine));
     throwIfAborted(signal);
-    await raceAbort(timed("image promote", () => promoteFn(stagedSnapshot.id, image.snapshot, label, old)), signal);
+    promotePromise = timed("image promote", () => promoteFn(stagedSnapshot.id, image.snapshot, label, old));
+    await raceAbort(promotePromise, signal);
   } catch (error) {
-    log(`Validation or promotion failed for staged snapshot ${stagedSnapshot.id}; preserving existing image${old ? ` ${old.id}` : ""}.`);
-    await store.remove(stagedSnapshot.id).catch((removeErr) => {
-      log(`WARNING: Failed to delete rejected staged snapshot ${stagedSnapshot.id}: ${errorMessage(removeErr)}.`);
-    });
+    let shouldDeleteStaged = true;
+    if (promotePromise) {
+      // Wait for an in-flight promotion to settle and verify live binding before deleting the staged snapshot,
+      // so cancellation cannot delete a snapshot that just became the live image.
+      try {
+        await promotePromise;
+        const live = await store.get(image.snapshot).catch(() => undefined);
+        if (live?.id === stagedSnapshot.id) {
+          shouldDeleteStaged = false;
+          clearSnapshotHealth({ provider: config.machine.provider.name, snapshot: image.snapshot, snapshotId: stagedSnapshot.id });
+          if (old && old.id !== stagedSnapshot.id) {
+            await store.remove(old.id).catch(() => log(`Could not delete the old image ${old.id}; it may still be billed. Delete it in the provider's dashboard.`));
+          }
+          log(`Promotion of staged snapshot ${stagedSnapshot.id} completed during cancellation; preserving newly live image.`);
+        }
+      } catch {
+        const live = await store.get(image.snapshot).catch(() => undefined);
+        if (live?.id === stagedSnapshot.id) shouldDeleteStaged = false;
+      }
+    }
+    if (shouldDeleteStaged) {
+      log(`Validation or promotion failed for staged snapshot ${stagedSnapshot.id}; preserving existing image${old ? ` ${old.id}` : ""}.`);
+      await store.remove(stagedSnapshot.id).catch((removeErr) => {
+        log(`WARNING: Failed to delete rejected staged snapshot ${stagedSnapshot.id}: ${errorMessage(removeErr)}.`);
+      });
+    }
     throw error;
   }
 

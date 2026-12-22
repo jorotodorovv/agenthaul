@@ -112,7 +112,7 @@ export async function listen(options: ServeOptions) {
             if (args.action === "list" && name === "agenthaul_phone_session") {
               const owned = phones(db, slots).filter((p) => trustedConfig(p.root)?.key === project.key);
               const ids = owned.flatMap((p) => (p.id ? [p.id] : []));
-              const pooled = listPooledPhones({ projectKey: projectIsolationKey(project.root) }).map((p) => ({
+              const pooled = listPooledPhones({ projectKey: projectIsolationKey(project.root) }, { ledgerPath: ledger }).map((p) => ({
                 id: p.machineId,
                 scope: p.scope,
                 status: p.status,
@@ -148,6 +148,20 @@ export async function listen(options: ServeOptions) {
               : phones(db, slots).find((p) => p.id === targetId)?.root;
             const target = root && workers.has(root) ? trustedConfig(root) : undefined;
             if (target?.key === project.key) return connect(target);
+            if (name === "agenthaul_phone_verify" && root && trustedConfig(root)?.key !== project.key) {
+              return {
+                isError: true,
+                content: [
+                  {
+                    type: "text",
+                    text: JSON.stringify({
+                      ok: false,
+                      error: `Phone ${targetId} belongs to a different project and cannot be reused here.`,
+                    }),
+                  },
+                ],
+              };
+            }
             return;
           },
         ),

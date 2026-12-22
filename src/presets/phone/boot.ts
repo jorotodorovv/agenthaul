@@ -71,15 +71,20 @@ while :; do
     if [ "$connected" = no ]; then mark adb; connected=yes; extend; fi
     if [ "\${prop%$'\\r'}" = 1 ]; then
       if [ "$booted" = no ]; then
-        if timeout "$cmd_t" "$a" shell pm path android >/dev/null 2>&1; then
-          mark android; booted=yes; extend
+        pm_t=$((end - SECONDS))
+        if [ "$pm_t" -gt 0 ]; then
+          [ "$pm_t" -gt 10 ] && pm_t=10
+          if timeout "$pm_t" "$a" shell pm path android >/dev/null 2>&1; then
+            mark android; booted=yes; extend
+          fi
         fi
       fi
       if [ "$booted" = yes ]; then
         net_t=$((end - SECONDS))
-        [ "$net_t" -lt 1 ] && net_t=1
-        [ "$net_t" -gt 10 ] && net_t=10
-        if timeout "$net_t" "$a" shell timeout 5 ping -c 1 -W 2 dns.google >/dev/null 2>&1; then mark network; break; fi
+        if [ "$net_t" -gt 0 ]; then
+          [ "$net_t" -gt 10 ] && net_t=10
+          if timeout "$net_t" "$a" shell timeout 5 ping -c 1 -W 2 dns.google >/dev/null 2>&1; then mark network; break; fi
+        fi
       fi
     fi
   fi

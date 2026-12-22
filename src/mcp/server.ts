@@ -23,7 +23,7 @@ import { reap } from "../core/reaper.js";
 import { summarizeUsage } from "../core/usage.js";
 import { runCheck } from "../presets/check.js";
 import { Phone, PhoneActStepSchema, phoneAt, phoneUp, type PhoneShot } from "../presets/phone/index.js";
-import { listPooledPhones, projectIsolationKey, removePooledPhone } from "../presets/phone/pool.js";
+import { claimIdleForRetirement, listPooledPhones, projectIsolationKey, removePooledPhone } from "../presets/phone/pool.js";
 import { phoneVerify } from "../presets/phone/verify.js";
 import { runRemote } from "../presets/run.js";
 import { jobSummary, markdownTable, parseArtifactArg, publishPrReport, upload, type Artifact } from "../reporters/index.js";
@@ -35,6 +35,10 @@ const DEFAULT_SYNC_WAIT_SECONDS = 120;
 const MAX_RETAINED_FINISHED_JOBS = 50;
 const MAX_JOB_RECENT_EVENTS = 20;
 const JOB_CANCEL_WAIT_MS = 5_000;
+const PHONE_LIMIT_ERROR =
+  "Phone limit reached. List open phones with agenthaul_phone_session (action: list), reuse one or wait.";
+
+class PhoneLimitReachedError extends Error {}
 
 const PackageVersionSchema = z.object({ version: z.string() });
 
@@ -279,33 +283,60 @@ export class McpServer extends SdkServer {
     }
   }
 
-  async #withPhoneSlot(fn: (keep: (id: string) => void) => Promise<McpToolResult>): Promise<McpToolResult> {
+  #localPhoneCount(): number {
+    const ids = new Set<string>(this.#activePhones.keys());
+    for (const id of this.#pooledMachines.keys()) ids.add(id);
+    return ids.size + this.#bootingPhones;
+  }
+
+  #acquirePhoneSlot(): { keep: (id: string) => void; release: () => void } | undefined {
     const daemon = process.env.AGENTHAUL_DAEMON_ID;
     const slot = daemon ? reserve(daemon, this.#options.maxPhones ?? 1) : undefined;
-    if (daemon ? !slot : this.#activePhones.size + this.#bootingPhones >= (this.#options.maxPhones ?? Infinity)) {
-      return jsonText({ ok: false, error: "Phone limit reached. List open phones with agenthaul_phone_session (action: list), reuse one or wait." }, true);
+    if (daemon ? !slot : this.#localPhoneCount() >= (this.#options.maxPhones ?? Infinity)) {
+      return undefined;
     }
     this.#bootingPhones++;
     let held = false;
-    try {
-      return await fn(id => {
-        if (!slot) return;
+    let released = false;
+    return {
+      keep: (id: string) => {
+        if (!slot || held) return;
         slot.open(id);
         this.#releases.set(id, slot.release);
         held = true;
-      });
+      },
+      release: () => {
+        if (released) return;
+        released = true;
+        if (!held) slot?.release();
+        this.#bootingPhones--;
+      },
+    };
+  }
+
+  async #withPhoneSlot(fn: (keep: (id: string) => void) => Promise<McpToolResult>): Promise<McpToolResult> {
+    const lease = this.#acquirePhoneSlot();
+    if (!lease) {
+      return jsonText({ ok: false, error: PHONE_LIMIT_ERROR }, true);
+    }
+    try {
+      return await fn(lease.keep);
     } finally {
-      if (!held) slot?.release();
-      this.#bootingPhones--;
+      lease.release();
     }
   }
 
-  #releasePhone(id: string) {
+  #releaseTrackedPhone(id: string) {
     this.#activePhones.delete(id);
     this.#pooledMachines.delete(id);
-    removePooledPhone(id);
     this.#releases.get(id)?.();
     this.#releases.delete(id);
+    releasePhones([id]);
+  }
+
+  #releasePhone(id: string) {
+    removePooledPhone(id);
+    this.#releaseTrackedPhone(id);
   }
 
   #recordJobStage(job: BackgroundJob, message: string, isDetail: boolean): void {
@@ -589,37 +620,57 @@ export class McpServer extends SdkServer {
         "Atomically boot a cloud Android phone (or opt in to reuse a healthy running phone via `reusePhone`/`phoneId` with state reset), run prepare/act/Maestro/logcat checks, optionally publish screenshots, and clean up. Disposable VMs are the default. Prefer `async: true` on slower providers, image rebuilds, or multi-flow suites.",
         phoneVerifySchema,
         async (args, { progress, ...job }) => {
-          const runVerify = async (keep?: (id: string) => void) => {
+          const runVerify = async (keep?: (id: string) => void, allowDynamicSlot = false) => {
             const seenMachines = new Map<string, Machine>();
-            const { shots, act, ...summary } = await phoneVerify(config, ctx, {
-              ...args,
-              onProgress: progress.emit,
-              ...job,
-              onMachine: (m) => {
-                seenMachines.set(m.id, m);
-                job.onMachine?.(m);
-              },
-              resolveTrackedPhone: (id) => this.#activePhones.get(id),
-            });
-            if (summary.pooled && summary.machineId) {
-              const created = seenMachines.get(summary.machineId);
-              if (created) this.#pooledMachines.set(summary.machineId, created);
-              keep?.(summary.machineId);
-            } else if (summary.kept && summary.machineId) {
-              this.#pooledMachines.delete(summary.machineId);
-              keep?.(summary.machineId);
-            } else if (args.phoneId && !summary.machineId) {
-              this.#releasePhone(args.phoneId);
-              releasePhones([args.phoneId]);
+            let dynamicSlot: { keep: (id: string) => void; release: () => void } | undefined;
+            const effectiveKeep = (id: string) => {
+              if (keep) keep(id);
+              else dynamicSlot?.keep(id);
+            };
+            try {
+              const { shots, act, ...summary } = await phoneVerify(config, ctx, {
+                ...args,
+                onProgress: progress.emit,
+                ...job,
+                onMachine: (m) => {
+                  seenMachines.set(m.id, m);
+                  job.onMachine?.(m);
+                },
+                resolveTrackedPhone: (id) => this.#activePhones.get(id),
+                onPhoneDestroyed: (id) => this.#releaseTrackedPhone(id),
+                ...(allowDynamicSlot
+                  ? {
+                      onBeforeBoot: () => {
+                        dynamicSlot = this.#acquirePhoneSlot();
+                        if (!dynamicSlot) throw new PhoneLimitReachedError(PHONE_LIMIT_ERROR);
+                      },
+                    }
+                  : {}),
+              });
+              if (summary.pooled && summary.machineId) {
+                const created = seenMachines.get(summary.machineId);
+                if (created) this.#pooledMachines.set(summary.machineId, created);
+                effectiveKeep(summary.machineId);
+              } else if (summary.kept && summary.machineId) {
+                this.#pooledMachines.delete(summary.machineId);
+                effectiveKeep(summary.machineId);
+              }
+              return phoneResult(
+                {
+                  ...summary,
+                  act: act && { ok: act.ok, completed: act.completed, ui: act.ui, error: act.error },
+                },
+                shots,
+                args.includeImages,
+              );
+            } catch (error) {
+              if (error instanceof PhoneLimitReachedError) {
+                return jsonText({ ok: false, error: error.message }, true);
+              }
+              throw error;
+            } finally {
+              dynamicSlot?.release();
             }
-            return phoneResult(
-              {
-                ...summary,
-                act: act && { ok: act.ok, completed: act.completed, ui: act.ui, error: act.error },
-              },
-              shots,
-              args.includeImages,
-            );
           };
 
           if (args.phoneId) {
@@ -632,15 +683,7 @@ export class McpServer extends SdkServer {
               scope: args.reuseScope ?? "default",
             }).find((p) => p.status === "idle");
             if (candidate) {
-              return this.#withPhoneLock(candidate.machineId, async () => {
-                const res = await runVerify();
-                if (!listPooledPhones({ projectKey, provider: phoneConfig.machine.provider.name }).some((p) => p.machineId === candidate.machineId)) {
-                  this.#pooledMachines.delete(candidate.machineId);
-                  this.#releases.get(candidate.machineId)?.();
-                  this.#releases.delete(candidate.machineId);
-                }
-                return res;
-              });
+              return this.#withPhoneLock(candidate.machineId, () => runVerify(undefined, true));
             }
           }
           return this.#withPhoneSlot((keep) => runVerify(keep));
@@ -1087,30 +1130,51 @@ export class McpServer extends SdkServer {
     this.#pooledMachines.clear();
     if (!phones.length && !pooledMachines.length && !runningJobs.length) return;
     this.#cleanupPromise = (async () => {
-      const destroyMachine = async (machine: Machine): Promise<void> => {
+      const destroyMachine = async (machine: Machine, respectPoolLease: boolean): Promise<void> => {
+        if (respectPoolLease) {
+          const claim = claimIdleForRetirement(machine.id);
+          if (!claim.claimed) {
+            log(`Skipping pooled phone ${machine.id} during shutdown because another live process holds its lease.`);
+            return;
+          }
+        }
         try {
           await machine.destroy();
           removePooledPhone(machine.id);
           this.#releases.get(machine.id)?.();
           this.#releases.delete(machine.id);
+          releasePhones([machine.id]);
         } catch (error) {
-          log(`Failed to destroy machine ${machine.id}: ${errorMessage(error)}`);
+          if (isNotFound(error)) {
+            removePooledPhone(machine.id);
+            this.#releases.get(machine.id)?.();
+            this.#releases.delete(machine.id);
+            releasePhones([machine.id]);
+          } else {
+            log(`Failed to destroy machine ${machine.id}: ${errorMessage(error)}`);
+          }
         }
       };
       const jobWait = raceAbort(Promise.allSettled(runningJobs), AbortSignal.timeout(JOB_CANCEL_WAIT_MS));
-      const allMachines = new Map<string, Machine>();
-      for (const phone of phones) allMachines.set(phone.machine.id, phone.machine);
-      for (const machine of pooledMachines) allMachines.set(machine.id, machine);
-      if (allMachines.size) {
-        log(`Cleaning up ${allMachines.size} open/pooled phone session(s)...`);
+      const activeMachines = new Map<string, Machine>();
+      for (const phone of phones) activeMachines.set(phone.machine.id, phone.machine);
+      if (activeMachines.size) {
+        log(`Cleaning up ${activeMachines.size} open phone session(s)...`);
       }
-      await Promise.allSettled([...[...allMachines.values()].map((machine) => destroyMachine(machine)), jobWait]);
-      const activeIds = new Set(allMachines.keys());
-      const remaining = [...this.#running].flatMap(job => [...job.machines]).filter(machine => !activeIds.has(machine.id));
+      await Promise.allSettled([...[...activeMachines.values()].map((machine) => destroyMachine(machine, false)), jobWait]);
+
+      const pooledOnly = pooledMachines.filter((machine) => !activeMachines.has(machine.id));
+      if (pooledOnly.length) {
+        log(`Cleaning up ${pooledOnly.length} idle pooled phone(s)...`);
+        await Promise.allSettled(pooledOnly.map((machine) => destroyMachine(machine, true)));
+      }
+
+      const handledIds = new Set<string>([...activeMachines.keys(), ...pooledOnly.map((m) => m.id)]);
+      const remaining = [...this.#running].flatMap(job => [...job.machines]).filter(machine => !handledIds.has(machine.id));
       for (const job of this.#running) job.machines.clear();
       if (remaining.length) {
         log(`Cleaning up ${remaining.length} in-flight ephemeral machine(s)...`);
-        await Promise.allSettled(remaining.map((machine) => destroyMachine(machine)));
+        await Promise.allSettled(remaining.map((machine) => destroyMachine(machine, true)));
       }
       this.#cleanupPromise = undefined;
     })();

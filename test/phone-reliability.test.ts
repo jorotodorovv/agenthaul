@@ -1,23 +1,32 @@
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import { main } from "../src/cli.js";
 import { makeCtx, validateConfig, type AgenthaulConfig, type PhoneConfig } from "../src/config.js";
+import { Machine } from "../src/core/machine.js";
 import type { ImageStore } from "../src/core/provider.js";
 import { withUsageLedger } from "../src/core/usage.js";
 import { createMcpServer } from "../src/mcp/server.js";
 import { bootOutcome, waitScript } from "../src/presets/phone/boot.js";
-import { expoGoVerifyCacheScript, normalizeExpoSdk, parseExpoGoStatus } from "../src/presets/phone/expo.js";
+import {
+  expoGoInstallScript,
+  expoGoVerifyCacheScript,
+  matchesExpoGoVersion,
+  normalizeExpoSdk,
+  parseExpoGoStatus,
+} from "../src/presets/phone/expo.js";
 import { ensureImage, resolveImageExpoSdk } from "../src/presets/phone/image.js";
-import { phoneUp } from "../src/presets/phone/index.js";
+import { Phone, phoneUp } from "../src/presets/phone/index.js";
 import {
   claimExplicitPhone,
+  claimPooledPhone,
   clearPooledPhones,
   listPooledPhones,
   poolCriteria,
+  PROJECT_LABEL,
   projectIsolationKey,
   registerPooledPhone,
   releasePooledPhone,
@@ -255,8 +264,7 @@ describe("Expo Go verification and offline APK cache", () => {
   });
 });
 
-describe("Staged snapshot validation, promotion, and quarantine auto-recovery", () => {
-  function makeMockImageProvider(options: {
+function makeMockImageProvider(options: {
     initial?: { id: string; label: string };
     onExec?: (id: string, script: string) => import("../src/core/provider.js").ExecResult | undefined;
   }) {
@@ -312,6 +320,8 @@ describe("Staged snapshot validation, promotion, and quarantine auto-recovery", 
     };
     return { fake, provider, staged, promoted, removed, createInputs, getCurrent: () => current };
   }
+
+describe("Staged snapshot validation, promotion, and quarantine auto-recovery", () => {
 
   test("stages snapshot, destroys builder VM, validates Quick Boot + cold boot + Expo Go on a fresh VM, then promotes", async () => {
     const root = tempDir();
@@ -849,5 +859,539 @@ export default {
         "test.ts",
       ),
     ).toThrow(/phone\.reuse\.maxReuses/);
+  });
+
+  test("phone-image.sh preserves explicitly empty QUICK_BOOT_SNAPSHOT when quickBoot is false", () => {
+    const scriptText = readFileSync(join(process.cwd(), "assets/phone-image.sh"), "utf8");
+    expect(scriptText).toContain('QUICK_BOOT_SNAPSHOT="${QUICK_BOOT_SNAPSHOT-ready}"');
+    const emptyRes = spawnSync("bash", ["-c", 'QUICK_BOOT_SNAPSHOT=""; QUICK_BOOT_SNAPSHOT="${QUICK_BOOT_SNAPSHOT-ready}"; printf "%s" "$QUICK_BOOT_SNAPSHOT"']);
+    expect(emptyRes.stdout.toString()).toBe("");
+    const unsetRes = spawnSync("bash", ["-c", 'unset QUICK_BOOT_SNAPSHOT; QUICK_BOOT_SNAPSHOT="${QUICK_BOOT_SNAPSHOT-ready}"; printf "%s" "$QUICK_BOOT_SNAPSHOT"']);
+    expect(unsetRes.stdout.toString()).toBe("ready");
+  });
+
+  test("waitScript recalculates remaining timeout before pm path android and skips when expired", () => {
+    const dir = tempDir();
+    const callsLog = join(dir, "adb-calls.log");
+    const fakeAdb = join(dir, "fake-adb");
+    writeFileSync(
+      fakeAdb,
+      `#!/usr/bin/env bash
+printf '%s\\n' "$*" >> ${JSON.stringify(callsLog)}
+if [ "$2" = "getprop" ]; then
+  sleep 2
+  echo 1
+  exit 0
+fi
+exit 0
+`,
+    );
+    chmodSync(fakeAdb, 0o755);
+    const fakeBin = join(dir, "bin");
+    mkdirSync(fakeBin, { recursive: true });
+    writeFileSync(join(fakeBin, "pgrep"), "#!/usr/bin/env bash\nexit 0\n");
+    chmodSync(join(fakeBin, "pgrep"), 0o755);
+    const script = waitScript(fakeAdb, 1, { maxLimit: 1 });
+    expect(script).toContain("pm_t=$((end - SECONDS))");
+    expect(script).toContain('if [ "$pm_t" -gt 0 ]');
+    const r = bashAt(dir, `export PATH=${JSON.stringify(fakeBin)}:"$PATH"\n${script}`);
+    expect(r.code).toBe(1);
+    const calls = readFileSync(callsLog, "utf8");
+    expect(calls).toContain("getprop sys.boot_completed");
+    expect(calls).not.toContain("pm path android");
+  });
+
+  test("Expo Go verification supports SDK 33-53 2.x client versions alongside SDK 54+ major versions", async () => {
+    // 1. Unit matching for SDK 58 vs SDK 53.
+    const status58 = parseExpoGoStatus("===AGENTHAUL-PM-PATH===\npackage:/data/app/base.apk\n===AGENTHAUL-DUMPSYS===\nversionName=58.0.0\n");
+    const status53 = parseExpoGoStatus("===AGENTHAUL-PM-PATH===\npackage:/data/app/base.apk\n===AGENTHAUL-DUMPSYS===\nversionName=2.33.22\n");
+    expect(matchesExpoGoVersion(status58, "58")).toBe(true);
+    expect(matchesExpoGoVersion(status58, "57")).toBe(false);
+    expect(matchesExpoGoVersion(status53, "53", "2.33.22")).toBe(true);
+    expect(matchesExpoGoVersion(status53, "53", "2.32.18")).toBe(false);
+    expect(matchesExpoGoVersion(status53, "53")).toBe(false);
+
+    // 2. Offline cache verification & install script works for SDK 53 (`2.33.22`).
+    const home = tempDir();
+    const cacheDir = join(home, ".cache", "agenthaul", "expo-go");
+    mkdirSync(cacheDir, { recursive: true });
+    const apkPath = join(cacheDir, "sdk-53.apk");
+    const { sha256, size } = makeValidApkZip(apkPath);
+    writeFileSync(
+      join(cacheDir, "sdk-53.json"),
+      JSON.stringify({ sdk: "53", sdkFull: "53.0.0", versionName: "2.33.22", androidClientVersion: "2.33.22", sha256, size }),
+    );
+    const fakeAdb = join(home, "fake-adb");
+    writeFileSync(
+      fakeAdb,
+      `#!/usr/bin/env bash
+if [ "$1" = "install" ]; then exit 0; fi
+if [ "$1" = "shell" ] && [ "$2" = "pm" ] && [ "$3" = "path" ]; then echo "package:/data/app/host.exp.exponent/base.apk"; exit 0; fi
+if [ "$1" = "shell" ] && [ "$2" = "dumpsys" ]; then echo "versionName=2.33.22"; exit 0; fi
+exit 0
+`,
+    );
+    chmodSync(fakeAdb, 0o755);
+    const installScript = expoGoInstallScript(fakeAdb, "tester", "53", { offlineOnly: true }).replace(
+      /\$\(getent passwd [^)]+\)/g,
+      home,
+    );
+    const run = bashAt(home, installScript);
+    expect(run.code).toBe(0);
+    expect(run.stdout).toContain("AGENTHAUL-EXPO-INSTALL offline-cache");
+
+    // 3. Phone.ensureExpoGo + Phone.healthCheck accept SDK 53 with matching cached androidClientVersion.
+    const fake = fakePhoneProvider({
+      onExec: (_id, script) => {
+        if (script.includes("AGENTHAUL-CACHE") && !script.includes("AGENTHAUL-EXPO-INSTALL")) {
+          return { code: 0, stdout: `AGENTHAUL-CACHE valid ${sha256} ${size} 2.33.22\n`, stderr: "", timedOut: false };
+        }
+        if (script.includes("dumpsys") && script.includes("host.exp.exponent")) {
+          return {
+            code: 0,
+            stdout: "===AGENTHAUL-PM-PATH===\npackage:/data/app/host.exp.exponent/base.apk\n===AGENTHAUL-DUMPSYS===\nversionName=2.33.22\n",
+            stderr: "",
+            timedOut: false,
+          };
+        }
+        return undefined;
+      },
+    });
+    const cfg: PhoneConfig = { machine: { provider: fake.provider, from: "snap-53" }, expoGo: { sdk: () => "53" } };
+    const machine = new Machine(fake.provider, "phone-vm-53", true);
+    const phone = new Phone(machine, cfg, makeCtx(home));
+    await phone.ensureExpoGo();
+    expect(fake.scripts.some((s) => s.includes("AGENTHAUL-EXPO-INSTALL"))).toBe(false);
+    expect(await phone.healthCheck()).toEqual({ ok: true });
+  });
+
+  test("resetState fails closed on package inspection errors, browser clear failure, clipboard transport error, or logcat clear failure", async () => {
+    const runResetWithFakeAdb = async (adbBody: string) => {
+      const dir = tempDir();
+      const fakeAdb = join(dir, "fake-adb");
+      writeFileSync(fakeAdb, `#!/usr/bin/env bash\n${adbBody}\n`);
+      chmodSync(fakeAdb, 0o755);
+      const fake = fakePhoneProvider({
+        onExec: (_id, script) => {
+          if (script.includes("pm list packages")) {
+            const rewritten = script.replaceAll("/home/ubuntu/Android/Sdk/platform-tools/adb", fakeAdb);
+            const r = bashAt(dir, rewritten);
+            return { code: r.code, stdout: r.stdout, stderr: r.stderr, timedOut: false };
+          }
+          return undefined;
+        },
+      });
+      const cfg: PhoneConfig = { machine: { provider: fake.provider, from: "snap-1" } };
+      const phone = new Phone(new Machine(fake.provider, "vm-reset", true), cfg, makeCtx(dir));
+      return phone.resetState();
+    };
+
+    // 1. Package inspection error (missing package:android sentinel) -> MUST fail!
+    await expect(
+      runResetWithFakeAdb(`if [ "$2" = "pm" ] && [ "$3" = "list" ]; then echo "error: device offline" >&2; exit 1; fi; exit 0`),
+    ).rejects.toThrow(/Failed to inspect installed packages/);
+
+    // 2. Installed browser clear failure -> MUST fail!
+    await expect(
+      runResetWithFakeAdb(`
+if [ "$2" = "pm" ] && [ "$3" = "list" ]; then printf 'package:android\\npackage:host.exp.exponent\\npackage:com.android.chrome\\n'; exit 0; fi
+if [ "$2" = "pm" ] && [ "$3" = "clear" ] && [ "$4" = "com.android.chrome" ]; then exit 1; fi
+exit 0`),
+    ).rejects.toThrow(/Failed to clear package com\.android\.chrome/);
+
+    // 3. Clipboard transport error -> MUST fail!
+    await expect(
+      runResetWithFakeAdb(`
+if [ "$2" = "pm" ] && [ "$3" = "list" ]; then printf 'package:android\\npackage:host.exp.exponent\\n'; exit 0; fi
+if [ "$2" = "cmd" ] && [ "$3" = "clipboard" ]; then echo "error: device not found" >&2; exit 1; fi
+exit 0`),
+    ).rejects.toThrow(/Failed to clear clipboard/);
+
+    // 4. logcat -c failure -> MUST fail!
+    await expect(
+      runResetWithFakeAdb(`
+if [ "$2" = "pm" ] && [ "$3" = "list" ]; then printf 'package:android\\npackage:host.exp.exponent\\n'; exit 0; fi
+if [ "$1" = "logcat" ]; then exit 1; fi
+exit 0`),
+    ).rejects.toThrow(/Failed to clear logcat/);
+
+    // 5. Healthy device (with unsupported clipboard subcommand tolerated and absent browsers skipped) -> succeeds!
+    await expect(
+      runResetWithFakeAdb(`
+if [ "$2" = "pm" ] && [ "$3" = "list" ]; then printf 'package:android\\npackage:host.exp.exponent\\n'; exit 0; fi
+if [ "$2" = "cmd" ] && [ "$3" = "clipboard" ]; then echo "Unknown command: set" >&2; exit 1; fi
+exit 0`),
+    ).resolves.toBeUndefined();
+  });
+
+  test("ensureImage disposes late-resolving staged snapshots on abort and preserves newly promoted live snapshot on cancel", async () => {
+    const root = tempDir();
+    const ledger = join(root, "usage.jsonl");
+
+    // 1. Late-resolving stage after abort must delete the staged snapshot.
+    const ac1 = new AbortController();
+    let resolveStage!: (snap: { id: string; label: string }) => void;
+    const removed1: string[] = [];
+    const base1 = makeMockImageProvider({ initial: { id: "sh-old", label: "v1" } });
+    const stageProvider: PhoneConfig["machine"]["provider"] = {
+      ...base1.provider,
+      images: {
+        ...base1.provider.images!,
+        stage: async () =>
+          new Promise((resolve) => {
+            resolveStage = resolve;
+            queueMicrotask(() => ac1.abort("cancelled during stage"));
+          }),
+        remove: async (id) => {
+          removed1.push(id);
+        },
+      },
+    };
+    const p1 = withUsageLedger(ledger, () =>
+      ensureImage(
+        { machine: { provider: stageProvider }, image: { snapshot: `abort-stage-${Date.now()}`, label: () => "v2" } },
+        makeCtx(root),
+        { signal: ac1.signal },
+      ),
+    );
+    await expect(p1).rejects.toThrow();
+    resolveStage({ id: "staged-late-1", label: "v2" });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(removed1).toEqual(["staged-late-1"]);
+
+    // 2. Abort while promote is in flight and succeeds -> reconciles live binding and does NOT delete staged snapshot!
+    const ac2 = new AbortController();
+    const removed2: string[] = [];
+    let currentSnap: { id: string; label: string } | undefined = { id: "sh-old-2", label: "v1" };
+    const base2 = makeMockImageProvider({ initial: currentSnap });
+    const promoteProvider: PhoneConfig["machine"]["provider"] = {
+      ...base2.provider,
+      images: {
+        ...base2.provider.images!,
+        get: async () => currentSnap,
+        promote: async (stagedId, _name, label) => {
+          ac2.abort("cancelled mid-promote");
+          await new Promise((r) => setTimeout(r, 10));
+          currentSnap = { id: stagedId, label };
+        },
+        remove: async (id) => {
+          removed2.push(id);
+        },
+      },
+    };
+    await expect(
+      withUsageLedger(ledger, () =>
+        ensureImage(
+          { machine: { provider: promoteProvider }, image: { snapshot: `abort-promote-${Date.now()}`, label: () => "v2" } },
+          makeCtx(root),
+          { signal: ac2.signal },
+        ),
+      ),
+    ).rejects.toThrow();
+    expect(currentSnap?.id).toBe("staged-1");
+    expect(removed2).not.toContain("staged-1");
+    expect(removed2).toContain("sh-old-2");
+  });
+
+  test("phoneUp isolates snapshot health when machine.from overrides image.snapshot and skips unguarded auto-recovery on unwritable store", async () => {
+    const root = tempDir();
+    const ledger = join(root, "usage.jsonl");
+    const snapName = `img-override-${Date.now()}`;
+
+    // 1. Explicit machine.from !== image.snapshot must NOT quarantine image.snapshot on Quick Boot failure.
+    const mock = makeMockImageProvider({
+      initial: { id: "sh-img-1", label: "v1" },
+      onExec: (_id, script) => {
+        if (script.includes("sys.boot_completed") && script.includes("qb_snap=ready")) {
+          return { code: 1, stdout: "agenthaul-boot start 1.00\nagenthaul-boot end 21.00\n", stderr: "timeout", timedOut: false };
+        }
+        return undefined;
+      },
+    });
+    await withUsageLedger(ledger, async () => {
+      const p = await phoneUp(
+        {
+          machine: { provider: mock.provider, from: "custom-override-snap" },
+          image: { snapshot: snapName, label: () => "v1", recovery: { quarantineThreshold: 1 } },
+        },
+        makeCtx(root),
+      );
+      await p.machine.destroy();
+      expect(mock.createInputs[0]?.from).toBe("custom-override-snap");
+      expect(isSnapshotQuarantined({ provider: "fake-phone", snapshot: snapName, snapshotId: "sh-img-1" })).toBe(false);
+
+      // 2. When using config.image without override, phoneUp boots directly from resolved immutable snapshot ID.
+      const p2 = await phoneUp(
+        {
+          machine: { provider: mock.provider },
+          image: { snapshot: snapName, label: () => "v1", recovery: { quarantineThreshold: 1 } },
+        },
+        makeCtx(root),
+      );
+      await p2.machine.destroy();
+      expect(mock.createInputs[1]?.from).toBe("sh-img-1");
+      expect(isSnapshotQuarantined({ provider: "fake-phone", snapshot: snapName, snapshotId: "sh-img-1" })).toBe(true);
+    });
+
+    // 3. Unwritable recovery guard returns persisted: false and prevents unguarded rebuild storms.
+    const blockedDir = join(tempDir(), "blocked-file");
+    writeFileSync(blockedDir, "not-a-directory");
+    const badLedger = join(blockedDir, "usage.db");
+    const attempt = recordRecoveryAttempt(
+      { provider: "freestyle", snapshot: "snap", snapshotId: "sh-1" },
+      { ledgerPath: badLedger },
+    );
+    expect(attempt.persisted).toBe(false);
+  });
+
+  test("pool criteria precedence, acquisition-based expiry, explicit compatibility/ownership, failed retirement retry, and ledger requirement", async () => {
+    const repoA = gitRepo({ "README.md": "a\n" });
+    const repoB = gitRepo({ "README.md": "b\n" });
+    const ledger = join(tempDir(), "usage.jsonl");
+    const fake = fakePhoneProvider();
+
+    // 1. poolCriteria uses machine.from over image.snapshot (matching phoneUp).
+    const critFrom = poolCriteria(
+      {
+        machine: { provider: fake.provider, from: "override-snap" },
+        image: { snapshot: "config-image-snap", label: () => "v1" },
+      },
+      makeCtx(repoA),
+    );
+    expect(critFrom.snapshotSlug).toBe("override-snap");
+
+    await withUsageLedger(ledger, async () => {
+      const baseCfg: PhoneConfig = {
+        machine: { provider: fake.provider, from: "snap-1", lifetimeMinutes: 10 },
+        expoGo: { sdk: () => "58" },
+      };
+      const critScope1 = poolCriteria(baseCfg, makeCtx(repoA), "pr-1");
+      const critScope2 = poolCriteria(baseCfg, makeCtx(repoA), "pr-2");
+
+      // 2. registerPooledPhone bases expiry on VM acquisition time (createdAt), not startup completion.
+      const acquiredAt = Date.parse("2026-12-22T12:00:00Z");
+      const finishedBootAt = acquiredAt + 4 * 60_000;
+      const reg = registerPooledPhone(
+        "vm-age-1",
+        critScope1,
+        { lifetimeMinutes: 10, idleTimeoutMs: 15 * 60_000, maxReuses: 5 },
+        { createdAt: acquiredAt, now: () => finishedBootAt },
+      );
+      expect(reg.entry.createdAt).toBe("2026-12-22T12:00:00.000Z");
+      expect(reg.entry.expiresAt).toBe("2026-12-22T12:10:00.000Z");
+      releasePooledPhone("vm-age-1", reg.leaseId, { now: () => finishedBootAt });
+
+      // 3. Explicit claim rejects scope/AVD/snapshot mismatch and expiry!
+      expect(() => claimExplicitPhone("vm-age-1", critScope2, { now: () => finishedBootAt })).toThrow(/reuse scope/);
+      expect(() => claimExplicitPhone("vm-age-1", critScope1, { now: () => acquiredAt + 6 * 60_000 })).toThrow(/expired/);
+      // Expired managed entry is marked retiring (excluded from reuse, discoverable for cleanup).
+      expect(listPooledPhones({ projectKey: critScope1.projectKey })).toMatchObject([{ machineId: "vm-age-1", status: "retiring" }]);
+
+      // 4. Explicit phoneId ownership check rejects unmanaged VM labeled for another project or unlabeled.
+      const foreignId = await fake.provider.create({
+        from: "snap-1",
+        labels: { [PROJECT_LABEL]: projectIsolationKey(repoB) },
+      });
+      await expect(
+        phoneVerify(baseCfg, makeCtx(repoA), { phoneId: foreignId, steps: [{ action: "ui" }] }),
+      ).rejects.toThrow(/does not belong to this project/);
+
+      const unlabeledId = await fake.provider.create({ from: "snap-1", labels: {} });
+      await expect(
+        phoneVerify(baseCfg, makeCtx(repoA), { phoneId: unlabeledId, steps: [{ action: "ui" }] }),
+      ).rejects.toThrow(/does not belong to this project/);
+
+      // 5. Explicit managed pooled phone that fails health check is DESTROYED (not left running).
+      let failHealth = false;
+      const explicitFake = fakePhoneProvider({
+        onExec: (_id, script) => {
+          if (failHealth && script.includes("AGENTHAUL-HEALTH")) {
+            return { code: 0, stdout: "AGENTHAUL-HEALTH fail emulator-stopped\n", stderr: "", timedOut: false };
+          }
+          return undefined;
+        },
+      });
+      const explicitCfg: PhoneConfig = { machine: { provider: explicitFake.provider, from: "snap-1", lifetimeMinutes: 30 } };
+      const rBoot = await phoneVerify(explicitCfg, makeCtx(repoA), { reusePhone: true, steps: [{ action: "ui" }] });
+      expect(rBoot.machineId).toBe("phone-vm-1");
+      failHealth = true;
+      await expect(
+        phoneVerify(explicitCfg, makeCtx(repoA), { phoneId: "phone-vm-1", steps: [{ action: "ui" }] }),
+      ).rejects.toThrow(/unhealthy/);
+      expect(explicitFake.destroyed).toEqual(["phone-vm-1"]);
+
+      // 6. Failed retirement in clearPooledPhones stays discoverable (`retiring`) and succeeds on retry!
+      let failDestroy = true;
+      const retryFake = fakePhoneProvider();
+      const baseDestroy = retryFake.provider.destroy.bind(retryFake.provider);
+      retryFake.provider.destroy = async (id) => {
+        if (failDestroy) throw new Error("transient provider outage");
+        return baseDestroy(id);
+      };
+      const retryCfg: PhoneConfig = { machine: { provider: retryFake.provider, from: "snap-1", lifetimeMinutes: 30 } };
+      await phoneVerify(retryCfg, makeCtx(repoA), { reusePhone: true, steps: [{ action: "ui" }] });
+
+      const firstClear = await clearPooledPhones(retryCfg, makeCtx(repoA));
+      expect(firstClear.errors).toHaveLength(1);
+      expect(listPooledPhones({ projectKey: projectIsolationKey(repoA), provider: retryFake.provider.name })).toMatchObject([
+        { machineId: "phone-vm-1", status: "retiring" },
+      ]);
+      // Retiring entry is excluded from reuse claims.
+      expect(claimPooledPhone(poolCriteria(retryCfg, makeCtx(repoA))).claimed).toBeUndefined();
+
+      failDestroy = false;
+      const secondClear = await clearPooledPhones(retryCfg, makeCtx(repoA));
+      expect(secondClear.destroyed).toEqual(["phone-vm-1"]);
+      expect(secondClear.errors).toEqual([]);
+      expect(listPooledPhones({ projectKey: projectIsolationKey(repoA), provider: retryFake.provider.name })).toEqual([]);
+    });
+
+    // 7. Opt-in phone reuse rejects clearly when usage ledger is disabled.
+    const prevLedger = process.env.AGENTHAUL_USAGE_LEDGER;
+    process.env.AGENTHAUL_USAGE_LEDGER = "off";
+    try {
+      await expect(
+        withUsageLedger(undefined, () =>
+          phoneVerify({ machine: { provider: fake.provider, from: "snap-1" } }, makeCtx(repoA), {
+            reusePhone: true,
+            steps: [{ action: "ui" }],
+          }),
+        ),
+      ).rejects.toThrow(/persistent local ledger/);
+    } finally {
+      if (prevLedger === undefined) delete process.env.AGENTHAUL_USAGE_LEDGER;
+      else process.env.AGENTHAUL_USAGE_LEDGER = prevLedger;
+    }
+  });
+
+  test("MCP server enforces maxPhones across pooled phones, reserves slots on candidate fallback, releases on abort, and respects active leases on cleanup", async () => {
+    const repo = gitRepo({ ".maestro/smoke.yaml": "appId: host.exp.exponent\n" });
+    const ledger = join(tempDir(), "usage.jsonl");
+    let unhealthyId: string | undefined;
+    const fake = fakePhoneProvider({
+      maestroExitCode: 0,
+      onExec: (id, script) => {
+        if (id === unhealthyId && script.includes("AGENTHAUL-HEALTH")) {
+          return { code: 0, stdout: "AGENTHAUL-HEALTH fail emulator-stopped\n", stderr: "", timedOut: false };
+        }
+        return undefined;
+      },
+    });
+    const config: AgenthaulConfig = {
+      phone: {
+        machine: { provider: fake.provider, from: "snap-1", lifetimeMinutes: 30 },
+        expoGo: { sdk: () => "58" },
+      },
+    };
+
+    await withUsageLedger(ledger, async () => {
+      const server = createMcpServer(config, makeCtx(repo), { handleSignals: false, maxPhones: 1 });
+      const client = await connectMcp(server);
+      try {
+        const call = async (name: string, args: Record<string, unknown>) => {
+          const res = await client.callTool({ name, arguments: args });
+          const block = res.content[0];
+          if (block?.type !== "text") throw new Error("Expected text block");
+          return { isError: Boolean(res.isError), data: JSON.parse(block.text) as Record<string, unknown> };
+        };
+
+        // 1. keepPhone: true retains VM-1 in #pooledMachines.
+        const r1 = await call("agenthaul_phone_verify", { flow: ".maestro/smoke.yaml", keepPhone: true, includeImages: false });
+        expect(r1.isError).toBe(false);
+        expect(r1.data).toMatchObject({ ok: true, pooled: true, machineId: "phone-vm-1" });
+
+        // 2. Sequential keepPhone: true (requesting a brand-new VM) MUST hit maxPhones: 1!
+        const rLimit = await call("agenthaul_phone_verify", { flow: ".maestro/smoke.yaml", keepPhone: true, includeImages: false });
+        expect(rLimit.isError).toBe(true);
+        expect(String(rLimit.data.error)).toContain("Phone limit reached");
+
+        // 3. Unhealthy candidate reuse retires VM-1, frees its slot, and boots replacement VM-2 WITH slot reservation!
+        unhealthyId = "phone-vm-1";
+        const rFallback = await call("agenthaul_phone_verify", { flow: ".maestro/smoke.yaml", reusePhone: true, includeImages: false });
+        expect(rFallback.isError).toBe(false);
+        expect(rFallback.data).toMatchObject({ ok: true, pooled: true, machineId: "phone-vm-2" });
+        expect(fake.destroyed).toContain("phone-vm-1");
+
+        // 4. Replacement VM-2 is counted against maxPhones: 1 so a new phone_session up is blocked!
+        const rUpBlocked = await call("agenthaul_phone_session", { action: "up" });
+        expect(rUpBlocked.isError).toBe(true);
+        expect(String(rUpBlocked.data.error)).toContain("Phone limit reached");
+
+        // 5. Simulate another process holding an active lease on VM-2 during server.cleanup() -> VM-2 must NOT be destroyed!
+        const criteria = poolCriteria(config.phone!, makeCtx(repo));
+        const activeLease = claimExplicitPhone("phone-vm-2", criteria);
+        await client.close();
+        await server.cleanup();
+        expect(fake.destroyed).not.toContain("phone-vm-2");
+
+        // Release external lease and clear pool cleanly.
+        releasePooledPhone("phone-vm-2", activeLease.leaseId);
+        const cleared = await clearPooledPhones(config.phone!, makeCtx(repo));
+        expect(cleared.destroyed).toEqual(["phone-vm-2"]);
+      } finally {
+        await client.close().catch(() => {});
+        await server.cleanup().catch(() => {});
+      }
+    });
+  });
+
+  test("MCP releases tracking and capacity when a reused verification is cancelled mid-actions", async () => {
+    const repo = gitRepo({ ".maestro/smoke.yaml": "appId: host.exp.exponent\n" });
+    const ledger = join(tempDir(), "usage.jsonl");
+    let holdUi = false;
+    let releaseUi!: () => void;
+    const fake = fakePhoneProvider({ maestroExitCode: 0 });
+    const baseExec = fake.provider.exec.bind(fake.provider);
+    fake.provider.exec = async (id, script, opts) => {
+      if (holdUi && script.includes("uiautomator") && script.includes("dump")) {
+        await new Promise<void>((resolve) => {
+          releaseUi = resolve;
+        });
+      }
+      return baseExec(id, script, opts);
+    };
+    const config: AgenthaulConfig = {
+      phone: { machine: { provider: fake.provider, from: "snap-1", lifetimeMinutes: 30 } },
+    };
+
+    await withUsageLedger(ledger, async () => {
+      const server = createMcpServer(config, makeCtx(repo), { handleSignals: false, maxPhones: 1 });
+      const client = await connectMcp(server);
+      try {
+        const call = async (name: string, args: Record<string, unknown>) => {
+          const res = await client.callTool({ name, arguments: args });
+          const block = res.content[0];
+          if (block?.type !== "text") throw new Error("Expected text block");
+          return { isError: Boolean(res.isError), data: JSON.parse(block.text) as Record<string, unknown> };
+        };
+
+        // 1. Boot and pool phone-vm-1.
+        const r1 = await call("agenthaul_phone_verify", { steps: [{ action: "ui" }], reusePhone: true });
+        expect(r1.data).toMatchObject({ ok: true, pooled: true, machineId: "phone-vm-1" });
+
+        // 2. Start an async explicit phoneId verification that blocks in `ui`, then cancel it.
+        holdUi = true;
+        const started = await call("agenthaul_phone_verify", {
+          phoneId: "phone-vm-1",
+          steps: [{ action: "ui" }],
+          async: true,
+        });
+        const jobId = String(started.data.jobId);
+        await new Promise((r) => setTimeout(r, 30));
+        await call("agenthaul_job", { action: "cancel", id: jobId });
+        releaseUi?.();
+        await call("agenthaul_job", { action: "wait", id: jobId, waitSeconds: 5 });
+        expect(fake.destroyed).toContain("phone-vm-1");
+
+        // 3. Tracking/capacity was released on abort, so a fresh phone_session up succeeds with maxPhones: 1!
+        holdUi = false;
+        const up = await call("agenthaul_phone_session", { action: "up" });
+        expect(up.isError).toBe(false);
+        expect(up.data).toMatchObject({ ok: true, id: "phone-vm-2" });
+      } finally {
+        await client.close().catch(() => {});
+        await server.cleanup().catch(() => {});
+      }
+    });
   });
 });

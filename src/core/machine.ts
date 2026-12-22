@@ -130,6 +130,11 @@ export class Machine {
     this.#ledgerPath = session.ledgerPath;
   }
 
+  /** Timestamp when this machine acquisition started. */
+  get startedAt(): Date {
+    return this.#startedAt;
+  }
+
   /**
    * Run a bash script and collect its output. Scripts that may run longer than the provider's
    * per-command cap run as a detached job, transparently.
