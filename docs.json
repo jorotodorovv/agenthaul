@@ -79,8 +79,8 @@
     ]
   },
   "logo": {
-    "light": "/images/logo.webp",
-    "dark": "/images/logo.webp"
+    "light": "/images/logo-light.svg",
+    "dark": "/images/logo-dark.svg"
   },
   "favicon": "/images/favicon.svg"
 }
