@@ -705,7 +705,9 @@ maestro test --test-output-dir /tmp/agenthaul-maestro-out ${vars} /tmp/agenthaul
       await timed("download", async () => {
         const out = resolve(artifacts);
         mkdirSync(out, { recursive: true });
-        const tar = await this.machine.sh("tar -czf /tmp/agenthaul-maestro-out.tgz -C /tmp/agenthaul-maestro-out .");
+        const tar = await this.machine.sh(
+          "tar -czf /tmp/agenthaul-maestro-out.tgz --exclude='*/device-logcat.txt' --exclude='device-logcat.txt' -C /tmp/agenthaul-maestro-out .",
+        );
         if (tar.ok) {
           const bytes = await this.machine.read("/tmp/agenthaul-maestro-out.tgz");
           const x = runLocal("tar", ["-xzf", "-", "-C", out], { input: Buffer.from(bytes) });

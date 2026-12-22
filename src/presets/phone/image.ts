@@ -117,7 +117,7 @@ export async function ensureImage(
     if (!isSnapshotQuarantined(key)) return current;
     if (!options.auto) {
       log(
-        `Phone image ${image.snapshot} (${current.id}) is quarantined after repeated Quick Boot failures; skipping Quick Boot. Run \`agenthaul phone image --full\` to rebuild it.`,
+        `Phone image ${image.snapshot} (${current.id}) is quarantined after repeated Quick Boot failures; skipping Quick Boot. Run \`agenthaul phone image\` to refresh it incrementally (or \`--full\` for a clean rebuild from Ubuntu).`,
       );
       return current;
     }
@@ -135,12 +135,17 @@ export async function ensureImage(
       const againKey = { provider: providerName, snapshot: image.snapshot, snapshotId: again.id };
       const recheck = canAttemptAutoRecovery(againKey, image.recovery);
       if (!recheck.allowed) return again;
-      log(`Phone image ${image.snapshot} (${again.id}) is quarantined; attempting clean recovery rebuild...`);
+      const useFullRebuild = (recheck.record?.rebuildAttempts ?? 0) > 0;
+      log(
+        useFullRebuild
+          ? `Phone image ${image.snapshot} (${again.id}) is quarantined; attempting clean recovery rebuild from Ubuntu...`
+          : `Phone image ${image.snapshot} (${again.id}) is quarantined; attempting incremental in-place AVD/snapshot refresh...`,
+      );
       recordRecoveryAttempt(againKey, image.recovery);
       try {
         const rebuilt = await timed(
           "image rebuild",
-          () => buildImage(config, ctx, want, again, true, signal, onMachine),
+          () => buildImage(config, ctx, want, again, useFullRebuild, signal, onMachine, { forceRefresh: true }),
           () => ({ reason: "auto-recovered" }),
         );
         return rebuilt ?? (await lookup());
@@ -254,19 +259,28 @@ async function buildImage(
   full: boolean,
   signal?: AbortSignal,
   onMachine?: (machine: Machine) => void,
+  options: { forceRefresh?: boolean } = {},
 ): Promise<SnapshotInfo | undefined> {
   throwIfAborted(signal);
   const image = config.image;
   if (!image) throw new Error("Phone image is not configured.");
   const { avd, user, quickBoot } = phoneDefaults(config);
   const expectedExpo = resolveImageExpoSdk(config, ctx);
-  const fromCurrent = !full && old !== undefined && (image.reuse?.(old.label, label) ?? false);
-  log(fromCurrent ? `Updating ${image.snapshot} from the current image.` : `Building ${image.snapshot} from plain Ubuntu (about 6 minutes).`);
+  const warmOnly = !full && !options.forceRefresh && old !== undefined && (image.reuse?.(old.label, label) ?? false);
+  const refreshFromCurrent = !full && !warmOnly && old !== undefined;
+  const bootFromCurrent = warmOnly || refreshFromCurrent;
+  log(
+    warmOnly
+      ? `Updating ${image.snapshot} from the current image.`
+      : refreshFromCurrent
+        ? `Refreshing ${image.snapshot} incrementally from the current image (reusing installed Android SDK).`
+        : `Building ${image.snapshot} from plain Ubuntu (about 6 minutes).`,
+  );
   const machine = await raceResource(
     acquire(
       {
         provider: config.machine.provider,
-        ...(fromCurrent && old ? { from: old.id } : {}),
+        ...(bootFromCurrent && old ? { from: old.id } : {}),
         lifetimeMinutes: 90,
       },
       "phone-image",
@@ -281,7 +295,7 @@ async function buildImage(
   let staged: SnapshotInfo | undefined;
 
   try {
-    if (!fromCurrent) {
+    if (!warmOnly) {
       throwIfAborted(signal);
       await raceAbort(machine.write("/tmp/agenthaul-phone-image.sh", readFileSync(IMAGE_SCRIPT)), signal);
       const env = exportsFor({
@@ -289,6 +303,7 @@ async function buildImage(
         EXPO_SDK: expectedExpo?.full ?? "",
         QUICK_BOOT_SNAPSHOT: quickBoot === false ? "" : quickBoot,
         MAESTRO_VERSION: config.maestro?.version ?? "2.13.0",
+        RESET_AVD: refreshFromCurrent ? "1" : "0",
       });
       // The image's user must exist before setup runs as it.
       await raceAbort(machine.must(`id ${quote(user)} >/dev/null 2>&1 || sudo -n useradd -m -s /bin/bash ${quote(user)}; chmod 0755 /tmp/agenthaul-phone-image.sh`), signal);

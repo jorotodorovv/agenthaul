@@ -225,6 +225,11 @@ export function fakePhoneProvider(options: FakePhoneOptions = {}): FakePhoneHand
             : (options.uiXml ?? '<hierarchy><node text="Home" bounds="[0,0][100,100]" /></hierarchy>');
         return { code: 0, stdout: xml, stderr: "", timedOut: false };
       }
+      if (script.includes("tar -czf /tmp/agenthaul-maestro-out.tgz")) {
+        const shots = options.maestroShots ?? [];
+        files.set("/tmp/agenthaul-maestro-out.tgz", makeMaestroTarball(shots));
+        return { code: 0, stdout: "", stderr: "", timedOut: false };
+      }
       if (script.includes("logcat")) {
         events.push("adb:logcat");
         const text = typeof options.logcat === "function" ? options.logcat() : (options.logcat ?? "ReactNativeJS: Ready\n");
@@ -258,11 +263,6 @@ export function fakePhoneProvider(options: FakePhoneOptions = {}): FakePhoneHand
         };
       }
       if (script.includes("rm -rf") && script.includes(".agenthaul/jobs")) {
-        return { code: 0, stdout: "", stderr: "", timedOut: false };
-      }
-      if (script.includes("tar -czf /tmp/agenthaul-maestro-out.tgz")) {
-        const shots = options.maestroShots ?? [];
-        files.set("/tmp/agenthaul-maestro-out.tgz", makeMaestroTarball(shots));
         return { code: 0, stdout: "", stderr: "", timedOut: false };
       }
       return { code: 0, stdout: "", stderr: "", timedOut: false };

@@ -10,6 +10,7 @@ AVD="${AVD:-agenthaul_pixel}"
 EXPO_SDK="${EXPO_SDK:-}"
 QUICK_BOOT_SNAPSHOT="${QUICK_BOOT_SNAPSHOT:-ready}"
 MAESTRO_VERSION="${MAESTRO_VERSION:-2.13.0}"
+RESET_AVD="${RESET_AVD:-0}"
 SDK="${HOME}/Android/Sdk"
 IMAGE="${ANDROID_SYSTEM_IMAGE:-system-images;android-35;google_apis;x86_64}"
 DEVICE="${ANDROID_DEVICE:-pixel_7}"
@@ -33,12 +34,26 @@ if [ ! -e /dev/kvm ]; then
   exit 1
 fi
 
-sudo DEBIAN_FRONTEND=noninteractive apt-get update -q
-sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q \
-  openjdk-17-jre-headless unzip curl python3 \
-  libpulse0 libgl1 libnss3 libxcomposite1 libxcursor1 libxi6 libxtst6 \
+APT_PKGS=(
+  openjdk-17-jre-headless unzip curl python3
+  libpulse0 libgl1 libnss3 libxcomposite1 libxcursor1 libxi6 libxtst6
   libasound2t64 libxdamage1 libxkbfile1 libbz2-1.0 libxrandr2 libxss1
-sudo usermod -aG kvm "$(id -un)"
+)
+missing_pkgs=()
+for pkg in "${APT_PKGS[@]}"; do
+  if ! dpkg-query -W -f='${Status}\n' "${pkg}" 2>/dev/null | grep -qx 'install ok installed'; then
+    missing_pkgs+=("${pkg}")
+  fi
+done
+if [ "${#missing_pkgs[@]}" -gt 0 ]; then
+  sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Languages=none update -q
+  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends "${missing_pkgs[@]}"
+  sudo apt-get clean >/dev/null 2>&1 || true
+  sudo rm -rf /var/lib/apt/lists/* >/dev/null 2>&1 || true
+fi
+if ! id -nG "$(id -un)" | tr ' ' '\n' | grep -Fxq kvm; then
+  sudo usermod -aG kvm "$(id -un)"
+fi
 
 if [ ! -x "${SDK}/cmdline-tools/latest/bin/sdkmanager" ]; then
   tmp="$(mktemp -d)"
@@ -49,11 +64,27 @@ if [ ! -x "${SDK}/cmdline-tools/latest/bin/sdkmanager" ]; then
   rm -rf "${tmp}"
 fi
 export ANDROID_HOME="${SDK}" ANDROID_SDK_ROOT="${SDK}"
-yes | "${SDK}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
-"${SDK}/cmdline-tools/latest/bin/sdkmanager" --install "platform-tools" "emulator" "${IMAGE}"
+
+missing_sdk=()
+[ -x "${SDK}/platform-tools/adb" ] || missing_sdk+=("platform-tools")
+[ -x "${SDK}/emulator/emulator" ] || missing_sdk+=("emulator")
+image_dir="${SDK}/$(printf '%s' "${IMAGE}" | tr ';' '/')"
+if [ ! -d "${image_dir}" ] || { [ ! -f "${image_dir}/system.img" ] && [ ! -f "${image_dir}/source.properties" ]; }; then
+  missing_sdk+=("${IMAGE}")
+fi
+if [ "${#missing_sdk[@]}" -gt 0 ]; then
+  yes | "${SDK}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+  "${SDK}/cmdline-tools/latest/bin/sdkmanager" --install "${missing_sdk[@]}"
+fi
+
+if [ "${RESET_AVD}" = "1" ]; then
+  pkill -9 -f '[q]emu-system.*-avd' >/dev/null 2>&1 || true
+  "${SDK}/platform-tools/adb" kill-server >/dev/null 2>&1 || true
+  rm -rf "${HOME}/.android/avd/${AVD}.avd" "${HOME}/.android/avd/${AVD}.ini"
+fi
 
 if ! "${SDK}/cmdline-tools/latest/bin/avdmanager" list avd -c | grep -Fx "${AVD}" >/dev/null; then
-  echo no | "${SDK}/cmdline-tools/latest/bin/avdmanager" create avd -n "${AVD}" -k "${IMAGE}" -d "${DEVICE}"
+  echo no | "${SDK}/cmdline-tools/latest/bin/avdmanager" create avd --force -n "${AVD}" -k "${IMAGE}" -d "${DEVICE}"
 fi
 config="${HOME}/.android/avd/${AVD}.avd/config.ini"
 sed -i -E '/^hw\.(ramSize|cpu\.ncore|keyboard|gpu\.enabled|gpu\.mode|camera\.back|camera\.front) ?=/d' "${config}"
@@ -81,7 +112,44 @@ sleep 5
 if [ -n "${EXPO_SDK_MAJOR}" ]; then
   cache_dir="${HOME}/.cache/agenthaul/expo-go"
   mkdir -p "${cache_dir}"
-  expo_info="$(curl -fsSL https://api.expo.dev/v2/versions/latest | python3 -c "
+  apk_final="${cache_dir}/sdk-${EXPO_SDK_MAJOR}.apk"
+  meta_final="${cache_dir}/sdk-${EXPO_SDK_MAJOR}.json"
+  apk_ver=""
+
+  cache_valid="$(python3 - "${apk_final}" "${meta_final}" "${EXPO_SDK_MAJOR}" <<'PY'
+import hashlib, json, os, re, sys, zipfile
+apk, meta_path, sdk = sys.argv[1:4]
+if not (os.path.isfile(apk) and os.path.isfile(meta_path)):
+    sys.exit(0)
+try:
+    with open(meta_path, "r", encoding="utf-8") as f:
+        meta = json.load(f)
+    if str(meta.get("sdk", "")) != sdk:
+        sys.exit(0)
+    sha = str(meta.get("sha256", ""))
+    size = meta.get("size")
+    if not re.fullmatch(r"[0-9a-f]{64}", sha) or not isinstance(size, int) or size != os.path.getsize(apk):
+        sys.exit(0)
+    h = hashlib.sha256()
+    with open(apk, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    if h.hexdigest() != sha:
+        sys.exit(0)
+    with zipfile.ZipFile(apk, "r") as zf:
+        if "AndroidManifest.xml" not in zf.namelist():
+            sys.exit(0)
+    print(str(meta.get("versionName") or meta.get("androidClientVersion") or f"{sdk}.0.0"))
+except Exception:
+    pass
+PY
+)"
+
+  if [ -n "${cache_valid}" ]; then
+    apk_ver="${cache_valid}"
+    echo "Reusing verified cached Expo Go APK for SDK ${EXPO_SDK_MAJOR} (${apk_ver}) at ${apk_final}."
+  else
+    expo_info="$(curl -fsSL https://api.expo.dev/v2/versions/latest | python3 -c "
 import json, sys
 entry = json.load(sys.stdin)['data']['sdkVersions'].get('${EXPO_SDK_FULL}') or {}
 url = entry.get('androidClientUrl') or ''
@@ -92,14 +160,12 @@ if not url:
 print(url)
 print(ver)
 ")"
-  apk_url="$(printf '%s\n' "${expo_info}" | sed -n '1p')"
-  apk_ver="$(printf '%s\n' "${expo_info}" | sed -n '2p')"
-  apk_tmp="${cache_dir}/.sdk-${EXPO_SDK_MAJOR}.tmp.apk"
-  meta_tmp="${cache_dir}/.sdk-${EXPO_SDK_MAJOR}.tmp.json"
-  apk_final="${cache_dir}/sdk-${EXPO_SDK_MAJOR}.apk"
-  meta_final="${cache_dir}/sdk-${EXPO_SDK_MAJOR}.json"
-  curl -fsSL -o "${apk_tmp}" "${apk_url}"
-  python3 - "${apk_tmp}" "${meta_tmp}" "${EXPO_SDK_MAJOR}" "${EXPO_SDK_FULL}" "${apk_ver}" "${apk_url}" <<'PY'
+    apk_url="$(printf '%s\n' "${expo_info}" | sed -n '1p')"
+    apk_ver="$(printf '%s\n' "${expo_info}" | sed -n '2p')"
+    apk_tmp="${cache_dir}/.sdk-${EXPO_SDK_MAJOR}.tmp.apk"
+    meta_tmp="${cache_dir}/.sdk-${EXPO_SDK_MAJOR}.tmp.json"
+    curl -fsSL -o "${apk_tmp}" "${apk_url}"
+    python3 - "${apk_tmp}" "${meta_tmp}" "${EXPO_SDK_MAJOR}" "${EXPO_SDK_FULL}" "${apk_ver}" "${apk_url}" <<'PY'
 import datetime, hashlib, json, os, sys, zipfile
 apk_path, meta_path, sdk, sdk_full, ver, url = sys.argv[1:7]
 with zipfile.ZipFile(apk_path, "r") as zf:
@@ -122,8 +188,18 @@ meta = {
 with open(meta_path, "w", encoding="utf-8") as f:
     json.dump(meta, f, indent=2)
 PY
-  mv -f "${apk_tmp}" "${apk_final}"
-  mv -f "${meta_tmp}" "${meta_final}"
+    mv -f "${apk_tmp}" "${apk_final}"
+    mv -f "${meta_tmp}" "${meta_final}"
+  fi
+
+  # Prune cached APKs for older Expo SDK majors so stale 200+ MB files do not bloat snapshots.
+  for old_cache in "${cache_dir}"/sdk-*.apk "${cache_dir}"/sdk-*.json; do
+    [ -e "${old_cache}" ] || continue
+    case "${old_cache}" in
+      "${apk_final}"|"${meta_final}") ;;
+      *) rm -f "${old_cache}" ;;
+    esac
+  done
 
   "${adb}" install -r "${apk_final}"
   pm_out="$("${adb}" shell pm path host.exp.exponent 2>/dev/null | tr -d '\r')"
@@ -182,7 +258,12 @@ while pgrep -f '[q]emu-system' >/dev/null; do sleep 1; done
 rm -f "${avd_dir}/"*.lock
 sync
 
-if [ ! -x "${HOME}/.maestro/bin/maestro" ]; then
+installed_maestro=""
+if [ -x "${HOME}/.maestro/bin/maestro" ]; then
+  installed_maestro="$("${HOME}/.maestro/bin/maestro" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)"
+fi
+if [ "${installed_maestro}" != "${MAESTRO_VERSION}" ]; then
+  rm -rf "${HOME}/.maestro"
   curl -fsSL "https://get.maestro.mobile.dev" | MAESTRO_VERSION="${MAESTRO_VERSION}" bash
 fi
 "${HOME}/.maestro/bin/maestro" --version

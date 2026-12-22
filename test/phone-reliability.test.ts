@@ -300,8 +300,17 @@ describe("Staged snapshot validation, promotion, and quarantine auto-recovery", 
         removed.push(id);
       },
     };
-    const provider = { ...fake.provider, images };
-    return { fake, provider, staged, promoted, removed, getCurrent: () => current };
+    const createInputs: Array<import("../src/core/provider.js").CreateInput> = [];
+    const origCreate = fake.provider.create.bind(fake.provider);
+    const provider = {
+      ...fake.provider,
+      async create(input: import("../src/core/provider.js").CreateInput) {
+        createInputs.push(input);
+        return origCreate(input);
+      },
+      images,
+    };
+    return { fake, provider, staged, promoted, removed, createInputs, getCurrent: () => current };
   }
 
   test("stages snapshot, destroys builder VM, validates Quick Boot + cold boot + Expo Go on a fresh VM, then promotes", async () => {
@@ -513,6 +522,68 @@ describe("Staged snapshot validation, promotion, and quarantine auto-recovery", 
       expect(mock2.promoted).toHaveLength(1);
       expect(isSnapshotQuarantined({ provider: "fake-phone", snapshot: snapName2, snapshotId: "staged-1" })).toBe(false);
     });
+  });
+
+  test("ensureImage refreshes incrementally from existing snapshot by default, uses plain Ubuntu on --full, and escalates recovery attempts", async () => {
+    const root = tempDir();
+    const ledger = join(root, "usage.jsonl");
+
+    const decodedJobScripts = (scripts: readonly string[]) =>
+      scripts
+        .flatMap((s) => [...s.matchAll(/printf %s '([A-Za-z0-9+/=]+)' \| base64 -d/g)].map((m) => Buffer.from(m[1]!, "base64").toString("utf8")));
+
+    // 1. Default `ensureImage` with an existing snapshot boots `from: old.id` and runs phone-image.sh with RESET_AVD=1.
+    const incMock = makeMockImageProvider({ initial: { id: "sh-prev-1", label: "Expo SDK 57" } });
+    const incConfig: PhoneConfig = {
+      machine: { provider: incMock.provider },
+      expoGo: { sdk: () => "58" },
+      image: { snapshot: `inc-${Date.now()}`, label: () => "Expo SDK 58" },
+    };
+    await withUsageLedger(ledger, () => ensureImage(incConfig, makeCtx(root)));
+    expect(incMock.createInputs[0]?.from).toBe("sh-prev-1");
+    expect(decodedJobScripts(incMock.fake.scripts).some((s) => s.includes("export RESET_AVD=1"))).toBe(true);
+
+    // 2. Explicit `full: true` boots from plain Ubuntu (`from` omitted) with RESET_AVD=0.
+    const fullMock = makeMockImageProvider({ initial: { id: "sh-prev-2", label: "Expo SDK 57" } });
+    const fullConfig: PhoneConfig = {
+      machine: { provider: fullMock.provider },
+      expoGo: { sdk: () => "58" },
+      image: { snapshot: `full-${Date.now()}`, label: () => "Expo SDK 58" },
+    };
+    await withUsageLedger(ledger, () => ensureImage(fullConfig, makeCtx(root), { full: true }));
+    expect(fullMock.createInputs[0]?.from).toBeUndefined();
+    expect(decodedJobScripts(fullMock.fake.scripts).some((s) => s.includes("export RESET_AVD=0"))).toBe(true);
+
+    // 3. Quarantined recovery: 1st attempt refreshes incrementally from existing snapshot (0 GB Android SDK re-download).
+    const snapQ = `q-inc-${Date.now()}`;
+    const qMock = makeMockImageProvider({ initial: { id: "sh-q-1", label: "Expo SDK 58" } });
+    await withUsageLedger(ledger, async () => {
+      recordQuickBootFailure({ provider: "fake-phone", snapshot: snapQ, snapshotId: "sh-q-1" }, "ADB timeout", {
+        quarantineThreshold: 1,
+      });
+      await ensureImage(
+        {
+          machine: { provider: qMock.provider },
+          expoGo: { sdk: () => "58" },
+          image: { snapshot: snapQ, label: () => "Expo SDK 58", autoRebuild: true, recovery: { quarantineThreshold: 1 } },
+        },
+        makeCtx(root),
+        { onlyIfStale: true, auto: true },
+      );
+      expect(qMock.createInputs[0]?.from).toBe("sh-q-1");
+      expect(decodedJobScripts(qMock.fake.scripts).some((s) => s.includes("export RESET_AVD=1"))).toBe(true);
+    });
+
+    // 4. Verify assets/phone-image.sh passes bash -n syntax check and includes bandwidth-saving guards.
+    const scriptPath = join(process.cwd(), "assets/phone-image.sh");
+    const syntax = spawnSync("bash", ["-n", scriptPath]);
+    expect(syntax.status).toBe(0);
+    const scriptText = readFileSync(scriptPath, "utf8");
+    expect(scriptText).toContain("Acquire::Languages=none");
+    expect(scriptText).toContain("--no-install-recommends");
+    expect(scriptText).toContain("missing_sdk");
+    expect(scriptText).toContain("Reusing verified cached Expo Go APK");
+    expect(scriptText).toContain('installed_maestro}" != "${MAESTRO_VERSION}"');
   });
 });
 

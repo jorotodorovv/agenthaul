@@ -33,7 +33,7 @@ Flags for agenthaul itself go before `--`. Everything after `--` belongs to the 
 | `phone shot <id> <file>` | Saves a screenshot locally. |
 | `phone maestro <id> [flow] [dir]` | Runs Maestro flows on the phone and copies screenshots and reports back. |
 | `phone logcat <id> [--fail-on text]...` | Prints the React Native log; exits 1 when a `--fail-on` text appears. |
-| `phone image [--full]` | Builds the phone image (Android SDK, AVD, Expo Go, Maestro, Quick Boot snapshot). |
+| `phone image [--full]` | Builds or incrementally refreshes the phone image (reusing installed Android SDK/system image, cached Expo Go APK, and matching Maestro binary; pass `--full` to rebuild from plain Ubuntu). |
 
 ## iOS
 
