@@ -169,6 +169,31 @@ function effectiveSync(config: AgenthaulConfig, args: Parsed): SyncOptions | und
   return config.sync;
 }
 
+/**
+ * Translate SIGINT/SIGTERM into an AbortSignal so interrupted CLI commands (`check`, `run`,
+ * `phone verify`) cleanly cancel remote jobs and release machine leases/VMs before exiting.
+ */
+async function withCliSignal<T>(fn: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const controller = new AbortController();
+  let interrupted = false;
+  const onSignal = (sig: NodeJS.Signals) => {
+    if (interrupted) {
+      process.exit(sig === "SIGINT" ? 130 : 143);
+    }
+    interrupted = true;
+    log(`Received ${sig}; cancelling remote work and cleaning up...`);
+    controller.abort(new Error(`Interrupted by ${sig}`));
+  };
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
+  try {
+    return await fn(controller.signal);
+  } finally {
+    process.off("SIGINT", onSignal);
+    process.off("SIGTERM", onSignal);
+  }
+}
+
 async function phone(config: AgenthaulConfig, ctx: Ctx, args: Parsed, argv: readonly string[]): Promise<number> {
   const phoneConfig = need(config.phone, "phone config (phone: {...} in agenthaul.config.ts)");
   const [sub, id, ...more] = args.positional;
@@ -199,22 +224,25 @@ async function phone(config: AgenthaulConfig, ctx: Ctx, args: Parsed, argv: read
     const reuseScope = one(args, "reuse-scope");
     const keepPhone = one(args, "keep-phone") === "true";
     const prepArgs = parseKeyValueArgs(args.flags.get("arg"));
-    const r = await phoneVerify(config, ctx, {
-      ...(flow !== undefined ? { flow } : {}),
-      ...(pr !== undefined ? { pr } : {}),
-      ...(sink !== undefined ? { sink } : {}),
-      ...(title !== undefined ? { title } : {}),
-      ...(prefix !== undefined ? { prefix } : {}),
-      ...(failOn !== undefined ? { failOn } : {}),
-      ...(out !== undefined ? { out } : {}),
-      ...(skipPrepare ? { skipPrepare: true } : {}),
-      ...(keepOnFailure ? { keepOnFailure: true } : {}),
-      ...(reusePhone ? { reusePhone: true } : {}),
-      ...(phoneId !== undefined ? { phoneId } : {}),
-      ...(reuseScope !== undefined ? { reuseScope } : {}),
-      ...(keepPhone ? { keepPhone: true } : {}),
-      ...(prepArgs !== undefined ? { args: prepArgs } : {}),
-    });
+    const r = await withCliSignal((signal) =>
+      phoneVerify(config, ctx, {
+        ...(flow !== undefined ? { flow } : {}),
+        ...(pr !== undefined ? { pr } : {}),
+        ...(sink !== undefined ? { sink } : {}),
+        ...(title !== undefined ? { title } : {}),
+        ...(prefix !== undefined ? { prefix } : {}),
+        ...(failOn !== undefined ? { failOn } : {}),
+        ...(out !== undefined ? { out } : {}),
+        ...(skipPrepare ? { skipPrepare: true } : {}),
+        ...(keepOnFailure ? { keepOnFailure: true } : {}),
+        ...(reusePhone ? { reusePhone: true } : {}),
+        ...(phoneId !== undefined ? { phoneId } : {}),
+        ...(reuseScope !== undefined ? { reuseScope } : {}),
+        ...(keepPhone ? { keepPhone: true } : {}),
+        ...(prepArgs !== undefined ? { args: prepArgs } : {}),
+        signal,
+      }),
+    );
     if (r.published?.length) {
       for (const pub of r.published) process.stdout.write(`${pub.url}\n`);
     } else {
@@ -763,10 +791,13 @@ export async function main(argv: readonly string[]): Promise<number> {
       return cacheStatus(config, ctx, sub);
     case "check": {
       const sync = effectiveSync(config, sub);
-      const r = await runCheck(need(config.check, "check config"), ctx, positional, {
-        ...(sync !== undefined ? { sync } : {}),
-        ...(config.cache !== undefined ? { cache: config.cache } : {}),
-      });
+      const r = await withCliSignal((signal) =>
+        runCheck(need(config.check, "check config"), ctx, positional, {
+          ...(sync !== undefined ? { sync } : {}),
+          ...(config.cache !== undefined ? { cache: config.cache } : {}),
+          signal,
+        }),
+      );
       return r.ok ? 0 : 1;
     }
     case "run": {
@@ -780,15 +811,18 @@ export async function main(argv: readonly string[]): Promise<number> {
       const out = one(args, "out");
       const artifacts = args.flags.get("artifact");
       const sync = effectiveSync(config, sub);
-      return runRemote(spec, ctx, {
-        command: need(args.rest.length ? args.rest.join(" ") : undefined, "command after --"),
-        ...(artifacts !== undefined ? { artifacts } : {}),
-        ...(out !== undefined ? { out } : {}),
-        timeoutMinutes: timeoutRaw !== undefined ? parsePositiveInt(timeoutRaw, "--timeout") : (config.run?.timeoutMinutes ?? 30),
-        env,
-        ...(sync !== undefined ? { sync } : {}),
-        ...(config.cache !== undefined ? { cache: config.cache } : {}),
-      });
+      return withCliSignal((signal) =>
+        runRemote(spec, ctx, {
+          command: need(args.rest.length ? args.rest.join(" ") : undefined, "command after --"),
+          ...(artifacts !== undefined ? { artifacts } : {}),
+          ...(out !== undefined ? { out } : {}),
+          timeoutMinutes: timeoutRaw !== undefined ? parsePositiveInt(timeoutRaw, "--timeout") : (config.run?.timeoutMinutes ?? 30),
+          env,
+          ...(sync !== undefined ? { sync } : {}),
+          ...(config.cache !== undefined ? { cache: config.cache } : {}),
+          signal,
+        }),
+      );
     }
     case "probe": {
       const job = need(positional[0], "job (check, run or phone)");

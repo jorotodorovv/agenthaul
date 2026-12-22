@@ -1,10 +1,12 @@
 import { describe, expect, test } from "bun:test";
-import { utimesSync, readdirSync, writeFileSync, mkdirSync } from "node:fs";
+import { readFileSync, utimesSync, readdirSync, writeFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { releaseScript, takeLease, tryScript, STALE_TICKET_SECONDS } from "../src/core/lease.js";
-import type { Machine } from "../src/core/machine.js";
+import { renewScript, releaseScript, takeLease, tryScript, STALE_LEASE_SECONDS, STALE_TICKET_SECONDS } from "../src/core/lease.js";
+import { Machine } from "../src/core/machine.js";
 import { observer } from "../src/core/telemetry.js";
-import { bashAt, tempDir } from "./helpers.js";
+import { createMcpServer } from "../src/mcp/server.js";
+import { makeCtx } from "../src/config.js";
+import { bashAt, connectMcp, gitRepo, localProvider, tempDir } from "./helpers.js";
 
 // The queue's scripts run under real bash and flock here, with a temp HOME standing in for the machine.
 const attempt = (home: string, ticket: string, token: string) => bashAt(home, tryScript("q", ticket, token, 60)).stdout.trim();
@@ -109,5 +111,127 @@ describe("machine queue", () => {
       await leaseReject.release();
     });
     expect(events).not.toContain("lease:released");
+  });
+
+  test("renewScript extends only the owning lease and never recreates a released lease", () => {
+    const home = tempDir();
+    expect(attempt(home, "1000-a", "a")).toBe("acquired");
+    const leaseFile = join(home, ".agenthaul/lease/q/lease");
+    writeFileSync(leaseFile, `${Math.floor(Date.now() / 1000) + 5} a\n`);
+
+    // Wrong owner cannot renew.
+    expect(bashAt(home, renewScript("q", "other", 120)).code).toBe(0);
+    const afterOther = Number(readFileSync(leaseFile, "utf8").trim().split(/\s+/)[0]);
+    expect(afterOther).toBeLessThanOrEqual(Math.floor(Date.now() / 1000) + 10);
+
+    // Matching owner renews cleanly.
+    expect(bashAt(home, renewScript("q", "a", 120)).code).toBe(0);
+    const afterOwner = Number(readFileSync(leaseFile, "utf8").trim().split(/\s+/)[0]);
+    expect(afterOwner).toBeGreaterThanOrEqual(Math.floor(Date.now() / 1000) + 100);
+
+    // After release, a late renew does NOT recreate the lease file.
+    release(home, "1000-a", "a");
+    expect(bashAt(home, renewScript("q", "a", 120)).code).toBe(0);
+    expect(attempt(home, "2000-b", "b")).toBe("acquired");
+  });
+
+  test("takeLease uses short heartbeat TTL, renews while held, and stops polling + removes ticket immediately on abort", async () => {
+    const home = tempDir();
+    const provider = localProvider(home);
+    const machine = new Machine(provider, "local-q", false);
+
+    // 1. Holder A acquires with a short 2s heartbeat TTL and max lease 1 minute.
+    const leaseA = await takeLease(machine, "q-hb", { leaseMinutes: 1, heartbeatSeconds: 2 });
+    const leaseFile = join(home, ".agenthaul/lease/q-hb/lease");
+    const initialExp = Number(readFileSync(leaseFile, "utf8").trim().split(/\s+/)[0]);
+    expect(initialExp).toBeLessThanOrEqual(Math.floor(Date.now() / 1000) + 5);
+
+    // 2. Waiter B queues behind A, reports progress, and then aborts via signal.
+    const ac = new AbortController();
+    const progress: string[] = [];
+    const waiter = takeLease(machine, "q-hb", {
+      leaseMinutes: 5,
+      pollMs: 50,
+      signal: ac.signal,
+      onProgress: (msg) => progress.push(msg),
+    });
+
+    await new Promise((r) => setTimeout(r, 120));
+    expect(progress).toContain("Waiting for machine local-q: 1 run(s) ahead in the queue.");
+    const queueDir = join(home, ".agenthaul/lease/q-hb/queue");
+    expect(readdirSync(queueDir)).toHaveLength(1);
+
+    // Cancel B: must reject immediately, stop polling, and delete its ticket!
+    ac.abort("cancelled");
+    await expect(waiter).rejects.toThrow();
+    expect(readdirSync(queueDir)).toEqual([]);
+
+    // Confirm B does NOT re-create its ticket on subsequent ticks (no zombie poll loop!).
+    await new Promise((r) => setTimeout(r, 150));
+    expect(readdirSync(queueDir)).toEqual([]);
+
+    // 3. Confirm A's heartbeat renews the lease while held (~666ms interval for 2s TTL).
+    await new Promise((r) => setTimeout(r, 1100));
+    const renewedExp = Number(readFileSync(leaseFile, "utf8").trim().split(/\s+/)[0]);
+    expect(renewedExp).toBeGreaterThanOrEqual(initialExp);
+
+    await leaseA.release();
+    expect(STALE_LEASE_SECONDS).toBe(90);
+  });
+
+  test("MCP agenthaul_check surfaces queue wait stage and stops polling when cancelled", async () => {
+    const home = tempDir();
+    const repo = gitRepo({ "README.md": "hi\n" });
+    const provider = localProvider(home);
+    // Hold the machine queue with an active external lease.
+    expect(bashAt(home, tryScript("machine", "1000-blocker", "blocker", 120)).stdout.trim()).toBe("acquired");
+
+    const server = createMcpServer(
+      {
+        check: {
+          machine: { provider, persistent: { id: "local" } },
+          steps: { ok: "echo ok" },
+        },
+      },
+      makeCtx(repo),
+      { handleSignals: false },
+    );
+    const client = await connectMcp(server);
+    try {
+      const call = async (name: string, args: Record<string, unknown>) => {
+        const res = await client.callTool({ name, arguments: args });
+        const block = res.content[0];
+        if (block?.type !== "text") throw new Error("Expected text block");
+        return JSON.parse(block.text) as Record<string, unknown>;
+      };
+
+      const started = await call("agenthaul_check", { async: true });
+      const jobId = String(started.jobId);
+      // Wait briefly for takeLease to hit the queue and emit progress.
+      await new Promise((r) => setTimeout(r, 250));
+      const status = await call("agenthaul_job", { action: "wait", id: jobId, waitSeconds: 0 });
+      expect(String(status.stage)).toContain("Waiting for machine local: 1 run(s) ahead in the queue.");
+
+      // Cancel the queued check -> ticket must be removed and never reappear!
+      await call("agenthaul_job", { action: "cancel", id: jobId });
+      await call("agenthaul_job", { action: "wait", id: jobId, waitSeconds: 2 });
+      const queueDir = join(home, ".agenthaul/lease/machine/queue");
+      expect(readdirSync(queueDir)).toEqual([]);
+      await new Promise((r) => setTimeout(r, 200));
+      expect(readdirSync(queueDir)).toEqual([]);
+    } finally {
+      await client.close();
+      await server.cleanup();
+    }
+  });
+
+  test("Machine.job aborts polling and kills the remote job when options.signal aborts", async () => {
+    const home = tempDir();
+    const machine = new Machine(localProvider(home), "local", false);
+    const ac = new AbortController();
+    const pending = machine.job("sleep 30", { name: "abort-test", signal: ac.signal });
+    await new Promise((r) => setTimeout(r, 150));
+    ac.abort("stop now");
+    await expect(pending).rejects.toThrow(/stop now/);
   });
 });

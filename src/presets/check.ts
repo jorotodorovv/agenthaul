@@ -74,11 +74,12 @@ export async function runCheck(
     logsDir?: string;
     cache?: TurboCacheConfig;
     onOutput?: (text: string) => void;
+    onProgress?: (message: string) => void;
     signal?: AbortSignal;
     onMachine?: (machine: Machine) => void;
   } = {},
 ): Promise<CheckResult> {
-  const { signal, onMachine } = options;
+  const { signal, onMachine, onProgress } = options;
   throwIfAborted(signal);
   const writeOut = options.onOutput ?? ((text: string) => process.stdout.write(text));
   const steps = pickSteps(config, requested);
@@ -104,15 +105,18 @@ export async function runCheck(
     );
     onMachine?.(machine);
     if (isPersistent(config.machine) && config.machine.queue !== false) {
-      lease = await raceResource(
-        takeLease(machine, MACHINE_QUEUE, { leaseMinutes: timeoutMinutes + 5 }),
-        signal,
-        (l) => l.release(),
-      );
+      lease = await takeLease(machine, MACHINE_QUEUE, {
+        leaseMinutes: timeoutMinutes + 5,
+        ...(signal !== undefined ? { signal } : {}),
+        ...(onProgress !== undefined ? { onProgress } : {}),
+      });
     }
     throwIfAborted(signal);
+    onProgress?.(`Uploading workspace to ${machine.id}...`);
     const ws = await raceAbort(uploadTree(machine, ctx.root, options.sync), signal);
-    log(`Machine ${machine.id} ready in ${seconds(Date.now() - started)} (${ws.files} files, ${(ws.bytes / 1048576).toFixed(1)} MB)`);
+    const readyMsg = `Machine ${machine.id} ready in ${seconds(Date.now() - started)} (${ws.files} files, ${(ws.bytes / 1048576).toFixed(1)} MB)`;
+    log(readyMsg);
+    onProgress?.(readyMsg);
 
     const activeMachine = machine;
     const env = { CI: "1", ...cacheEnv, ...expandHome(config.env ?? {}, ws.home), ...forwarded };
@@ -128,6 +132,7 @@ export async function runCheck(
 
     const executeStep = async (name: string, script: string): Promise<StepOutcome> => {
       throwIfAborted(signal);
+      onProgress?.(`Running ${name}...`);
       const file = join(logs, `${name}.log`);
       appendFileSync(file, "");
       const t = Date.now();
@@ -136,6 +141,7 @@ export async function runCheck(
           name: `check-${name}-${Date.now()}`,
           timeoutMs: Math.max(60_000, deadline - Date.now()),
           onLine: (line) => appendFileSync(file, `${line}\n`),
+          ...(signal !== undefined ? { signal } : {}),
         }),
         signal,
       );

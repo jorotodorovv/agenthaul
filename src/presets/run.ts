@@ -25,6 +25,8 @@ export interface RunOptions {
   cache?: TurboCacheConfig;
   /** Line sink for streamed command output. Defaults to writing lines to stdout. */
   onLine?: (line: string) => void;
+  /** Optional stage/progress callback (used by MCP `agenthaul_job` to surface queue status). */
+  onProgress?: (message: string) => void;
   /** Abort the remote command early and clean up (destroying ephemeral machines). */
   signal?: AbortSignal;
   /** Called once the machine is acquired so callers can track ephemeral machines for shutdown cleanup. */
@@ -33,7 +35,7 @@ export interface RunOptions {
 
 /** `agenthaul run -- <cmd>`: upload the tree, run any command remotely, stream it, pull artifacts back. */
 export async function runRemote(spec: MachineSpec, ctx: Ctx, options: RunOptions): Promise<number> {
-  const { signal, onMachine } = options;
+  const { signal, onMachine, onProgress } = options;
   throwIfAborted(signal);
   const started = Date.now();
   const timeoutMinutes = options.timeoutMinutes ?? 30;
@@ -47,21 +49,25 @@ export async function runRemote(spec: MachineSpec, ctx: Ctx, options: RunOptions
   let lease: Awaited<ReturnType<typeof takeLease>> | undefined;
   try {
     if (isPersistent(spec) && spec.queue !== false) {
-      lease = await raceResource(
-        takeLease(machine, MACHINE_QUEUE, { leaseMinutes: timeoutMinutes + 5 }),
-        signal,
-        (l) => l.release(),
-      );
+      lease = await takeLease(machine, MACHINE_QUEUE, {
+        leaseMinutes: timeoutMinutes + 5,
+        ...(signal !== undefined ? { signal } : {}),
+        ...(onProgress !== undefined ? { onProgress } : {}),
+      });
     }
     throwIfAborted(signal);
+    onProgress?.(`Uploading workspace to ${machine.id}...`);
     const ws = await raceAbort(uploadTree(machine, ctx.root, options.sync), signal);
-    log(`Machine ${machine.id} ready in ${seconds(Date.now() - started)} (${ws.files} files)`);
+    const readyMsg = `Machine ${machine.id} ready in ${seconds(Date.now() - started)} (${ws.files} files)`;
+    log(readyMsg);
+    onProgress?.(readyMsg);
     const onLine = options.onLine ?? ((line: string) => process.stdout.write(`${line}\n`));
     const r = await raceAbort(
       machine.job(`${exportsFor({ CI: "1", ...cacheEnv, ...options.env })} cd ${quote(ws.dir)} && { ${options.command}\n}`, {
         name: "run",
         timeoutMs: timeoutMinutes * 60_000,
         onLine,
+        ...(signal !== undefined ? { signal } : {}),
       }),
       signal,
     );

@@ -513,6 +513,7 @@ export class McpServer extends SdkServer {
           const r = await runCheck(checkConfig, ctx, args.steps ?? [], {
             ...syncOptions(args.skipSecretScan),
             ...job,
+            onProgress: progress.emit,
             onOutput: (output) => {
               if (!observer.getStore()?.line) process.stderr.write(output);
               for (const line of output.split(/\r?\n/)) {
@@ -556,6 +557,7 @@ export class McpServer extends SdkServer {
             timeoutMinutes: args.timeoutMinutes ?? config.run?.timeoutMinutes ?? 30,
             env,
             ...job,
+            onProgress: progress.emit,
             onLine: (line) => {
               lines.push(line);
               if (!observer.getStore()?.line) process.stderr.write(`${line}\n`);
