@@ -272,9 +272,10 @@ mkdir -p "$cache_dir" 2>/dev/null || sudo -n mkdir -p "$cache_dir" 2>/dev/null |
 if [ -d "$cache_dir" ]; then
   tmp_cached="$cache_dir/.sdk-$sdk.$$.apk"
   tmp_meta="$cache_dir/.sdk-$sdk.$$.json"
-  if ! (
-    cp "$tmp_apk" "$tmp_cached"
-    python3 - "$tmp_cached" "$tmp_meta" "$sdk" "$apk_ver" "$apk_url" <<'PY'
+  cache_ok=1
+  cp "$tmp_apk" "$tmp_cached" 2>/dev/null || cache_ok=0
+  if [ "$cache_ok" = 1 ]; then
+    python3 - "$tmp_cached" "$tmp_meta" "$sdk" "$apk_ver" "$apk_url" <<'PY' 2>/dev/null || cache_ok=0
 import datetime, hashlib, json, os, sys
 apk_path, meta_path, sdk, ver, url = sys.argv[1:6]
 h = hashlib.sha256()
@@ -295,10 +296,13 @@ meta = {
 with open(meta_path, "w", encoding="utf-8") as f:
     json.dump(meta, f, indent=2)
 PY
-    mv -f "$tmp_cached" "$apk"
-    mv -f "$tmp_meta" "$meta"
+  fi
+  if [ "$cache_ok" = 1 ]; then
+    (mv -f "$tmp_cached" "$apk" && mv -f "$tmp_meta" "$meta") 2>/dev/null || cache_ok=0
+  fi
+  if [ "$cache_ok" = 1 ]; then
     chown -R "$user:$user" "$cache_dir" 2>/dev/null || sudo -n chown -R "$user:$user" "$cache_dir" 2>/dev/null || true
-  ) 2>/dev/null; then
+  else
     rm -f "$tmp_cached" "$tmp_meta" 2>/dev/null || sudo -n rm -f "$tmp_cached" "$tmp_meta" 2>/dev/null || true
     echo "Warning: could not persist offline Expo Go cache for SDK $sdk; continuing with verified install." >&2
   fi

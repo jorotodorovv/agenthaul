@@ -152,8 +152,6 @@ function requirePoolDbPath(ledgerOverride?: string): string {
   return path;
 }
 
-const DELETED_TOMBSTONE_TTL_MS = 24 * 60 * 60_000;
-
 function ensureTable(path: string) {
   const db = openLedger(path);
   db.exec(`CREATE TABLE IF NOT EXISTS reusable_phones (
@@ -608,8 +606,10 @@ export function removePooledPhone(
       existed = true;
     }
     if (options.deleted !== false) {
+      // Retain deletion tombstones until the same machine_id is re-registered so idle workers can
+      // reconcile external deletions regardless of how long they remained idle or how many later
+      // deletions occurred.
       db.run("INSERT OR REPLACE INTO deleted_phones(machine_id, deleted_at) VALUES(?,?)", machineId, nowMs);
-      db.run("DELETE FROM deleted_phones WHERE deleted_at < ?", nowMs - DELETED_TOMBSTONE_TTL_MS);
     }
     return existed;
   });

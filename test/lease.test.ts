@@ -355,4 +355,51 @@ describe("machine queue", () => {
       await jobA.catch(() => undefined);
     }
   });
+
+  test("fenced job retains PID record and watchdog after main script exits while background child survives, and successor kills it", async () => {
+    const home = tempDir();
+    const machine = new Machine(localProvider(home), "local-bg", false);
+    const childPidFile = join(home, "bg-child.pid");
+
+    const leaseA = await takeLease(machine, "q-bg", { leaseMinutes: 5, heartbeatSeconds: 10 });
+    let childPid = 0;
+    try {
+      const res = await machine.job(`sleep 300 & echo $! > ${JSON.stringify(childPidFile)}; echo main-done`, {
+        name: "bg-child-job",
+        lease: { name: leaseA.name, token: leaseA.token },
+        signal: leaseA.signal,
+      });
+      expect(res.code).toBe(0);
+
+      childPid = Number(readFileSync(childPidFile, "utf8").trim());
+      expect(Number.isInteger(childPid) && childPid > 0).toBe(true);
+      // Background child is still alive after main script exited, so PID record must remain retained!
+      expect(() => process.kill(childPid, 0)).not.toThrow();
+      const pidFiles = readdirSync(join(home, ".agenthaul/lease/q-bg/pids"));
+      expect(pidFiles.length).toBe(1);
+
+      // Expire lease A -> successor B acquires and MUST kill the lingering background child before entering!
+      writeFileSync(join(home, ".agenthaul/lease/q-bg/lease"), `${Math.floor(Date.now() / 1000) - 1} ${leaseA.token}\n`);
+      const leaseB = await takeLease(machine, "q-bg", { leaseMinutes: 5, heartbeatSeconds: 10 });
+      try {
+        let childAlive = true;
+        try {
+          process.kill(childPid, 0);
+        } catch {
+          childAlive = false;
+        }
+        expect(childAlive).toBe(false);
+        expect(readdirSync(join(home, ".agenthaul/lease/q-bg/pids"))).toEqual([]);
+      } finally {
+        await leaseB.release();
+      }
+    } finally {
+      if (childPid > 0) {
+        try {
+          process.kill(childPid, "SIGKILL");
+        } catch {}
+      }
+      await leaseA.release();
+    }
+  });
 });

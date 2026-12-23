@@ -207,6 +207,72 @@ describe("Expo Go verification and offline APK cache", () => {
     expect(runCheck("58")).toBe("AGENTHAUL-CACHE corrupt invalid-json");
   });
 
+  test("expoGoInstallScript warns and continues with verified install when cache persistence fails", () => {
+    const dir = tempDir();
+    const binDir = join(dir, "bin");
+    const homeDir = join(dir, "home");
+    const cacheDir = join(homeDir, ".cache/agenthaul/expo-go");
+    mkdirSync(binDir, { recursive: true });
+    mkdirSync(cacheDir, { recursive: true });
+    const fixtureApk = join(dir, "fixture.apk");
+    makeValidApkZip(fixtureApk);
+
+    const adbPath = join(binDir, "adb");
+    writeFileSync(
+      adbPath,
+      `#!/usr/bin/env bash
+if [ "$1" = "install" ]; then exit 0; fi
+if [ "$1" = "shell" ] && [ "$2" = "pm" ]; then echo "package:/data/app/host.exp.exponent/base.apk"; exit 0; fi
+if [ "$1" = "shell" ] && [ "$2" = "dumpsys" ]; then echo "versionName=58.0.7"; exit 0; fi
+exit 0
+`,
+    );
+    chmodSync(adbPath, 0o755);
+
+    const getentPath = join(binDir, "getent");
+    writeFileSync(getentPath, `#!/usr/bin/env bash\necho "fakeuser:x:1000:1000::${homeDir}:/bin/bash"\n`);
+    chmodSync(getentPath, 0o755);
+
+    const sudoPath = join(binDir, "sudo");
+    writeFileSync(sudoPath, `#!/usr/bin/env bash\nexit 1\n`);
+    chmodSync(sudoPath, 0o755);
+
+    const curlPath = join(binDir, "curl");
+    writeFileSync(
+      curlPath,
+      `#!/usr/bin/env bash
+out=""
+for ((i=1; i<=$#; i++)); do
+  if [ "\${!i}" = "-o" ]; then
+    next=$((i+1))
+    out="\${!next}"
+  fi
+done
+if [ -n "$out" ]; then
+  cp ${JSON.stringify(fixtureApk)} "$out"
+else
+  printf '{"data":{"sdkVersions":{"58.0.0":{"androidClientUrl":"https://example.test/expo-58.apk","androidClientVersion":"58.0.7"}}}}'
+fi
+`,
+    );
+    chmodSync(curlPath, 0o755);
+
+    // Make cacheDir read-only so cp/meta persistence fails after verified install.
+    chmodSync(cacheDir, 0o555);
+    try {
+      const script = expoGoInstallScript(adbPath, "fakeuser", "58");
+      const res = spawnSync("bash", ["-c", script], {
+        encoding: "utf8",
+        env: { ...process.env, PATH: `${binDir}:${process.env.PATH ?? ""}` },
+      });
+      expect(res.status).toBe(0);
+      expect(res.stdout).toContain("AGENTHAUL-EXPO-INSTALL network 58.0.7");
+      expect(res.stderr).toContain("Warning: could not persist offline Expo Go cache for SDK 58; continuing with verified install.");
+    } finally {
+      chmodSync(cacheDir, 0o755);
+    }
+  });
+
   test("ensureExpoGo reinstalls from offline cache when broken pkg=null is detected and records stage timing", async () => {
     const dir = tempDir();
     let installed = false;
@@ -1454,8 +1520,11 @@ exit 0`),
         expect(r1.data).toMatchObject({ ok: true, pooled: true, machineId: "phone-vm-1" });
 
         // 2. External process runs `phone pool clear` -> deletes phone-vm-1 and records confirmed deletion.
-        const cleared = await clearPooledPhones(config.phone!, makeCtx(repo));
+        //    Even after >24h and subsequent deletions of other phones, phone-vm-1's tombstone persists.
+        const t0 = Date.now();
+        const cleared = await clearPooledPhones(config.phone!, makeCtx(repo), { now: () => t0 });
         expect(cleared.destroyed).toEqual(["phone-vm-1"]);
+        removePooledPhone("phone-vm-other", { now: () => t0 + 48 * 60 * 60_000 });
 
         // 3. Next reusePhone call reconciles confirmed external deletion and frees slot 1/1 for phone-vm-2!
         const r2 = await call("agenthaul_phone_verify", { steps: [{ action: "ui" }], reusePhone: true });
