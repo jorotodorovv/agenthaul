@@ -37,9 +37,12 @@ export function pollScript(id: string, outOffset: number, errOffset: number, wai
 o=${outOffset}; e=${errOffset}; end=$((SECONDS + ${Math.max(0, Math.round(waitSeconds))}))
 size() { stat -c %s "$1" 2>/dev/null || echo 0; }
 while :; do
+  [ -d "$d" ] || { echo "AGENTHAUL-JOB missing"; exit 0; }
   x=$(cat "$d/exit" 2>/dev/null || true)
   so=$(size "$d/out"); se=$(size "$d/err")
   if [ -n "$x" ] || [ "$so" -gt "$o" ] || [ "$se" -gt "$e" ] || [ "$SECONDS" -ge "$end" ]; then break; fi
+  p=$(cat "$d/pid" 2>/dev/null || true)
+  if [ -n "$p" ] && ! kill -0 "$p" 2>/dev/null; then break; fi
   sleep 0.3
 done
 alive=1

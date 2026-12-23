@@ -12,6 +12,15 @@ import { bashAt, connectMcp, gitRepo, localProvider, tempDir } from "./helpers.j
 const attempt = (home: string, ticket: string, token: string) => bashAt(home, tryScript("q", ticket, token, 60)).stdout.trim();
 const release = (home: string, ticket: string, token: string) => bashAt(home, releaseScript("q", ticket, token));
 
+async function waitUntil(check: () => boolean | Promise<boolean>, timeoutMs = 5_000, intervalMs = 25): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await check()) return;
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+  throw new Error(`Condition not met within ${timeoutMs}ms`);
+}
+
 describe("machine queue", () => {
   test("first come, first served", () => {
     const home = tempDir();
@@ -142,41 +151,43 @@ describe("machine queue", () => {
 
     // 1. Holder A acquires with a short 2s heartbeat TTL and max lease 1 minute.
     const leaseA = await takeLease(machine, "q-hb", { leaseMinutes: 1, heartbeatSeconds: 2 });
-    const leaseFile = join(home, ".agenthaul/lease/q-hb/lease");
-    const initialExp = Number(readFileSync(leaseFile, "utf8").trim().split(/\s+/)[0]);
-    expect(initialExp).toBeLessThanOrEqual(Math.floor(Date.now() / 1000) + 5);
-
-    // 2. Waiter B queues behind A, reports progress, and then aborts via signal.
     const ac = new AbortController();
-    const progress: string[] = [];
-    const waiter = takeLease(machine, "q-hb", {
-      leaseMinutes: 5,
-      pollMs: 50,
-      signal: ac.signal,
-      onProgress: (msg) => progress.push(msg),
-    });
+    let waiter: Promise<unknown> | undefined;
+    try {
+      const leaseFile = join(home, ".agenthaul/lease/q-hb/lease");
+      const initialExp = Number(readFileSync(leaseFile, "utf8").trim().split(/\s+/)[0]);
+      expect(initialExp).toBeLessThanOrEqual(Math.floor(Date.now() / 1000) + 5);
 
-    await new Promise((r) => setTimeout(r, 120));
-    expect(progress).toContain("Waiting for machine local-q: 1 run(s) ahead in the queue.");
-    const queueDir = join(home, ".agenthaul/lease/q-hb/queue");
-    expect(readdirSync(queueDir)).toHaveLength(1);
+      // 2. Waiter B queues behind A, reports progress, and then aborts via signal.
+      const progress: string[] = [];
+      waiter = takeLease(machine, "q-hb", {
+        leaseMinutes: 5,
+        pollMs: 50,
+        signal: ac.signal,
+        onProgress: (msg) => progress.push(msg),
+      });
 
-    // Cancel B: must reject immediately, stop polling, and delete its ticket!
-    ac.abort("cancelled");
-    await expect(waiter).rejects.toThrow();
-    expect(readdirSync(queueDir)).toEqual([]);
+      await waitUntil(() => progress.includes("Waiting for machine local-q: 1 run(s) ahead in the queue."));
+      const queueDir = join(home, ".agenthaul/lease/q-hb/queue");
+      expect(readdirSync(queueDir)).toHaveLength(1);
 
-    // Confirm B does NOT re-create its ticket on subsequent ticks (no zombie poll loop!).
-    await new Promise((r) => setTimeout(r, 150));
-    expect(readdirSync(queueDir)).toEqual([]);
+      // Cancel B: must reject immediately, stop polling, and delete its ticket!
+      ac.abort("cancelled");
+      await expect(waiter).rejects.toThrow();
+      expect(readdirSync(queueDir)).toEqual([]);
 
-    // 3. Confirm A's heartbeat renews the lease while held (~666ms interval for 2s TTL).
-    await new Promise((r) => setTimeout(r, 1100));
-    const renewedExp = Number(readFileSync(leaseFile, "utf8").trim().split(/\s+/)[0]);
-    expect(renewedExp).toBeGreaterThanOrEqual(initialExp);
+      // Confirm B does NOT re-create its ticket on subsequent ticks (no zombie poll loop!).
+      await new Promise((r) => setTimeout(r, 150));
+      expect(readdirSync(queueDir)).toEqual([]);
 
-    await leaseA.release();
-    expect(STALE_LEASE_SECONDS).toBe(90);
+      // 3. Confirm A's heartbeat renews the lease while held (~666ms interval for 2s TTL).
+      await waitUntil(() => Number(readFileSync(leaseFile, "utf8").trim().split(/\s+/)[0]) > initialExp, 4_000);
+      expect(STALE_LEASE_SECONDS).toBe(90);
+    } finally {
+      ac.abort();
+      await waiter?.catch(() => undefined);
+      await leaseA.release();
+    }
   });
 
   test("MCP agenthaul_check surfaces queue wait stage and stops polling when cancelled", async () => {
@@ -207,9 +218,12 @@ describe("machine queue", () => {
 
       const started = await call("agenthaul_check", { async: true });
       const jobId = String(started.jobId);
-      // Wait briefly for takeLease to hit the queue and emit progress.
-      await new Promise((r) => setTimeout(r, 250));
-      const status = await call("agenthaul_job", { action: "wait", id: jobId, waitSeconds: 0 });
+      // Wait for takeLease to hit the queue and emit progress.
+      let status: Record<string, unknown> = {};
+      await waitUntil(async () => {
+        status = await call("agenthaul_job", { action: "wait", id: jobId, waitSeconds: 0 });
+        return String(status.stage ?? "").includes("Waiting for machine local: 1 run(s) ahead in the queue.");
+      });
       expect(String(status.stage)).toContain("Waiting for machine local: 1 run(s) ahead in the queue.");
 
       // Cancel the queued check -> ticket must be removed and never reappear!
@@ -229,9 +243,18 @@ describe("machine queue", () => {
     const home = tempDir();
     const machine = new Machine(localProvider(home), "local", false);
     const ac = new AbortController();
-    const pending = machine.job("sleep 30", { name: "abort-test", signal: ac.signal });
-    await new Promise((r) => setTimeout(r, 150));
+    const jobsDir = join(home, ".agenthaul/jobs");
+    let started = false;
+    const pending = machine.job("echo started; sleep 30", {
+      name: "abort-test",
+      signal: ac.signal,
+      onLine: (line) => {
+        if (line === "started") started = true;
+      },
+    });
+    await waitUntil(() => started);
     ac.abort("stop now");
     await expect(pending).rejects.toThrow(/stop now/);
+    expect(readdirSync(jobsDir)).toEqual([]);
   });
 });

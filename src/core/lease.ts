@@ -102,6 +102,7 @@ export async function takeLease(
   const deadline = Date.now() + (options.waitMinutes ?? 60) * 60_000;
   const maxLeaseSeconds = Math.max(1, Math.round(options.leaseMinutes * 60));
   const heartbeatSeconds = Math.max(1, Math.min(maxLeaseSeconds, Math.round(options.heartbeatSeconds ?? STALE_LEASE_SECONDS)));
+  const quickTimeoutMs = Math.min(15_000, (machine.provider as { maxExecMs?: number } | undefined)?.maxExecMs ?? 15_000);
   const script = tryScript(name, ticket, token, heartbeatSeconds);
   const run = observer.getStore();
 
@@ -124,7 +125,7 @@ export async function takeLease(
     signal?.removeEventListener("abort", stopHeartbeat);
     releasePromise = (async () => {
       if (acquired) run?.line?.("stage", "Releasing machine lease");
-      const result = await machine.sh(releaseScript(name, ticket, token)).catch(() => undefined);
+      const result = await machine.sh(releaseScript(name, ticket, token), { timeoutMs: quickTimeoutMs }).catch(() => undefined);
       if (acquired && result?.ok) run?.lease("released");
     })();
     return releasePromise;
@@ -133,7 +134,7 @@ export async function takeLease(
   let last = "";
   for (;;) {
     throwIfAborted(signal);
-    const attemptPromise = machine.must(script);
+    const attemptPromise = machine.must(script, { timeoutMs: quickTimeoutMs });
     let out: string;
     try {
       out = (await raceAbort(attemptPromise, signal)).trim();
@@ -141,7 +142,7 @@ export async function takeLease(
       if (signal?.aborted) {
         // Ensure a late-completing attempt that acquired or touched a ticket is always cleaned up.
         void attemptPromise.then(
-          () => machine.sh(releaseScript(name, ticket, token)).catch(() => undefined),
+          () => machine.sh(releaseScript(name, ticket, token), { timeoutMs: quickTimeoutMs }).catch(() => undefined),
           () => undefined,
         );
         await release();
@@ -169,7 +170,7 @@ export async function takeLease(
             return;
           }
           const nextSeconds = Math.min(heartbeatSeconds, remainingSeconds);
-          void machine.sh(renewScript(name, token, nextSeconds), { timeoutMs: 15_000 }).catch(() => undefined);
+          void machine.sh(renewScript(name, token, nextSeconds), { timeoutMs: quickTimeoutMs }).catch(() => undefined);
         }, intervalMs);
         heartbeatTimer.unref();
         signal?.addEventListener("abort", stopHeartbeat, { once: true });
