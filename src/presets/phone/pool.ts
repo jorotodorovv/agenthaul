@@ -34,8 +34,14 @@ export interface PooledPhone {
   maxReuses: number;
   reuseCount: number;
   managed: boolean;
+  /** Unique ID for this specific pool registration (guards against machineId reuse across claims). */
+  instanceId?: string;
   /** True once marked for retirement; excluded from reuse and kept discoverable until destruction is confirmed. */
   retiring?: boolean;
+  /** Exclusive destruction claim token held while a cleanup operation is destroying this retired phone. */
+  retiringOwnerId?: string;
+  /** OS PID of the active destruction owner (reclaimed if that process dies before finishing). */
+  retiringOwnerPid?: number;
   leaseId?: string;
   leasePid?: number;
   leaseAcquiredAt?: string;
@@ -146,11 +152,17 @@ function requirePoolDbPath(ledgerOverride?: string): string {
   return path;
 }
 
+const DELETED_TOMBSTONE_TTL_MS = 24 * 60 * 60_000;
+
 function ensureTable(path: string) {
   const db = openLedger(path);
   db.exec(`CREATE TABLE IF NOT EXISTS reusable_phones (
     machine_id TEXT PRIMARY KEY,
     record TEXT NOT NULL
+  )`);
+  db.exec(`CREATE TABLE IF NOT EXISTS deleted_phones (
+    machine_id TEXT PRIMARY KEY,
+    deleted_at INTEGER NOT NULL
   )`);
   return db;
 }
@@ -207,11 +219,26 @@ function reclaimDeadLeases(entries: Map<string, PooledPhone>): boolean {
         delete entry.leaseId;
         delete entry.leasePid;
         delete entry.leaseAcquiredAt;
+        // A dead owner may have left a detached Maestro job running on the emulator; retire rather than reuse.
+        entry.retiring = true;
       }
+      changed = true;
+    }
+    if (entry.retiringOwnerId && !isProcessAlive(entry.retiringOwnerPid)) {
+      delete entry.retiringOwnerId;
+      delete entry.retiringOwnerPid;
       changed = true;
     }
   }
   return changed;
+}
+
+function claimForDestruction(entry: PooledPhone, ownerId: string): boolean {
+  if (entry.retiringOwnerId) return false;
+  entry.retiring = true;
+  entry.retiringOwnerId = ownerId;
+  entry.retiringOwnerPid = process.pid;
+  return true;
 }
 
 function matchesCriteria(entry: PooledPhone, criteria: PoolCriteria): boolean {
@@ -227,27 +254,17 @@ function matchesCriteria(entry: PooledPhone, criteria: PoolCriteria): boolean {
   );
 }
 
-/** Read a single pooled phone record without creating an empty database file. */
-export function getPooledPhone(machineId: string, options: PoolStoreOptions = {}): PooledPhone | undefined {
-  const dbPath = resolvePoolDbPath(options.ledgerPath);
-  if (!dbPath || !existsSync(dbPath)) return undefined;
-  return mutatePool(options, (entries) => {
-    const changed = reclaimDeadLeases(entries);
-    const entry = entries.get(machineId);
-    return { result: entry ? { ...entry } : undefined, changed };
-  }, false);
-}
-
 /**
  * Atomically claim an idle reusable phone matching `criteria`, while also marking expired phones
- * as `retiring` and returning retiring/expired phones in this project/provider so the caller can
- * destroy them cleanly (keeping records until deletion is confirmed).
+ * as `retiring` and taking exclusive destruction ownership (`retiringOwnerId`) of retiring/expired
+ * phones in this project/provider so the caller can destroy them without racing concurrent cleanups.
  */
 export function claimPooledPhone(
   criteria: PoolCriteria,
   options: PoolStoreOptions = {},
 ): { claimed?: { entry: PooledPhone; leaseId: string }; retired: PooledPhone[] } {
   const nowMs = (options.now ?? Date.now)();
+  const retireOwnerId = randomUUID();
   return mutatePool<{ claimed?: { entry: PooledPhone; leaseId: string }; retired: PooledPhone[] }>(options, (entries) => {
     let changed = reclaimDeadLeases(entries);
     const retired: PooledPhone[] = [];
@@ -257,17 +274,24 @@ export function claimPooledPhone(
       if (entry.projectKey !== criteria.projectKey || entry.provider !== criteria.provider) continue;
       if (entry.leaseId) continue;
       if (entry.retiring) {
-        if (entry.managed) retired.push({ ...entry });
+        if (entry.managed && claimForDestruction(entry, retireOwnerId)) {
+          retired.push({ ...entry });
+          changed = true;
+        }
         continue;
       }
       if (isExpiredEntry(entry, nowMs)) {
         if (!entry.managed) {
           entries.delete(id);
+          changed = true;
         } else {
-          entry.retiring = true;
-          retired.push({ ...entry });
+          if (claimForDestruction(entry, retireOwnerId)) {
+            retired.push({ ...entry });
+          } else {
+            entry.retiring = true;
+          }
+          changed = true;
         }
-        changed = true;
         continue;
       }
       if (matchesCriteria(entry, criteria)) {
@@ -289,9 +313,10 @@ export function claimPooledPhone(
 }
 
 /**
- * Atomically acquire an exclusive lease on a specific explicit `machineId` within `criteria`.
- * For existing pool entries, enforces project isolation, retirement state, active lease exclusion,
- * compatibility (provider, scope, AVD, snapshot, Expo SDK), and expiry before granting a lease.
+ * Atomically acquire an exclusive lease on a specific managed `machineId` in the shared reuse pool.
+ * Rejects phones not registered in this ledger's pool (preventing cross-ledger double leases and
+ * hijacking of disposable or interactive VMs), and enforces project isolation, retirement state,
+ * active lease exclusion, compatibility (provider, scope, AVD, snapshot, Expo SDK), and expiry.
  */
 export function claimExplicitPhone(
   machineId: string,
@@ -305,111 +330,98 @@ export function claimExplicitPhone(
   >(options, (entries) => {
     let changed = reclaimDeadLeases(entries);
     const existing = entries.get(machineId);
-    if (existing) {
-      if (existing.projectKey !== criteria.projectKey) {
-        return {
-          result: { ok: false, error: `Phone ${machineId} belongs to a different project and cannot be reused here.` },
-          changed,
-        };
-      }
-      if (existing.retiring) {
-        return {
-          result: { ok: false, error: `Phone ${machineId} is being retired and cannot be reused.` },
-          changed,
-        };
-      }
-      if (existing.leaseId) {
-        return {
-          result: {
-            ok: false,
-            error: `Phone ${machineId} is currently in use by another verification (pid ${existing.leasePid ?? "unknown"}).`,
-          },
-          changed,
-        };
-      }
-      if (existing.provider !== criteria.provider) {
-        return {
-          result: {
-            ok: false,
-            error: `Phone ${machineId} belongs to provider "${existing.provider}" (requested "${criteria.provider}") and cannot be reused here.`,
-          },
-          changed,
-        };
-      }
-      if (existing.scope !== criteria.scope) {
-        return {
-          result: {
-            ok: false,
-            error: `Phone ${machineId} belongs to reuse scope "${existing.scope}" (requested "${criteria.scope}") and cannot be reused here.`,
-          },
-          changed,
-        };
-      }
-      if (existing.avd !== criteria.avd) {
-        return {
-          result: {
-            ok: false,
-            error: `Phone ${machineId} uses AVD "${existing.avd}" (requested "${criteria.avd}") and cannot be reused here.`,
-          },
-          changed,
-        };
-      }
-      if (existing.snapshotSlug !== criteria.snapshotSlug) {
-        return {
-          result: {
-            ok: false,
-            error: `Phone ${machineId} uses snapshot "${existing.snapshotSlug}" (requested "${criteria.snapshotSlug}") and cannot be reused here.`,
-          },
-          changed,
-        };
-      }
-      if (existing.expoSdk !== criteria.expoSdk) {
-        return {
-          result: {
-            ok: false,
-            error: `Phone ${machineId} uses Expo SDK "${existing.expoSdk || "none"}" (requested "${criteria.expoSdk || "none"}") and cannot be reused here.`,
-          },
-          changed,
-        };
-      }
-      if (isExpiredEntry(existing, nowMs)) {
-        if (existing.managed) {
-          existing.retiring = true;
-          changed = true;
-        }
-        return {
-          result: {
-            ok: false,
-            error: `Phone ${machineId} has expired or reached its reuse limit and cannot be reused.`,
-          },
-          changed,
-        };
-      }
-      const leaseId = randomUUID();
-      existing.leaseId = leaseId;
-      existing.leasePid = process.pid;
-      existing.leaseAcquiredAt = nowIso;
-      changed = true;
-      return { result: { ok: true, entry: { ...existing }, leaseId }, changed };
+    if (!existing || !existing.managed) {
+      return {
+        result: {
+          ok: false,
+          error: `Phone ${machineId} is not in this project's reuse pool (only phones started with --reuse-phone / --keep-phone in the same shared ledger can be reused with --phone).`,
+        },
+        changed,
+      };
     }
-
+    if (existing.projectKey !== criteria.projectKey) {
+      return {
+        result: { ok: false, error: `Phone ${machineId} belongs to a different project and cannot be reused here.` },
+        changed,
+      };
+    }
+    if (existing.retiring) {
+      return {
+        result: { ok: false, error: `Phone ${machineId} is being retired and cannot be reused.` },
+        changed,
+      };
+    }
+    if (existing.leaseId) {
+      return {
+        result: {
+          ok: false,
+          error: `Phone ${machineId} is currently in use by another verification (pid ${existing.leasePid ?? "unknown"}).`,
+        },
+        changed,
+      };
+    }
+    if (existing.provider !== criteria.provider) {
+      return {
+        result: {
+          ok: false,
+          error: `Phone ${machineId} belongs to provider "${existing.provider}" (requested "${criteria.provider}") and cannot be reused here.`,
+        },
+        changed,
+      };
+    }
+    if (existing.scope !== criteria.scope) {
+      return {
+        result: {
+          ok: false,
+          error: `Phone ${machineId} belongs to reuse scope "${existing.scope}" (requested "${criteria.scope}") and cannot be reused here.`,
+        },
+        changed,
+      };
+    }
+    if (existing.avd !== criteria.avd) {
+      return {
+        result: {
+          ok: false,
+          error: `Phone ${machineId} uses AVD "${existing.avd}" (requested "${criteria.avd}") and cannot be reused here.`,
+        },
+        changed,
+      };
+    }
+    if (existing.snapshotSlug !== criteria.snapshotSlug) {
+      return {
+        result: {
+          ok: false,
+          error: `Phone ${machineId} uses snapshot "${existing.snapshotSlug}" (requested "${criteria.snapshotSlug}") and cannot be reused here.`,
+        },
+        changed,
+      };
+    }
+    if (existing.expoSdk !== criteria.expoSdk) {
+      return {
+        result: {
+          ok: false,
+          error: `Phone ${machineId} uses Expo SDK "${existing.expoSdk || "none"}" (requested "${criteria.expoSdk || "none"}") and cannot be reused here.`,
+        },
+        changed,
+      };
+    }
+    if (isExpiredEntry(existing, nowMs)) {
+      existing.retiring = true;
+      changed = true;
+      return {
+        result: {
+          ok: false,
+          error: `Phone ${machineId} has expired or reached its reuse limit and cannot be reused.`,
+        },
+        changed,
+      };
+    }
     const leaseId = randomUUID();
-    const created: PooledPhone = {
-      machineId,
-      ...criteria,
-      createdAt: nowIso,
-      expiresAt: new Date(nowMs + DEFAULT_REUSE_MAX_LIFETIME_MINUTES * 60_000).toISOString(),
-      lastUsedAt: nowIso,
-      idleTimeoutMs: DEFAULT_REUSE_IDLE_TIMEOUT_MINUTES * 60_000,
-      maxReuses: DEFAULT_REUSE_MAX_REUSES,
-      reuseCount: 0,
-      managed: false,
-      leaseId,
-      leasePid: process.pid,
-      leaseAcquiredAt: nowIso,
-    };
-    entries.set(machineId, created);
-    return { result: { ok: true, entry: { ...created }, leaseId }, changed: true };
+    existing.leaseId = leaseId;
+    existing.leasePid = process.pid;
+    existing.leaseAcquiredAt = nowIso;
+    changed = true;
+    return { result: { ok: true, entry: { ...existing }, leaseId }, changed };
   });
 
   if (!outcome.ok) throw new Error(outcome.error);
@@ -447,30 +459,48 @@ export function registerPooledPhone(
     maxReuses: bounds.maxReuses,
     reuseCount: 0,
     managed: true,
+    instanceId: randomUUID(),
     leaseId,
     leasePid: process.pid,
     leaseAcquiredAt: nowIso,
   };
-  mutatePool(options, (entries) => {
+  const dbPath = requirePoolDbPath(options.ledgerPath);
+  const db = ensureTable(dbPath);
+  db.transaction(() => {
+    const entries = new Map<string, PooledPhone>();
+    for (const row of db.all<{ machine_id: string; record: string }>("SELECT machine_id, record FROM reusable_phones")) {
+      try {
+        entries.set(row.machine_id, JSON.parse(row.record) as PooledPhone);
+      } catch {
+        db.run("DELETE FROM reusable_phones WHERE machine_id=?", row.machine_id);
+      }
+    }
+    const beforeIds = new Set(entries.keys());
     reclaimDeadLeases(entries);
     entries.set(machineId, entry);
-    return { result: undefined, changed: true };
+    for (const id of beforeIds) {
+      if (!entries.has(id)) db.run("DELETE FROM reusable_phones WHERE machine_id=?", id);
+    }
+    for (const [id, item] of entries) {
+      db.run("INSERT OR REPLACE INTO reusable_phones(machine_id, record) VALUES(?,?)", id, JSON.stringify(item));
+    }
+    db.run("DELETE FROM deleted_phones WHERE machine_id=?", machineId);
   });
   return { entry: { ...entry }, leaseId };
 }
 
 /**
- * Release an exclusive lease on `machineId`. Returns `{ shouldDestroy: true }` when the managed
- * phone must be retired, marking it `retiring: true` (excluded from reuse, kept retryable until
- * caller confirms destruction via `removePooledPhone`).
+ * Release an exclusive lease on `machineId`. Returns `{ shouldDestroy: true, retiringOwnerId }`
+ * when the managed phone must be retired, taking exclusive destruction ownership (excluded from
+ * reuse and concurrent cleanups until confirmed via `removePooledPhone` or released on error).
  */
 export function releasePooledPhone(
   machineId: string,
   leaseId: string,
   releaseOptions: { incrementReuse?: boolean; retire?: boolean } & PoolStoreOptions = {},
-): { shouldDestroy: boolean; entry?: PooledPhone } {
+): { shouldDestroy: boolean; entry?: PooledPhone; retiringOwnerId?: string } {
   const nowMs = (releaseOptions.now ?? Date.now)();
-  return mutatePool<{ shouldDestroy: boolean; entry?: PooledPhone }>(releaseOptions, (entries) => {
+  return mutatePool<{ shouldDestroy: boolean; entry?: PooledPhone; retiringOwnerId?: string }>(releaseOptions, (entries) => {
     const entry = entries.get(machineId);
     if (!entry || entry.leaseId !== leaseId) return { result: { shouldDestroy: false }, changed: false };
 
@@ -486,44 +516,116 @@ export function releasePooledPhone(
     }
 
     const shouldDestroy = Boolean(releaseOptions.retire) || isExpiredEntry(entry, nowMs);
+    let retiringOwnerId: string | undefined;
     if (shouldDestroy) {
-      entry.retiring = true;
+      const ownerId = randomUUID();
+      if (claimForDestruction(entry, ownerId)) {
+        retiringOwnerId = ownerId;
+      } else {
+        entry.retiring = true;
+      }
     }
-    return { result: { shouldDestroy, entry: { ...entry } }, changed: true };
+    return {
+      result: {
+        shouldDestroy: Boolean(retiringOwnerId),
+        entry: { ...entry },
+        ...(retiringOwnerId !== undefined ? { retiringOwnerId } : {}),
+      },
+      changed: true,
+    };
+  }, false);
+}
+
+/** Release an exclusive destruction claim after a transient destroy error so retirement can be retried later. */
+export function releaseRetirementClaim(
+  machineId: string,
+  retiringOwnerId: string,
+  options: PoolStoreOptions = {},
+): void {
+  const dbPath = resolvePoolDbPath(options.ledgerPath);
+  if (!dbPath || !existsSync(dbPath)) return;
+  mutatePool(options, (entries) => {
+    const entry = entries.get(machineId);
+    if (!entry || entry.retiringOwnerId !== retiringOwnerId) return { result: undefined, changed: false };
+    delete entry.retiringOwnerId;
+    delete entry.retiringOwnerPid;
+    return { result: undefined, changed: true };
   }, false);
 }
 
 /**
- * Atomically claim an idle or already-retiring pooled phone for destruction (e.g. during MCP
- * server shutdown). Returns `{ claimed: false }` if another live process currently holds its lease.
+ * Atomically claim an idle or already-retiring pooled phone for exclusive destruction (e.g. during
+ * MCP server shutdown). Returns `{ claimed: false }` if another live process holds its lease, if
+ * another live cleanup owns its destruction, or when `requireExisting: true` and the pool row was
+ * already removed externally (for example kept via `--keep-on-failure` or already deleted).
  */
 export function claimIdleForRetirement(
   machineId: string,
-  options: PoolStoreOptions = {},
-): { claimed: boolean; wasPooled: boolean } {
+  options: PoolStoreOptions & { requireExisting?: boolean } = {},
+): { claimed: boolean; wasPooled: boolean; retiringOwnerId?: string } {
   const dbPath = resolvePoolDbPath(options.ledgerPath);
-  if (!dbPath || !existsSync(dbPath)) return { claimed: true, wasPooled: false };
-  return mutatePool<{ claimed: boolean; wasPooled: boolean }>(options, (entries) => {
+  if (!dbPath || !existsSync(dbPath)) return { claimed: !options.requireExisting, wasPooled: false };
+  const ownerId = randomUUID();
+  return mutatePool<{ claimed: boolean; wasPooled: boolean; retiringOwnerId?: string }>(options, (entries) => {
     let changed = reclaimDeadLeases(entries);
     const entry = entries.get(machineId);
-    if (!entry) return { result: { claimed: true, wasPooled: false }, changed };
+    if (!entry) return { result: { claimed: !options.requireExisting, wasPooled: false }, changed };
     if (entry.leaseId) return { result: { claimed: false, wasPooled: true }, changed };
-    if (!entry.retiring) {
-      entry.retiring = true;
-      changed = true;
-    }
-    return { result: { claimed: true, wasPooled: true }, changed };
+    if (!claimForDestruction(entry, ownerId)) return { result: { claimed: false, wasPooled: true }, changed };
+    changed = true;
+    return { result: { claimed: true, wasPooled: true, retiringOwnerId: ownerId }, changed };
   }, false);
 }
 
-/** Remove a phone from the reuse pool once its VM deletion is confirmed (or on `--keep-on-failure`). */
-export function removePooledPhone(machineId: string, options: PoolStoreOptions = {}): boolean {
+/**
+ * Remove a phone from the reuse pool. When `retiringOwnerId` is provided, only deletes the row if
+ * that owner still holds the destruction claim (preventing a delayed cleanup from removing a
+ * replacement acquisition). Records a deletion tombstone unless `deleted: false` (e.g. `--keep-on-failure`).
+ */
+export function removePooledPhone(
+  machineId: string,
+  options: PoolStoreOptions & { retiringOwnerId?: string; deleted?: boolean } = {},
+): boolean {
   const dbPath = resolvePoolDbPath(options.ledgerPath);
   if (!dbPath || !existsSync(dbPath)) return false;
-  return mutatePool(options, (entries) => {
-    const existed = entries.delete(machineId);
-    return { result: existed, changed: existed };
-  }, false);
+  const nowMs = (options.now ?? Date.now)();
+  const db = ensureTable(dbPath);
+  return db.transaction(() => {
+    const row = db.get<{ record: string }>("SELECT record FROM reusable_phones WHERE machine_id=?", machineId);
+    let existed = false;
+    if (row) {
+      let allowDelete = true;
+      if (options.retiringOwnerId !== undefined) {
+        try {
+          const parsed = JSON.parse(row.record) as PooledPhone;
+          if (parsed.retiringOwnerId !== options.retiringOwnerId) allowDelete = false;
+        } catch {
+          allowDelete = true;
+        }
+      }
+      if (!allowDelete) return false;
+      db.run("DELETE FROM reusable_phones WHERE machine_id=?", machineId);
+      existed = true;
+    }
+    if (options.deleted !== false) {
+      db.run("INSERT OR REPLACE INTO deleted_phones(machine_id, deleted_at) VALUES(?,?)", machineId, nowMs);
+      db.run("DELETE FROM deleted_phones WHERE deleted_at < ?", nowMs - DELETED_TOMBSTONE_TTL_MS);
+    }
+    return existed;
+  });
+}
+
+/** True when `machineId` is absent from the pool and has a confirmed deletion tombstone in the shared ledger. */
+export function wasPooledPhoneDeleted(machineId: string, options: PoolStoreOptions = {}): boolean {
+  const dbPath = resolvePoolDbPath(options.ledgerPath);
+  if (!dbPath || !existsSync(dbPath)) return false;
+  const db = ensureTable(dbPath);
+  return db.transaction(() => {
+    const live = db.get<{ machine_id: string }>("SELECT machine_id FROM reusable_phones WHERE machine_id=?", machineId);
+    if (live) return false;
+    const tombstone = db.get<{ machine_id: string }>("SELECT machine_id FROM deleted_phones WHERE machine_id=?", machineId);
+    return Boolean(tombstone);
+  });
 }
 
 /** List pooled reusable phones (optionally filtered by project/provider/scope). */
@@ -559,7 +661,7 @@ export function listPooledPhones(
 /**
  * Destroy retired/expired pooled VMs best-effort without failing the current verification.
  * Only removes a pool entry once destruction is confirmed (or the provider reports `not_found`),
- * keeping failed retirements discoverable and retryable on future `phone pool clear` calls.
+ * and releases its destruction claim on failure so future cleanups can retry safely.
  */
 export async function destroyRetiredPhones(
   config: PhoneConfig,
@@ -568,16 +670,23 @@ export async function destroyRetiredPhones(
 ): Promise<string[]> {
   const destroyed: string[] = [];
   for (const entry of retired) {
+    const removeOpts = {
+      ...options,
+      ...(entry.retiringOwnerId !== undefined ? { retiringOwnerId: entry.retiringOwnerId } : {}),
+    };
     try {
       const machine = await attach(config.machine.provider, entry.machineId, { purpose: "phone" });
       await machine.destroy();
-      removePooledPhone(entry.machineId, options);
+      removePooledPhone(entry.machineId, removeOpts);
       destroyed.push(entry.machineId);
     } catch (error) {
       if (isNotFound(error)) {
-        removePooledPhone(entry.machineId, options);
+        removePooledPhone(entry.machineId, removeOpts);
         destroyed.push(entry.machineId);
       } else {
+        if (entry.retiringOwnerId !== undefined) {
+          releaseRetirementClaim(entry.machineId, entry.retiringOwnerId, options);
+        }
         log(`Could not destroy expired pooled phone ${entry.machineId}: ${errorMessage(error)}`);
       }
     }
@@ -586,9 +695,10 @@ export async function destroyRetiredPhones(
 }
 
 /**
- * Atomically claim idle/retiring (or with `force: true`, all) pooled phones for this project and
- * destroy them. Leased phones are never destroyed without `force: true`, and failed deletions stay
- * recorded as `retiring` so a subsequent `phone pool clear` can retry them.
+ * Atomically claim idle/retiring (or with `force: true`, all) pooled phones for this project with an
+ * exclusive destruction owner and destroy them. Leased phones are never destroyed without `force: true`,
+ * concurrent cleanups never double-destroy the same acquisition, and failed deletions release their
+ * destruction claim while staying `retiring` so a subsequent `phone pool clear` can retry them.
  */
 export async function clearPooledPhones(
   config: PhoneConfig,
@@ -602,6 +712,7 @@ export async function clearPooledPhones(
     return { destroyed: [], skippedBusy: [], errors: [] };
   }
 
+  const ownerId = randomUUID();
   const { toDestroy, skippedBusy } = mutatePool(options, (entries) => {
     let changed = reclaimDeadLeases(entries);
     const claimed: PooledPhone[] = [];
@@ -614,17 +725,20 @@ export async function clearPooledPhones(
         busy.push(entry.machineId);
         continue;
       }
+      if (entry.retiringOwnerId) {
+        busy.push(entry.machineId);
+        continue;
+      }
       if (entry.leaseId && options.force) {
         delete entry.leaseId;
         delete entry.leasePid;
         delete entry.leaseAcquiredAt;
         changed = true;
       }
-      if (!entry.retiring) {
-        entry.retiring = true;
+      if (claimForDestruction(entry, ownerId)) {
         changed = true;
+        claimed.push({ ...entry });
       }
-      claimed.push({ ...entry });
     }
     claimed.sort((a, b) => Date.parse(b.lastUsedAt) - Date.parse(a.lastUsedAt));
     return { result: { toDestroy: claimed, skippedBusy: busy }, changed };
@@ -636,14 +750,15 @@ export async function clearPooledPhones(
     try {
       const machine = await attach(config.machine.provider, item.machineId, { purpose: "phone" });
       await machine.destroy();
-      removePooledPhone(item.machineId, options);
+      removePooledPhone(item.machineId, { ...options, retiringOwnerId: ownerId });
       destroyed.push(item.machineId);
     } catch (error) {
       if (isNotFound(error)) {
-        removePooledPhone(item.machineId, options);
+        removePooledPhone(item.machineId, { ...options, retiringOwnerId: ownerId });
         destroyed.push(item.machineId);
       } else {
-        // Keep the `retiring: true` record so a subsequent `phone pool clear` can retry destruction.
+        // Release destruction ownership while keeping `retiring: true` so a subsequent `phone pool clear` can retry.
+        releaseRetirementClaim(item.machineId, ownerId, options);
         errors.push(`${item.machineId}: ${errorMessage(error)}`);
       }
     }

@@ -13,11 +13,11 @@ import {
   claimExplicitPhone,
   claimPooledPhone,
   destroyRetiredPhones,
-  getPooledPhone,
   poolCriteria,
   PROJECT_LABEL,
   registerPooledPhone,
   releasePooledPhone,
+  releaseRetirementClaim,
   removePooledPhone,
   REUSABLE_LABEL,
   reuseBounds,
@@ -159,26 +159,10 @@ async function acquireForVerify(
   const criteria = poolCriteria(phoneConfig, ctx, reuseScope ?? "default");
   const bounds = reuseBounds(phoneConfig);
 
-  // Explicit phoneId reuse: verify project ownership, acquire exclusive lease, health-check, and reset state.
+  // Explicit phoneId reuse: require an existing managed pool record in this shared ledger,
+  // enforce project/scope/AVD/snapshot/SDK/expiry checks, acquire exclusive lease, health-check, and reset state.
   if (phoneId) {
     const existingTracked = resolveTrackedPhone?.(phoneId);
-    const existingPooled = getPooledPhone(phoneId);
-    if (!existingTracked && !existingPooled) {
-      const listFn = phoneConfig.machine.provider.list;
-      if (!listFn) {
-        throw new Error(
-          `Phone ${phoneId} is not in this project's reuse pool and provider ${phoneConfig.machine.provider.name} cannot verify its project ownership.`,
-        );
-      }
-      const listed = (await raceAbort(listFn.call(phoneConfig.machine.provider), signal)).find((m) => m.id === phoneId);
-      if (!listed) {
-        throw new Error(`Phone ${phoneId} was not found on ${phoneConfig.machine.provider.name}.`);
-      }
-      if (listed.labels[PROJECT_LABEL] !== criteria.projectKey) {
-        throw new Error(`Phone ${phoneId} does not belong to this project and cannot be reused here.`);
-      }
-    }
-
     const claimed = await timed("phone reuse", () => claimExplicitPhone(phoneId, criteria), () => ({ reason: "reused" }));
     let phone: Phone | undefined;
     let tracked = false;
@@ -211,21 +195,27 @@ async function acquireForVerify(
     } catch (error) {
       const released = releasePooledPhone(phoneId, claimed.leaseId, { retire: claimed.entry.managed });
       if (released.shouldDestroy) {
+        const removeOpts = released.retiringOwnerId !== undefined ? { retiringOwnerId: released.retiringOwnerId } : {};
         if (phone) {
           try {
             await phone.machine.destroy();
-            removePooledPhone(phoneId);
+            removePooledPhone(phoneId, removeOpts);
             options.onPhoneDestroyed?.(phoneId);
           } catch (destroyError) {
             if (isNotFound(destroyError)) {
-              removePooledPhone(phoneId);
+              removePooledPhone(phoneId, removeOpts);
               options.onPhoneDestroyed?.(phoneId);
             } else {
+              if (released.retiringOwnerId !== undefined) releaseRetirementClaim(phoneId, released.retiringOwnerId);
               log(`Could not destroy retired explicit phone ${phoneId}: ${errorMessage(destroyError)}`);
             }
           }
         } else {
-          const destroyedIds = await destroyRetiredPhones(phoneConfig, [claimed.entry]);
+          const entryToDestroy = released.entry ?? {
+            ...claimed.entry,
+            ...(released.retiringOwnerId !== undefined ? { retiringOwnerId: released.retiringOwnerId } : {}),
+          };
+          const destroyedIds = await destroyRetiredPhones(phoneConfig, [entryToDestroy]);
           for (const id of destroyedIds) options.onPhoneDestroyed?.(id);
         }
       } else if (phone && !tracked) {
@@ -250,22 +240,29 @@ async function acquireForVerify(
       let phone: Phone | undefined;
       let tracked = false;
       const retireCandidate = async () => {
-        releasePooledPhone(candidateId, claimed.leaseId, { retire: true });
+        const released = releasePooledPhone(candidateId, claimed.leaseId, { retire: true });
+        if (!released.shouldDestroy) return;
+        const removeOpts = released.retiringOwnerId !== undefined ? { retiringOwnerId: released.retiringOwnerId } : {};
         if (phone) {
           try {
             await phone.machine.destroy();
-            removePooledPhone(candidateId);
+            removePooledPhone(candidateId, removeOpts);
             options.onPhoneDestroyed?.(candidateId);
           } catch (destroyError) {
             if (isNotFound(destroyError)) {
-              removePooledPhone(candidateId);
+              removePooledPhone(candidateId, removeOpts);
               options.onPhoneDestroyed?.(candidateId);
             } else {
+              if (released.retiringOwnerId !== undefined) releaseRetirementClaim(candidateId, released.retiringOwnerId);
               log(`Could not destroy retired pooled phone ${candidateId}: ${errorMessage(destroyError)}`);
             }
           }
         } else {
-          const destroyedIds = await destroyRetiredPhones(phoneConfig, [claimed.entry]);
+          const entryToDestroy = released.entry ?? {
+            ...claimed.entry,
+            ...(released.retiringOwnerId !== undefined ? { retiringOwnerId: released.retiringOwnerId } : {}),
+          };
+          const destroyedIds = await destroyRetiredPhones(phoneConfig, [entryToDestroy]);
           for (const id of destroyedIds) options.onPhoneDestroyed?.(id);
         }
       };
@@ -510,9 +507,10 @@ async function verify(config: PhoneConfig | AgenthaulConfig, ctx: Ctx, options: 
     };
   } finally {
     const aborted = Boolean(signal?.aborted);
+    let retiringOwnerId: string | undefined;
     if (options.keepOnFailure && !verified && !aborted) {
       shouldDestroyInFinally = false;
-      if (acquired.leaseId) removePooledPhone(phone.machine.id);
+      if (acquired.leaseId) removePooledPhone(phone.machine.id, { deleted: false });
       if (!tracked) await timed("keep phone", () => phone.machine.close());
       phoneProgress(`Keeping cloud phone (${phone.machine.id}) running after verification failure.`);
       log(
@@ -530,13 +528,17 @@ async function verify(config: PhoneConfig | AgenthaulConfig, ctx: Ctx, options: 
 
       if (!resetOk) {
         if (acquired.leaseId) {
-          releasePooledPhone(phone.machine.id, acquired.leaseId, { retire: true });
+          const released = releasePooledPhone(phone.machine.id, acquired.leaseId, { retire: true });
+          retiringOwnerId = released.retiringOwnerId;
+          shouldDestroyInFinally = released.shouldDestroy;
+        } else {
+          shouldDestroyInFinally = true;
         }
-        shouldDestroyInFinally = true;
       } else if (acquired.leaseId) {
         const released = releasePooledPhone(phone.machine.id, acquired.leaseId, { incrementReuse: true });
         if (released.shouldDestroy) {
           log(`Retiring pooled phone ${phone.machine.id} (reached reuse or lifetime limit).`);
+          retiringOwnerId = released.retiringOwnerId;
           shouldDestroyInFinally = true;
         } else {
           keptForReuse = acquired.pooled;
@@ -547,9 +549,12 @@ async function verify(config: PhoneConfig | AgenthaulConfig, ctx: Ctx, options: 
       }
     } else {
       if (acquired.leaseId) {
-        releasePooledPhone(phone.machine.id, acquired.leaseId, { retire: acquired.pooled });
+        const released = releasePooledPhone(phone.machine.id, acquired.leaseId, { retire: acquired.pooled });
+        retiringOwnerId = released.retiringOwnerId;
+        shouldDestroyInFinally = released.shouldDestroy;
+      } else {
+        shouldDestroyInFinally = !explicit || acquired.pooled;
       }
-      shouldDestroyInFinally = !explicit || acquired.pooled;
       if (!shouldDestroyInFinally && !tracked) {
         await phone.machine.close().catch(() => {});
       }
@@ -557,15 +562,17 @@ async function verify(config: PhoneConfig | AgenthaulConfig, ctx: Ctx, options: 
 
     if (shouldDestroyInFinally) {
       phoneProgress(`Destroying cloud phone (${phone.machine.id})...`);
+      const removeOpts = retiringOwnerId !== undefined ? { retiringOwnerId } : {};
       try {
         await timed("cleanup", () => phone.machine.destroy());
-        removePooledPhone(phone.machine.id);
+        removePooledPhone(phone.machine.id, removeOpts);
         options.onPhoneDestroyed?.(phone.machine.id);
       } catch (destroyError) {
         if (isNotFound(destroyError)) {
-          removePooledPhone(phone.machine.id);
+          removePooledPhone(phone.machine.id, removeOpts);
           options.onPhoneDestroyed?.(phone.machine.id);
         } else {
+          if (retiringOwnerId !== undefined) releaseRetirementClaim(phone.machine.id, retiringOwnerId);
           log(
             `WARNING: Failed to destroy phone VM ${phone.machine.id}: ${errorMessage(destroyError)}. Run \`agenthaul phone down ${phone.machine.id}\` or \`agenthaul reap\`.`,
           );

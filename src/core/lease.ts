@@ -35,6 +35,20 @@ if [ -f "$d/lease" ]; then
 fi
 first=$(ls "$d/queue" | sort | head -n 1)
 if [ "$first" = ${quote(ticket)} ] && [ "$held" = 0 ]; then
+  if [ -d "$d/pids" ]; then
+    for pf in "$d/pids"/*; do
+      [ -e "$pf" ] || continue
+      jowner=""; jpid=""
+      read -r jowner jpid < "$pf" || true
+      if [ "\${jowner:-}" = ${quote(token)} ]; then continue; fi
+      if [ -n "$jpid" ] && kill -0 -- "-$jpid" 2>/dev/null; then
+        kill -TERM -- "-$jpid" 2>/dev/null || true
+        for _ in 1 2 3 4 5; do kill -0 -- "-$jpid" 2>/dev/null || break; sleep 0.2; done
+        kill -KILL -- "-$jpid" 2>/dev/null || true
+      fi
+      rm -f "$pf"
+    done
+  fi
   echo "$((now + ${Math.max(1, Math.round(leaseSeconds))})) "${quote(token)} > "$d/lease"
   rm -f "$d/queue/"${quote(ticket)}
   echo acquired
@@ -47,7 +61,7 @@ echo "wait $((\${pos:-1} - 1 + held))"`;
 export function renewScript(name: string, token: string, leaseSeconds: number): string {
   return `set -e
 d="$HOME/.agenthaul/lease/"${quote(name)}
-[ -d "$d" ] || exit 0
+[ -d "$d" ] || { echo lost; exit 0; }
 exec 9>"$d/lock"
 flock 9
 if [ -f "$d/lease" ]; then
@@ -55,8 +69,11 @@ if [ -f "$d/lease" ]; then
   if [ "\${owner:-}" = ${quote(token)} ]; then
     now=$(date +%s)
     echo "$((now + ${Math.max(1, Math.round(leaseSeconds))})) "${quote(token)} > "$d/lease"
+    echo renewed
+    exit 0
   fi
-fi`;
+fi
+echo lost`;
 }
 
 export function releaseScript(name: string, ticket: string, token: string): string {
@@ -65,6 +82,21 @@ export function releaseScript(name: string, ticket: string, token: string): stri
 exec 9>"$d/lock"
 flock 9
 rm -f "$d/queue/"${quote(ticket)}
+if [ -d "$d/pids" ]; then
+  for pf in "$d/pids"/*; do
+    [ -e "$pf" ] || continue
+    jowner=""; jpid=""
+    read -r jowner jpid < "$pf" || true
+    if [ "\${jowner:-}" = ${quote(token)} ]; then
+      if [ -n "$jpid" ] && kill -0 -- "-$jpid" 2>/dev/null; then
+        kill -TERM -- "-$jpid" 2>/dev/null || true
+        for _ in 1 2 3 4 5; do kill -0 -- "-$jpid" 2>/dev/null || break; sleep 0.2; done
+        kill -KILL -- "-$jpid" 2>/dev/null || true
+      fi
+      rm -f "$pf"
+    fi
+  done
+fi
 if [ -f "$d/lease" ]; then
   read -r exp owner < "$d/lease" || true
   if [ "\${owner:-}" = ${quote(token)} ]; then rm -f "$d/lease"; fi
@@ -73,6 +105,12 @@ true`;
 }
 
 export interface Lease {
+  readonly name: string;
+  readonly token: string;
+  /** Aborts if heartbeat renewal detects that the lease was lost or expired remotely. */
+  readonly signal: AbortSignal;
+  /** Stop heartbeating without deleting the remote lease file (used when remote work could not be confirmed stopped). */
+  abandon(): void;
   release(): Promise<void>;
 }
 
@@ -110,6 +148,7 @@ export async function takeLease(
   let released = false;
   let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
   let releasePromise: Promise<void> | undefined;
+  const lostController = new AbortController();
 
   const stopHeartbeat = () => {
     if (heartbeatTimer !== undefined) {
@@ -118,11 +157,15 @@ export async function takeLease(
     }
   };
 
-  const release = async (): Promise<void> => {
-    if (releasePromise) return releasePromise;
+  const abandon = () => {
     released = true;
     stopHeartbeat();
     signal?.removeEventListener("abort", stopHeartbeat);
+  };
+
+  const release = async (): Promise<void> => {
+    if (releasePromise) return releasePromise;
+    abandon();
     releasePromise = (async () => {
       if (acquired) run?.line?.("stage", "Releasing machine lease");
       const result = await machine.sh(releaseScript(name, ticket, token), { timeoutMs: quickTimeoutMs }).catch(() => undefined);
@@ -157,6 +200,7 @@ export async function takeLease(
         throwIfAborted(signal);
       }
       const maxExpiryMs = Date.now() + maxLeaseSeconds * 1000;
+      let leaseExpiresAtMs = Date.now() + heartbeatSeconds * 1000;
       if (heartbeatSeconds < maxLeaseSeconds) {
         const intervalMs = Math.max(250, Math.floor((heartbeatSeconds * 1000) / 3));
         heartbeatTimer = setInterval(() => {
@@ -167,18 +211,44 @@ export async function takeLease(
           const remainingSeconds = Math.ceil((maxExpiryMs - Date.now()) / 1000);
           if (remainingSeconds <= 0) {
             stopHeartbeat();
+            lostController.abort(new Error(`Machine lease on ${machine.id} reached its maximum lifetime.`));
             return;
           }
           const nextSeconds = Math.min(heartbeatSeconds, remainingSeconds);
-          void machine.sh(renewScript(name, token, nextSeconds), { timeoutMs: quickTimeoutMs }).catch(() => undefined);
+          void machine.sh(renewScript(name, token, nextSeconds), { timeoutMs: quickTimeoutMs }).then(
+            (r) => {
+              if (released) return;
+              const status = r.stdout.trim();
+              if (r.ok && status === "renewed") {
+                leaseExpiresAtMs = Date.now() + nextSeconds * 1000;
+              } else if (r.ok && status === "lost") {
+                stopHeartbeat();
+                lostController.abort(new Error(`Lost machine lease on ${machine.id}.`));
+              } else if (Date.now() >= leaseExpiresAtMs) {
+                stopHeartbeat();
+                lostController.abort(new Error(`Machine lease on ${machine.id} expired after failed heartbeat renewal.`));
+              }
+            },
+            () => {
+              if (!released && Date.now() >= leaseExpiresAtMs) {
+                stopHeartbeat();
+                lostController.abort(new Error(`Machine lease on ${machine.id} expired after failed heartbeat renewal.`));
+              }
+            },
+          );
         }, intervalMs);
         heartbeatTimer.unref();
         signal?.addEventListener("abort", stopHeartbeat, { once: true });
       }
       run?.lease("acquired");
       run?.line?.("stage", "Machine lease acquired");
-      onProgress?.("Machine lease acquired");
-      return { release };
+      try {
+        onProgress?.("Machine lease acquired");
+      } catch (error) {
+        await release();
+        throw error;
+      }
+      return { name, token, signal: lostController.signal, abandon, release };
     }
 
     const ahead = out.replace(/^wait /, "");
@@ -186,7 +256,12 @@ export async function takeLease(
       const message = `Waiting for machine ${machine.id}: ${ahead} run(s) ahead in the queue.`;
       run?.lease("queued", Number(ahead));
       run?.line?.("stage", `Queued · ${ahead} ahead`);
-      onProgress?.(message);
+      try {
+        onProgress?.(message);
+      } catch (error) {
+        await release();
+        throw error;
+      }
       log(message);
       last = ahead;
     }

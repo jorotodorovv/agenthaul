@@ -47,6 +47,22 @@ export async function runRemote(spec: MachineSpec, ctx: Ctx, options: RunOptions
   );
   onMachine?.(machine);
   let lease: Awaited<ReturnType<typeof takeLease>> | undefined;
+  let remoteWorkUnclean = false;
+  const runSettled = async <T>(promise: Promise<T>, activeSignal: AbortSignal | undefined): Promise<T> => {
+    try {
+      return await raceAbort(promise, activeSignal);
+    } catch (error) {
+      if (activeSignal?.aborted) {
+        let settled = false;
+        await raceAbort(
+          promise.then(() => { settled = true; }, () => { settled = true; }),
+          AbortSignal.timeout(5_000),
+        ).catch(() => undefined);
+        if (!settled) remoteWorkUnclean = true;
+      }
+      throw error;
+    }
+  };
   try {
     if (isPersistent(spec) && spec.queue !== false) {
       lease = await takeLease(machine, MACHINE_QUEUE, {
@@ -55,36 +71,40 @@ export async function runRemote(spec: MachineSpec, ctx: Ctx, options: RunOptions
         ...(onProgress !== undefined ? { onProgress } : {}),
       });
     }
-    throwIfAborted(signal);
+    const workSignals = [signal, lease?.signal].filter((s): s is AbortSignal => s !== undefined);
+    const workSignal = workSignals.length === 0 ? undefined : workSignals.length === 1 ? workSignals[0] : AbortSignal.any(workSignals);
+    const leaseFence = lease ? { name: lease.name, token: lease.token } : undefined;
+    throwIfAborted(workSignal);
     onProgress?.(`Uploading workspace to ${machine.id}...`);
-    const ws = await raceAbort(uploadTree(machine, ctx.root, options.sync), signal);
+    const ws = await runSettled(uploadTree(machine, ctx.root, options.sync), workSignal);
     const readyMsg = `Machine ${machine.id} ready in ${seconds(Date.now() - started)} (${ws.files} files)`;
     log(readyMsg);
     onProgress?.(readyMsg);
     const onLine = options.onLine ?? ((line: string) => process.stdout.write(`${line}\n`));
-    const r = await raceAbort(
-      machine.job(`${exportsFor({ CI: "1", ...cacheEnv, ...options.env })} cd ${quote(ws.dir)} && { ${options.command}\n}`, {
-        name: "run",
-        timeoutMs: timeoutMinutes * 60_000,
-        onLine,
-        ...(signal !== undefined ? { signal } : {}),
-      }),
-      signal,
-    );
+    const r = await machine.job(`${exportsFor({ CI: "1", ...cacheEnv, ...options.env })} cd ${quote(ws.dir)} && { ${options.command}\n}`, {
+      name: "run",
+      timeoutMs: timeoutMinutes * 60_000,
+      onLine,
+      ...(workSignal !== undefined ? { signal: workSignal } : {}),
+      ...(leaseFence !== undefined ? { lease: leaseFence } : {}),
+      onUncleanAbort: () => {
+        remoteWorkUnclean = true;
+      },
+    });
     if (options.artifacts?.length) {
-      throwIfAborted(signal);
+      throwIfAborted(workSignal);
       const out = resolve(options.out ?? "agenthaul-artifacts");
       mkdirSync(out, { recursive: true });
       // Globs expand on the machine; missing matches are skipped rather than failing the copy.
       const globs = options.artifacts.map((g) => g.replace(/[^A-Za-z0-9_@%+=:,./*?[\]-]/g, "")).join(" ");
-      const pack = await raceAbort(
+      const pack = await runSettled(
         machine.sh(
           `cd ${quote(ws.dir)} && shopt -s nullglob globstar && set -- ${globs} && [ $# -gt 0 ] && tar -czf /tmp/agenthaul-artifacts.tgz "$@"`,
         ),
-        signal,
+        workSignal,
       );
       if (pack.ok) {
-        const bytes = await raceAbort(machine.read("/tmp/agenthaul-artifacts.tgz"), signal);
+        const bytes = await runSettled(machine.read("/tmp/agenthaul-artifacts.tgz"), workSignal);
         const x = runLocal("tar", ["-xzf", "-", "-C", out], { input: Buffer.from(bytes) });
         if (x.code === 0) log(`Artifacts saved to ${out}`);
       } else {
@@ -94,7 +114,8 @@ export async function runRemote(spec: MachineSpec, ctx: Ctx, options: RunOptions
     if (r.timedOut) log(`Timed out after ${timeoutMinutes} minutes.`);
     return r.code ?? 124;
   } finally {
-    await lease?.release();
+    if (remoteWorkUnclean) lease?.abandon();
+    else await lease?.release();
     await (machine.owned ? machine.destroy().catch(() => undefined) : machine.close());
   }
 }

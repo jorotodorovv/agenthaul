@@ -382,21 +382,33 @@ async function buildImage(
     let shouldDeleteStaged = true;
     if (promotePromise) {
       // Wait for an in-flight promotion to settle and verify live binding before deleting the staged snapshot,
-      // so cancellation cannot delete a snapshot that just became the live image.
+      // so cancellation cannot delete a snapshot that just became the live image. Treat failed lookups as
+      // unknown state (preserve the staged snapshot) rather than proof that deletion is safe.
       try {
         await promotePromise;
-        const live = await store.get(image.snapshot).catch(() => undefined);
-        if (live?.id === stagedSnapshot.id) {
-          shouldDeleteStaged = false;
-          clearSnapshotHealth({ provider: config.machine.provider.name, snapshot: image.snapshot, snapshotId: stagedSnapshot.id });
-          if (old && old.id !== stagedSnapshot.id) {
-            await store.remove(old.id).catch(() => log(`Could not delete the old image ${old.id}; it may still be billed. Delete it in the provider's dashboard.`));
+        shouldDeleteStaged = false;
+        clearSnapshotHealth({ provider: config.machine.provider.name, snapshot: image.snapshot, snapshotId: stagedSnapshot.id });
+        try {
+          const live = await store.get(image.snapshot);
+          if (live?.id === stagedSnapshot.id) {
+            if (old && old.id !== stagedSnapshot.id) {
+              await store.remove(old.id).catch(() => log(`Could not delete the old image ${old.id}; it may still be billed. Delete it in the provider's dashboard.`));
+            }
+            log(`Promotion of staged snapshot ${stagedSnapshot.id} completed during cancellation; preserving newly live image.`);
+          } else {
+            log(`Promotion of staged snapshot ${stagedSnapshot.id} completed during cancellation, but live slug lookup returned ${live?.id ?? "none"}; preserving staged snapshot.`);
           }
-          log(`Promotion of staged snapshot ${stagedSnapshot.id} completed during cancellation; preserving newly live image.`);
+        } catch (lookupErr) {
+          log(`Promotion of staged snapshot ${stagedSnapshot.id} completed during cancellation, and live binding lookup failed (${errorMessage(lookupErr)}); preserving staged snapshot.`);
         }
       } catch {
-        const live = await store.get(image.snapshot).catch(() => undefined);
-        if (live?.id === stagedSnapshot.id) shouldDeleteStaged = false;
+        try {
+          const live = await store.get(image.snapshot);
+          if (live?.id === stagedSnapshot.id) shouldDeleteStaged = false;
+        } catch (lookupErr) {
+          shouldDeleteStaged = false;
+          log(`Could not confirm live binding after promotion failure (${errorMessage(lookupErr)}); preserving staged snapshot ${stagedSnapshot.id}.`);
+        }
       }
     }
     if (shouldDeleteStaged) {

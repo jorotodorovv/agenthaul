@@ -23,7 +23,14 @@ import { reap } from "../core/reaper.js";
 import { summarizeUsage } from "../core/usage.js";
 import { runCheck } from "../presets/check.js";
 import { Phone, PhoneActStepSchema, phoneAt, phoneUp, type PhoneShot } from "../presets/phone/index.js";
-import { claimIdleForRetirement, listPooledPhones, projectIsolationKey, removePooledPhone } from "../presets/phone/pool.js";
+import {
+  claimIdleForRetirement,
+  listPooledPhones,
+  projectIsolationKey,
+  releaseRetirementClaim,
+  removePooledPhone,
+  wasPooledPhoneDeleted,
+} from "../presets/phone/pool.js";
 import { phoneVerify } from "../presets/phone/verify.js";
 import { runRemote } from "../presets/run.js";
 import { jobSummary, markdownTable, parseArtifactArg, publishPrReport, upload, type Artifact } from "../reporters/index.js";
@@ -283,13 +290,24 @@ export class McpServer extends SdkServer {
     }
   }
 
+  #reconcilePooledPhones(): void {
+    for (const id of [...this.#pooledMachines.keys()]) {
+      if (this.#activePhones.has(id)) continue;
+      if (wasPooledPhoneDeleted(id)) {
+        this.#releaseTrackedPhone(id);
+      }
+    }
+  }
+
   #localPhoneCount(): number {
+    this.#reconcilePooledPhones();
     const ids = new Set<string>(this.#activePhones.keys());
     for (const id of this.#pooledMachines.keys()) ids.add(id);
     return ids.size + this.#bootingPhones;
   }
 
   #acquirePhoneSlot(): { keep: (id: string) => void; release: () => void } | undefined {
+    this.#reconcilePooledPhones();
     const daemon = process.env.AGENTHAUL_DAEMON_ID;
     const slot = daemon ? reserve(daemon, this.#options.maxPhones ?? 1) : undefined;
     if (daemon ? !slot : this.#localPhoneCount() >= (this.#options.maxPhones ?? Infinity)) {
@@ -596,7 +614,7 @@ export class McpServer extends SdkServer {
           .describe("Opt-in: reuse a healthy idle phone in this trusted project's bounded pool (or boot one into the pool), resetting app/session state between previews. Disposable per-run VMs remain the default."),
         phoneId: text
           .exactOptional()
-          .describe("Opt-in: explicitly reuse a specific running phone VM belonging to this trusted project (health-checked and reset between runs)."),
+          .describe("Opt-in: explicitly reuse a specific idle phone in this project's managed reuse pool (health-checked and reset between runs)."),
         reuseScope: text.exactOptional().describe("Optional isolation scope tag for reusePhone (default: 'default')."),
         keepPhone: z
           .boolean()
@@ -679,11 +697,15 @@ export class McpServer extends SdkServer {
             return this.#withPhoneLock(args.phoneId, () => runVerify());
           }
           if (args.reusePhone) {
-            const candidate = listPooledPhones({
+            this.#reconcilePooledPhones();
+            const projectPooled = listPooledPhones({
               projectKey,
               provider: phoneConfig.machine.provider.name,
-              scope: args.reuseScope ?? "default",
-            }).find((p) => p.status === "idle");
+            });
+            const requestedScope = args.reuseScope ?? "default";
+            const candidate =
+              projectPooled.find((p) => p.scope === requestedScope && p.status === "idle") ??
+              projectPooled.find((p) => p.status === "expired" || p.status === "retiring");
             if (candidate) {
               return this.#withPhoneLock(candidate.machineId, () => runVerify(undefined, true));
             }
@@ -1132,27 +1154,35 @@ export class McpServer extends SdkServer {
     this.#pooledMachines.clear();
     if (!phones.length && !pooledMachines.length && !runningJobs.length) return;
     this.#cleanupPromise = (async () => {
-      const destroyMachine = async (machine: Machine, respectPoolLease: boolean): Promise<void> => {
-        if (respectPoolLease) {
-          const claim = claimIdleForRetirement(machine.id);
+      const destroyMachine = async (machine: Machine, mode: "active" | "pooled" | "in-flight"): Promise<void> => {
+        let retiringOwnerId: string | undefined;
+        if (mode !== "active") {
+          const claim = claimIdleForRetirement(machine.id, { requireExisting: mode === "pooled" });
           if (!claim.claimed) {
-            log(`Skipping pooled phone ${machine.id} during shutdown because another live process holds its lease.`);
+            log(
+              claim.wasPooled
+                ? `Skipping pooled phone ${machine.id} during shutdown because another live process holds its lease or cleanup claim.`
+                : `Skipping previously pooled phone ${machine.id} during shutdown because its pool record was removed externally.`,
+            );
             return;
           }
+          retiringOwnerId = claim.retiringOwnerId;
         }
+        const removeOpts = retiringOwnerId !== undefined ? { retiringOwnerId } : {};
         try {
           await machine.destroy();
-          removePooledPhone(machine.id);
+          removePooledPhone(machine.id, removeOpts);
           this.#releases.get(machine.id)?.();
           this.#releases.delete(machine.id);
           releasePhones([machine.id]);
         } catch (error) {
           if (isNotFound(error)) {
-            removePooledPhone(machine.id);
+            removePooledPhone(machine.id, removeOpts);
             this.#releases.get(machine.id)?.();
             this.#releases.delete(machine.id);
             releasePhones([machine.id]);
           } else {
+            if (retiringOwnerId !== undefined) releaseRetirementClaim(machine.id, retiringOwnerId);
             log(`Failed to destroy machine ${machine.id}: ${errorMessage(error)}`);
           }
         }
@@ -1163,12 +1193,12 @@ export class McpServer extends SdkServer {
       if (activeMachines.size) {
         log(`Cleaning up ${activeMachines.size} open phone session(s)...`);
       }
-      await Promise.allSettled([...[...activeMachines.values()].map((machine) => destroyMachine(machine, false)), jobWait]);
+      await Promise.allSettled([...[...activeMachines.values()].map((machine) => destroyMachine(machine, "active")), jobWait]);
 
       const pooledOnly = pooledMachines.filter((machine) => !activeMachines.has(machine.id));
       if (pooledOnly.length) {
         log(`Cleaning up ${pooledOnly.length} idle pooled phone(s)...`);
-        await Promise.allSettled(pooledOnly.map((machine) => destroyMachine(machine, true)));
+        await Promise.allSettled(pooledOnly.map((machine) => destroyMachine(machine, "pooled")));
       }
 
       const handledIds = new Set<string>([...activeMachines.keys(), ...pooledOnly.map((m) => m.id)]);
@@ -1176,7 +1206,7 @@ export class McpServer extends SdkServer {
       for (const job of this.#running) job.machines.clear();
       if (remaining.length) {
         log(`Cleaning up ${remaining.length} in-flight ephemeral machine(s)...`);
-        await Promise.allSettled(remaining.map((machine) => destroyMachine(machine, true)));
+        await Promise.allSettled(remaining.map((machine) => destroyMachine(machine, "in-flight")));
       }
       this.#cleanupPromise = undefined;
     })();

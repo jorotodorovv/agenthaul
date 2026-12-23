@@ -272,7 +272,8 @@ mkdir -p "$cache_dir" 2>/dev/null || sudo -n mkdir -p "$cache_dir" 2>/dev/null |
 if [ -d "$cache_dir" ]; then
   tmp_cached="$cache_dir/.sdk-$sdk.$$.apk"
   tmp_meta="$cache_dir/.sdk-$sdk.$$.json"
-  if cp "$tmp_apk" "$tmp_cached" 2>/dev/null; then
+  if ! (
+    cp "$tmp_apk" "$tmp_cached"
     python3 - "$tmp_cached" "$tmp_meta" "$sdk" "$apk_ver" "$apk_url" <<'PY'
 import datetime, hashlib, json, os, sys
 apk_path, meta_path, sdk, ver, url = sys.argv[1:6]
@@ -297,8 +298,25 @@ PY
     mv -f "$tmp_cached" "$apk"
     mv -f "$tmp_meta" "$meta"
     chown -R "$user:$user" "$cache_dir" 2>/dev/null || sudo -n chown -R "$user:$user" "$cache_dir" 2>/dev/null || true
+  ) 2>/dev/null; then
+    rm -f "$tmp_cached" "$tmp_meta" 2>/dev/null || sudo -n rm -f "$tmp_cached" "$tmp_meta" 2>/dev/null || true
+    echo "Warning: could not persist offline Expo Go cache for SDK $sdk; continuing with verified install." >&2
   fi
 fi
 
-echo "AGENTHAUL-EXPO-INSTALL network"`;
+echo "AGENTHAUL-EXPO-INSTALL network $apk_ver"`;
+}
+
+/** Resolve the published Android Expo Go client version for `sdkMajor` from Expo's versions API (for SDK 33-53). */
+export function expoGoExpectedVersionScript(sdkMajor: string): string {
+  return `set -euo pipefail
+ver="$(curl -fsSL --max-time 10 https://api.expo.dev/v2/versions/latest 2>/dev/null | python3 -c "
+import json, sys
+data = json.load(sys.stdin).get('data', {}).get('sdkVersions', {})
+entry = data.get('${sdkMajor}.0.0') or {}
+print(entry.get('androidClientVersion') or '')
+" 2>/dev/null || true)"
+if [ -n "$ver" ]; then
+  echo "AGENTHAUL-EXPO-VERSION $ver"
+fi`;
 }

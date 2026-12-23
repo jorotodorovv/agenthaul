@@ -134,13 +134,17 @@ describe("machine queue", () => {
     expect(afterOther).toBeLessThanOrEqual(Math.floor(Date.now() / 1000) + 10);
 
     // Matching owner renews cleanly.
-    expect(bashAt(home, renewScript("q", "a", 120)).code).toBe(0);
+    const renewOk = bashAt(home, renewScript("q", "a", 120));
+    expect(renewOk.code).toBe(0);
+    expect(renewOk.stdout.trim()).toBe("renewed");
     const afterOwner = Number(readFileSync(leaseFile, "utf8").trim().split(/\s+/)[0]);
     expect(afterOwner).toBeGreaterThanOrEqual(Math.floor(Date.now() / 1000) + 100);
 
-    // After release, a late renew does NOT recreate the lease file.
+    // After release, a late renew reports lost and does NOT recreate the lease file.
     release(home, "1000-a", "a");
-    expect(bashAt(home, renewScript("q", "a", 120)).code).toBe(0);
+    const renewLost = bashAt(home, renewScript("q", "a", 120));
+    expect(renewLost.code).toBe(0);
+    expect(renewLost.stdout.trim()).toBe("lost");
     expect(attempt(home, "2000-b", "b")).toBe("acquired");
   });
 
@@ -256,5 +260,99 @@ describe("machine queue", () => {
     ac.abort("stop now");
     await expect(pending).rejects.toThrow(/stop now/);
     expect(readdirSync(jobsDir)).toEqual([]);
+  });
+
+  test("takeLease releases acquired lease and queue ticket if onProgress throws", async () => {
+    const home = tempDir();
+    const machine = new Machine(localProvider(home), "local-cb", false);
+
+    // 1. Throwing onProgress after acquire must release the lease immediately.
+    await expect(
+      takeLease(machine, "q-cb", {
+        leaseMinutes: 5,
+        heartbeatSeconds: 2,
+        onProgress: () => {
+          throw new Error("callback boom");
+        },
+      }),
+    ).rejects.toThrow(/callback boom/);
+    // Another caller can acquire immediately because the lease was released.
+    const holder = await takeLease(machine, "q-cb", { leaseMinutes: 5, heartbeatSeconds: 2 });
+    try {
+      // 2. Throwing onProgress while queued must remove the queue ticket immediately.
+      await expect(
+        takeLease(machine, "q-cb", {
+          leaseMinutes: 5,
+          pollMs: 50,
+          onProgress: () => {
+            throw new Error("queued callback boom");
+          },
+        }),
+      ).rejects.toThrow(/queued callback boom/);
+      expect(readdirSync(join(home, ".agenthaul/lease/q-cb/queue"))).toEqual([]);
+    } finally {
+      await holder.release();
+    }
+  });
+
+  test("expired lease fences and kills previous owner's detached job before admitting successor, and heartbeat aborts lease.signal on loss", async () => {
+    const home = tempDir();
+    const machine = new Machine(localProvider(home), "local-fence", false);
+
+    const leaseA = await takeLease(machine, "q-fence", { leaseMinutes: 5, heartbeatSeconds: 2 });
+    let jobStarted = false;
+    const jobA = machine.job("echo fence-started; sleep 30", {
+      name: "fenced-job",
+      lease: { name: leaseA.name, token: leaseA.token },
+      signal: leaseA.signal,
+      onLine: (line) => {
+        if (line === "fence-started") jobStarted = true;
+      },
+    });
+    try {
+      await waitUntil(() => jobStarted);
+      const pidFiles = readdirSync(join(home, ".agenthaul/lease/q-fence/pids"));
+      expect(pidFiles.length).toBe(1);
+      const jobPid = Number(readFileSync(join(home, ".agenthaul/lease/q-fence/pids", pidFiles[0]!), "utf8").trim().split(/\s+/)[1]);
+      expect(Number.isInteger(jobPid) && jobPid > 0).toBe(true);
+
+      // Simulate lease A expiring while client A is still alive (or dead) -> successor B takes over!
+      writeFileSync(join(home, ".agenthaul/lease/q-fence/lease"), `${Math.floor(Date.now() / 1000) - 1} ${leaseA.token}\n`);
+      const leaseB = await takeLease(machine, "q-fence", { leaseMinutes: 5, heartbeatSeconds: 10 });
+      try {
+        // tryScript must have killed job A's process group synchronously before granting lease B!
+        let stillAlive = true;
+        try {
+          process.kill(-jobPid, 0);
+        } catch {
+          stillAlive = false;
+        }
+        expect(stillAlive).toBe(false);
+        // Client A's heartbeat detects lease loss and aborts leaseA.signal, and jobA ends (either killed remotely or aborted).
+        await waitUntil(() => leaseA.signal.aborted, 3_000);
+        expect(String(leaseA.signal.reason)).toMatch(/Lost machine lease/);
+        const outcome = await jobA.then(
+          (r) => ({ kind: "result" as const, code: r.code }),
+          (e) => ({ kind: "error" as const, message: String(e) }),
+        );
+        if (outcome.kind === "result") {
+          expect(outcome.code).toBeNull();
+        } else {
+          expect(outcome.message).toMatch(/Lost machine lease/);
+        }
+        // Any late fenced job attempted with leaseA's old token is rejected before starting.
+        await expect(
+          machine.job("echo should-not-run", {
+            name: "late-fenced-job",
+            lease: { name: leaseA.name, token: leaseA.token },
+          }),
+        ).rejects.toThrow(/Machine lease lost before starting job/);
+      } finally {
+        await leaseB.release();
+      }
+    } finally {
+      await leaseA.release();
+      await jobA.catch(() => undefined);
+    }
   });
 });

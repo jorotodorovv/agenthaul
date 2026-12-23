@@ -7,6 +7,7 @@ import type { Ctx, PhoneConfig } from "../../config.js";
 import { raceAbort, raceResource, throwIfAborted } from "../../core/abort.js";
 import { errorMessage } from "../../core/json.js";
 import { acquire, attach, isPersistent, type Machine } from "../../core/machine.js";
+import { isNotFound } from "../../core/provider.js";
 import { runLocal } from "../../core/proc.js";
 import { join as joinArgv, quote } from "../../core/shell.js";
 import { log, sleep } from "../../core/log.js";
@@ -14,6 +15,7 @@ import { anrButton, findNode, formatNodes, parseUiDump, splitAt, type UiNode } f
 import { bootOutcome, waitScript } from "./boot.js";
 import {
   EXPO_GO_PACKAGE,
+  expoGoExpectedVersionScript,
   expoGoInspectScript,
   expoGoInstallScript,
   expoGoVerifyCacheScript,
@@ -153,6 +155,7 @@ export function asUser(user: string, script: string): string {
 /** A cloud Android phone: an emulator on a KVM-capable machine. */
 export class Phone {
   readonly d: ReturnType<typeof phoneDefaults>;
+  readonly #expectedExpoVersions = new Map<string, string>();
 
   constructor(
     readonly machine: Machine,
@@ -398,7 +401,8 @@ sudo -n rm -f "$avd_dir"/*.lock >/dev/null 2>&1 || rm -f "$avd_dir"/*.lock >/dev
   /**
    * Check whether the installed Expo Go package is valid and matches `want`.
    * For Expo SDK 54+, validates against the SDK major; for SDK <= 53 (`2.x` client versioning),
-   * validates against the cached `androidClientVersion` metadata so 2.x APKs are matched accurately.
+   * validates against the cached `androidClientVersion` metadata (or Expo's versions API when the
+   * optional offline APK cache is unavailable/unwritable) so 2.x APKs are matched accurately.
    */
   async checkExpoGo(want: NormalizedExpoSdk): Promise<{ ok: boolean; status: ExpoGoStatus; expectedVersion?: string }> {
     const status = await this.inspectExpoGo();
@@ -407,7 +411,20 @@ sudo -n rm -f "$avd_dir"/*.lock >/dev/null 2>&1 || rm -f "$avd_dir"/*.lock >/dev
       return { ok: matchesExpoGoVersion(status, want.major), status };
     }
     const cache = await this.verifyExpoGoCache(want.major);
-    const expectedVersion = cache.status === "valid" ? cache.versionName : undefined;
+    let expectedVersion = cache.status === "valid" ? cache.versionName : undefined;
+    if (expectedVersion) {
+      this.#expectedExpoVersions.set(want.major, expectedVersion);
+    } else {
+      expectedVersion = this.#expectedExpoVersions.get(want.major);
+    }
+    if (!expectedVersion) {
+      const resolved = await this.machine.sh(expoGoExpectedVersionScript(want.major), { timeoutMs: 15_000 }).catch(() => undefined);
+      const match = resolved?.stdout.match(/^AGENTHAUL-EXPO-VERSION (\S+)$/m);
+      if (match?.[1]) {
+        expectedVersion = match[1];
+        this.#expectedExpoVersions.set(want.major, expectedVersion);
+      }
+    }
     return {
       ok: matchesExpoGoVersion(status, want.major, expectedVersion),
       status,
@@ -426,13 +443,17 @@ sudo -n rm -f "$avd_dir"/*.lock >/dev/null 2>&1 || rm -f "$avd_dir"/*.lock >/dev
       ? "broken package (pkg=null)"
       : status.versionName ?? (status.installed ? "unverified package" : "none");
     log(`Installing Expo Go for SDK ${want.major} (the phone has ${haveDesc}).`);
-    await timed(
+    const installOut = await timed(
       "Expo Go install",
       () => this.machine.must(expoGoInstallScript(this.adb, this.d.user, want.major), { timeoutMs: 600_000 }),
       (stdout) => ({
         reason: stdout.includes("AGENTHAUL-EXPO-INSTALL offline-cache") ? "offline cache" : "network",
       }),
     );
+    const networkVer = installOut.match(/^AGENTHAUL-EXPO-INSTALL network (\S+)$/m)?.[1];
+    if (networkVer) {
+      this.#expectedExpoVersions.set(want.major, networkVer);
+    }
   }
 
   /** Verify a running phone is healthy (emulator alive, ADB + Android + pm + network ready, and Expo Go valid when configured). */
@@ -825,26 +846,44 @@ export async function phoneUp(config: PhoneConfig, ctx: Ctx, options: PhoneUpOpt
   }
   // Boot directly from the resolved immutable snapshot ID when using `config.image` so health
   // accounting always matches the exact snapshot booted (even if the slug moves or rollback failed).
-  const from = usesConfiguredImage
-    ? (resolvedSnapshot?.id ?? config.image?.snapshot)
-    : explicitFrom;
+  // If a concurrent refresh replaced and deleted that ID before VM creation, re-resolve once.
   const lifetimeMinutes = options.lifetimeMinutes ?? config.machine.lifetimeMinutes ?? 60;
   const labels = {
     ...config.machine.labels,
     [PROJECT_LABEL]: projectIsolationKey(ctx.root),
     ...options.labels,
   };
-  const spec = {
+  const makeSpec = (from: string | undefined) => ({
     ...config.machine,
     ...(from !== undefined ? { from } : {}),
     labels,
     lifetimeMinutes,
-  };
-  const machine = await raceResource(
-    timed("VM create", () => acquire(spec, "phone")),
-    signal,
-    (m) => m.destroy(),
-  );
+  });
+  const initialFrom = usesConfiguredImage
+    ? (resolvedSnapshot?.id ?? config.image?.snapshot)
+    : explicitFrom;
+  let machine: Machine;
+  try {
+    machine = await raceResource(
+      timed("VM create", () => acquire(makeSpec(initialFrom), "phone")),
+      signal,
+      (m) => m.destroy(),
+    );
+  } catch (error) {
+    const store = config.machine.provider.images;
+    if (signal?.aborted || !usesConfiguredImage || !resolvedSnapshot || !config.image || !store || !isNotFound(error)) {
+      throw error;
+    }
+    const refreshed = await raceAbort(store.get(config.image.snapshot), signal).catch(() => undefined);
+    if (!refreshed || refreshed.id === resolvedSnapshot.id) throw error;
+    log(`Phone image ${config.image.snapshot} moved from ${resolvedSnapshot.id} to ${refreshed.id} during startup; retrying VM create.`);
+    resolvedSnapshot = refreshed;
+    machine = await raceResource(
+      timed("VM create", () => acquire(makeSpec(refreshed.id), "phone")),
+      signal,
+      (m) => m.destroy(),
+    );
+  }
   onMachine?.(machine);
   try {
     const phone = new Phone(machine, config, ctx);

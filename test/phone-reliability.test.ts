@@ -24,12 +24,15 @@ import {
   claimExplicitPhone,
   claimPooledPhone,
   clearPooledPhones,
+  destroyRetiredPhones,
   listPooledPhones,
   poolCriteria,
   PROJECT_LABEL,
   projectIsolationKey,
   registerPooledPhone,
   releasePooledPhone,
+  releaseRetirementClaim,
+  removePooledPhone,
 } from "../src/presets/phone/pool.js";
 import {
   canAttemptAutoRecovery,
@@ -1187,19 +1190,27 @@ exit 0`),
       // Expired managed entry is marked retiring (excluded from reuse, discoverable for cleanup).
       expect(listPooledPhones({ projectKey: critScope1.projectKey })).toMatchObject([{ machineId: "vm-age-1", status: "retiring" }]);
 
-      // 4. Explicit phoneId ownership check rejects unmanaged VM labeled for another project or unlabeled.
+      // 4. Explicit phoneId rejects foreign, unlabeled, and non-pooled same-project VMs (never hijacks disposable/interactive VMs).
       const foreignId = await fake.provider.create({
         from: "snap-1",
         labels: { [PROJECT_LABEL]: projectIsolationKey(repoB) },
       });
       await expect(
         phoneVerify(baseCfg, makeCtx(repoA), { phoneId: foreignId, steps: [{ action: "ui" }] }),
-      ).rejects.toThrow(/does not belong to this project/);
+      ).rejects.toThrow(/not in this project's reuse pool/);
 
       const unlabeledId = await fake.provider.create({ from: "snap-1", labels: {} });
       await expect(
         phoneVerify(baseCfg, makeCtx(repoA), { phoneId: unlabeledId, steps: [{ action: "ui" }] }),
-      ).rejects.toThrow(/does not belong to this project/);
+      ).rejects.toThrow(/not in this project's reuse pool/);
+
+      const disposableSameProjectId = await fake.provider.create({
+        from: "snap-1",
+        labels: { [PROJECT_LABEL]: projectIsolationKey(repoA) },
+      });
+      await expect(
+        phoneVerify(baseCfg, makeCtx(repoA), { phoneId: disposableSameProjectId, steps: [{ action: "ui" }] }),
+      ).rejects.toThrow(/not in this project's reuse pool/);
 
       // 5. Explicit managed pooled phone that fails health check is DESTROYED (not left running).
       let failHealth = false;
@@ -1220,11 +1231,21 @@ exit 0`),
       ).rejects.toThrow(/unhealthy/);
       expect(explicitFake.destroyed).toEqual(["phone-vm-1"]);
 
-      // 6. Failed retirement in clearPooledPhones stays discoverable (`retiring`) and succeeds on retry!
+      // 6. Failed retirement in clearPooledPhones releases its exclusive claim while staying `retiring`,
+      //    prevents concurrent double-destroy, and succeeds on retry!
       let failDestroy = true;
+      let holdDestroy = false;
+      let releaseDestroy!: () => void;
+      let destroyAttempts = 0;
       const retryFake = fakePhoneProvider();
       const baseDestroy = retryFake.provider.destroy.bind(retryFake.provider);
       retryFake.provider.destroy = async (id) => {
+        destroyAttempts += 1;
+        if (holdDestroy) {
+          await new Promise<void>((resolve) => {
+            releaseDestroy = resolve;
+          });
+        }
         if (failDestroy) throw new Error("transient provider outage");
         return baseDestroy(id);
       };
@@ -1236,13 +1257,27 @@ exit 0`),
       expect(listPooledPhones({ projectKey: projectIsolationKey(repoA), provider: retryFake.provider.name })).toMatchObject([
         { machineId: "phone-vm-1", status: "retiring" },
       ]);
-      // Retiring entry is excluded from reuse claims.
-      expect(claimPooledPhone(poolCriteria(retryCfg, makeCtx(repoA))).claimed).toBeUndefined();
+      // Retiring entry is excluded from reuse claims; failing destroyRetiredPhones releases its claim for retry.
+      const retiringClaim = claimPooledPhone(poolCriteria(retryCfg, makeCtx(repoA)));
+      expect(retiringClaim.claimed).toBeUndefined();
+      expect(retiringClaim.retired).toHaveLength(1);
+      // While retiringClaim holds exclusive destruction ownership, a concurrent clear skips it instead of double-destroying!
+      const concurrentClear = await clearPooledPhones(retryCfg, makeCtx(repoA));
+      expect(concurrentClear.destroyed).toEqual([]);
+      expect(concurrentClear.skippedBusy).toEqual(["phone-vm-1"]);
+      await destroyRetiredPhones(retryCfg, retiringClaim.retired);
 
+      // Now allow destruction to succeed and verify two concurrent clears only destroy once!
       failDestroy = false;
-      const secondClear = await clearPooledPhones(retryCfg, makeCtx(repoA));
-      expect(secondClear.destroyed).toEqual(["phone-vm-1"]);
-      expect(secondClear.errors).toEqual([]);
+      holdDestroy = true;
+      destroyAttempts = 0;
+      const clear1 = clearPooledPhones(retryCfg, makeCtx(repoA));
+      const clear2 = clearPooledPhones(retryCfg, makeCtx(repoA));
+      await new Promise((r) => setTimeout(r, 20));
+      releaseDestroy();
+      const [res1, res2] = await Promise.all([clear1, clear2]);
+      expect(destroyAttempts).toBe(1);
+      expect([...res1.destroyed, ...res2.destroyed]).toEqual(["phone-vm-1"]);
       expect(listPooledPhones({ projectKey: projectIsolationKey(repoA), provider: retryFake.provider.name })).toEqual([]);
     });
 
@@ -1393,5 +1428,129 @@ exit 0`),
         await server.cleanup().catch(() => {});
       }
     });
+  });
+
+  test("MCP reconciles externally cleared pooled phones, retires expired last-slot phones, and does not destroy externally kept phones on shutdown", async () => {
+    const repo = gitRepo({ ".maestro/smoke.yaml": "appId: host.exp.exponent\n" });
+    const ledger = join(tempDir(), "usage.jsonl");
+    const fake = fakePhoneProvider({ maestroExitCode: 0 });
+    const config: AgenthaulConfig = {
+      phone: { machine: { provider: fake.provider, from: "snap-1", lifetimeMinutes: 30 } },
+    };
+
+    await withUsageLedger(ledger, async () => {
+      const server = createMcpServer(config, makeCtx(repo), { handleSignals: false, maxPhones: 1 });
+      const client = await connectMcp(server);
+      try {
+        const call = async (name: string, args: Record<string, unknown>) => {
+          const res = await client.callTool({ name, arguments: args });
+          const block = res.content[0];
+          if (block?.type !== "text") throw new Error("Expected text block");
+          return { isError: Boolean(res.isError), data: JSON.parse(block.text) as Record<string, unknown> };
+        };
+
+        // 1. Boot and pool phone-vm-1 (uses slot 1/1).
+        const r1 = await call("agenthaul_phone_verify", { steps: [{ action: "ui" }], reusePhone: true });
+        expect(r1.data).toMatchObject({ ok: true, pooled: true, machineId: "phone-vm-1" });
+
+        // 2. External process runs `phone pool clear` -> deletes phone-vm-1 and records confirmed deletion.
+        const cleared = await clearPooledPhones(config.phone!, makeCtx(repo));
+        expect(cleared.destroyed).toEqual(["phone-vm-1"]);
+
+        // 3. Next reusePhone call reconciles confirmed external deletion and frees slot 1/1 for phone-vm-2!
+        const r2 = await call("agenthaul_phone_verify", { steps: [{ action: "ui" }], reusePhone: true });
+        expect(r2.isError).toBe(false);
+        expect(r2.data).toMatchObject({ ok: true, pooled: true, machineId: "phone-vm-2" });
+
+        // 4. Mark phone-vm-2 as retiring/expired while still occupying slot 1/1 -> reusePhone retires it first, freeing slot for phone-vm-3!
+        const crit = poolCriteria(config.phone!, makeCtx(repo));
+        const lease2 = claimExplicitPhone("phone-vm-2", crit);
+        const rel2 = releasePooledPhone("phone-vm-2", lease2.leaseId, { retire: true });
+        if (rel2.retiringOwnerId) releaseRetirementClaim("phone-vm-2", rel2.retiringOwnerId);
+        const r3 = await call("agenthaul_phone_verify", { steps: [{ action: "ui" }], reusePhone: true });
+        expect(r3.isError).toBe(false);
+        expect(r3.data).toMatchObject({ ok: true, pooled: true, machineId: "phone-vm-3" });
+        expect(fake.destroyed).toContain("phone-vm-2");
+
+        // 5. Another process removes phone-vm-3 from the pool without deleting the VM (e.g. keepOnFailure).
+        //    Worker shutdown MUST NOT destroy phone-vm-3!
+        removePooledPhone("phone-vm-3", { deleted: false });
+        await client.close();
+        await server.cleanup();
+        expect(fake.destroyed).not.toContain("phone-vm-3");
+      } finally {
+        await client.close().catch(() => {});
+        await server.cleanup().catch(() => {});
+      }
+    });
+  });
+
+  test("staged promotion preserves newly promoted snapshot when post-promotion lookup fails, and phoneUp retries if snapshot ID moved concurrently", async () => {
+    const repo = gitRepo({ "package.json": JSON.stringify({ dependencies: { expo: "~58.0.0" } }) });
+    const fake = fakePhoneProvider();
+    let liveSnap = { id: "snap-old", label: "old-label" };
+    let getShouldFail = false;
+    const removed: string[] = [];
+
+    const store: ImageStore = {
+      async get(slug) {
+        if (getShouldFail) throw new Error("transient lookup outage");
+        return slug === "agenthaul-android" ? liveSnap : undefined;
+      },
+      async save() {},
+      async stage(_machineId, label) {
+        return { id: "snap-staged-new", label };
+      },
+      async promote(snapshotId, _slug, label) {
+        liveSnap = { id: snapshotId, label };
+        getShouldFail = true;
+      },
+      async remove(id) {
+        removed.push(id);
+      },
+    };
+    Object.assign(fake.provider, { images: store });
+
+    // 1. Abort during promotion + failing store.get must NOT delete `snap-staged-new`!
+    const ac = new AbortController();
+    const basePromote = store.promote!;
+    store.promote = async (snapshotId, slug, label, prev) => {
+      ac.abort("cancelled during promote");
+      return basePromote(snapshotId, slug, label, prev);
+    };
+    await expect(
+      ensureImage(
+        { machine: { provider: fake.provider, from: "ubuntu" }, image: { snapshot: "agenthaul-android", label: () => "expected" } },
+        makeCtx(repo),
+        { signal: ac.signal },
+      ),
+    ).rejects.toThrow(/cancelled during promote/);
+    expect(removed).not.toContain("snap-staged-new");
+
+    // 2. phoneUp retries VM create once when a concurrent refresh moved & deleted the initially resolved snapshot ID.
+    getShouldFail = false;
+    liveSnap = { id: "snap-v1", label: "expected" };
+    const { ProviderError } = await import("../src/core/provider.js");
+    const baseCreate = fake.provider.create.bind(fake.provider);
+    let createCalls = 0;
+    const seenFrom: Array<string | undefined> = [];
+    fake.provider.create = async (spec) => {
+      createCalls += 1;
+      seenFrom.push(spec.from);
+      if (createCalls === 1 && spec.from === "snap-v1") {
+        liveSnap = { id: "snap-v2", label: "expected" };
+        throw new ProviderError("Snapshot snap-v1 not found", "not_found", fake.provider.name);
+      }
+      return baseCreate(spec);
+    };
+    const phone = await phoneUp(
+      {
+        machine: { provider: fake.provider, from: "agenthaul-android", lifetimeMinutes: 30 },
+        image: { snapshot: "agenthaul-android", label: () => "expected" },
+      },
+      makeCtx(repo),
+    );
+    expect(seenFrom).toEqual(["snap-v1", "snap-v2"]);
+    await phone.machine.destroy();
   });
 });

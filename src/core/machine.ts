@@ -1,10 +1,10 @@
 import { observer } from "../core/telemetry.js";
 import { randomUUID } from "node:crypto";
-import { raceAbort, raceResource, sleepAbortable, throwIfAborted } from "./abort.js";
+import { raceAbort, sleepAbortable, throwIfAborted } from "./abort.js";
 import type { Provider } from "./provider.js";
 import { exportsFor, quote } from "./shell.js";
 import { log } from "./log.js";
-import { cleanupScript, killScript, LineSplitter, parsePoll, pollScript, startScript } from "./jobs.js";
+import { cleanupScript, killScript, LineSplitter, parsePoll, pollScript, startScript, type JobLeaseFence } from "./jobs.js";
 import {
   consumeActiveSession,
   recordUsageSession,
@@ -63,6 +63,10 @@ export interface JobOptions extends ShOptions {
   name?: string;
   /** Abort polling and kill the remote job process group early. */
   signal?: AbortSignal;
+  /** Optional machine queue lease that fences the remote job so expiry/reassignment stops it. */
+  lease?: JobLeaseFence;
+  /** Called if cancellation happened while remote start was still in flight and could not be confirmed stopped. */
+  onUncleanAbort?: () => void;
 }
 
 export interface JobResult {
@@ -195,18 +199,40 @@ export class Machine {
       return { code, timedOut, stdout: kept.out.join(""), stderr: kept.err.join("") };
     };
 
-    const started = await raceResource(
-      this.provider.exec(this.id, startScript(id, prefix(options) + script), { timeoutMs: quick }),
-      jobSignal,
-      async () => {
-        await this.provider.exec(this.id, killScript(id), { timeoutMs: quick }).catch(() => undefined);
-        await this.provider.exec(this.id, cleanupScript(id), { timeoutMs: quick }).catch(() => undefined);
-      },
-    );
+    const startPromise = this.provider.exec(this.id, startScript(id, prefix(options) + script, options.lease), { timeoutMs: quick });
+    let started;
+    try {
+      started = await raceAbort(startPromise, jobSignal);
+    } catch (error) {
+      if (jobSignal?.aborted) {
+        let settled = false;
+        const stopStarted = async (res: { code: number | null }) => {
+          settled = true;
+          if (res.code === 0) {
+            await this.provider.exec(this.id, killScript(id), { timeoutMs: quick }).catch(() => undefined);
+          }
+          await this.provider.exec(this.id, cleanupScript(id), { timeoutMs: quick }).catch(() => undefined);
+        };
+        try {
+          await raceAbort(startPromise.then(stopStarted, () => { settled = true; }), AbortSignal.timeout(Math.min(quick, 5_000)));
+        } catch {
+          if (!settled) {
+            options.onUncleanAbort?.();
+            void startPromise.then(stopStarted, () => undefined);
+          }
+        }
+      }
+      throw error;
+    }
     if (started.code !== 0) throw new Error(`Could not start a job on ${this.id}: ${(started.stderr || started.stdout).trim().slice(-500)}`);
 
+    let killPromise: Promise<unknown> | undefined;
+    const ensureKilled = () => {
+      killPromise ??= this.provider.exec(this.id, killScript(id), { timeoutMs: quick }).catch(() => undefined);
+      return killPromise;
+    };
     const abort = () => {
-      void this.provider.exec(this.id, killScript(id), { timeoutMs: quick }).catch(() => undefined);
+      void ensureKilled();
     };
     if (jobSignal?.aborted) abort();
     else jobSignal?.addEventListener("abort", abort, { once: true });
@@ -217,12 +243,12 @@ export class Machine {
     try {
       for (;;) {
         if (jobSignal?.aborted) {
-          await this.provider.exec(this.id, killScript(id), { timeoutMs: quick }).catch(() => undefined);
+          await ensureKilled();
           throwIfAborted(jobSignal);
         }
         const left = deadline - Date.now();
         if (left <= 0) {
-          await this.provider.exec(this.id, killScript(id), { timeoutMs: quick }).catch(() => undefined);
+          await ensureKilled();
           await this.#drain(id, offsets, out, err, keep);
           return result(null, true);
         }
@@ -238,7 +264,7 @@ export class Machine {
           failures = 0;
         } catch (error) {
           if (jobSignal?.aborted) {
-            await this.provider.exec(this.id, killScript(id), { timeoutMs: quick }).catch(() => undefined);
+            await ensureKilled();
             throw error;
           }
           // A flaky connection or a busy control plane: the job keeps running, so poll again.
@@ -257,6 +283,9 @@ export class Machine {
       }
     } finally {
       jobSignal?.removeEventListener("abort", abort);
+      if (jobSignal?.aborted || killPromise) {
+        await ensureKilled();
+      }
       await this.provider.exec(this.id, cleanupScript(id), { timeoutMs: quick }).catch(() => undefined);
     }
   }
