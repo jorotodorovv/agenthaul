@@ -1,16 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
-import type { Ctx, PhoneConfig } from "../../config.js";
-import { isDatabase } from "../../core/database.js";
-import { errorMessage } from "../../core/json.js";
-import { log } from "../../core/log.js";
-import { attach } from "../../core/machine.js";
-import { runLocal } from "../../core/proc.js";
-import { isNotFound } from "../../core/provider.js";
-import { openLedger, resolveLedgerPath } from "../../core/usage.js";
-import { normalizeExpoSdk } from "./expo.js";
-import { phoneDefaults } from "./index.js";
+import { type Ctx, errorMessage, log, attach, runLocal, isNotFound } from "../host.js";
+import type { PhoneConfig } from "../config.js";
+import { mutatePool, removePooledPhone } from "../store/pool.js";
+import { resolvePhoneDbPath } from "../store/ledger.js";
+import type { PoolCriteria, PooledPhone, PoolStoreOptions } from "./types.js";
 
 const DEFAULT_REUSE_MAX_LIFETIME_MINUTES = 45;
 const DEFAULT_REUSE_IDLE_TIMEOUT_MINUTES = 15;
@@ -18,48 +13,6 @@ const DEFAULT_REUSE_MAX_REUSES = 10;
 const MIN_REMAINING_LIFETIME_MS = 5 * 60_000;
 export const PROJECT_LABEL = "agenthaul_project";
 export const REUSABLE_LABEL = "agenthaul_reusable";
-
-export interface PooledPhone {
-  machineId: string;
-  projectKey: string;
-  scope: string;
-  provider: string;
-  avd: string;
-  snapshotSlug: string;
-  expoSdk: string;
-  createdAt: string;
-  expiresAt: string;
-  lastUsedAt: string;
-  idleTimeoutMs: number;
-  maxReuses: number;
-  reuseCount: number;
-  managed: boolean;
-  /** Unique ID for this specific pool registration (guards against machineId reuse across claims). */
-  instanceId?: string;
-  /** True once marked for retirement; excluded from reuse and kept discoverable until destruction is confirmed. */
-  retiring?: boolean;
-  /** Exclusive destruction claim token held while a cleanup operation is destroying this retired phone. */
-  retiringOwnerId?: string;
-  /** OS PID of the active destruction owner (reclaimed if that process dies before finishing). */
-  retiringOwnerPid?: number;
-  leaseId?: string;
-  leasePid?: number;
-  leaseAcquiredAt?: string;
-}
-
-export interface PoolCriteria {
-  projectKey: string;
-  scope: string;
-  provider: string;
-  avd: string;
-  snapshotSlug: string;
-  expoSdk: string;
-}
-
-export interface PoolStoreOptions {
-  ledgerPath?: string;
-  now?: () => number;
-}
 
 function isProcessAlive(pid: number | undefined): boolean {
   if (!pid || !Number.isSafeInteger(pid) || pid <= 0) return false;
@@ -102,21 +55,6 @@ export function projectIsolationKey(root: string): string {
   return createHash("sha256").update(basis).digest("hex").slice(0, 16);
 }
 
-/** Build the compatibility fingerprint for pooling reusable phones, matching `phoneUp`'s source precedence. */
-export function poolCriteria(config: PhoneConfig, ctx: Ctx, scope = "default"): PoolCriteria {
-  const { avd } = phoneDefaults(config);
-  const expo = normalizeExpoSdk(config.expoGo?.sdk(ctx));
-  const explicitFrom = "from" in config.machine ? config.machine.from : undefined;
-  return {
-    projectKey: projectIsolationKey(ctx.root),
-    scope: scope.trim() || "default",
-    provider: config.machine.provider.name,
-    avd,
-    snapshotSlug: explicitFrom ?? config.image?.snapshot ?? "",
-    expoSdk: expo?.major ?? "",
-  };
-}
-
 /** Bounded reuse limits derived from `phone` config with safe caps. */
 export function reuseBounds(config: PhoneConfig): {
   lifetimeMinutes: number;
@@ -129,73 +67,6 @@ export function reuseBounds(config: PhoneConfig): {
   const idleTimeoutMs = Math.round((config.reuse?.idleTimeoutMinutes ?? DEFAULT_REUSE_IDLE_TIMEOUT_MINUTES) * 60_000);
   const maxReuses = config.reuse?.maxReuses ?? DEFAULT_REUSE_MAX_REUSES;
   return { lifetimeMinutes, idleTimeoutMs, maxReuses };
-}
-
-/**
- * Resolve the shared SQLite database path backing reusable phone leases.
- * JSONL usage ledgers map to `<ledger>.db` (matching HTTP MCP daemon workers) so all processes
- * share one kernel-locked SQLite database with `BEGIN IMMEDIATE` transactions.
- */
-function resolvePoolDbPath(ledgerOverride?: string): string | undefined {
-  const ledger = ledgerOverride !== undefined ? ledgerOverride : resolveLedgerPath();
-  if (!ledger) return undefined;
-  return isDatabase(ledger) ? ledger : `${ledger}.db`;
-}
-
-function requirePoolDbPath(ledgerOverride?: string): string {
-  const path = resolvePoolDbPath(ledgerOverride);
-  if (!path) {
-    throw new Error(
-      "Phone reuse requires a persistent local ledger for cross-process exclusion. Re-enable AGENTHAUL_USAGE_LEDGER or omit --reuse-phone / --phone.",
-    );
-  }
-  return path;
-}
-
-function ensureTable(path: string) {
-  const db = openLedger(path);
-  db.exec(`CREATE TABLE IF NOT EXISTS reusable_phones (
-    machine_id TEXT PRIMARY KEY,
-    record TEXT NOT NULL
-  )`);
-  db.exec(`CREATE TABLE IF NOT EXISTS deleted_phones (
-    machine_id TEXT PRIMARY KEY,
-    deleted_at INTEGER NOT NULL
-  )`);
-  return db;
-}
-
-function mutatePool<T>(
-  options: PoolStoreOptions,
-  fn: (entries: Map<string, PooledPhone>) => { result: T; changed: boolean },
-  requirePersistent = true,
-): T {
-  const dbPath = requirePersistent ? requirePoolDbPath(options.ledgerPath) : resolvePoolDbPath(options.ledgerPath);
-  if (!dbPath) {
-    return fn(new Map<string, PooledPhone>()).result;
-  }
-  const db = ensureTable(dbPath);
-  return db.transaction(() => {
-    const entries = new Map<string, PooledPhone>();
-    for (const row of db.all<{ machine_id: string; record: string }>("SELECT machine_id, record FROM reusable_phones")) {
-      try {
-        entries.set(row.machine_id, JSON.parse(row.record) as PooledPhone);
-      } catch {
-        db.run("DELETE FROM reusable_phones WHERE machine_id=?", row.machine_id);
-      }
-    }
-    const beforeIds = new Set(entries.keys());
-    const { result, changed } = fn(entries);
-    if (changed) {
-      for (const id of beforeIds) {
-        if (!entries.has(id)) db.run("DELETE FROM reusable_phones WHERE machine_id=?", id);
-      }
-      for (const [id, entry] of entries) {
-        db.run("INSERT OR REPLACE INTO reusable_phones(machine_id, record) VALUES(?,?)", id, JSON.stringify(entry));
-      }
-    }
-    return result;
-  });
 }
 
 function isExpiredEntry(entry: PooledPhone, nowMs: number): boolean {
@@ -462,27 +333,10 @@ export function registerPooledPhone(
     leasePid: process.pid,
     leaseAcquiredAt: nowIso,
   };
-  const dbPath = requirePoolDbPath(options.ledgerPath);
-  const db = ensureTable(dbPath);
-  db.transaction(() => {
-    const entries = new Map<string, PooledPhone>();
-    for (const row of db.all<{ machine_id: string; record: string }>("SELECT machine_id, record FROM reusable_phones")) {
-      try {
-        entries.set(row.machine_id, JSON.parse(row.record) as PooledPhone);
-      } catch {
-        db.run("DELETE FROM reusable_phones WHERE machine_id=?", row.machine_id);
-      }
-    }
-    const beforeIds = new Set(entries.keys());
+  mutatePool(options, (entries) => {
     reclaimDeadLeases(entries);
     entries.set(machineId, entry);
-    for (const id of beforeIds) {
-      if (!entries.has(id)) db.run("DELETE FROM reusable_phones WHERE machine_id=?", id);
-    }
-    for (const [id, item] of entries) {
-      db.run("INSERT OR REPLACE INTO reusable_phones(machine_id, record) VALUES(?,?)", id, JSON.stringify(item));
-    }
-    db.run("DELETE FROM deleted_phones WHERE machine_id=?", machineId);
+    return { result: undefined, changed: true, registeredId: machineId };
   });
   return { entry: { ...entry }, leaseId };
 }
@@ -540,7 +394,7 @@ export function releaseRetirementClaim(
   retiringOwnerId: string,
   options: PoolStoreOptions = {},
 ): void {
-  const dbPath = resolvePoolDbPath(options.ledgerPath);
+  const dbPath = resolvePhoneDbPath(options.ledgerPath);
   if (!dbPath || !existsSync(dbPath)) return;
   mutatePool(options, (entries) => {
     const entry = entries.get(machineId);
@@ -561,7 +415,7 @@ export function claimIdleForRetirement(
   machineId: string,
   options: PoolStoreOptions & { requireExisting?: boolean } = {},
 ): { claimed: boolean; wasPooled: boolean; retiringOwnerId?: string } {
-  const dbPath = resolvePoolDbPath(options.ledgerPath);
+  const dbPath = resolvePhoneDbPath(options.ledgerPath);
   if (!dbPath || !existsSync(dbPath)) return { claimed: !options.requireExisting, wasPooled: false };
   const ownerId = randomUUID();
   return mutatePool<{ claimed: boolean; wasPooled: boolean; retiringOwnerId?: string }>(options, (entries) => {
@@ -575,65 +429,12 @@ export function claimIdleForRetirement(
   }, false);
 }
 
-/**
- * Remove a phone from the reuse pool. When `retiringOwnerId` is provided, only deletes the row if
- * that owner still holds the destruction claim (preventing a delayed cleanup from removing a
- * replacement acquisition). Records a deletion tombstone unless `deleted: false` (e.g. `--keep-on-failure`).
- */
-export function removePooledPhone(
-  machineId: string,
-  options: PoolStoreOptions & { retiringOwnerId?: string; deleted?: boolean } = {},
-): boolean {
-  const dbPath = resolvePoolDbPath(options.ledgerPath);
-  if (!dbPath || !existsSync(dbPath)) return false;
-  const nowMs = (options.now ?? Date.now)();
-  const db = ensureTable(dbPath);
-  return db.transaction(() => {
-    const row = db.get<{ record: string }>("SELECT record FROM reusable_phones WHERE machine_id=?", machineId);
-    let existed = false;
-    if (row) {
-      let allowDelete = true;
-      if (options.retiringOwnerId !== undefined) {
-        try {
-          const parsed = JSON.parse(row.record) as PooledPhone;
-          if (parsed.retiringOwnerId !== options.retiringOwnerId) allowDelete = false;
-        } catch {
-          allowDelete = true;
-        }
-      }
-      if (!allowDelete) return false;
-      db.run("DELETE FROM reusable_phones WHERE machine_id=?", machineId);
-      existed = true;
-    }
-    if (options.deleted !== false) {
-      // Retain deletion tombstones until the same machine_id is re-registered so idle workers can
-      // reconcile external deletions regardless of how long they remained idle or how many later
-      // deletions occurred.
-      db.run("INSERT OR REPLACE INTO deleted_phones(machine_id, deleted_at) VALUES(?,?)", machineId, nowMs);
-    }
-    return existed;
-  });
-}
-
-/** True when `machineId` is absent from the pool and has a confirmed deletion tombstone in the shared ledger. */
-export function wasPooledPhoneDeleted(machineId: string, options: PoolStoreOptions = {}): boolean {
-  const dbPath = resolvePoolDbPath(options.ledgerPath);
-  if (!dbPath || !existsSync(dbPath)) return false;
-  const db = ensureTable(dbPath);
-  return db.transaction(() => {
-    const live = db.get<{ machine_id: string }>("SELECT machine_id FROM reusable_phones WHERE machine_id=?", machineId);
-    if (live) return false;
-    const tombstone = db.get<{ machine_id: string }>("SELECT machine_id FROM deleted_phones WHERE machine_id=?", machineId);
-    return Boolean(tombstone);
-  });
-}
-
 /** List pooled reusable phones (optionally filtered by project/provider/scope). */
 export function listPooledPhones(
   filter: Partial<Pick<PoolCriteria, "projectKey" | "provider" | "scope">> = {},
   options: PoolStoreOptions = {},
 ): Array<PooledPhone & { status: "idle" | "in-use" | "expired" | "retiring" }> {
-  const dbPath = resolvePoolDbPath(options.ledgerPath);
+  const dbPath = resolvePhoneDbPath(options.ledgerPath);
   if (!dbPath || !existsSync(dbPath)) return [];
   const nowMs = (options.now ?? Date.now)();
   return mutatePool(options, (entries) => {
@@ -707,7 +508,7 @@ export async function clearPooledPhones(
 ): Promise<{ destroyed: string[]; skippedBusy: string[]; errors: string[] }> {
   const projectKey = projectIsolationKey(ctx.root);
   const providerName = config.machine.provider.name;
-  const dbPath = resolvePoolDbPath(options.ledgerPath);
+  const dbPath = resolvePhoneDbPath(options.ledgerPath);
   if (!dbPath || !existsSync(dbPath)) {
     return { destroyed: [], skippedBusy: [], errors: [] };
   }

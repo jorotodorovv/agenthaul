@@ -18,10 +18,9 @@ import { setTrust } from "./mcp/workspace.js";
 import { runCheck } from "./presets/check.js";
 import { runRemote } from "./presets/run.js";
 import { iosCheck, iosExec, iosInit, iosRun } from "./presets/ios.js";
-import { phoneAt, phoneUp } from "./presets/phone/index.js";
-import { ensureImage } from "./presets/phone/image.js";
-import { clearPooledPhones, listPooledPhones, projectIsolationKey, removePooledPhone } from "./presets/phone/pool.js";
-import { phoneVerify } from "./presets/phone/verify.js";
+import {
+  clearPooledPhones, ensureImage, listPooledPhones, phoneAt, phoneUp, phoneVerify, projectIsolationKey, removePooledPhone,
+} from "./phone/index.js";
 import { localSink } from "./sinks/index.js";
 import { jobSummary, markdownTable, parseArtifactArg, publishPrReport, upload } from "./reporters/index.js";
 
@@ -343,7 +342,7 @@ async function phone(config: AgenthaulConfig, ctx: Ctx, args: Parsed, argv: read
         return r.code ?? 1;
       }
       case "logcat": {
-        const r = await p.logcat(args.flags.get("fail-on") ?? []);
+        const r = await p.readLogs(args.flags.get("fail-on") ?? []);
         process.stdout.write(r.text);
         if (r.hits.length) {
           log(`Found ${r.hits.length} line(s) matching --fail-on.`);
@@ -358,7 +357,7 @@ async function phone(config: AgenthaulConfig, ctx: Ctx, args: Parsed, argv: read
         return r.code ?? 1;
       }
       case "expo-go":
-        await p.ensureExpoGo();
+        await p.installConfiguredApp();
         return 0;
       default:
         throw new Error(`Unknown phone command: ${sub ?? "(none)"}. Run \`agenthaul help\`.`);

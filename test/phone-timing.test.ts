@@ -1,10 +1,10 @@
+import { phoneVerify } from "../src/phone/index.js";
 import { describe, expect, test } from "bun:test";
 import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { makeCtx } from "../src/config.js";
 import { withUsageLedger } from "../src/core/usage.js";
-import { bootOutcome, waitScript } from "../src/presets/phone/boot.js";
-import { phoneVerify } from "../src/presets/phone/verify.js";
+import { bootOutcome, waitScript } from "../src/phone/android/boot.js";
 import { bashAt, fakePhoneProvider, tempDir } from "./helpers.js";
 
 function timings(dir: string) {

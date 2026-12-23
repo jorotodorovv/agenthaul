@@ -1,6 +1,6 @@
 import type * as SDK from "./sdk.js";
 import type { AgenthaulConfig, IosConfig, PhoneConfig } from "./config.js";
-import { phoneAt } from "./presets/phone/index.js";
+import { phoneAt } from "./phone/index.js";
 import { githubBranchSink, githubPrArtifactSink, localSink, s3Sink } from "./sinks/index.js";
 import { githubActions } from "./runners/github-actions.js";
 import { codemagic } from "./runners/codemagic.js";

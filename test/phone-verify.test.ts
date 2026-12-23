@@ -5,8 +5,7 @@ import { pathToFileURL } from "node:url";
 import { main, parseKeyValueArgs } from "../src/cli.js";
 import { makeCtx, validateConfig, type AgenthaulConfig, type PhoneConfig } from "../src/config.js";
 import { Machine } from "../src/core/machine.js";
-import { Phone, phoneUp } from "../src/presets/phone/index.js";
-import { phoneVerify } from "../src/presets/phone/verify.js";
+import { Phone, phoneUp, phoneVerify } from "../src/phone/index.js";
 import { githubPrArtifactSink, localSink } from "../src/sinks/index.js";
 import { FAKE_PNG, fakePhoneProvider, tempDir } from "./helpers.js";
 

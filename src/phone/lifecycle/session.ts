@@ -1,0 +1,128 @@
+import {
+  type Ctx,
+  raceAbort,
+  raceResource,
+  throwIfAborted,
+  errorMessage,
+  acquire,
+  attach,
+  isPersistent,
+  type Machine,
+  isNotFound,
+  log,
+} from "../host.js";
+import type { PhoneConfig } from "../config.js";
+import { PROJECT_LABEL, projectIsolationKey } from "../pool/ledger.js";
+import { timed } from "../timing/stages.js";
+import type { DevicePlatform, MobileDevice } from "../platform.js";
+import type { PhoneUpOptions } from "../types.js";
+
+export async function startDevice<D extends MobileDevice>(
+  platform: DevicePlatform<D>,
+  config: PhoneConfig,
+  ctx: Ctx,
+  options: PhoneUpOptions,
+): Promise<D> {
+  const { signal, onMachine } = options;
+  throwIfAborted(signal);
+  if (isPersistent(config.machine)) throw new Error("The phone needs an ephemeral machine spec (from + lifetimeMinutes).");
+  const explicitFrom = config.machine.from;
+  const usesConfiguredImage = Boolean(config.image && (!explicitFrom || explicitFrom === config.image.snapshot));
+  let resolvedSnapshot: { id: string; label: string } | undefined;
+  if (usesConfiguredImage && config.image) {
+    resolvedSnapshot = await platform.ensureImage(config, ctx, {
+      onlyIfStale: true,
+      auto: config.image.autoRebuild ?? false,
+      ...(signal !== undefined ? { signal } : {}),
+      ...(onMachine !== undefined ? { onMachine } : {}),
+    });
+  }
+  // Boot directly from the resolved immutable snapshot ID when using `config.image` so health
+  // accounting always matches the exact snapshot booted (even if the slug moves or rollback failed).
+  // If a concurrent refresh replaced and deleted that ID before VM creation, re-resolve once.
+  const lifetimeMinutes = options.lifetimeMinutes ?? config.machine.lifetimeMinutes ?? 60;
+  const labels = {
+    ...config.machine.labels,
+    [PROJECT_LABEL]: projectIsolationKey(ctx.root),
+    ...options.labels,
+  };
+  const makeSpec = (from: string | undefined) => ({
+    ...config.machine,
+    ...(from !== undefined ? { from } : {}),
+    labels,
+    lifetimeMinutes,
+  });
+  const initialFrom = usesConfiguredImage
+    ? (resolvedSnapshot?.id ?? config.image?.snapshot)
+    : explicitFrom;
+  let machine: Machine;
+  try {
+    machine = await raceResource(
+      timed("VM create", () => acquire(makeSpec(initialFrom), "phone")),
+      signal,
+      (m) => m.destroy(),
+    );
+  } catch (error) {
+    const store = config.machine.provider.images;
+    if (signal?.aborted || !usesConfiguredImage || !resolvedSnapshot || !config.image || !store || !isNotFound(error)) {
+      throw error;
+    }
+    const refreshed = await raceAbort(store.get(config.image.snapshot), signal).catch(() => undefined);
+    if (!refreshed || refreshed.id === resolvedSnapshot.id) throw error;
+    log(`Phone image ${config.image.snapshot} moved from ${resolvedSnapshot.id} to ${refreshed.id} during startup; retrying VM create.`);
+    resolvedSnapshot = refreshed;
+    machine = await raceResource(
+      timed("VM create", () => acquire(makeSpec(refreshed.id), "phone")),
+      signal,
+      (m) => m.destroy(),
+    );
+  }
+  onMachine?.(machine);
+  try {
+    const phone = platform.create(machine, config, ctx);
+    await phone.boot(signal, {
+      ...(usesConfiguredImage && resolvedSnapshot && config.image?.snapshot
+        ? { snapshotId: resolvedSnapshot.id, snapshotSlug: config.image.snapshot }
+        : {}),
+    });
+    throwIfAborted(signal);
+    await raceAbort(phone.installConfiguredApp(), signal);
+    await prepareDevice(platform, config, phone, ctx, options);
+    throwIfAborted(signal);
+    return phone;
+  } catch (error) {
+    try {
+      await timed("cleanup", () => machine.destroy());
+    } catch (destroyError) {
+      log(
+        `WARNING: Failed to destroy phone VM ${machine.id} after startup failure: ${errorMessage(destroyError)}. Run \`agenthaul phone down ${machine.id}\` or \`agenthaul reap\`.`,
+      );
+    }
+    throw error;
+  }
+}
+
+export async function attachDevice<D extends MobileDevice>(
+  platform: DevicePlatform<D>,
+  config: PhoneConfig,
+  ctx: Ctx,
+  id: string,
+): Promise<D> {
+  return platform.create(await attach(config.machine.provider, id, { purpose: "phone" }), config, ctx);
+}
+
+export async function prepareDevice<D extends MobileDevice>(
+  platform: DevicePlatform<D>,
+  config: PhoneConfig,
+  phone: D,
+  ctx: Ctx,
+  { signal, skipPrepare, args }: PhoneUpOptions,
+): Promise<void> {
+  if (!config.prepare || skipPrepare) return;
+  throwIfAborted(signal);
+  log("Running phone.prepare...");
+  await raceAbort(
+    timed("prepare", () => platform.prepare(config, phone, { ...ctx, ...(args !== undefined ? { args } : {}) })),
+    signal,
+  );
+}

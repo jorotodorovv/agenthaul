@@ -1,32 +1,46 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import type { AgenthaulConfig, Ctx, PhoneConfig } from "../../config.js";
-import { raceAbort, raceResource, throwIfAborted } from "../../core/abort.js";
-import { errorMessage } from "../../core/json.js";
-import { log } from "../../core/log.js";
-import type { Machine } from "../../core/machine.js";
-import { isNotFound } from "../../core/provider.js";
-import { jobSummary, markdownTable, publishPrReport, upload, type Artifact, type Published } from "../../reporters/index.js";
-import { localSink, type Sink } from "../../sinks/index.js";
+import {
+  type AgenthaulConfig,
+  type Ctx,
+  raceAbort,
+  raceResource,
+  throwIfAborted,
+  errorMessage,
+  log,
+  type Machine,
+  isNotFound,
+  jobSummary,
+  markdownTable,
+  publishPrReport,
+  upload,
+  type Artifact,
+  type Published,
+  localSink,
+  type Sink,
+} from "../host.js";
+import type { PhoneConfig } from "../config.js";
 import {
   claimExplicitPhone,
   claimPooledPhone,
   destroyRetiredPhones,
-  poolCriteria,
   PROJECT_LABEL,
   registerPooledPhone,
   releasePooledPhone,
   releaseRetirementClaim,
-  removePooledPhone,
   REUSABLE_LABEL,
   reuseBounds,
-  type PooledPhone,
-} from "./pool.js";
-import { phoneProgress, timed, timeVerification } from "./timing.js";
-import { phoneAt, phoneUp, type Phone, type PhoneActResult, type PhoneActStep, type PhoneShot } from "./index.js";
+} from "./ledger.js";
+import { removePooledPhone } from "../store/pool.js";
+import type { PooledPhone } from "./types.js";
+import { phoneProgress, timed } from "../timing/stages.js";
+import type { DevicePlatform, MobileDevice } from "../platform.js";
+import { attachDevice, prepareDevice, startDevice } from "../lifecycle/session.js";
+import type { Phone } from "../android/device.js";
+import type { PhoneActResult, PhoneActStep, PhoneShot } from "../types.js";
 
-export interface PhoneVerifyOptions {
+export interface PhoneVerifyOptions<D extends MobileDevice = Phone> {
   /** Maestro flow file or directory (relative to repo root). */
   flow?: string;
   /** Optional batched `phone.act` steps to execute before Maestro (or standalone when `flow` is omitted). */
@@ -66,7 +80,7 @@ export interface PhoneVerifyOptions {
   /** Called as soon as an ephemeral machine is acquired so callers can track it for shutdown cleanup. */
   onMachine?: (machine: Machine) => void;
   /** Internal hook for MCP workers to reuse an already-tracked Phone instance by ID. */
-  resolveTrackedPhone?: (id: string) => Phone | undefined;
+  resolveTrackedPhone?: (id: string) => D | undefined;
   /** Internal hook invoked right before booting a new VM when pool reuse falls back to a fresh boot. */
   onBeforeBoot?: () => void;
   /** Internal hook invoked whenever verification confirms a VM was destroyed (even before throwing). */
@@ -109,25 +123,8 @@ function resolvePhoneAndSinks(
   return { phoneConfig: config.phone, sinks: optionsSinks ?? config.sinks };
 }
 
-/**
- * Atomic phone verification flow:
- * `phoneUp` (or opt-in healthy phone reuse + state reset) -> `prepare` -> `act` / `maestro` ->
- * `logcat` (`failOn`) -> `publish` (when `pr` or `sink` is set and screenshots exist) ->
- * cleanup in `finally` (destroying disposable VMs, or resetting & releasing healthy pooled phones).
- */
-export async function phoneVerify(
-  config: PhoneConfig | AgenthaulConfig,
-  ctx: Ctx,
-  options: PhoneVerifyOptions = {},
-): Promise<PhoneVerifyResult> {
-  return timeVerification(options.onProgress, async (runId) => ({
-    ...await verify(config, ctx, options),
-    runId,
-  }));
-}
-
-interface AcquiredPhone {
-  phone: Phone;
+interface AcquiredPhone<D extends MobileDevice> {
+  phone: D;
   reused: boolean;
   pooled: boolean;
   explicit: boolean;
@@ -136,18 +133,19 @@ interface AcquiredPhone {
   tracked: boolean;
 }
 
-async function acquireForVerify(
+async function acquireForVerify<D extends MobileDevice>(
+  platform: DevicePlatform<D>,
   phoneConfig: PhoneConfig,
   ctx: Ctx,
-  options: PhoneVerifyOptions,
-): Promise<AcquiredPhone> {
+  options: PhoneVerifyOptions<D>,
+): Promise<AcquiredPhone<D>> {
   const { signal, onMachine, phoneId, reusePhone, keepPhone, reuseScope, resolveTrackedPhone } = options;
   const wantPool = Boolean(reusePhone || keepPhone);
 
   // Default disposable flow: boot a fresh VM (including prepare), destroy when done.
   if (!phoneId && !wantPool) {
     phoneProgress("Booting cloud phone...");
-    const phone = await phoneUp(phoneConfig, ctx, {
+    const phone = await startDevice(platform, phoneConfig, ctx, {
       ...(options.skipPrepare !== undefined ? { skipPrepare: options.skipPrepare } : {}),
       ...(options.args !== undefined ? { args: options.args } : {}),
       ...(signal !== undefined ? { signal } : {}),
@@ -156,7 +154,7 @@ async function acquireForVerify(
     return { phone, reused: false, pooled: false, explicit: false, tracked: false };
   }
 
-  const criteria = poolCriteria(phoneConfig, ctx, reuseScope ?? "default");
+  const criteria = platform.poolCriteria(phoneConfig, ctx, reuseScope ?? "default");
   const bounds = reuseBounds(phoneConfig);
 
   // Explicit phoneId reuse: require an existing managed pool record in this shared ledger,
@@ -164,14 +162,14 @@ async function acquireForVerify(
   if (phoneId) {
     const existingTracked = resolveTrackedPhone?.(phoneId);
     const claimed = await timed("phone reuse", () => claimExplicitPhone(phoneId, criteria), () => ({ reason: "reused" }));
-    let phone: Phone | undefined;
+    let phone: D | undefined;
     let tracked = false;
     try {
       if (existingTracked) {
         phone = existingTracked;
         tracked = true;
       } else {
-        phone = await raceResource(phoneAt(phoneConfig, ctx, phoneId), signal, (p) => p.machine.close());
+        phone = await raceResource(attachDevice(platform, phoneConfig, ctx, phoneId), signal, (p) => p.machine.close());
       }
       const currentPhone = phone;
       const health = await raceAbort(
@@ -182,7 +180,7 @@ async function acquireForVerify(
         throw new Error(`Phone ${phoneId} is unhealthy (${health.reason ?? "unknown"}) and cannot be reused.`);
       }
       await raceAbort(timed("phone reset", () => currentPhone.resetState()), signal);
-      await raceAbort(currentPhone.ensureExpoGo(), signal);
+      await raceAbort(currentPhone.installConfiguredApp(), signal);
       return {
         phone: currentPhone,
         reused: true,
@@ -237,7 +235,7 @@ async function acquireForVerify(
       if (!claimed) break;
 
       const candidateId = claimed.entry.machineId;
-      let phone: Phone | undefined;
+      let phone: D | undefined;
       let tracked = false;
       const retireCandidate = async () => {
         const released = releasePooledPhone(candidateId, claimed.leaseId, { retire: true });
@@ -273,7 +271,7 @@ async function acquireForVerify(
           phone = existing;
           tracked = true;
         } else {
-          phone = await raceResource(phoneAt(phoneConfig, ctx, candidateId), signal, (p) => p.machine.close());
+          phone = await raceResource(attachDevice(platform, phoneConfig, ctx, candidateId), signal, (p) => p.machine.close());
         }
         const currentPhone = phone;
         const health = await raceAbort(
@@ -286,7 +284,7 @@ async function acquireForVerify(
           continue;
         }
         await raceAbort(timed("phone reset", () => currentPhone.resetState()), signal);
-        await raceAbort(currentPhone.ensureExpoGo(), signal);
+        await raceAbort(currentPhone.installConfiguredApp(), signal);
         await timed("phone reuse", () => Promise.resolve(), () => ({ reason: "reused" }));
         return {
           phone: currentPhone,
@@ -312,7 +310,7 @@ async function acquireForVerify(
   options.onBeforeBoot?.();
   phoneProgress("Booting reusable cloud phone...");
   await timed("phone reuse", () => Promise.resolve(), () => ({ reason: "booted" }));
-  const phone = await phoneUp(phoneConfig, ctx, {
+  const phone = await startDevice(platform, phoneConfig, ctx, {
     skipPrepare: true,
     lifetimeMinutes: bounds.lifetimeMinutes,
     labels: {
@@ -349,7 +347,12 @@ async function acquireForVerify(
   };
 }
 
-async function verify(config: PhoneConfig | AgenthaulConfig, ctx: Ctx, options: PhoneVerifyOptions): Promise<PhoneVerifyResult> {
+export async function verifyDevice<D extends MobileDevice>(
+  platform: DevicePlatform<D>,
+  config: PhoneConfig | AgenthaulConfig,
+  ctx: Ctx,
+  options: PhoneVerifyOptions<D>,
+): Promise<PhoneVerifyResult> {
   const { signal } = options;
   throwIfAborted(signal);
   const { phoneConfig, sinks } = resolvePhoneAndSinks(config, options.sinks);
@@ -365,7 +368,7 @@ async function verify(config: PhoneConfig | AgenthaulConfig, ctx: Ctx, options: 
   const outDir = options.out ? resolve(options.out) : mkdtempSync(join(tmpdir(), "agenthaul-phone-verify-"));
   mkdirSync(outDir, { recursive: true });
 
-  const acquired = await acquireForVerify(phoneConfig, ctx, options);
+  const acquired = await acquireForVerify(platform, phoneConfig, ctx, options);
   const { phone, reused, explicit, tracked } = acquired;
   phoneProgress(`Phone ready (${phone.machine.id}${reused ? ", reused" : ""})`);
 
@@ -377,19 +380,8 @@ async function verify(config: PhoneConfig | AgenthaulConfig, ctx: Ctx, options: 
 
   try {
     // Reused or newly pooled phones skipped `prepare` during acquisition so state resets happen first.
-    const prepare = phoneConfig.prepare;
-    if ((acquired.pooled || explicit) && prepare && !options.skipPrepare) {
-      throwIfAborted(signal);
-      log("Running phone.prepare...");
-      await raceAbort(
-        timed("prepare", () =>
-          prepare(phone, {
-            ...ctx,
-            ...(options.args !== undefined ? { args: options.args } : {}),
-          }),
-        ),
-        signal,
-      );
+    if (acquired.pooled || explicit) {
+      await prepareDevice(platform, phoneConfig, phone, ctx, options);
     }
 
     let ok = true;
@@ -441,7 +433,7 @@ async function verify(config: PhoneConfig | AgenthaulConfig, ctx: Ctx, options: 
     if (options.failOn?.length) {
       throwIfAborted(signal);
       phoneProgress("Checking React Native logcat...");
-      logcat = await raceAbort(timed("logcat", () => phone.logcat(options.failOn), (r) => ({ failed: r.hits.length > 0 })), signal);
+      logcat = await raceAbort(timed("logcat", () => phone.readLogs(options.failOn), (r) => ({ failed: r.hits.length > 0 })), signal);
       if (logcat.hits.length) {
         ok = false;
         errors.push(`Found ${logcat.hits.length} logcat line(s) matching failOn.`);
