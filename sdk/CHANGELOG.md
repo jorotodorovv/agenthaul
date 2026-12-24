@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.2](https://github.com/jorotodorovv/agenthaul/compare/sdk-v0.1.1...sdk-v0.1.2) (2026-12-24)
+
+
+### Features
+
+* **phone:** harden Quick Boot, validated snapshots, offline Expo Go cache, and opt-in phone reuse ([d0f9af9](https://github.com/jorotodorovv/agenthaul/commit/d0f9af9893b9b649af85fcd20efe1dd9d09fa5b7))
+
 ## [0.1.1](https://github.com/jorotodorovv/agenthaul/compare/sdk-v0.1.0...sdk-v0.1.1) (2026-12-21)
 
 
