@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.4.3](https://github.com/jorotodorovv/agenthaul/compare/v0.4.2...v0.4.3) (2026-12-24)
+
+
+### Features
+
+* **phone:** harden Quick Boot, validated snapshots, offline Expo Go cache, and opt-in phone reuse ([d0f9af9](https://github.com/jorotodorovv/agenthaul/commit/d0f9af9893b9b649af85fcd20efe1dd9d09fa5b7))
+
+
+### Bug Fixes
+
+* **lease:** heartbeat machine leases, abort queued waiters cleanly, and surface queue progress ([c4faf90](https://github.com/jorotodorovv/agenthaul/commit/c4faf908c591b031e2e7d4c206a1057fe47e420f))
+* **lease:** run lease commands within provider exec cap and deflake queue tests ([07b8906](https://github.com/jorotodorovv/agenthaul/commit/07b89063559e7f8dc828fd715c6a5a0d583b977e))
+* **phone,lease:** address second CodeRabbit review findings ([cc6f175](https://github.com/jorotodorovv/agenthaul/commit/cc6f175f442a388974f9506bec2ddf04032adf74))
+* **phone,lease:** retain fencing for background children, persist tombstones, check expo cache steps ([18cc4c3](https://github.com/jorotodorovv/agenthaul/commit/18cc4c31d5f4de02ca0cc539c6f91192caf11850))
+* **phone:** address PR [#55](https://github.com/jorotodorovv/agenthaul/issues/55) review findings across boot, snapshots, pool, and MCP ([2e11e91](https://github.com/jorotodorovv/agenthaul/commit/2e11e91e4f0b183a5db4501bdd0351e55b3e593c))
+
+
+### Performance Improvements
+
+* **phone:** refresh images incrementally and trim bandwidth transfer ([a9e2ab1](https://github.com/jorotodorovv/agenthaul/commit/a9e2ab1c7fb87f8548326e8071725a08151dbab1))
+
 ## [0.4.2](https://github.com/jorotodorovv/agenthaul/compare/v0.4.1...v0.4.2) (2026-12-21)
 
 
