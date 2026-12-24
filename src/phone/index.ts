@@ -1,5 +1,22 @@
 export { Phone } from "./android/device.js";
-export { phoneUp, phoneAt, phoneVerify } from "./api.js";
+export { phoneUp, phoneAt, phoneVerify, phoneShard } from "./api.js";
+export {
+  DEFAULT_SHARD_CONCURRENCY,
+  MAX_SHARD_CONCURRENCY,
+  discoverMaestroFlows,
+  formatShardReport,
+  normalizeConcurrency,
+  shardWork,
+} from "./shard.js";
+export type {
+  PhoneShardOptions,
+  PhoneShardResult,
+  ShardCostSummary,
+  ShardLegResult,
+  ShardWorkOptions,
+  ShardWorkOutcome,
+  ShardWorkerContext,
+} from "./shard.js";
 export { PhoneActStepSchema } from "./types.js";
 export { phoneDefaults, asUser } from "./defaults.js";
 export { packFlows } from "./maestro/runner.js";

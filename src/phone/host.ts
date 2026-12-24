@@ -9,3 +9,4 @@ export { exportsFor, join as joinArgv, quote } from "../core/shell.js";
 export { log, sleep } from "../core/log.js";
 export { jobSummary, markdownTable, publishPrReport, upload, type Artifact, type Published } from "../reporters/index.js";
 export { localSink, type Sink } from "../sinks/index.js";
+export { estimateUnits, type ProviderBudget, type UsageConfig } from "../core/usage.js";

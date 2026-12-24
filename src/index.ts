@@ -119,14 +119,17 @@ export { runCheck, type CheckResult } from "./presets/check.js";
 export { runRemote, type RunOptions } from "./presets/run.js";
 export { iosRun, iosCheck, iosExec, iosInit, pickRunner, type IosRunOptions, type IosExecOptions, type IosBatchResult } from "./presets/ios.js";
 export {
-  Phone, PhoneActStepSchema, phoneUp, phoneAt, phoneVerify,
+  Phone, PhoneActStepSchema, phoneUp, phoneAt, phoneVerify, phoneShard,
+  DEFAULT_SHARD_CONCURRENCY, MAX_SHARD_CONCURRENCY, discoverMaestroFlows, formatShardReport, normalizeConcurrency, shardWork,
   ensureImage, currentSnapshot, resolveImageExpoSdk, normalizeExpoSdk, parseExpoGoStatus,
   getSnapshotHealth, isSnapshotQuarantined, clearSnapshotHealth,
   listPooledPhones, clearPooledPhones, projectIsolationKey, parseUiDump,
 } from "./phone/index.js";
 export type {
   PhoneActStep, PhoneActOptions, PhoneActResult, PhoneBootOptions, PhoneHealthResult, PhoneShot, PhoneUpOptions,
-  PhoneVerifyOptions, PhoneVerifyResult, SnapshotInfo, ExpoGoStatus, NormalizedExpoSdk, SnapshotHealthKey,
+  PhoneVerifyOptions, PhoneVerifyResult,
+  PhoneShardOptions, PhoneShardResult, ShardCostSummary, ShardLegResult, ShardWorkOptions, ShardWorkOutcome, ShardWorkerContext,
+  SnapshotInfo, ExpoGoStatus, NormalizedExpoSdk, SnapshotHealthKey,
   SnapshotHealthRecord, SnapshotRecoveryOptions, PooledPhone, PoolCriteria, UiNode,
 } from "./phone/index.js";
 
