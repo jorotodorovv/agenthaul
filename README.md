@@ -92,7 +92,7 @@ export default defineConfig({
 });
 ```
 
-`fromEnv` reads the environment, then `.env.local` in this checkout, then the main checkout's `.env.local`, so linked git worktrees work without copying secrets. Keys stay on your machine: only the variables you list in `forwardEnv` reach the remote one. Before uploading changed files (`toUpload`), agenthaul also runs a built-in zero-dependency secret scanner (plus optional `gitleaks` when installed) and aborts on hardcoded keys or private key blocks without printing the matched secret values. Configure per-repo allowlists under `sync.secretScan` (`allowPaths`, `allowPatterns`, `allowRules`, `gitleaks`), annotate safe fixture lines with `agenthaul:allow-secret`, or pass `--skip-secret-scan` as an explicit escape hatch.
+`fromEnv` reads the environment, then `.env.local` in this checkout, then the main checkout's `.env.local`, so linked git worktrees work without copying secrets. Use `forwardEnv` to pass variables to remote commands. Phone typing has its own allowlist. Before uploading changed files (`toUpload`), agenthaul also runs a built-in zero-dependency secret scanner (plus optional `gitleaks` when installed) and aborts on hardcoded keys or private key blocks without printing the matched secret values. Configure per-repo allowlists under `sync.secretScan` (`allowPaths`, `allowPatterns`, `allowRules`, `gitleaks`), annotate safe fixture lines with `agenthaul:allow-secret`, or pass `--skip-secret-scan` as an explicit escape hatch.
 
 [`examples/expo-monorepo.config.ts`](examples/expo-monorepo.config.ts) is a complete example config: a bun and Turbo monorepo with an Expo app, Maestro flows and an image that follows `main`.
 
@@ -291,7 +291,7 @@ Need to customize the Worker code yourself? Use `bunx agenthaul cache init [dir]
 | `phone pool [list\|clear] [--scope scope] [--all] [--json]` | Inspect or destroy opt-in reusable phones in this project's bounded pool. |
 | `phone open <id> <url>` | Opens an `exp://` or deep link in Expo Go (`--browser` for the default handler). |
 | `phone ui <id>` / `tap <id> <label> [n]` | Lists labels with tap points; taps the nth exact match, waiting for it and dismissing "isn't responding" dialogs. Password fields read `[password]`. |
-| `phone type <id> <text>` / `type-env <id> <VAR>` | Types text; `type-env` types a secret from `.env.local` without printing it. |
+| `phone type <id> <text>` / `type-env <id> <VAR>` | Types text; `type-env` types a variable listed in `phone.typeEnvAllowlist` from the environment or `.env.local` without printing it. |
 | `phone shot <id> <file>` | Saves a screenshot here. |
 | `phone maestro <id> [flow] [dir]` | Runs Maestro flows on the phone and copies screenshots and reports back. |
 | `phone logcat <id> [--fail-on text]` | Prints the React Native log; exits 1 when a `--fail-on` text appears. |
@@ -359,6 +359,8 @@ To avoid schema bloat, `agenthaul mcp` only registers tools backed by your `agen
 - `agenthaul_tool_<name>` for every custom tool defined under `tools`
 
 ### Phone `prepare`, batched `phone.act`, and `tools`
+
+**Migrating existing sign-ins** — Add the exact, case-sensitive names your phone needs to `phone.typeEnvAllowlist`, for example `typeEnvAllowlist: ["TEST_LOGIN_PIN"]`. An omitted or empty list denies all names. CLI `phone type-env` and `typeEnv` steps in `phone.prepare`, MCP `agenthaul_phone_act` and `agenthaul_phone_verify` fail at the denied step before reading or sending its value. Earlier steps may have run. Listing a variable in `forwardEnv` grants no phone typing permission.
 
 Configure repo-specific phone setup (opening an app URL, dismissing onboarding, signing in with `typeEnv`) via `phone.prepare`, and expose repo-specific helpers via `tools` (available in both `agenthaul tool <name>` and `agenthaul mcp`):
 

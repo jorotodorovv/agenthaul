@@ -14,6 +14,23 @@
   },
   "overrides": [
     {
+      "files": ["src/**/*.ts"],
+      "excludeFiles": ["src/phone/**/*.ts", "src/core/**/*.ts"],
+      "rules": {
+        "no-restricted-imports": [
+          "error",
+          {
+            "patterns": [
+              {
+                "group": ["**/phone/**", "!**/phone/index.js"],
+                "message": "Import phone functionality through phone/index.js."
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
       "files": ["src/core/**/*.ts"],
       "rules": {
         "no-restricted-imports": [
@@ -21,7 +38,7 @@
           {
             "patterns": [
               {
-                "group": ["**/providers/*", "**/providers/**", "**/presets/*", "**/presets/**", "**/sinks/*", "**/sinks/**", "**/reporters/*", "**/reporters/**"],
+                "group": ["**/providers/*", "**/providers/**", "**/presets/*", "**/presets/**", "**/phone/**", "**/sinks/*", "**/sinks/**", "**/reporters/*", "**/reporters/**"],
                 "message": "src/core/ must remain free of provider, preset, sink, and reporter imports."
               }
             ]

@@ -1,14 +1,22 @@
 import { mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Ctx, PhoneConfig } from "../../config.js";
-import { raceAbort, raceResource, sleepAbortable, throwIfAborted } from "../../core/abort.js";
-import { errorMessage } from "../../core/json.js";
-import { acquire, type Machine } from "../../core/machine.js";
-import type { ImageStore } from "../../core/provider.js";
-import { exportsFor, quote } from "../../core/shell.js";
-import { log } from "../../core/log.js";
-import { normalizeExpoSdk, type NormalizedExpoSdk } from "./expo.js";
+import {
+  type Ctx,
+  raceAbort,
+  raceResource,
+  sleepAbortable,
+  throwIfAborted,
+  errorMessage,
+  acquire,
+  type Machine,
+  type ImageStore,
+  exportsFor,
+  quote,
+  log,
+} from "../host.js";
+import type { PhoneConfig } from "../config.js";
+import { normalizeExpoSdk, type NormalizedExpoSdk } from "../android/expo.js";
 import {
   canAttemptAutoRecovery,
   clearSnapshotHealth,
@@ -16,8 +24,9 @@ import {
   recordRecoveryAttempt,
   recordRecoveryFailure,
 } from "./snapshot-health.js";
-import { startStage, timed } from "./timing.js";
-import { asUser, Phone, phoneDefaults } from "./index.js";
+import { startStage, timed } from "../timing/stages.js";
+import { asUser, phoneDefaults } from "../defaults.js";
+import { Phone } from "../android/device.js";
 
 /** The phone image setup script shipped with the package. */
 const IMAGE_SCRIPT = new URL("../../../assets/phone-image.sh", import.meta.url);

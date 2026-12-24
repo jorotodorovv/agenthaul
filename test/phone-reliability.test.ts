@@ -10,30 +10,29 @@ import { Machine } from "../src/core/machine.js";
 import type { ImageStore } from "../src/core/provider.js";
 import { withUsageLedger } from "../src/core/usage.js";
 import { createMcpServer } from "../src/mcp/server.js";
-import { bootOutcome, waitScript } from "../src/presets/phone/boot.js";
+import { bootOutcome, waitScript } from "../src/phone/android/boot.js";
 import {
   expoGoInstallScript,
   expoGoVerifyCacheScript,
   matchesExpoGoVersion,
   normalizeExpoSdk,
   parseExpoGoStatus,
-} from "../src/presets/phone/expo.js";
-import { ensureImage, resolveImageExpoSdk } from "../src/presets/phone/image.js";
-import { Phone, phoneUp } from "../src/presets/phone/index.js";
+} from "../src/phone/android/expo.js";
+import { ensureImage, resolveImageExpoSdk } from "../src/phone/lifecycle/image.js";
+import { poolCriteria } from "../src/phone/android/platform.js";
+import { Phone, phoneUp, phoneVerify, removePooledPhone } from "../src/phone/index.js";
 import {
   claimExplicitPhone,
   claimPooledPhone,
   clearPooledPhones,
   destroyRetiredPhones,
   listPooledPhones,
-  poolCriteria,
   PROJECT_LABEL,
   projectIsolationKey,
   registerPooledPhone,
   releasePooledPhone,
   releaseRetirementClaim,
-  removePooledPhone,
-} from "../src/presets/phone/pool.js";
+} from "../src/phone/pool/ledger.js";
 import {
   canAttemptAutoRecovery,
   getSnapshotHealth,
@@ -41,8 +40,7 @@ import {
   recordQuickBootFailure,
   recordQuickBootSuccess,
   recordRecoveryAttempt,
-} from "../src/presets/phone/snapshot-health.js";
-import { phoneVerify } from "../src/presets/phone/verify.js";
+} from "../src/phone/lifecycle/snapshot-health.js";
 import { bashAt, connectMcp, fakePhoneProvider, gitRepo, tempDir } from "./helpers.js";
 
 function makeValidApkZip(path: string): { sha256: string; size: number } {

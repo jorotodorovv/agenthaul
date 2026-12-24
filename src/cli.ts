@@ -18,10 +18,9 @@ import { setTrust } from "./mcp/workspace.js";
 import { runCheck } from "./presets/check.js";
 import { runRemote } from "./presets/run.js";
 import { iosCheck, iosExec, iosInit, iosRun } from "./presets/ios.js";
-import { phoneAt, phoneUp } from "./presets/phone/index.js";
-import { ensureImage } from "./presets/phone/image.js";
-import { clearPooledPhones, listPooledPhones, projectIsolationKey, removePooledPhone } from "./presets/phone/pool.js";
-import { phoneVerify } from "./presets/phone/verify.js";
+import {
+  clearPooledPhones, ensureImage, listPooledPhones, phoneAt, phoneUp, phoneVerify, projectIsolationKey, removePooledPhone,
+} from "./phone/index.js";
 import { localSink } from "./sinks/index.js";
 import { jobSummary, markdownTable, parseArtifactArg, publishPrReport, upload } from "./reporters/index.js";
 
@@ -50,7 +49,7 @@ Usage: agenthaul [--config <file>] <command> [args]
   phone tap <id> <label> [n] [--retries <n>] [--retry-delay-ms <ms>]
                                    tap the nth element with that exact label
   phone type <id> <text>           type into the focused field
-  phone type-env <id> <VAR>        type a value from the environment or .env.local without printing it
+  phone type-env <id> <VAR>        type a variable listed in phone.typeEnvAllowlist
   phone shot <id> <file.png>       save a screenshot here
   phone maestro <id> [flow|dir] [artifacts-dir]
                                    run Maestro flows and copy screenshots and reports back
@@ -327,13 +326,9 @@ async function phone(config: AgenthaulConfig, ctx: Ctx, args: Parsed, argv: read
       case "type":
         await p.type(need(rawAfter(argv, ["phone", sub ?? "", id ?? ""])[0], "text"));
         return 0;
-      case "type-env": {
-        const name = need(more[0], "variable name");
-        const value = ctx.env(name);
-        if (!value) throw new Error(`Missing ${name} (set it in your environment or .env.local).`);
-        await p.type(value);
+      case "type-env":
+        await p.typeEnv(need(more[0], "variable name"));
         return 0;
-      }
       case "shot":
         process.stdout.write(`${await p.shot(need(more[0], "file"))}\n`);
         return 0;
@@ -343,7 +338,7 @@ async function phone(config: AgenthaulConfig, ctx: Ctx, args: Parsed, argv: read
         return r.code ?? 1;
       }
       case "logcat": {
-        const r = await p.logcat(args.flags.get("fail-on") ?? []);
+        const r = await p.readLogs(args.flags.get("fail-on") ?? []);
         process.stdout.write(r.text);
         if (r.hits.length) {
           log(`Found ${r.hits.length} line(s) matching --fail-on.`);
@@ -358,7 +353,7 @@ async function phone(config: AgenthaulConfig, ctx: Ctx, args: Parsed, argv: read
         return r.code ?? 1;
       }
       case "expo-go":
-        await p.ensureExpoGo();
+        await p.installConfiguredApp();
         return 0;
       default:
         throw new Error(`Unknown phone command: ${sub ?? "(none)"}. Run \`agenthaul help\`.`);
