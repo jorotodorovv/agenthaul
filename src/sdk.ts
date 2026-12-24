@@ -2,7 +2,7 @@
 import type { z } from "zod";
 import type * as Runtime from "./config.js";
 import type { EphemeralSpec, PersistentSpec } from "./core/machine.js";
-import type { Phone } from "./presets/phone/index.js";
+import type { Phone } from "./phone/index.js";
 import type { InstaboxOptions } from "./providers/instabox.js";
 import type { FreestyleOptions } from "./providers/freestyle.js";
 import type { ModalOptions } from "./providers/modal.js";

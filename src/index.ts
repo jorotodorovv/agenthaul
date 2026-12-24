@@ -118,15 +118,17 @@ export type {
 export { runCheck, type CheckResult } from "./presets/check.js";
 export { runRemote, type RunOptions } from "./presets/run.js";
 export { iosRun, iosCheck, iosExec, iosInit, pickRunner, type IosRunOptions, type IosExecOptions, type IosBatchResult } from "./presets/ios.js";
-export { Phone, PhoneActStepSchema, phoneUp, phoneAt } from "./presets/phone/index.js";
-export type { PhoneActStep, PhoneActOptions, PhoneActResult, PhoneBootOptions, PhoneHealthResult, PhoneShot, PhoneUpOptions } from "./presets/phone/index.js";
-export { phoneVerify } from "./presets/phone/verify.js";
-export type { PhoneVerifyOptions, PhoneVerifyResult } from "./presets/phone/verify.js";
-export { ensureImage, currentSnapshot, resolveImageExpoSdk, type SnapshotInfo } from "./presets/phone/image.js";
-export { normalizeExpoSdk, parseExpoGoStatus, type ExpoGoStatus, type NormalizedExpoSdk } from "./presets/phone/expo.js";
-export { getSnapshotHealth, isSnapshotQuarantined, clearSnapshotHealth, type SnapshotHealthKey, type SnapshotHealthRecord, type SnapshotRecoveryOptions } from "./presets/phone/snapshot-health.js";
-export { listPooledPhones, clearPooledPhones, projectIsolationKey, type PooledPhone, type PoolCriteria } from "./presets/phone/pool.js";
-export { parseUiDump, type UiNode } from "./presets/phone/ui.js";
+export {
+  Phone, PhoneActStepSchema, phoneUp, phoneAt, phoneVerify,
+  ensureImage, currentSnapshot, resolveImageExpoSdk, normalizeExpoSdk, parseExpoGoStatus,
+  getSnapshotHealth, isSnapshotQuarantined, clearSnapshotHealth,
+  listPooledPhones, clearPooledPhones, projectIsolationKey, parseUiDump,
+} from "./phone/index.js";
+export type {
+  PhoneActStep, PhoneActOptions, PhoneActResult, PhoneBootOptions, PhoneHealthResult, PhoneShot, PhoneUpOptions,
+  PhoneVerifyOptions, PhoneVerifyResult, SnapshotInfo, ExpoGoStatus, NormalizedExpoSdk, SnapshotHealthKey,
+  SnapshotHealthRecord, SnapshotRecoveryOptions, PooledPhone, PoolCriteria, UiNode,
+} from "./phone/index.js";
 
 export { McpServer, createMcpServer } from "./mcp/server.js";
 export type {

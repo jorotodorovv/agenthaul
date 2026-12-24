@@ -1,4 +1,4 @@
-import { quote } from "../../core/shell.js";
+import { quote } from "../host.js";
 
 export const EXPO_GO_PACKAGE = "host.exp.exponent";
 

@@ -4,8 +4,8 @@ import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { makeCtx, validateConfig } from "../src/config.js";
 import { Machine } from "../src/core/machine.js";
-import { anrButton, decode, findNode, formatNodes, parseUiDump, splitAt } from "../src/presets/phone/ui.js";
-import { asUser, packFlows, Phone, phoneDefaults } from "../src/presets/phone/index.js";
+import { anrButton, decode, findNode, formatNodes, parseUiDump, splitAt } from "../src/phone/android/ui.js";
+import { asUser, packFlows, Phone, phoneDefaults } from "../src/phone/index.js";
 import { fakePhoneProvider, localProvider, tempDir } from "./helpers.js";
 
 const node = (attrs: string) => `<node index="0" ${attrs} class="x" />`;

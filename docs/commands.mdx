@@ -27,7 +27,7 @@ Flags for agenthaul itself go before `--`. Everything after `--` belongs to the 
 | `phone ui <id>` | Lists labels with tap points. Password fields read `[password]`. |
 | `phone tap <id> <label> [n] [--retries n] [--retry-delay-ms ms]` | Taps the nth exact match, waiting for it and dismissing "isn't responding" dialogs. Retries 5 times, 1000 ms apart, by default. |
 | `phone type <id> <text>` | Types text. |
-| `phone type-env <id> <VAR>` | Types a secret from your environment or `.env.local` without printing it. |
+| `phone type-env <id> <VAR>` | Requires the exact name in `phone.typeEnvAllowlist` (default `[]`). Types a secret from your environment or `.env.local` without printing it. |
 | `phone adb <id> <args...>` | Runs `adb` on the phone; arguments (including `--flags`) are passed through as given. |
 | `phone expo-go <id>` | Installs the Expo Go that matches the app's Expo SDK. |
 | `phone shot <id> <file>` | Saves a screenshot locally. |

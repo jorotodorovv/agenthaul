@@ -1,5 +1,4 @@
-import type { ShResult } from "../../core/machine.js";
-import { quote } from "../../core/shell.js";
+import { type ShResult, quote } from "../host.js";
 
 export interface WaitScriptOptions {
   /** Hard ceiling in seconds when boot milestones (`adb`, `android`) extend the initial `limit`. */

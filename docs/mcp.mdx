@@ -158,6 +158,8 @@ Sending MCP `notifications/cancelled` while an initial synchronous call is still
 
 ## phone.prepare and phone.act
 
+For `agenthaul_phone_act` and `agenthaul_phone_verify`, a step like `{ action: "typeEnv", name: "TEST_LOGIN_PIN" }` requires `typeEnvAllowlist: ["TEST_LOGIN_PIN"]` in your project's `phone` config. The same rule applies inside `phone.prepare`. Unlisted names fail before lookup, even if included in `forwardEnv`. By default all names are denied.
+
 Use `phone.prepare` for repo-specific phone setup, such as opening an app URL, dismissing onboarding, or signing in with `typeEnv`. It runs after `phone up` and `phone verify` boot the phone (skip it with `--no-prepare`). `phone.act` runs a batch of actions in one call:
 
 ```ts agenthaul.config.ts
