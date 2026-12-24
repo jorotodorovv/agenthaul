@@ -4,6 +4,8 @@ import type { Phone } from "./android/device.js";
 
 export interface PhoneConfig {
   machine: MachineSpec;
+  /** Exact local variable names allowed for phone type-env and typeEnv actions. Defaults to none. */
+  typeEnvAllowlist?: readonly string[];
   /** AVD name in the image. Default `agenthaul_pixel`. */
   avd?: string;
   /** Android SDK on the machine. Default `/home/ubuntu/Android/Sdk`. */
@@ -84,6 +86,7 @@ export interface PhoneConfig {
 export function phoneConfigSchema<M extends z.ZodType, H extends z.ZodType>(machine: M, hook: H) {
   return z.object({
     machine,
+    typeEnvAllowlist: z.array(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/, "Expected an environment variable name")).optional(),
     avd: z.string().optional(),
     sdkDir: z.string().optional(),
     user: z.string().optional(),

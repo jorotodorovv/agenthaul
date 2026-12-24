@@ -20,7 +20,7 @@ export const PhoneActStepSchema = z.discriminatedUnion("action", [
   }),
   z.object({
     action: z.literal("typeEnv"),
-    name: z.string().min(1),
+    name: z.string().min(1).describe("Exact variable name listed in phone.typeEnvAllowlist."),
   }),
   z.object({
     action: z.literal("wait"),

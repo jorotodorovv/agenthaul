@@ -7,7 +7,8 @@ import { makeCtx, validateConfig, type AgenthaulConfig, type PhoneConfig } from 
 import { Machine } from "../src/core/machine.js";
 import { Phone, phoneUp, phoneVerify } from "../src/phone/index.js";
 import { githubPrArtifactSink, localSink } from "../src/sinks/index.js";
-import { FAKE_PNG, fakePhoneProvider, tempDir } from "./helpers.js";
+import { createMcpServer } from "../src/mcp/server.js";
+import { FAKE_PNG, connectMcp, fakePhoneProvider, tempDir } from "./helpers.js";
 
 describe("phone.prepare", () => {
   test("runs after boot and ensureExpoGo, receives args, and is skipped with skipPrepare", async () => {
@@ -93,6 +94,88 @@ describe("phone.prepare", () => {
   });
 });
 
+describe("phone.typeEnvAllowlist", () => {
+  test("denies by default before reading the environment or sending input", async () => {
+    const fake = fakePhoneProvider();
+    const machine = { provider: fake.provider, from: "snap", lifetimeMinutes: 10 };
+    const reads: string[] = [];
+    const ctx = { root: tempDir(), env: (name: string) => { reads.push(name); return "fixture"; } };
+    for (const config of [{ machine }, { machine, typeEnvAllowlist: [] }, { machine, typeEnvAllowlist: ["TEST_PASSWORD"] }]) {
+      const phone = new Phone(new Machine(fake.provider, "phone-vm-1", true), config, ctx);
+      const result = await phone.act([{ action: "typeEnv", name: "TEST_PASS" }]);
+      expect(result.ok).toBe(false);
+      expect(result.error).toContain("phone.typeEnvAllowlist");
+    }
+    expect(reads).toEqual([]);
+    expect(fake.scripts).toEqual([]);
+    for (const typeEnvAllowlist of ["TEST_PASS", ["*"], [""], ["INVALID NAME"]]) {
+      expect(() => validateConfig({ phone: { machine, typeEnvAllowlist } })).toThrow(/typeEnvAllowlist/);
+    }
+  });
+
+  test("CLI type-env requires exact phone permission even when run forwards the variable", async () => {
+    const config = join(tempDir(), "agenthaul.config.ts");
+    const helpers = pathToFileURL(join(process.cwd(), "test/helpers.ts")).href;
+    writeFileSync(config, `
+      import { fakePhoneProvider } from ${JSON.stringify(helpers)};
+      const fake = fakePhoneProvider();
+      fake.created.push("vm");
+      const machine = { provider: fake.provider, from: "snap", lifetimeMinutes: 10 };
+      export default {
+        run: { machine, forwardEnv: ["AGENTHAUL_TEST_DENIED"] },
+        phone: { machine, typeEnvAllowlist: ["AGENTHAUL_TEST_ALLOWED"] },
+      };
+    `);
+    const args = ["--config", config, "phone", "type-env", "vm"];
+    await expect(main([...args, "AGENTHAUL_TEST_DENIED"])).rejects.toThrow(/phone.typeEnvAllowlist/);
+    const previous = process.env.AGENTHAUL_TEST_ALLOWED;
+    try {
+      process.env.AGENTHAUL_TEST_ALLOWED = "fixture";
+      expect(await main([...args, "AGENTHAUL_TEST_ALLOWED"])).toBe(0);
+    } finally {
+      if (previous === undefined) delete process.env.AGENTHAUL_TEST_ALLOWED;
+      else process.env.AGENTHAUL_TEST_ALLOWED = previous;
+    }
+  });
+
+  test("MCP actions and verification share the phone allowlist", async () => {
+    const fake = fakePhoneProvider();
+    fake.created.push("interactive");
+    const phone = {
+      machine: { provider: fake.provider, from: "snap", lifetimeMinutes: 10 },
+      typeEnvAllowlist: ["LOGIN_PIN"],
+    };
+    const reads: string[] = [];
+    const server = createMcpServer({ phone }, {
+      root: tempDir(),
+      env: (name) => { reads.push(name); return "fixture-pin"; },
+    }, { handleSignals: false });
+    const client = await connectMcp(server);
+    try {
+      for (const tool of ["agenthaul_phone_act", "agenthaul_phone_verify"]) {
+        const call = (name: string) => client.callTool({
+          name: tool,
+          arguments: {
+            ...(tool === "agenthaul_phone_act" ? { id: "interactive" } : {}),
+            steps: [{ action: "typeEnv", name }],
+          },
+        });
+        const denied = await call("login_pin");
+        expect(denied.isError).toBe(true);
+        expect(JSON.stringify(denied)).toContain("phone.typeEnvAllowlist");
+        const allowed = await call("LOGIN_PIN");
+        expect(allowed.isError).toBeFalsy();
+        expect(JSON.stringify(allowed)).not.toContain("fixture-pin");
+      }
+      expect(reads).toEqual(["LOGIN_PIN", "LOGIN_PIN"]);
+      expect(fake.events.filter(event => event === "adb:type")).toHaveLength(2);
+    } finally {
+      await client.close();
+      await server.cleanup();
+    }
+  });
+});
+
 describe("phone.act", () => {
   test("executes all step types and returns inline shots and latest UI tree", async () => {
     const root = tempDir();
@@ -103,7 +186,7 @@ describe("phone.act", () => {
     const machine = new Machine(fake.provider, "phone-vm-1", true);
     const phone = new Phone(
       machine,
-      { machine: { provider: fake.provider, from: "snap", lifetimeMinutes: 10 } },
+      { machine: { provider: fake.provider, from: "snap", lifetimeMinutes: 10 }, typeEnvAllowlist: ["TEST_SECRET"] },
       { root, env: (name) => (name === "TEST_SECRET" ? "s3cr3t@pass" : undefined) },
     );
 
@@ -178,7 +261,7 @@ describe("phone.act", () => {
     const machine = new Machine(fake.provider, "phone-vm-1", true);
     const phone = new Phone(
       machine,
-      { machine: { provider: fake.provider, from: "snap", lifetimeMinutes: 10 } },
+      { machine: { provider: fake.provider, from: "snap", lifetimeMinutes: 10 }, typeEnvAllowlist: ["SECRET_PW", "UNSET_VAR"] },
       { root, env: (name) => (name === "SECRET_PW" ? canary : undefined) },
     );
     phone.type = async (value) => {

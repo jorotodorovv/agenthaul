@@ -261,6 +261,22 @@ sudo -n rm -f "$avd_dir"/*.lock >/dev/null 2>&1 || rm -f "$avd_dir"/*.lock >/dev
     await sleep(500);
   }
 
+  /** Check permission before looking up the value, including for direct SDK calls. */
+  async typeEnv(name: string): Promise<void> {
+    const allowed = this.config.typeEnvAllowlist;
+    if (!Array.isArray(allowed) || !allowed.includes(name)) {
+      throw new Error(`Phone typing denied for ${name}. Add it to phone.typeEnvAllowlist in your config.`);
+    }
+    const value = this.ctx.env(name);
+    if (!value) throw new Error(`Missing ${name} (set it in your environment or .env.local).`);
+    try {
+      await this.type(value);
+    } catch {
+      // ADB may echo individual fragments or shell-escaped text in its error.
+      throw new Error(`Could not type ${name} [REDACTED]`);
+    }
+  }
+
   /** Save a PNG screenshot to `file` on this machine; returns its absolute path. */
   async shot(file: string): Promise<string> {
     await this.machine.must(`${quote(this.adb)} exec-out screencap -p > /tmp/agenthaul-shot.png`);
@@ -291,7 +307,6 @@ sudo -n rm -f "$avd_dir"/*.lock >/dev/null 2>&1 || rm -f "$avd_dir"/*.lock >/dev
     for (let i = 0; i < steps.length; i++) {
       const step = steps[i];
       if (!step) continue;
-      let activeSecret: string | undefined;
       try {
         switch (step.action) {
           case "open":
@@ -306,13 +321,9 @@ sudo -n rm -f "$avd_dir"/*.lock >/dev/null 2>&1 || rm -f "$avd_dir"/*.lock >/dev
           case "type":
             await this.type(step.text);
             break;
-          case "typeEnv": {
-            const secret = this.ctx.env(step.name);
-            if (!secret) throw new Error(`Missing ${step.name} (set it in your environment or .env.local).`);
-            activeSecret = secret;
-            await this.type(secret);
+          case "typeEnv":
+            await this.typeEnv(step.name);
             break;
-          }
           case "wait":
             await sleep(step.ms);
             break;
@@ -348,14 +359,12 @@ sudo -n rm -f "$avd_dir"/*.lock >/dev/null 2>&1 || rm -f "$avd_dir"/*.lock >/dev
         }
         completed += 1;
       } catch (error) {
-        const rawMsg = errorMessage(error);
-        const safeMsg = activeSecret ? rawMsg.split(activeSecret).join("[REDACTED]") : rawMsg;
         return {
           ok: false,
           completed,
           ...(ui !== undefined ? { ui } : {}),
           shots,
-          error: `Step ${i + 1} (${step.action}) failed: ${safeMsg}`,
+          error: `Step ${i + 1} (${step.action}) failed: ${errorMessage(error)}`,
         };
       }
     }

@@ -41,7 +41,7 @@ agenthaul phone logcat "$vm" --fail-on "Font loading failed"
 - Prefer `phone maestro` for multi-step UI flows instead of chaining many `phone tap` / `phone type` commands.
 - Poll `phone ui` until the screen you expect shows before tapping.
 - `tap` taps whatever is on top at that point; scroll a control out from under a tab bar first (`phone adb "$vm" shell input swipe ...`).
-- Type secrets with `phone type-env "$vm" VAR_NAME`; never print them, and never take a screenshot while a password is revealed.
+- For names listed in `phone.typeEnvAllowlist`, type secrets with `phone type-env "$vm" VAR_NAME`; never print them, and never take a screenshot while a password is revealed.
 - Always run `phone down` when finished, on every exit path. Phones also delete themselves after their configured lifetime.
 
 ## Remote Cache

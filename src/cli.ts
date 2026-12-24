@@ -49,7 +49,7 @@ Usage: agenthaul [--config <file>] <command> [args]
   phone tap <id> <label> [n] [--retries <n>] [--retry-delay-ms <ms>]
                                    tap the nth element with that exact label
   phone type <id> <text>           type into the focused field
-  phone type-env <id> <VAR>        type a value from the environment or .env.local without printing it
+  phone type-env <id> <VAR>        type a variable listed in phone.typeEnvAllowlist
   phone shot <id> <file.png>       save a screenshot here
   phone maestro <id> [flow|dir] [artifacts-dir]
                                    run Maestro flows and copy screenshots and reports back
@@ -326,13 +326,9 @@ async function phone(config: AgenthaulConfig, ctx: Ctx, args: Parsed, argv: read
       case "type":
         await p.type(need(rawAfter(argv, ["phone", sub ?? "", id ?? ""])[0], "text"));
         return 0;
-      case "type-env": {
-        const name = need(more[0], "variable name");
-        const value = ctx.env(name);
-        if (!value) throw new Error(`Missing ${name} (set it in your environment or .env.local).`);
-        await p.type(value);
+      case "type-env":
+        await p.typeEnv(need(more[0], "variable name"));
         return 0;
-      }
       case "shot":
         process.stdout.write(`${await p.shot(need(more[0], "file"))}\n`);
         return 0;
