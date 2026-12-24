@@ -13,6 +13,8 @@ import {
 } from "../host.js";
 import type { PhoneConfig } from "../config.js";
 import { PROJECT_LABEL, projectIsolationKey } from "../pool/ledger.js";
+import { namedSnapshotHealthKey, namedSnapshotSlug, quarantineNamedSnapshot, resolveNamedSnapshot } from "./snapshot-library.js";
+import { recordQuickBootSuccess } from "./snapshot-health.js";
 import { timed } from "../timing/stages.js";
 import type { DevicePlatform, MobileDevice } from "../platform.js";
 import type { PhoneUpOptions } from "../types.js";
@@ -23,11 +25,12 @@ export async function startDevice<D extends MobileDevice>(
   ctx: Ctx,
   options: PhoneUpOptions,
 ): Promise<D> {
-  const { signal, onMachine } = options;
+  const { signal, onMachine, snapshot: namedSnapshotRef } = options;
   throwIfAborted(signal);
   if (isPersistent(config.machine)) throw new Error("The phone needs an ephemeral machine spec (from + lifetimeMinutes).");
+  const resolvedNamedSnapshot = namedSnapshotRef ? resolveNamedSnapshot(config, ctx, namedSnapshotRef) : undefined;
   const explicitFrom = config.machine.from;
-  const usesConfiguredImage = Boolean(config.image && (!explicitFrom || explicitFrom === config.image.snapshot));
+  const usesConfiguredImage = !resolvedNamedSnapshot && Boolean(config.image && (!explicitFrom || explicitFrom === config.image.snapshot));
   let resolvedSnapshot: { id: string; label: string } | undefined;
   if (usesConfiguredImage && config.image) {
     resolvedSnapshot = await platform.ensureImage(config, ctx, {
@@ -52,9 +55,11 @@ export async function startDevice<D extends MobileDevice>(
     labels,
     lifetimeMinutes,
   });
-  const initialFrom = usesConfiguredImage
-    ? (resolvedSnapshot?.id ?? config.image?.snapshot)
-    : explicitFrom;
+  const initialFrom = resolvedNamedSnapshot
+    ? resolvedNamedSnapshot.snapshotId
+    : usesConfiguredImage
+      ? (resolvedSnapshot?.id ?? config.image?.snapshot)
+      : explicitFrom;
   let machine: Machine;
   try {
     machine = await raceResource(
@@ -81,16 +86,32 @@ export async function startDevice<D extends MobileDevice>(
   try {
     const phone = platform.create(machine, config, ctx);
     await phone.boot(signal, {
-      ...(usesConfiguredImage && resolvedSnapshot && config.image?.snapshot
-        ? { snapshotId: resolvedSnapshot.id, snapshotSlug: config.image.snapshot }
-        : {}),
+      ...(resolvedNamedSnapshot
+        ? { snapshotId: resolvedNamedSnapshot.snapshotId, snapshotSlug: namedSnapshotSlug(resolvedNamedSnapshot.name) }
+        : usesConfiguredImage && resolvedSnapshot && config.image?.snapshot
+          ? { snapshotId: resolvedSnapshot.id, snapshotSlug: config.image.snapshot }
+          : {}),
     });
     throwIfAborted(signal);
+    if (resolvedNamedSnapshot) {
+      const health = await raceAbort(timed("phone health", () => phone.healthCheck()), signal);
+      if (!health.ok) {
+        throw new Error(`Restored phone from snapshot "${resolvedNamedSnapshot.name}@${resolvedNamedSnapshot.version}" failed health check: ${health.reason ?? "unhealthy"}`);
+      }
+      recordQuickBootSuccess(namedSnapshotHealthKey(resolvedNamedSnapshot));
+    }
     await raceAbort(phone.installConfiguredApp(), signal);
     await prepareDevice(platform, config, phone, ctx, options);
     throwIfAborted(signal);
     return phone;
   } catch (error) {
+    if (resolvedNamedSnapshot && !signal?.aborted) {
+      const reason = errorMessage(error);
+      quarantineNamedSnapshot(resolvedNamedSnapshot, reason);
+      log(
+        `Quarantined snapshot "${resolvedNamedSnapshot.name}@${resolvedNamedSnapshot.version}" (${resolvedNamedSnapshot.snapshotId}) after restore failure: ${reason}`,
+      );
+    }
     try {
       await timed("cleanup", () => machine.destroy());
     } catch (destroyError) {

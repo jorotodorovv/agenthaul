@@ -16,7 +16,7 @@ export const android: DevicePlatform<Phone> = {
 };
 
 /** Build the compatibility fingerprint for pooling reusable phones, matching `phoneUp`'s source precedence. */
-export function poolCriteria(config: PhoneConfig, ctx: Ctx, scope = "default"): PoolCriteria {
+export function poolCriteria(config: PhoneConfig, ctx: Ctx, scope = "default", snapshotSlugOverride?: string): PoolCriteria {
   const { avd } = phoneDefaults(config);
   const expo = normalizeExpoSdk(config.expoGo?.sdk(ctx));
   const explicitFrom = "from" in config.machine ? config.machine.from : undefined;
@@ -25,7 +25,7 @@ export function poolCriteria(config: PhoneConfig, ctx: Ctx, scope = "default"): 
     scope: scope.trim() || "default",
     provider: config.machine.provider.name,
     avd,
-    snapshotSlug: explicitFrom ?? config.image?.snapshot ?? "",
+    snapshotSlug: snapshotSlugOverride ?? explicitFrom ?? config.image?.snapshot ?? "",
     expoSdk: expo?.major ?? "",
   };
 }

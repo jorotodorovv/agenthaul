@@ -37,6 +37,7 @@ import type { PooledPhone } from "./types.js";
 import { phoneProgress, timed } from "../timing/stages.js";
 import type { DevicePlatform, MobileDevice } from "../platform.js";
 import { attachDevice, prepareDevice, startDevice } from "../lifecycle/session.js";
+import { resolveNamedSnapshot } from "../lifecycle/snapshot-library.js";
 import type { Phone } from "../android/device.js";
 import type { PhoneActResult, PhoneActStep, PhoneShot } from "../types.js";
 
@@ -69,6 +70,8 @@ export interface PhoneVerifyOptions<D extends MobileDevice = Phone> {
   reuseScope?: string;
   /** Keep a newly booted phone alive in the reusable pool after verification succeeds too. Implied by `reusePhone: true`. */
   keepPhone?: boolean;
+  /** Optional named snapshot to restore (`<name>` or `<name>@<version>`, e.g. `logged-in` or `logged-in@2`). */
+  snapshot?: string;
   /** Optional key-value arguments forwarded to `phone.prepare(phone, { ...ctx, args })`. */
   args?: Record<string, string>;
   /** Sinks map used when `config` is a `PhoneConfig` instead of an `AgenthaulConfig`. */
@@ -144,17 +147,20 @@ async function acquireForVerify<D extends MobileDevice>(
 
   // Default disposable flow: boot a fresh VM (including prepare), destroy when done.
   if (!phoneId && !wantPool) {
-    phoneProgress("Booting cloud phone...");
+    phoneProgress(options.snapshot ? `Restoring cloud phone from snapshot "${options.snapshot}"...` : "Booting cloud phone...");
     const phone = await startDevice(platform, phoneConfig, ctx, {
       ...(options.skipPrepare !== undefined ? { skipPrepare: options.skipPrepare } : {}),
       ...(options.args !== undefined ? { args: options.args } : {}),
+      ...(options.snapshot !== undefined ? { snapshot: options.snapshot } : {}),
       ...(signal !== undefined ? { signal } : {}),
       ...(onMachine !== undefined ? { onMachine } : {}),
     });
     return { phone, reused: false, pooled: false, explicit: false, tracked: false };
   }
 
-  const criteria = platform.poolCriteria(phoneConfig, ctx, reuseScope ?? "default");
+  const resolvedNamed = options.snapshot ? resolveNamedSnapshot(phoneConfig, ctx, options.snapshot) : undefined;
+  const snapshotCriteriaSlug = resolvedNamed ? `named:${resolvedNamed.name}@${resolvedNamed.version}` : undefined;
+  const criteria = platform.poolCriteria(phoneConfig, ctx, reuseScope ?? "default", snapshotCriteriaSlug);
   const bounds = reuseBounds(phoneConfig);
 
   // Explicit phoneId reuse: require an existing managed pool record in this shared ledger,
@@ -312,6 +318,7 @@ async function acquireForVerify<D extends MobileDevice>(
   await timed("phone reuse", () => Promise.resolve(), () => ({ reason: "booted" }));
   const phone = await startDevice(platform, phoneConfig, ctx, {
     skipPrepare: true,
+    ...(resolvedNamed ? { snapshot: `${resolvedNamed.name}@${resolvedNamed.version}` } : {}),
     lifetimeMinutes: bounds.lifetimeMinutes,
     labels: {
       [PROJECT_LABEL]: criteria.projectKey,

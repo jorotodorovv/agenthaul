@@ -27,6 +27,6 @@ export interface DevicePlatform<D extends MobileDevice> {
     onlyIfStale: boolean;
     auto: boolean;
   }): Promise<{ id: string; label: string } | undefined>;
-  poolCriteria(config: PhoneConfig, ctx: Ctx, scope: string): PoolCriteria;
+  poolCriteria(config: PhoneConfig, ctx: Ctx, scope: string, snapshotSlugOverride?: string): PoolCriteria;
   prepare(config: PhoneConfig, device: D, ctx: Ctx & { args?: Record<string, string> }): Promise<void> | void;
 }

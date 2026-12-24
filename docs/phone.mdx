@@ -58,4 +58,32 @@ Screenshots upload to the GitHub PR Artifacts tab (`githubPrArtifactSink`), a Gi
 - **Automatic quarantine and bounded recovery:** If a snapshot ID fails Quick Boot repeatedly (`image.recovery.quarantineThreshold`, default `2`), agenthaul automatically quarantines that snapshot ID so subsequent runs skip bad restores immediately. When `image.autoRebuild` is enabled, it triggers a clean recovery rebuild bounded by `maxAutoRebuilds` (default `2`) and exponential backoff cooldown (`rebuildCooldownMinutes`, default `15m`) to prevent rebuild storms.
 - **Offline Expo Go APK cache:** Image builds store a SHA-256-verified Expo Go APK in `~/.cache/agenthaul/expo-go/` inside the image. If Expo Go ever needs reinstall on a VM (missing, corrupt `pkg=null`, or SDK mismatch), `ensureExpoGo` validates and installs from the offline cache first, safely falling back to Expo's versions API if the cache is missing, stale, or corrupt.
 
+## Named, versioned snapshot library
+
+Cold boot + install + login + seed takes minutes per run and introduces state-drift flakiness. Named snapshots capture any prepared phone state (e.g. `logged-in`, `seeded`, `empty`, `bg-locale`) and restore it onto a fresh VM in seconds, byte-identically every time.
+
+```sh
+# 1. Boot a phone, prepare whatever state your app needs, and capture a named snapshot
+vm=$(bunx agenthaul phone up)
+# ... sign in, seed data, switch locale, etc. ...
+bunx agenthaul phone snapshot create "$vm" logged-in --app com.example.app --description "Demo user signed in"
+bunx agenthaul phone down "$vm"
+
+# 2. List snapshots with metadata, sizes and health status
+bunx agenthaul phone snapshot list
+
+# 3. Restore onto a fresh phone (latest healthy version or pinned version)
+vm=$(bunx agenthaul phone snapshot restore logged-in@1)
+# Or use directly in `phone up` / `phone verify` (including with `--reuse-phone`):
+bunx agenthaul phone verify .maestro/home.yaml --snapshot logged-in@1 --reuse-phone
+
+# 4. Delete one version or all versions of a name
+bunx agenthaul phone snapshot delete logged-in@1
+```
+
+- **Generic primitive:** agenthaul stores and restores named device states; what a state means (logged-in, seeded, specific locale) is up to your workflow or `phone.prepare` hook.
+- **Storage cost & retention:** Idle snapshots burn disk storage (roughly **1–4 GB** per snapshot), not per-minute compute billing. To keep storage bounded, agenthaul keeps the latest `phone.snapshots.maxVersions` versions per name (default `3`, overridable with `--retention <n>`) and automatically prunes older versions from both the provider and local SQLite ledger. Snapshot sizes are surfaced in `phone snapshot list` and MCP `agenthaul_phone_snapshot` (`action: "list"`).
+- **Health validation & quarantine:** By default (`phone.snapshots.validate: true`), newly captured snapshots are validated on a fresh VM before being marked `healthy`. Any snapshot that fails validation on create or fails boot/health check on restore is immediately **quarantined** in the shared `snapshot_health` ledger and is never silently served.
+- **Paired before/after evidence:** Pin the exact version (`--snapshot logged-in@2` or MCP `snapshot: "logged-in@2"`) across base and PR runs so both runs start from the exact same device state and screenshots differ only by the code change.
+
 Screen recordings and a remote adb bridge are next on the [roadmap](/docs/roadmap).

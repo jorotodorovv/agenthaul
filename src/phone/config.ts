@@ -50,6 +50,13 @@ export interface PhoneConfig {
     /** Extra `-e KEY=VALUE` variables for a run; `flows` are the flow files' contents. */
     env?: (ctx: Ctx & { flows: string }) => Promise<Record<string, string>> | Record<string, string>;
   };
+  /** Named, versioned emulator snapshot library settings. */
+  snapshots?: {
+    /** Maximum versions to keep per snapshot name (oldest are pruned automatically). Default `3`. */
+    maxVersions?: number;
+    /** Validate newly captured snapshots on a fresh VM before marking them healthy. Default `true`. */
+    validate?: boolean;
+  };
   image?: {
     /** Snapshot slug to build and boot from. */
     snapshot: string;
@@ -109,6 +116,12 @@ export function phoneConfigSchema<M extends z.ZodType, H extends z.ZodType>(mach
         version: z.string().optional(),
         appId: z.string().optional(),
         env: hook.optional(),
+      })
+      .optional(),
+    snapshots: z
+      .object({
+        maxVersions: z.number().int().positive().optional(),
+        validate: z.boolean().optional(),
       })
       .optional(),
     image: z
