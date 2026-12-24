@@ -7,15 +7,30 @@ import type { Ctx, PhoneConfig } from "../../config.js";
 import { raceAbort, raceResource, throwIfAborted } from "../../core/abort.js";
 import { errorMessage } from "../../core/json.js";
 import { acquire, attach, isPersistent, type Machine } from "../../core/machine.js";
+import { isNotFound } from "../../core/provider.js";
 import { runLocal } from "../../core/proc.js";
 import { join as joinArgv, quote } from "../../core/shell.js";
 import { log, sleep } from "../../core/log.js";
 import { anrButton, findNode, formatNodes, parseUiDump, splitAt, type UiNode } from "./ui.js";
 import { bootOutcome, waitScript } from "./boot.js";
+import {
+  EXPO_GO_PACKAGE,
+  expoGoExpectedVersionScript,
+  expoGoInspectScript,
+  expoGoInstallScript,
+  expoGoVerifyCacheScript,
+  matchesExpoGoVersion,
+  normalizeExpoSdk,
+  parseExpoGoStatus,
+  type ExpoGoStatus,
+  type NormalizedExpoSdk,
+} from "./expo.js";
+import { PROJECT_LABEL, projectIsolationKey } from "./pool.js";
+import { isSnapshotQuarantined, recordQuickBootFailure, recordQuickBootSuccess } from "./snapshot-health.js";
 import { startStage, timed } from "./timing.js";
 import { ensureImage } from "./image.js";
 
-const EXPO_GO = "host.exp.exponent";
+const EXPO_GO = EXPO_GO_PACKAGE;
 
 export const PhoneActStepSchema = z.discriminatedUnion("action", [
   z.object({
@@ -95,6 +110,26 @@ export interface PhoneUpOptions {
   signal?: AbortSignal;
   /** Called as soon as an ephemeral machine is acquired (including any image-builder VM), so callers can clean it up on shutdown. */
   onMachine?: (machine: Machine) => void;
+  /** Optional extra labels attached to the newly acquired ephemeral VM. */
+  labels?: Record<string, string>;
+  /** Optional hard lifetime override in minutes (capped by config when lower). */
+  lifetimeMinutes?: number;
+}
+
+export interface PhoneBootOptions {
+  /** Force cold boot directly without attempting Quick Boot. */
+  skipQuickBoot?: boolean;
+  /** Fail immediately if Quick Boot fails instead of falling back to cold boot (used by snapshot validation). */
+  skipColdFallback?: boolean;
+  /** Snapshot ID behind this VM's image, used for automatic quarantine tracking. */
+  snapshotId?: string;
+  /** Snapshot slug behind this VM's image, used for automatic quarantine tracking. */
+  snapshotSlug?: string;
+}
+
+export interface PhoneHealthResult {
+  ok: boolean;
+  reason?: string;
 }
 
 export function phoneDefaults(config: PhoneConfig) {
@@ -103,7 +138,7 @@ export function phoneDefaults(config: PhoneConfig) {
     sdk: config.sdkDir ?? "/home/ubuntu/Android/Sdk",
     user: config.user ?? "ubuntu",
     quickBoot: config.quickBoot === false ? (false as const) : (config.quickBoot ?? "ready"),
-    quickBootTimeoutSeconds: config.quickBootTimeoutSeconds ?? 90,
+    quickBootTimeoutSeconds: config.quickBootTimeoutSeconds ?? 20,
     bootTimeoutSeconds: config.bootTimeoutSeconds ?? 300,
   };
 }
@@ -120,6 +155,7 @@ export function asUser(user: string, script: string): string {
 /** A cloud Android phone: an emulator on a KVM-capable machine. */
 export class Phone {
   readonly d: ReturnType<typeof phoneDefaults>;
+  readonly #expectedExpoVersions = new Map<string, string>();
 
   constructor(
     readonly machine: Machine,
@@ -186,8 +222,36 @@ fi`;
     return dismissed;
   }
 
-  /** Start the emulator (Quick Boot snapshot first unless `quickBoot: false`) and wait until it is booted and online. */
-  async boot(signal?: AbortSignal): Promise<void> {
+  /** Stop any running emulator cleanly, wait for qemu-system exit, kill adb server, and clear AVD lock files. */
+  async stopEmulator(): Promise<void> {
+    const { avd, user } = this.d;
+    const avdDirExpr = `"$(getent passwd ${quote(user)} | cut -d: -f6)/.android/avd/"${quote(`${avd}.avd`)}`;
+    await this.machine.sh(
+      `a=${quote(this.adb)}
+avd_dir=${avdDirExpr}
+sudo -n systemctl stop agenthaul-emulator >/dev/null 2>&1 || true
+sudo -n pkill -TERM -f '[q]emu-system' >/dev/null 2>&1 || pkill -TERM -f '[q]emu-system' >/dev/null 2>&1 || true
+end=$((SECONDS + 4))
+while pgrep -f '[q]emu-system' >/dev/null 2>&1; do
+  [ "$SECONDS" -lt "$end" ] || break
+  sleep 1
+done
+if pgrep -f '[q]emu-system' >/dev/null 2>&1; then
+  sudo -n pkill -9 -f '[q]emu-system' >/dev/null 2>&1 || pkill -9 -f '[q]emu-system' >/dev/null 2>&1 || true
+  end=$((SECONDS + 10))
+  while pgrep -f '[q]emu-system' >/dev/null 2>&1; do
+    [ "$SECONDS" -lt "$end" ] || break
+    sleep 1
+  done
+fi
+timeout 10 "$a" kill-server >/dev/null 2>&1 || true
+sudo -n rm -f "$avd_dir"/*.lock >/dev/null 2>&1 || rm -f "$avd_dir"/*.lock >/dev/null 2>&1 || true`,
+      { timeoutMs: 45_000 },
+    );
+  }
+
+  /** Start the emulator (Quick Boot snapshot first unless `quickBoot: false` or quarantined) and wait until it is booted and online. */
+  async boot(signal?: AbortSignal, options: PhoneBootOptions = {}): Promise<void> {
     throwIfAborted(signal);
     const { avd, sdk, user, quickBoot, quickBootTimeoutSeconds, bootTimeoutSeconds } = this.d;
     await raceAbort(
@@ -202,70 +266,106 @@ fi`;
         `avd_dir=${avdDirExpr}; if ! pgrep -f '[q]emu-system' >/dev/null 2>&1; then sudo -n rm -f "$avd_dir"/*.lock >/dev/null 2>&1 || rm -f "$avd_dir"/*.lock >/dev/null 2>&1 || true; fi`,
       );
     };
-    const stopEmulatorAndCleanLocks = async () => {
-      await this.machine.sh(
-        `a=${quote(this.adb)}
-avd_dir=${avdDirExpr}
-sudo -n systemctl stop agenthaul-emulator >/dev/null 2>&1 || true
-sudo -n pkill -TERM -f '[q]emu-system' >/dev/null 2>&1 || pkill -TERM -f '[q]emu-system' >/dev/null 2>&1 || true
-end=$((SECONDS + 15))
-while pgrep -f '[q]emu-system' >/dev/null 2>&1; do
-  [ "$SECONDS" -lt "$end" ] || break
-  sleep 1
-done
-if pgrep -f '[q]emu-system' >/dev/null 2>&1; then
-  sudo -n pkill -9 -f '[q]emu-system' >/dev/null 2>&1 || pkill -9 -f '[q]emu-system' >/dev/null 2>&1 || true
-  end=$((SECONDS + 15))
-  while pgrep -f '[q]emu-system' >/dev/null 2>&1; do
-    [ "$SECONDS" -lt "$end" ] || break
-    sleep 1
-  done
-fi
-timeout 10 "$a" kill-server >/dev/null 2>&1 || true
-sudo -n rm -f "$avd_dir"/*.lock >/dev/null 2>&1 || rm -f "$avd_dir"/*.lock >/dev/null 2>&1 || true`,
-        { timeoutMs: 60_000 },
-      );
-    };
-    const start = async (flags: string[]) => {
-      const cmd = `${quote(`${sdk}/emulator/emulator`)} -avd ${quote(avd)} -no-window -no-audio -no-boot-anim ${joinArgv(flags)} -gpu swangle_indirect`;
-      await this.machine.must(
-        "if command -v systemd-run >/dev/null && [ -d /run/systemd/system ]; then " +
+    const start = async (flags: string[]): Promise<string> => {
+      const cmd = `${quote(`${sdk}/emulator/emulator`)} -avd ${quote(avd)} -no-window -no-audio -no-boot-anim -no-metrics ${joinArgv(flags)} -gpu swangle_indirect`;
+      const out = await this.machine.must(
+        `since="$(date -u '+%Y-%m-%d %H:%M:%S UTC' 2>/dev/null || true)"; ` +
+          "if command -v systemd-run >/dev/null && [ -d /run/systemd/system ]; then " +
           `sudo -n systemctl reset-failed agenthaul-emulator >/dev/null 2>&1 || true; ` +
           `sudo -n systemd-run --quiet --unit=agenthaul-emulator -p User=${quote(user)} -E HOME="$(getent passwd ${quote(user)} | cut -d: -f6)" ${cmd}; ` +
-          `else ${asUser(user, `nohup ${cmd} >/tmp/agenthaul-emulator.log 2>&1 &`)}; fi`,
+          `else rm -f /tmp/agenthaul-emulator.log >/dev/null 2>&1 || true; ${asUser(user, `nohup ${cmd} >/tmp/agenthaul-emulator.log 2>&1 &`)}; fi; ` +
+          `printf '%s\\n' "$since"`,
       );
+      return out.trim().split("\n").at(-1)?.trim() ?? "";
     };
-    const attempt = async (flags: string[], limit: number, maxLimit = limit) => {
+    const attempt = async (flags: string[], limit: number, maxLimit = limit, quickBootSnapshot?: string) => {
       throwIfAborted(signal);
-      await raceAbort(start(flags), signal);
+      const since = await raceAbort(start(flags), signal);
       const effectiveMax = Math.max(limit, maxLimit);
       return raceAbort(
-        this.machine.sh(waitScript(this.adb, limit, { maxLimit: effectiveMax }), { timeoutMs: (effectiveMax + 30) * 1000 }),
+        this.machine.sh(
+          waitScript(this.adb, limit, {
+            maxLimit: effectiveMax,
+            ...(quickBootSnapshot ? { quickBootSnapshot, ...(since ? { since } : {}) } : {}),
+          }),
+          { timeoutMs: (effectiveMax + 30) * 1000 },
+        ),
         signal,
       );
     };
+
+    const snapshotKey =
+      options.snapshotId && options.snapshotSlug
+        ? { provider: this.machine.provider.name, snapshot: options.snapshotSlug, snapshotId: options.snapshotId }
+        : undefined;
+    const quarantined = !options.skipQuickBoot && quickBoot !== false && snapshotKey !== undefined && isSnapshotQuarantined(snapshotKey);
+
     const hasSnapshot = await raceAbort(
       timed("snapshot lookup", async () => {
-        if (quickBoot === false) return false;
+        if (options.skipQuickBoot || quickBoot === false || quarantined) return false;
         const snapshot = `${avdDirExpr}/snapshots/${quote(quickBoot)}/snapshot.pb`;
         return (await this.machine.sh(`test -f ${snapshot}`)).ok;
-      }, (found) => found ? {} : { reason: quickBoot === false ? "disabled" : "missing" }),
+      }, (found) =>
+        found
+          ? {}
+          : {
+              reason:
+                options.skipQuickBoot || quickBoot === false
+                  ? "disabled"
+                  : quarantined
+                    ? "quarantined"
+                    : "missing",
+            }),
       signal,
     );
 
     await raceAbort(timed("AVD locks", clearLocks), signal);
-    if (quickBoot !== false && hasSnapshot) {
-      const qb = await timed("Quick Boot", () =>
-        attempt(["-snapshot", quickBoot, "-no-snapshot-save"], quickBootTimeoutSeconds, bootTimeoutSeconds), bootOutcome);
+    if (!options.skipQuickBoot && quickBoot !== false && hasSnapshot) {
+      const qb = await timed(
+        "Quick Boot",
+        () => attempt(["-snapshot", quickBoot, "-no-snapshot-save"], quickBootTimeoutSeconds, bootTimeoutSeconds, quickBoot),
+        bootOutcome,
+      );
       throwIfAborted(signal);
       if (qb.ok) {
+        if (snapshotKey) recordQuickBootSuccess(snapshotKey);
         await raceAbort(timed("boot UI", () => this.dismissAnr()), signal);
         return;
       }
-      log(`Quick Boot failed (${bootOutcome(qb).reason}). Cold booting.`);
-      await raceAbort(timed("emulator stop", stopEmulatorAndCleanLocks), signal);
-    } else {
-      log(quickBoot === false ? "Quick Boot disabled. Cold booting." : "No Quick Boot snapshot. Cold booting.");
+      const outcome = bootOutcome(qb);
+      const reason = outcome.reason ?? "boot failed";
+      if (snapshotKey) {
+        const updated = recordQuickBootFailure(snapshotKey, reason, this.config.image?.recovery);
+        if (updated.newlyQuarantined) {
+          log(
+            `Quarantining Quick Boot snapshot ${snapshotKey.snapshot} (${snapshotKey.snapshotId}) after ${updated.record.consecutiveFailures} consecutive failure(s) (${reason}). Future runs will skip Quick Boot until rebuilt.`,
+          );
+        }
+      }
+      if (options.skipColdFallback) {
+        const why = qb.stderr.trim() || reason;
+        const diag = await this.#bootDiagnostics();
+        throw new Error(diag ? `Quick Boot failed (${reason}): ${why}\n${diag}` : `Quick Boot failed (${reason}): ${why}`);
+      }
+      log(`Quick Boot failed (${reason}). Cold booting.`);
+      await raceAbort(timed("emulator stop", () => this.stopEmulator()), signal);
+    } else if (!options.skipQuickBoot) {
+      if (options.skipColdFallback) {
+        throw new Error(
+          quickBoot === false
+            ? "Quick Boot is disabled."
+            : quarantined
+              ? `Quick Boot snapshot is quarantined (${options.snapshotSlug ?? "snapshot"}).`
+              : `Quick Boot snapshot "${quickBoot}" is missing from the image.`,
+        );
+      }
+      log(
+        quickBoot === false
+          ? "Quick Boot disabled. Cold booting."
+          : quarantined
+            ? `Skipping quarantined Quick Boot snapshot (${options.snapshotSlug ?? "snapshot"}). Cold booting.`
+            : "No Quick Boot snapshot. Cold booting.",
+      );
     }
     const cold = await timed("cold boot", () => attempt(["-no-snapshot"], bootTimeoutSeconds), bootOutcome);
     throwIfAborted(signal);
@@ -277,22 +377,182 @@ sudo -n rm -f "$avd_dir"/*.lock >/dev/null 2>&1 || rm -f "$avd_dir"/*.lock >/dev
     await raceAbort(timed("boot UI", () => this.dismissAnr()), signal);
   }
 
-  /** Install the Expo Go that matches the app's Expo SDK when the phone has another one. */
+  /** Inspect installed Expo Go state (`pm path` + `dumpsys package`), rejecting broken `pkg=null` records. */
+  async inspectExpoGo(): Promise<ExpoGoStatus> {
+    const r = await this.machine.sh(expoGoInspectScript(this.adb), { timeoutMs: 30_000 });
+    return parseExpoGoStatus(r.stdout);
+  }
+
+  /** Verify whether the offline cached Expo Go APK for `sdkMajor` exists and passes sha256/size/zip checks. */
+  async verifyExpoGoCache(sdkMajor: string): Promise<{ status: "valid" | "missing" | "stale" | "corrupt"; detail?: string; versionName?: string }> {
+    const r = await this.machine.sh(expoGoVerifyCacheScript(this.d.user, sdkMajor), { timeoutMs: 30_000 });
+    const match = r.stdout.match(/^AGENTHAUL-CACHE (valid|missing|stale|corrupt)(?: (.*))?$/m);
+    if (!match) return { status: "corrupt", detail: "unparseable cache check output" };
+    const status = match[1] as "valid" | "missing" | "stale" | "corrupt";
+    const detail = match[2]?.trim();
+    const versionName = status === "valid" && detail ? detail.split(/\s+/)[2] : undefined;
+    return {
+      status,
+      ...(detail ? { detail } : {}),
+      ...(versionName ? { versionName } : {}),
+    };
+  }
+
+  /**
+   * Check whether the installed Expo Go package is valid and matches `want`.
+   * For Expo SDK 54+, validates against the SDK major; for SDK <= 53 (`2.x` client versioning),
+   * validates against the cached `androidClientVersion` metadata (or Expo's versions API when the
+   * optional offline APK cache is unavailable/unwritable) so 2.x APKs are matched accurately.
+   */
+  async checkExpoGo(want: NormalizedExpoSdk): Promise<{ ok: boolean; status: ExpoGoStatus; expectedVersion?: string }> {
+    const status = await this.inspectExpoGo();
+    if (!status.valid) return { ok: false, status };
+    if (Number(want.major) >= 54) {
+      return { ok: matchesExpoGoVersion(status, want.major), status };
+    }
+    const cache = await this.verifyExpoGoCache(want.major);
+    let expectedVersion = cache.status === "valid" ? cache.versionName : undefined;
+    if (expectedVersion) {
+      this.#expectedExpoVersions.set(want.major, expectedVersion);
+    } else {
+      expectedVersion = this.#expectedExpoVersions.get(want.major);
+    }
+    if (!expectedVersion) {
+      const resolved = await this.machine.sh(expoGoExpectedVersionScript(want.major), { timeoutMs: 15_000 }).catch(() => undefined);
+      const match = resolved?.stdout.match(/^AGENTHAUL-EXPO-VERSION (\S+)$/m);
+      if (match?.[1]) {
+        expectedVersion = match[1];
+        this.#expectedExpoVersions.set(want.major, expectedVersion);
+      }
+    }
+    return {
+      ok: matchesExpoGoVersion(status, want.major, expectedVersion),
+      status,
+      ...(expectedVersion ? { expectedVersion } : {}),
+    };
+  }
+
+  /** Install the Expo Go that matches the app's Expo SDK when missing, broken, or on another version. */
   async ensureExpoGo(): Promise<void> {
-    const want = this.config.expoGo?.sdk(this.ctx);
+    const want = normalizeExpoSdk(this.config.expoGo?.sdk(this.ctx));
     if (!want) return;
-    const dump = await timed("Expo Go check", () => this.adbRun(["shell", "dumpsys", "package", EXPO_GO]));
-    const have = dump.stdout.match(/versionName=(\d+)/)?.[1];
-    if (have === want) return;
-    log(`Installing Expo Go for SDK ${want} (the phone has ${have ?? "none"}).`);
-    await timed("Expo Go install", () => this.machine.must(
-      `set -e; a=${quote(this.adb)}
-url="$(curl -fsSL https://api.expo.dev/v2/versions/latest | python3 -c "import json,sys; print(json.load(sys.stdin)['data']['sdkVersions']['${want}.0.0']['androidClientUrl'])")"
-curl -fsSL -o /tmp/expo-go.apk "$url"
-"$a" install -r -d /tmp/expo-go.apk >/dev/null || { "$a" uninstall ${EXPO_GO} >/dev/null; "$a" install /tmp/expo-go.apk >/dev/null; }
-rm -f /tmp/expo-go.apk`,
-      { timeoutMs: 600_000 },
-    ));
+    const checked = await timed("Expo Go check", () => this.checkExpoGo(want));
+    if (checked.ok) return;
+    const { status } = checked;
+    const haveDesc = status.brokenPkg
+      ? "broken package (pkg=null)"
+      : status.versionName ?? (status.installed ? "unverified package" : "none");
+    log(`Installing Expo Go for SDK ${want.major} (the phone has ${haveDesc}).`);
+    const installOut = await timed(
+      "Expo Go install",
+      () => this.machine.must(expoGoInstallScript(this.adb, this.d.user, want.major), { timeoutMs: 600_000 }),
+      (stdout) => ({
+        reason: stdout.includes("AGENTHAUL-EXPO-INSTALL offline-cache") ? "offline cache" : "network",
+      }),
+    );
+    const networkVer = installOut.match(/^AGENTHAUL-EXPO-INSTALL network (\S+)$/m)?.[1];
+    if (networkVer) {
+      this.#expectedExpoVersions.set(want.major, networkVer);
+    }
+  }
+
+  /** Verify a running phone is healthy (emulator alive, ADB + Android + pm + network ready, and Expo Go valid when configured). */
+  async healthCheck(): Promise<PhoneHealthResult> {
+    const want = normalizeExpoSdk(this.config.expoGo?.sdk(this.ctx));
+    const script = `a=${quote(this.adb)}
+if ! pgrep -f '[q]emu-system' >/dev/null 2>&1; then
+  echo "AGENTHAUL-HEALTH fail emulator-stopped"
+  exit 0
+fi
+prop="$(timeout 10 "$a" shell getprop sys.boot_completed 2>/dev/null | tr -d '\\r' || true)"
+if [ "$prop" != "1" ]; then
+  echo "AGENTHAUL-HEALTH fail android-not-booted"
+  exit 0
+fi
+if ! timeout 10 "$a" shell pm path android >/dev/null 2>&1; then
+  echo "AGENTHAUL-HEALTH fail package-manager-unavailable"
+  exit 0
+fi
+if ! timeout 10 "$a" shell timeout 5 ping -c 1 -W 2 dns.google >/dev/null 2>&1; then
+  echo "AGENTHAUL-HEALTH fail network-offline"
+  exit 0
+fi
+echo "AGENTHAUL-HEALTH ok"`;
+    const r = await this.machine.sh(script, { timeoutMs: 30_000 });
+    if (!r.ok) return { ok: false, reason: r.timedOut ? "health check timed out" : `health check exited ${r.code}` };
+    const healthMatch = r.stdout.match(/^AGENTHAUL-HEALTH (ok|fail)(?: (.*))?$/m);
+    if (healthMatch?.[1] === "fail") {
+      return { ok: false, reason: healthMatch[2]?.trim() || "unhealthy" };
+    }
+    if (want) {
+      const checked = await this.checkExpoGo(want);
+      if (!checked.ok) {
+        return {
+          ok: false,
+          reason: checked.status.brokenPkg
+            ? "expo-go-broken"
+            : `expo-go-mismatch (want ${checked.expectedVersion ?? want.major}, got ${checked.status.versionName ?? "none"})`,
+        };
+      }
+    }
+    return { ok: true };
+  }
+
+  /**
+   * Reset app, browser/auth session, clipboard, logcat, and temporary artifacts between reused
+   * verifications so previews stay isolated and credentials never leak across runs.
+   * Fails closed if package inspection or any state-scrub step fails so the caller retires the VM.
+   */
+  async resetState(options: { clearPackages?: readonly string[] } = {}): Promise<void> {
+    const primary = new Set<string>([EXPO_GO]);
+    const configuredAppId = this.config.maestro?.appId?.trim();
+    if (configuredAppId) primary.add(configuredAppId);
+    for (const pkg of this.config.reuse?.clearPackages ?? []) primary.add(pkg.trim());
+    for (const pkg of options.clearPackages ?? []) primary.add(pkg.trim());
+    primary.delete("");
+
+    const browsers = ["com.android.chrome", "org.chromium.webview_shell", "com.android.browser"].filter((p) => !primary.has(p));
+    const safePkg = (pkg: string) => /^[a-zA-Z0-9._-]+$/.test(pkg);
+    const allPackages = [...primary, ...browsers].filter(safePkg);
+
+    const script = `set -euo pipefail
+a=${quote(this.adb)}
+installed_pkgs="$(timeout 15 "$a" shell pm list packages 2>/dev/null | tr -d '\\r' || true)"
+if ! printf '%s\\n' "$installed_pkgs" | grep -Fxq 'package:android'; then
+  echo "Failed to inspect installed packages via pm list packages" >&2
+  exit 1
+fi
+clear_pkg() {
+  local pkg="$1"
+  if printf '%s\\n' "$installed_pkgs" | grep -Fxq "package:$pkg"; then
+    if ! timeout 15 "$a" shell am force-stop "$pkg" >/dev/null 2>&1; then
+      echo "Failed to force-stop package $pkg" >&2
+      return 1
+    fi
+    if ! timeout 20 "$a" shell pm clear "$pkg" >/dev/null 2>&1; then
+      echo "Failed to clear package $pkg" >&2
+      return 1
+    fi
+  fi
+}
+${allPackages.map((pkg) => `clear_pkg ${quote(pkg)}`).join("\n")}
+clip_err=""
+if ! clip_err="$(timeout 10 "$a" shell cmd clipboard set "" 2>&1)"; then
+  if ! printf '%s' "$clip_err" | grep -qiE 'unknown command|no shell command|unrecognized'; then
+    echo "Failed to clear clipboard: $clip_err" >&2
+    exit 1
+  fi
+fi
+timeout 10 "$a" shell input keyevent KEYCODE_HOME >/dev/null 2>&1 || true
+timeout 10 "$a" shell input keyevent KEYCODE_WAKEUP >/dev/null 2>&1 || true
+timeout 10 "$a" shell wm dismiss-keyguard >/dev/null 2>&1 || true
+if ! timeout 10 "$a" logcat -c >/dev/null 2>&1; then
+  echo "Failed to clear logcat" >&2
+  exit 1
+fi
+rm -rf /tmp/agenthaul-shot.png /tmp/agenthaul-flows /tmp/agenthaul-flows.tgz /tmp/agenthaul-maestro-out /tmp/agenthaul-maestro-out.tgz`;
+    await this.machine.must(script, { timeoutMs: 60_000 });
+    await this.dismissAnr();
   }
 
   /** Open a URL (exp://, https://, deep link) in Expo Go, or in the default handler when `pkg` is empty. */
@@ -508,7 +768,9 @@ maestro test --test-output-dir /tmp/agenthaul-maestro-out ${vars} /tmp/agenthaul
       await timed("download", async () => {
         const out = resolve(artifacts);
         mkdirSync(out, { recursive: true });
-        const tar = await this.machine.sh("tar -czf /tmp/agenthaul-maestro-out.tgz -C /tmp/agenthaul-maestro-out .");
+        const tar = await this.machine.sh(
+          "tar -czf /tmp/agenthaul-maestro-out.tgz --exclude='*/device-logcat.txt' --exclude='device-logcat.txt' -C /tmp/agenthaul-maestro-out .",
+        );
         if (tar.ok) {
           const bytes = await this.machine.read("/tmp/agenthaul-maestro-out.tgz");
           const x = runLocal("tar", ["-xzf", "-", "-C", out], { input: Buffer.from(bytes) });
@@ -571,29 +833,65 @@ export async function phoneUp(config: PhoneConfig, ctx: Ctx, options: PhoneUpOpt
   const { signal, onMachine } = options;
   throwIfAborted(signal);
   if (isPersistent(config.machine)) throw new Error("The phone needs an ephemeral machine spec (from + lifetimeMinutes).");
-  if (config.image) {
-    await ensureImage(config, ctx, {
+  const explicitFrom = config.machine.from;
+  const usesConfiguredImage = Boolean(config.image && (!explicitFrom || explicitFrom === config.image.snapshot));
+  let resolvedSnapshot: { id: string; label: string } | undefined;
+  if (usesConfiguredImage && config.image) {
+    resolvedSnapshot = await ensureImage(config, ctx, {
       onlyIfStale: true,
       auto: config.image.autoRebuild ?? false,
       ...(signal !== undefined ? { signal } : {}),
       ...(onMachine !== undefined ? { onMachine } : {}),
     });
   }
-  const from = config.machine.from ?? config.image?.snapshot;
-  const spec = {
+  // Boot directly from the resolved immutable snapshot ID when using `config.image` so health
+  // accounting always matches the exact snapshot booted (even if the slug moves or rollback failed).
+  // If a concurrent refresh replaced and deleted that ID before VM creation, re-resolve once.
+  const lifetimeMinutes = options.lifetimeMinutes ?? config.machine.lifetimeMinutes ?? 60;
+  const labels = {
+    ...config.machine.labels,
+    [PROJECT_LABEL]: projectIsolationKey(ctx.root),
+    ...options.labels,
+  };
+  const makeSpec = (from: string | undefined) => ({
     ...config.machine,
     ...(from !== undefined ? { from } : {}),
-    lifetimeMinutes: config.machine.lifetimeMinutes ?? 60,
-  };
-  const machine = await raceResource(
-    timed("VM create", () => acquire(spec, "phone")),
-    signal,
-    (m) => m.destroy(),
-  );
+    labels,
+    lifetimeMinutes,
+  });
+  const initialFrom = usesConfiguredImage
+    ? (resolvedSnapshot?.id ?? config.image?.snapshot)
+    : explicitFrom;
+  let machine: Machine;
+  try {
+    machine = await raceResource(
+      timed("VM create", () => acquire(makeSpec(initialFrom), "phone")),
+      signal,
+      (m) => m.destroy(),
+    );
+  } catch (error) {
+    const store = config.machine.provider.images;
+    if (signal?.aborted || !usesConfiguredImage || !resolvedSnapshot || !config.image || !store || !isNotFound(error)) {
+      throw error;
+    }
+    const refreshed = await raceAbort(store.get(config.image.snapshot), signal).catch(() => undefined);
+    if (!refreshed || refreshed.id === resolvedSnapshot.id) throw error;
+    log(`Phone image ${config.image.snapshot} moved from ${resolvedSnapshot.id} to ${refreshed.id} during startup; retrying VM create.`);
+    resolvedSnapshot = refreshed;
+    machine = await raceResource(
+      timed("VM create", () => acquire(makeSpec(refreshed.id), "phone")),
+      signal,
+      (m) => m.destroy(),
+    );
+  }
   onMachine?.(machine);
   try {
     const phone = new Phone(machine, config, ctx);
-    await phone.boot(signal);
+    await phone.boot(signal, {
+      ...(usesConfiguredImage && resolvedSnapshot && config.image?.snapshot
+        ? { snapshotId: resolvedSnapshot.id, snapshotSlug: config.image.snapshot }
+        : {}),
+    });
     throwIfAborted(signal);
     await raceAbort(phone.ensureExpoGo(), signal);
     const prepare = config.prepare;

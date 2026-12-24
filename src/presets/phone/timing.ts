@@ -9,16 +9,19 @@ import { openLedger, resolveLedgerPath } from "../../core/usage.js";
 // Only fixed names and numeric measurements cross this boundary. In particular,
 // never persist commands, hook arguments, tool output or exception messages.
 type Stage =
-  | "verify" | "image lookup" | "image lock" | "image rebuild" | "image cleanup"
+  | "verify" | "image lookup" | "image lock" | "image rebuild" | "image stage" | "image validate" | "image promote" | "image cleanup"
   | "VM create" | "first exec (KVM)" | "snapshot lookup" | "Quick Boot" | "emulator stop"
-  | "cold boot" | "AVD locks" | "boot UI" | "Expo Go check" | "Expo Go install" | "prepare" | "actions"
+  | "cold boot" | "AVD locks" | "boot UI" | "Expo Go check" | "Expo Go install" | "phone reuse" | "phone health" | "phone reset"
+  | "prepare" | "actions"
   | "Maestro setup" | "Maestro startup" | "Maestro flow" | "download" | "logcat"
   | "publish" | "PR comment" | "PR artifact" | "cleanup" | "keep phone";
 
 interface Outcome {
   failed?: boolean;
-  reason?: undefined | "disabled" | "missing" | "cached" | "stale" | "emulator stopped" | "exec timeout"
-    | "ADB timeout" | "Android timeout" | "network timeout" | "boot failed" | "no flow marker";
+  reason?: undefined | "disabled" | "missing" | "cached" | "stale" | "quarantined" | "auto-recovered" | "recovery skipped"
+    | "emulator stopped" | "snapshot load failed" | "exec timeout"
+    | "ADB timeout" | "Android timeout" | "network timeout" | "boot failed" | "no flow marker"
+    | "offline cache" | "network" | "reused" | "booted" | "unhealthy" | "expired" | "busy";
   adbMs?: number | undefined;
   androidMs?: number | undefined;
   networkMs?: number | undefined;

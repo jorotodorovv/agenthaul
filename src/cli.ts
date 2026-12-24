@@ -20,6 +20,7 @@ import { runRemote } from "./presets/run.js";
 import { iosCheck, iosExec, iosInit, iosRun } from "./presets/ios.js";
 import { phoneAt, phoneUp } from "./presets/phone/index.js";
 import { ensureImage } from "./presets/phone/image.js";
+import { clearPooledPhones, listPooledPhones, projectIsolationKey, removePooledPhone } from "./presets/phone/pool.js";
 import { phoneVerify } from "./presets/phone/verify.js";
 import { localSink } from "./sinks/index.js";
 import { jobSummary, markdownTable, parseArtifactArg, publishPrReport, upload } from "./reporters/index.js";
@@ -40,8 +41,10 @@ Usage: agenthaul [--config <file>] <command> [args]
 
   phone up [--no-prepare] [--arg key=value]...
                                    boot a cloud phone (running phone.prepare unless --no-prepare); prints its id
-  phone verify [flow] [--pr <n>] [--sink <name>] [--title <text>] [--prefix <path>] [--fail-on <text>]... [--out <dir>] [--no-prepare] [--keep-on-failure] [--arg key=value]...
-                                   atomic flow: boot, prepare, Maestro, logcat, publish, and destroy the phone (unless --keep-on-failure on fail)
+  phone verify [flow] [--pr <n>] [--sink <name>] [--title <text>] [--prefix <path>] [--fail-on <text>]... [--out <dir>] [--no-prepare] [--keep-on-failure] [--reuse-phone] [--phone <id>] [--reuse-scope <scope>] [--keep-phone] [--arg key=value]...
+                                   atomic flow: boot (or opt-in reuse), prepare, Maestro, logcat, publish, and cleanup
+  phone pool [list|clear] [--scope <scope>] [--all] [--json]
+                                   inspect or destroy opt-in reusable phones for this project
   phone open <id> <url>            open an exp:// or https:// URL in Expo Go (--browser: default handler)
   phone ui <id>                    on-screen labels with tap points ("x y label")
   phone tap <id> <label> [n] [--retries <n>] [--retry-delay-ms <ms>]
@@ -166,6 +169,31 @@ function effectiveSync(config: AgenthaulConfig, args: Parsed): SyncOptions | und
   return config.sync;
 }
 
+/**
+ * Translate SIGINT/SIGTERM into an AbortSignal so interrupted CLI commands (`check`, `run`,
+ * `phone verify`) cleanly cancel remote jobs and release machine leases/VMs before exiting.
+ */
+async function withCliSignal<T>(fn: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const controller = new AbortController();
+  let interrupted = false;
+  const onSignal = (sig: NodeJS.Signals) => {
+    if (interrupted) {
+      process.exit(sig === "SIGINT" ? 130 : 143);
+    }
+    interrupted = true;
+    log(`Received ${sig}; cancelling remote work and cleaning up...`);
+    controller.abort(new Error(`Interrupted by ${sig}`));
+  };
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
+  try {
+    return await fn(controller.signal);
+  } finally {
+    process.off("SIGINT", onSignal);
+    process.off("SIGTERM", onSignal);
+  }
+}
+
 async function phone(config: AgenthaulConfig, ctx: Ctx, args: Parsed, argv: readonly string[]): Promise<number> {
   const phoneConfig = need(config.phone, "phone config (phone: {...} in agenthaul.config.ts)");
   const [sub, id, ...more] = args.positional;
@@ -191,19 +219,30 @@ async function phone(config: AgenthaulConfig, ctx: Ctx, args: Parsed, argv: read
     const out = one(args, "out");
     const skipPrepare = one(args, "no-prepare") === "true";
     const keepOnFailure = one(args, "keep-on-failure") === "true";
+    const reusePhone = one(args, "reuse-phone") === "true";
+    const phoneId = one(args, "phone");
+    const reuseScope = one(args, "reuse-scope");
+    const keepPhone = one(args, "keep-phone") === "true";
     const prepArgs = parseKeyValueArgs(args.flags.get("arg"));
-    const r = await phoneVerify(config, ctx, {
-      ...(flow !== undefined ? { flow } : {}),
-      ...(pr !== undefined ? { pr } : {}),
-      ...(sink !== undefined ? { sink } : {}),
-      ...(title !== undefined ? { title } : {}),
-      ...(prefix !== undefined ? { prefix } : {}),
-      ...(failOn !== undefined ? { failOn } : {}),
-      ...(out !== undefined ? { out } : {}),
-      ...(skipPrepare ? { skipPrepare: true } : {}),
-      ...(keepOnFailure ? { keepOnFailure: true } : {}),
-      ...(prepArgs !== undefined ? { args: prepArgs } : {}),
-    });
+    const r = await withCliSignal((signal) =>
+      phoneVerify(config, ctx, {
+        ...(flow !== undefined ? { flow } : {}),
+        ...(pr !== undefined ? { pr } : {}),
+        ...(sink !== undefined ? { sink } : {}),
+        ...(title !== undefined ? { title } : {}),
+        ...(prefix !== undefined ? { prefix } : {}),
+        ...(failOn !== undefined ? { failOn } : {}),
+        ...(out !== undefined ? { out } : {}),
+        ...(skipPrepare ? { skipPrepare: true } : {}),
+        ...(keepOnFailure ? { keepOnFailure: true } : {}),
+        ...(reusePhone ? { reusePhone: true } : {}),
+        ...(phoneId !== undefined ? { phoneId } : {}),
+        ...(reuseScope !== undefined ? { reuseScope } : {}),
+        ...(keepPhone ? { keepPhone: true } : {}),
+        ...(prepArgs !== undefined ? { args: prepArgs } : {}),
+        signal,
+      }),
+    );
     if (r.published?.length) {
       for (const pub of r.published) process.stdout.write(`${pub.url}\n`);
     } else {
@@ -211,6 +250,52 @@ async function phone(config: AgenthaulConfig, ctx: Ctx, args: Parsed, argv: read
     }
     if (!r.ok && r.error) log(r.error);
     return r.ok ? 0 : 1;
+  }
+  if (sub === "pool") {
+    const action = id ?? "list";
+    const scope = one(args, "scope");
+    const asJson = one(args, "json") === "true";
+    if (action === "list") {
+      const items = listPooledPhones({
+        projectKey: projectIsolationKey(ctx.root),
+        provider: phoneConfig.machine.provider.name,
+        ...(scope !== undefined ? { scope } : {}),
+      });
+      if (asJson) {
+        process.stdout.write(`${JSON.stringify({ phones: items }, null, 2)}\n`);
+      } else if (!items.length) {
+        log("No reusable phones in this project's pool.");
+      } else {
+        for (const item of items) {
+          process.stdout.write(
+            `${item.machineId}\t${item.status}\tscope=${item.scope}\treuses=${item.reuseCount}/${item.maxReuses}\texpires=${item.expiresAt}\n`,
+          );
+        }
+      }
+      return 0;
+    }
+    if (action === "clear") {
+      const res = await clearPooledPhones(phoneConfig, ctx, {
+        ...(scope !== undefined ? { scope } : {}),
+        force: one(args, "all") === "true",
+      });
+      if (asJson) {
+        process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+      } else {
+        for (const destroyedId of res.destroyed) process.stdout.write(`${destroyedId}\n`);
+        log(
+          res.destroyed.length
+            ? `Destroyed ${res.destroyed.length} pooled phone(s).`
+            : "No idle pooled phones to destroy.",
+        );
+        if (res.skippedBusy.length) {
+          log(`Skipped ${res.skippedBusy.length} in-use phone(s) (pass --all to force).`);
+        }
+        for (const err of res.errors) log(`Pool cleanup error: ${err}`);
+      }
+      return res.errors.length ? 1 : 0;
+    }
+    throw new Error(`Unknown phone pool action: ${action}. Use \`list\` or \`clear\`.`);
   }
   if (sub === "image") {
     await ensureImage(phoneConfig, ctx, { full: one(args, "full") === "true" });
@@ -221,6 +306,7 @@ async function phone(config: AgenthaulConfig, ctx: Ctx, args: Parsed, argv: read
     switch (sub) {
       case "down":
         await p.machine.destroy();
+        removePooledPhone(p.machine.id);
         return 0;
       case "open":
         await p.open(need(more[0], "url"), one(args, "browser") === "true" ? "" : undefined);
@@ -574,6 +660,8 @@ export async function main(argv: readonly string[]): Promise<number> {
     "write-env",
     "no-prepare",
     "keep-on-failure",
+    "reuse-phone",
+    "keep-phone",
     "skip-secret-scan",
     "upload-only",
   ];
@@ -703,10 +791,13 @@ export async function main(argv: readonly string[]): Promise<number> {
       return cacheStatus(config, ctx, sub);
     case "check": {
       const sync = effectiveSync(config, sub);
-      const r = await runCheck(need(config.check, "check config"), ctx, positional, {
-        ...(sync !== undefined ? { sync } : {}),
-        ...(config.cache !== undefined ? { cache: config.cache } : {}),
-      });
+      const r = await withCliSignal((signal) =>
+        runCheck(need(config.check, "check config"), ctx, positional, {
+          ...(sync !== undefined ? { sync } : {}),
+          ...(config.cache !== undefined ? { cache: config.cache } : {}),
+          signal,
+        }),
+      );
       return r.ok ? 0 : 1;
     }
     case "run": {
@@ -720,15 +811,18 @@ export async function main(argv: readonly string[]): Promise<number> {
       const out = one(args, "out");
       const artifacts = args.flags.get("artifact");
       const sync = effectiveSync(config, sub);
-      return runRemote(spec, ctx, {
-        command: need(args.rest.length ? args.rest.join(" ") : undefined, "command after --"),
-        ...(artifacts !== undefined ? { artifacts } : {}),
-        ...(out !== undefined ? { out } : {}),
-        timeoutMinutes: timeoutRaw !== undefined ? parsePositiveInt(timeoutRaw, "--timeout") : (config.run?.timeoutMinutes ?? 30),
-        env,
-        ...(sync !== undefined ? { sync } : {}),
-        ...(config.cache !== undefined ? { cache: config.cache } : {}),
-      });
+      return withCliSignal((signal) =>
+        runRemote(spec, ctx, {
+          command: need(args.rest.length ? args.rest.join(" ") : undefined, "command after --"),
+          ...(artifacts !== undefined ? { artifacts } : {}),
+          ...(out !== undefined ? { out } : {}),
+          timeoutMinutes: timeoutRaw !== undefined ? parsePositiveInt(timeoutRaw, "--timeout") : (config.run?.timeoutMinutes ?? 30),
+          env,
+          ...(sync !== undefined ? { sync } : {}),
+          ...(config.cache !== undefined ? { cache: config.cache } : {}),
+          signal,
+        }),
+      );
     }
     case "probe": {
       const job = need(positional[0], "job (check, run or phone)");
@@ -750,6 +844,11 @@ export async function main(argv: readonly string[]): Promise<number> {
         all,
         ...(configuredLedger !== undefined ? { ledgerPath: configuredLedger } : {}),
       });
+      if (!dryRun) {
+        const poolOpts = configuredLedger !== undefined ? { ledgerPath: configuredLedger } : {};
+        for (const m of result.deleted) removePooledPhone(m.id, poolOpts);
+        for (const s of result.prunedSessions) removePooledPhone(s.machineId, poolOpts);
+      }
       for (const name of result.unsupported) log(`Skipping ${name}: provider does not support listing machines.`);
       for (const err of result.errors) log(`Reaper error (${err.provider}${err.id ? ` ${err.id}` : ""}): ${err.message}`);
       if (asJson) {

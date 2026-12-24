@@ -13,6 +13,8 @@ description: "Fixes for common agenthaul problems: missing KVM, secret-scan abor
     The Android emulator needs hardware virtualization inside the machine (`/dev/kvm`). Most sandbox services run Firecracker microVMs or containers without it, including Modal, Instabox, and Codespaces. Freestyle VMs have it, and so does any Linux host with `/dev/kvm` reachable over SSH.
 
     Run `bunx agenthaul probe phone` to check.
+
+    If Quick Boot repeatedly times out (default `20s` before immediate cold-boot fallback), agenthaul automatically quarantines that snapshot ID so later runs skip the broken restore, and with `image.autoRebuild: true` attempts a bounded recovery rebuild (starting with a low-bandwidth incremental in-place refresh before escalating to a full rebuild) validated on a fresh VM before promotion. You can also run `bunx agenthaul phone image` (incremental refresh) or `bunx agenthaul phone image --full` manually, or set `quickBoot: false`.
   </Accordion>
   <Accordion title="The upload aborted because of a secret">
     agenthaul scans changed files before uploading and aborts on hardcoded keys or private key blocks. Move the value into `.env.local` and read it with `fromEnv`, or list it in `forwardEnv`.

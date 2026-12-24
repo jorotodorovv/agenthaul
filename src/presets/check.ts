@@ -74,11 +74,12 @@ export async function runCheck(
     logsDir?: string;
     cache?: TurboCacheConfig;
     onOutput?: (text: string) => void;
+    onProgress?: (message: string) => void;
     signal?: AbortSignal;
     onMachine?: (machine: Machine) => void;
   } = {},
 ): Promise<CheckResult> {
-  const { signal, onMachine } = options;
+  const { signal, onMachine, onProgress } = options;
   throwIfAborted(signal);
   const writeOut = options.onOutput ?? ((text: string) => process.stdout.write(text));
   const steps = pickSteps(config, requested);
@@ -95,7 +96,23 @@ export async function runCheck(
 
   let machine: Machine | undefined;
   let lease: Lease | undefined;
+  let remoteWorkUnclean = false;
   const results: CheckResult["steps"] = [];
+  const runSettled = async <T>(promise: Promise<T>, activeSignal: AbortSignal | undefined): Promise<T> => {
+    try {
+      return await raceAbort(promise, activeSignal);
+    } catch (error) {
+      if (activeSignal?.aborted) {
+        let settled = false;
+        await raceAbort(
+          promise.then(() => { settled = true; }, () => { settled = true; }),
+          AbortSignal.timeout(5_000),
+        ).catch(() => undefined);
+        if (!settled) remoteWorkUnclean = true;
+      }
+      throw error;
+    }
+  };
   try {
     machine = await raceResource(
       acquire(config.machine, "check"),
@@ -104,15 +121,21 @@ export async function runCheck(
     );
     onMachine?.(machine);
     if (isPersistent(config.machine) && config.machine.queue !== false) {
-      lease = await raceResource(
-        takeLease(machine, MACHINE_QUEUE, { leaseMinutes: timeoutMinutes + 5 }),
-        signal,
-        (l) => l.release(),
-      );
+      lease = await takeLease(machine, MACHINE_QUEUE, {
+        leaseMinutes: timeoutMinutes + 5,
+        ...(signal !== undefined ? { signal } : {}),
+        ...(onProgress !== undefined ? { onProgress } : {}),
+      });
     }
-    throwIfAborted(signal);
-    const ws = await raceAbort(uploadTree(machine, ctx.root, options.sync), signal);
-    log(`Machine ${machine.id} ready in ${seconds(Date.now() - started)} (${ws.files} files, ${(ws.bytes / 1048576).toFixed(1)} MB)`);
+    const workSignals = [signal, lease?.signal].filter((s): s is AbortSignal => s !== undefined);
+    const workSignal = workSignals.length === 0 ? undefined : workSignals.length === 1 ? workSignals[0] : AbortSignal.any(workSignals);
+    const leaseFence = lease ? { name: lease.name, token: lease.token } : undefined;
+    throwIfAborted(workSignal);
+    onProgress?.(`Uploading workspace to ${machine.id}...`);
+    const ws = await runSettled(uploadTree(machine, ctx.root, options.sync), workSignal);
+    const readyMsg = `Machine ${machine.id} ready in ${seconds(Date.now() - started)} (${ws.files} files, ${(ws.bytes / 1048576).toFixed(1)} MB)`;
+    log(readyMsg);
+    onProgress?.(readyMsg);
 
     const activeMachine = machine;
     const env = { CI: "1", ...cacheEnv, ...expandHome(config.env ?? {}, ws.home), ...forwarded };
@@ -127,18 +150,21 @@ export async function runCheck(
     }
 
     const executeStep = async (name: string, script: string): Promise<StepOutcome> => {
-      throwIfAborted(signal);
+      throwIfAborted(workSignal);
+      onProgress?.(`Running ${name}...`);
       const file = join(logs, `${name}.log`);
       appendFileSync(file, "");
       const t = Date.now();
-      const r = await raceAbort(
-        activeMachine.job(`${exportsFor(env)} cd ${quote(ws.dir)} && { ${script}\n} 2>&1`, {
-          name: `check-${name}-${Date.now()}`,
-          timeoutMs: Math.max(60_000, deadline - Date.now()),
-          onLine: (line) => appendFileSync(file, `${line}\n`),
-        }),
-        signal,
-      );
+      const r = await activeMachine.job(`${exportsFor(env)} cd ${quote(ws.dir)} && { ${script}\n} 2>&1`, {
+        name: `check-${name}-${Date.now()}`,
+        timeoutMs: Math.max(60_000, deadline - Date.now()),
+        onLine: (line) => appendFileSync(file, `${line}\n`),
+        ...(workSignal !== undefined ? { signal: workSignal } : {}),
+        ...(leaseFence !== undefined ? { lease: leaseFence } : {}),
+        onUncleanAbort: () => {
+          remoteWorkUnclean = true;
+        },
+      });
       return {
         name,
         ok: r.code === 0 && !r.timedOut,
@@ -164,7 +190,7 @@ export async function runCheck(
       const checkCmd = hasPackageJson
         ? `test -d ${quote(`${ws.dir}/node_modules`)} && cat ${quote(setupMarker)} 2>/dev/null || true`
         : `cat ${quote(setupMarker)} 2>/dev/null || true`;
-      const current = (await raceAbort(activeMachine.sh(checkCmd), signal)).stdout.trim();
+      const current = (await runSettled(activeMachine.sh(checkCmd), workSignal)).stdout.trim();
       if (current === hash) {
         results.push({ name: "setup", ok: true, ms: 0 });
         writeOut(`${statusLine("setup", true, 0)} (cached)\n`);
@@ -195,7 +221,8 @@ export async function runCheck(
     }
     return { ok: results.every((s) => s.ok), steps: results, logs };
   } finally {
-    await lease?.release();
+    if (remoteWorkUnclean) lease?.abandon();
+    else await lease?.release();
     if (machine) await (machine.owned ? machine.destroy().catch(() => undefined) : machine.close());
     log(`total ${seconds(Date.now() - started)}, logs: ${logs}`);
   }

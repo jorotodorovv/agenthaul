@@ -2,6 +2,7 @@ import { isDatabase } from "../core/database.js";
 import { dashboardHost, loadDashboard } from "./dashboard.js";
 import { isAbsolute, resolve } from "node:path";
 import { records, totals } from "./history.js";
+import { listPooledPhones, projectIsolationKey } from "../presets/phone/pool.js";
 import { phones, startPool } from "./slots.js";
 import {
   openLedger,
@@ -106,13 +107,21 @@ export async function listen(options: ServeOptions) {
           false,
           async (name, args) => {
             const job = name === "agenthaul_job";
-            if (!job && !["agenthaul_phone_act", "agenthaul_phone_maestro", "agenthaul_phone_session"].includes(name))
+            if (!job && !["agenthaul_phone_act", "agenthaul_phone_maestro", "agenthaul_phone_session", "agenthaul_phone_verify"].includes(name))
               return;
             if (args.action === "list" && name === "agenthaul_phone_session") {
               const owned = phones(db, slots).filter((p) => trustedConfig(p.root)?.key === project.key);
               const ids = owned.flatMap((p) => (p.id ? [p.id] : []));
+              const pooled = listPooledPhones({ projectKey: projectIsolationKey(project.root) }, { ledgerPath: ledger }).map((p) => ({
+                id: p.machineId,
+                scope: p.scope,
+                status: p.status,
+                reuseCount: p.reuseCount,
+                maxReuses: p.maxReuses,
+                expiresAt: p.expiresAt,
+              }));
               return {
-                content: [{ type: "text", text: JSON.stringify({ ok: true, ids, booting: owned.length - ids.length }) }],
+                content: [{ type: "text", text: JSON.stringify({ ok: true, ids, booting: owned.length - ids.length, pooled }) }],
               };
             }
             if (args.action === "list" && job) {
@@ -130,12 +139,29 @@ export async function listen(options: ServeOptions) {
               const summary = { jobs: results.flatMap((r) => r.jobs ?? []) };
               return { content: [{ type: "text", text: JSON.stringify({ ok: true, ...summary }) }] };
             }
-            if (typeof args.id !== "string") return;
+            const targetId = name === "agenthaul_phone_verify"
+              ? (typeof args.phoneId === "string" ? args.phoneId : undefined)
+              : (typeof args.id === "string" ? args.id : undefined);
+            if (!targetId) return;
             const root = job
-              ? db.get<{ root: string }>("SELECT root FROM job_owners WHERE daemon=? AND id=?", slots, args.id)?.root
-              : phones(db, slots).find((p) => p.id === args.id)?.root;
+              ? db.get<{ root: string }>("SELECT root FROM job_owners WHERE daemon=? AND id=?", slots, targetId)?.root
+              : phones(db, slots).find((p) => p.id === targetId)?.root;
             const target = root && workers.has(root) ? trustedConfig(root) : undefined;
             if (target?.key === project.key) return connect(target);
+            if (name === "agenthaul_phone_verify" && root && trustedConfig(root)?.key !== project.key) {
+              return {
+                isError: true,
+                content: [
+                  {
+                    type: "text",
+                    text: JSON.stringify({
+                      ok: false,
+                      error: `Phone ${targetId} belongs to a different project and cannot be reused here.`,
+                    }),
+                  },
+                ],
+              };
+            }
             return;
           },
         ),

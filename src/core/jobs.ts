@@ -3,8 +3,15 @@
 // exec and then long-polls for new output with more short execs, so a job can outlive any
 // provider's per-command cap, a dropped connection, or the exec that started it.
 
+import { quote } from "./shell.js";
+
 /** Most output bytes (per stream) one poll returns, so a poll answer stays small. */
 export const POLL_CHUNK_BYTES = 2 * 1024 * 1024;
+
+export interface JobLeaseFence {
+  name: string;
+  token: string;
+}
 
 const dirOf = (id: string) => {
   if (!/^[A-Za-z0-9_.-]+$/.test(id)) throw new Error(`Invalid job id: ${id}`);
@@ -12,10 +19,11 @@ const dirOf = (id: string) => {
 };
 
 /** Starts the job and prints its pid. Job directories older than a day are swept first. */
-export function startScript(id: string, script: string): string {
+export function startScript(id: string, script: string, lease?: JobLeaseFence): string {
   const d = dirOf(id);
   const payload = Buffer.from(script).toString("base64");
-  return `set -e
+  if (!lease) {
+    return `set -e
 mkdir -p "$HOME/.agenthaul/jobs"
 find "$HOME/.agenthaul/jobs" -mindepth 1 -maxdepth 1 -mmin +1440 -exec rm -rf {} + 2>/dev/null || true
 d=${d}
@@ -23,6 +31,84 @@ rm -rf "$d" && mkdir -p "$d"
 printf %s '${payload}' | base64 -d > "$d/script"
 setsid bash -c 'echo $$ > "$1/pid"; bash "$1/script"; echo $? > "$1/exit.tmp"; mv "$1/exit.tmp" "$1/exit"' _ "$d" > "$d/out" 2> "$d/err" < /dev/null &
 for _ in $(seq 1 100); do [ -s "$d/pid" ] && break; sleep 0.05; done
+cat "$d/pid"`;
+  }
+  const leaseName = quote(lease.name);
+  const leaseToken = quote(lease.token);
+  const jobId = quote(id);
+  const runner = [
+    `d="$1"; l="$2"; tok="$3"; jid="$4"`,
+    `echo $$ > "$d/pid"`,
+    `(`,
+    `  sp=""`,
+    `  trap '[ -n "$sp" ] && kill "$sp" 2>/dev/null || true; exit 0' TERM INT`,
+    `  while kill -0 "$$" 2>/dev/null; do`,
+    `    sleep 5 &`,
+    `    sp=$!`,
+    `    wait "$sp" 2>/dev/null || true`,
+    `    sp=""`,
+    `    kill -0 "$$" 2>/dev/null || exit 0`,
+    `    now=$(date +%s)`,
+    `    exp=0; owner=""`,
+    `    if [ -f "$l/lease" ]; then read -r exp owner < "$l/lease" || true; fi`,
+    `    if [ "\${owner:-}" != "$tok" ] || [ "\${exp:-0}" -le "$now" ]; then`,
+    `      trap '' TERM`,
+    `      kill -TERM -- "-$$" 2>/dev/null || true`,
+    `      sleep 1`,
+    `      kill -KILL -- "-$$" 2>/dev/null || true`,
+    `      exit 0`,
+    `    fi`,
+    `  done`,
+    `) </dev/null >/dev/null 2>&1 &`,
+    `wd=$!`,
+    `rc=0`,
+    `bash "$d/script" || rc=$?`,
+    `echo "$rc" > "$d/exit.tmp"`,
+    `mv "$d/exit.tmp" "$d/exit"`,
+    `has_pgroup_children() {`,
+    `  local f p stat rest state ppid pgid`,
+    `  for f in /proc/[0-9]*/stat; do`,
+    `    p="\${f#/proc/}"; p="\${p%/stat}"`,
+    `    [ "$p" = "$$" ] || [ "$p" = "$wd" ] && continue`,
+    `    IFS= read -r stat < "$f" 2>/dev/null || continue`,
+    `    rest="\${stat##*) }"`,
+    `    read -r state ppid pgid _ <<< "$rest" || continue`,
+    `    [ "$state" = Z ] && continue`,
+    `    [ "$ppid" = "$wd" ] && continue`,
+    `    [ "$pgid" = "$$" ] && return 0`,
+    `  done`,
+    `  return 1`,
+    `}`,
+    `if [ -d "/proc/$$" ]; then`,
+    `  while has_pgroup_children; do`,
+    `    sleep 1`,
+    `  done`,
+    `  kill "$wd" 2>/dev/null || true`,
+    `  rm -f "$l/pids/$jid" 2>/dev/null || true`,
+    `fi`,
+  ].join("\n");
+  return `set -e
+l="$HOME/.agenthaul/lease/"${leaseName}
+mkdir -p "$HOME/.agenthaul/jobs" "$l/pids"
+find "$HOME/.agenthaul/jobs" -mindepth 1 -maxdepth 1 -mmin +1440 -exec rm -rf {} + 2>/dev/null || true
+exec 9>"$l/lock"
+flock 9
+now=$(date +%s)
+exp=0; owner=""
+if [ -f "$l/lease" ]; then read -r exp owner < "$l/lease" || true; fi
+if [ "\${owner:-}" != ${leaseToken} ] || [ "\${exp:-0}" -le "$now" ]; then
+  echo "Machine lease lost before starting job" >&2
+  exit 1
+fi
+d=${d}
+rm -rf "$d" && mkdir -p "$d"
+printf %s '${payload}' | base64 -d > "$d/script"
+setsid bash -c ${quote(runner)} _ "$d" "$l" ${leaseToken} ${jobId} > "$d/out" 2> "$d/err" < /dev/null 9>&- &
+for _ in $(seq 1 100); do [ -s "$d/pid" ] && break; sleep 0.05; done
+jpid=$(cat "$d/pid" 2>/dev/null || true)
+if [ -n "$jpid" ]; then
+  printf '%s %s\n' ${leaseToken} "$jpid" > "$l/pids/"${jobId}
+fi
 cat "$d/pid"`;
 }
 
@@ -37,9 +123,12 @@ export function pollScript(id: string, outOffset: number, errOffset: number, wai
 o=${outOffset}; e=${errOffset}; end=$((SECONDS + ${Math.max(0, Math.round(waitSeconds))}))
 size() { stat -c %s "$1" 2>/dev/null || echo 0; }
 while :; do
+  [ -d "$d" ] || { echo "AGENTHAUL-JOB missing"; exit 0; }
   x=$(cat "$d/exit" 2>/dev/null || true)
   so=$(size "$d/out"); se=$(size "$d/err")
   if [ -n "$x" ] || [ "$so" -gt "$o" ] || [ "$se" -gt "$e" ] || [ "$SECONDS" -ge "$end" ]; then break; fi
+  p=$(cat "$d/pid" 2>/dev/null || true)
+  if [ -n "$p" ] && ! kill -0 "$p" 2>/dev/null; then break; fi
   sleep 0.3
 done
 alive=1

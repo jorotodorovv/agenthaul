@@ -24,7 +24,22 @@ Progress goes to stderr and results to stdout, so `vm=$(agenthaul phone up)` wor
 bunx agenthaul phone verify .maestro/smoke.yaml --arg url=exp://... --fail-on "Error" --pr 123
 ```
 
-`phone verify` is atomic: boot (with optional `phone.prepare` setup), run Maestro flows, check `logcat` for failure text, publish screenshots to the PR, and guarantee `phone down` on every path. Pass `--keep-on-failure` when debugging a failing Maestro selector to keep the booted VM running after a failure until you call `phone down <id>`.
+`phone verify` is atomic and disposable by default: boot (with optional `phone.prepare` setup), run Maestro flows, check `logcat` for failure text, publish screenshots to the PR, and guarantee `phone down` on every path. Pass `--keep-on-failure` when debugging a failing Maestro selector to keep the booted VM running after a failure until you call `phone down <id>`.
+
+### Opt-in phone reuse across related verifications
+
+When running several related verifications in sequence for the same trusted project (for example multiple Maestro flows or preview screens), opt in with `--reuse-phone` (or `--phone <id>` for a specific running phone) in CLI, or `reusePhone: true` / `phoneId` in MCP `agenthaul_phone_verify`:
+
+```sh
+bunx agenthaul phone verify .maestro/01-home.yaml --reuse-phone --reuse-scope pr-123 --arg url=exp://...
+bunx agenthaul phone verify .maestro/02-settings.yaml --reuse-phone --reuse-scope pr-123 --arg url=exp://...
+bunx agenthaul phone pool clear --scope pr-123
+```
+
+- **Disposable default:** Without `--reuse-phone` / `--phone` (or MCP `reusePhone` / `phoneId`), every verification still boots and destroys a fresh VM.
+- **Isolation and exclusive leases:** Pooled phones are isolated by canonical repository key, provider, AVD, snapshot slug, Expo SDK, and optional `--reuse-scope`. Cross-process exclusive leases (coordinated through a shared local SQLite ledger — ensure CLI and MCP processes use the same `AGENTHAUL_USAGE_LEDGER` / `usage.ledgerPath`) prevent concurrent verifications from sharing one emulator at the same time. Explicit `--phone <id>` / `phoneId` only leases phones already registered in that managed pool, never hijacking disposable verification VMs or interactive `phone up` sessions.
+- **Health checks and state resets:** Before reuse, agenthaul verifies emulator/ADB/PackageManager/network/Expo Go health; both before reuse and after each verification, it scrubs app data (`am force-stop` + `pm clear` on Expo Go, configured `appId`, `phone.reuse.clearPackages`, and installed browser packages), clipboard (where supported by the Android image), `logcat -c`, and `/tmp` artifacts. If a phone is unhealthy or any state reset step fails, it is retired and destroyed immediately so credentials never leak.
+- **Bounded lifetime:** Pooled phones enforce hard provider TTL (`phone.reuse.maxLifetimeMinutes`, default `45`, capped by `machine.lifetimeMinutes`), idle expiry (`idleTimeoutMinutes`, default `15`), max reuse count (`maxReuses`, default `10`), `phone pool clear`, `agenthaul reap`, and MCP server shutdown cleanup.
 
 ## Publish evidence
 
@@ -34,8 +49,13 @@ bunx agenthaul publish --pr 123 home.png::"Home, dark mode"
 
 Screenshots upload to the GitHub PR Artifacts tab (`githubPrArtifactSink`), a GitHub orphan branch (`githubBranchSink`), any S3-compatible bucket (`s3Sink` — objects are never made public automatically), or a local folder (`localSink`, the default), posting either a PR artifact or a PR comment table. See [Sinks](/docs/sinks).
 
-## Images
+## Images, Quick Boot, and offline Expo Go cache
 
-`bunx agenthaul phone image` builds the phone image (Android SDK, AVD, Expo Go, Maestro, Quick Boot snapshot) on Freestyle. On an SSH host, set up the Android SDK and AVD once and leave `image` out of the config.
+`bunx agenthaul phone image` builds or incrementally refreshes the phone image (Android SDK, AVD, Expo Go, cached offline Expo Go APK, Maestro, Quick Boot snapshot) on Freestyle. When a snapshot already exists, `phone image` refreshes in place (reusing already-installed OS packages, the ~1.9 GB Android SDK/system image, verified cached Expo Go APK, and matching Maestro binary while recreating a clean AVD and Quick Boot snapshot) to avoid burning gigabytes of data transfer; pass `--full` only when you need a clean rebuild from plain Ubuntu. On an SSH host, set up the Android SDK and AVD once and leave `image` out of the config.
+
+- **Fast Quick Boot fallback:** Quick Boot defaults to a `20s` initial timeout (`quickBootTimeoutSeconds`) with early detection of fatal emulator exits and snapshot load failures, then falls back cleanly to a full cold boot (`bootTimeoutSeconds`, default `300s`). Set `quickBoot: false` to cold boot directly.
+- **Validated promotion:** Image builds flush guest `/data` and shut Android down cleanly before capturing a **staged** snapshot, then validate that staged snapshot on a fresh VM (verifying both Quick Boot restore and cold boot: ADB, Android, package manager, network, installed Expo Go, and cached Expo Go APK) before promoting it to the live slug. If validation fails, the staged snapshot is deleted and the previous known-good image is preserved untouched.
+- **Automatic quarantine and bounded recovery:** If a snapshot ID fails Quick Boot repeatedly (`image.recovery.quarantineThreshold`, default `2`), agenthaul automatically quarantines that snapshot ID so subsequent runs skip bad restores immediately. When `image.autoRebuild` is enabled, it triggers a clean recovery rebuild bounded by `maxAutoRebuilds` (default `2`) and exponential backoff cooldown (`rebuildCooldownMinutes`, default `15m`) to prevent rebuild storms.
+- **Offline Expo Go APK cache:** Image builds store a SHA-256-verified Expo Go APK in `~/.cache/agenthaul/expo-go/` inside the image. If Expo Go ever needs reinstall on a VM (missing, corrupt `pkg=null`, or SDK mismatch), `ensureExpoGo` validates and installs from the offline cache first, safely falling back to Expo's versions API if the cache is missing, stale, or corrupt.
 
 Screen recordings and a remote adb bridge are next on the [roadmap](/docs/roadmap).

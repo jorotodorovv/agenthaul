@@ -139,6 +139,7 @@ export function fakePhoneProvider(options: FakePhoneOptions = {}): FakePhoneHand
   const scripts: string[] = [];
   const events: string[] = [];
   const files = new Map<string, Uint8Array>();
+  const labelsById = new Map<string, Record<string, string>>();
 
   const makeMaestroTarball = (names: readonly string[]): Uint8Array => {
     const dir = tempDir("agenthaul-fake-maestro-");
@@ -155,10 +156,11 @@ export function fakePhoneProvider(options: FakePhoneOptions = {}): FakePhoneHand
   const provider: import("../src/core/provider.js").Provider = {
     name: "fake-phone",
     maxExecMs: 10 * 60_000,
-    async create() {
+    async create(input) {
       seq += 1;
       const id = `phone-vm-${seq}`;
       created.push(id);
+      labelsById.set(id, { ...input.labels });
       events.push(`create:${id}`);
       return id;
     },
@@ -182,17 +184,35 @@ export function fakePhoneProvider(options: FakePhoneOptions = {}): FakePhoneHand
       if (script.includes("snapshot.pb")) {
         return { code: 0, stdout: "", stderr: "", timedOut: false };
       }
-      if (script.includes("agenthaul-emulator")) {
-        events.push("boot:emulator");
+      if (script.includes("AGENTHAUL-HEALTH")) {
+        events.push("phone:health");
+        return { code: 0, stdout: "AGENTHAUL-HEALTH ok\n", stderr: "", timedOut: false };
+      }
+      if (script.includes("AGENTHAUL-CACHE") && !script.includes("AGENTHAUL-EXPO-INSTALL")) {
+        events.push("expo:cache-check");
+        return { code: 0, stdout: "AGENTHAUL-CACHE valid 0000000000000000000000000000000000000000000000000000000000000000 1024\n", stderr: "", timedOut: false };
+      }
+      if (script.includes("pm clear")) {
+        events.push("phone:reset");
         return { code: 0, stdout: "", stderr: "", timedOut: false };
       }
       if (script.includes("sys.boot_completed")) {
         events.push("boot:ready");
         return { code: 0, stdout: "", stderr: "", timedOut: false };
       }
+      if (script.includes("agenthaul-emulator")) {
+        events.push("boot:emulator");
+        return { code: 0, stdout: "", stderr: "", timedOut: false };
+      }
       if (script.includes("dumpsys") && script.includes("host.exp.exponent")) {
         events.push("ensureExpoGo");
-        return { code: 0, stdout: `versionName=${options.expoGoSdk ?? "58"}.0.0\n`, stderr: "", timedOut: false };
+        const sdk = options.expoGoSdk ?? "58";
+        return {
+          code: 0,
+          stdout: `===AGENTHAUL-PM-PATH===\npackage:/data/app/host.exp.exponent/base.apk\n===AGENTHAUL-DUMPSYS===\nversionName=${sdk}.0.0\n`,
+          stderr: "",
+          timedOut: false,
+        };
       }
       if (script.includes("screencap -p")) {
         events.push("adb:shot");
@@ -206,6 +226,11 @@ export function fakePhoneProvider(options: FakePhoneOptions = {}): FakePhoneHand
             ? options.uiXml()
             : (options.uiXml ?? '<hierarchy><node text="Home" bounds="[0,0][100,100]" /></hierarchy>');
         return { code: 0, stdout: xml, stderr: "", timedOut: false };
+      }
+      if (script.includes("tar -czf /tmp/agenthaul-maestro-out.tgz")) {
+        const shots = options.maestroShots ?? [];
+        files.set("/tmp/agenthaul-maestro-out.tgz", makeMaestroTarball(shots));
+        return { code: 0, stdout: "", stderr: "", timedOut: false };
       }
       if (script.includes("logcat")) {
         events.push("adb:logcat");
@@ -242,11 +267,6 @@ export function fakePhoneProvider(options: FakePhoneOptions = {}): FakePhoneHand
       if (script.includes("rm -rf") && script.includes(".agenthaul/jobs")) {
         return { code: 0, stdout: "", stderr: "", timedOut: false };
       }
-      if (script.includes("tar -czf /tmp/agenthaul-maestro-out.tgz")) {
-        const shots = options.maestroShots ?? [];
-        files.set("/tmp/agenthaul-maestro-out.tgz", makeMaestroTarball(shots));
-        return { code: 0, stdout: "", stderr: "", timedOut: false };
-      }
       return { code: 0, stdout: "", stderr: "", timedOut: false };
     },
     async write(_id, file, data) {
@@ -267,7 +287,7 @@ export function fakePhoneProvider(options: FakePhoneOptions = {}): FakePhoneHand
         .map((id) => ({
           id,
           state: "running" as const,
-          labels: { "agenthaul.purpose": "phone" },
+          labels: { "agenthaul.purpose": "phone", ...labelsById.get(id) },
         }));
     },
   };
