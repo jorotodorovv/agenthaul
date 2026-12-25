@@ -5,6 +5,7 @@ import type { Phone } from "./android/device.js";
 import { android } from "./android/platform.js";
 import { attachDevice, startDevice } from "./lifecycle/session.js";
 import { verifyDevice, type PhoneVerifyOptions, type PhoneVerifyResult } from "./pool/verify.js";
+import { shardDeviceFlows, type PhoneShardOptions, type PhoneShardResult } from "./shard.js";
 import { timeVerification } from "./timing/stages.js";
 
 /** `phone up`: boot a phone, run optional `prepare` hook, and print nothing but its id to stdout. */
@@ -32,4 +33,16 @@ export async function phoneVerify(
     ...await verifyDevice(android, config, ctx, options),
     runId,
   }));
+}
+
+/**
+ * Parallel flow sharding: run a suite of Maestro flows across up to `concurrency` leased cloud phones
+ * (one flow per phone), with failure isolation, guaranteed teardown, cost visibility, and a merged report.
+ */
+export async function phoneShard(
+  config: PhoneConfig | AgenthaulConfig,
+  ctx: Ctx,
+  options: PhoneShardOptions = {},
+): Promise<PhoneShardResult> {
+  return shardDeviceFlows(android, config, ctx, options);
 }

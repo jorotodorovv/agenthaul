@@ -1,3 +1,26 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+
+const disposalScope = new AsyncLocalStorage<Set<Promise<unknown>>>();
+
+/**
+ * Run `fn` inside a scope that collects any late resource disposals scheduled by `raceResource`
+ * on abort, and drains all of them before returning (whether `fn` resolves or rejects).
+ */
+export async function withDisposalDrain<T>(fn: () => Promise<T>): Promise<T> {
+  const pending = new Set<Promise<unknown>>();
+  return disposalScope.run(pending, async () => {
+    try {
+      return await fn();
+    } finally {
+      while (pending.size > 0) {
+        const batch = [...pending];
+        pending.clear();
+        await Promise.allSettled(batch);
+      }
+    }
+  });
+}
+
 /** Convert an aborted AbortSignal's reason into an Error instance. */
 function abortError(signal: AbortSignal): Error {
   const reason: unknown = signal.reason;
@@ -54,10 +77,15 @@ export async function raceResource<T>(
     return await raceAbort(create, signal);
   } catch (error) {
     if (signal?.aborted) {
-      void create.then(
+      const cleanup = create.then(
         (value) => dispose(value).catch(() => undefined),
         () => undefined,
       );
+      const tracked = disposalScope.getStore();
+      if (tracked) {
+        tracked.add(cleanup);
+        void cleanup.finally(() => tracked.delete(cleanup));
+      }
     }
     throw error;
   }

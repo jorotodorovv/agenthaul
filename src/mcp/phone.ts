@@ -8,7 +8,9 @@ import type { Machine } from "../core/machine.js";
 import { isNotFound } from "../core/provider.js";
 import { observer } from "../core/telemetry.js";
 import {
-  type Phone, PhoneActStepSchema, phoneAt, phoneUp, type PhoneShot, phoneVerify,
+  DEFAULT_SHARD_CONCURRENCY, MAX_SHARD_CONCURRENCY,
+  discoverMaestroFlows, normalizeConcurrency,
+  type Phone, PhoneActStepSchema, phoneAt, phoneShard, phoneUp, type PhoneShot, phoneVerify,
   createNamedSnapshot, deleteNamedSnapshot, formatSnapshotSize, listNamedSnapshots, restoreNamedSnapshot,
   PROJECT_LABEL, claimExplicitPhone, listPooledPhones, projectIsolationKey, releasePooledPhone,
   removePooledPhone, wasPooledPhoneDeleted,
@@ -545,6 +547,90 @@ export class PhoneTools {
           ...(!ok && { error: `Maestro exited with code ${maestro.code ?? "null"}.` }),
         };
       }),
+      true,
+    );
+
+    const phoneShardSchema = z.object({
+      flow: text.exactOptional().describe("Maestro flow directory or single flow file (relative to repo root)."),
+      flows: z.array(text).min(1).exactOptional().describe("Explicit list of Maestro flow files to shard."),
+      concurrency: z
+        .number()
+        .int()
+        .min(1)
+        .max(MAX_SHARD_CONCURRENCY)
+        .exactOptional()
+        .describe(`Maximum concurrent cloud phones (1..${MAX_SHARD_CONCURRENCY}, default ${DEFAULT_SHARD_CONCURRENCY}).`),
+      snapshot: text
+        .exactOptional()
+        .describe("Optional named snapshot to restore on every leg (<name> or <name>@<version>, e.g. logged-in or logged-in@2)."),
+      legTimeoutSeconds: z
+        .number()
+        .int()
+        .positive()
+        .max(2_147_483)
+        .exactOptional()
+        .describe("Optional per-leg timeout in seconds (timed-out legs fail in isolation)."),
+      pr: z.number().int().positive().exactOptional(),
+      sink: text.exactOptional(),
+      title: text.exactOptional(),
+      prefix: text.exactOptional(),
+      failOn: z.array(text).exactOptional(),
+      out: text.exactOptional(),
+      includeImages: z.boolean().optional(),
+      ...prepareFields,
+      ...asyncFields,
+    });
+
+    register(
+      "agenthaul_phone_shard",
+      "Shard a Maestro flow suite across multiple parallel cloud Android phones (one flow per phone) with a concurrency cap, failure isolation, guaranteed teardown, cost visibility, and a merged report. Prefer `async: true`.",
+      phoneShardSchema,
+      async (args, { progress, ...job }) => {
+        if (this.shuttingDown || job.signal.aborted) {
+          return jsonText({ ok: false, error: "MCP server is shutting down." }, true);
+        }
+        const discoveredFlows = discoverMaestroFlows(ctx.root, args.flow ?? phoneConfig.maestro?.dir, args.flows);
+        const requestedConcurrency = normalizeConcurrency(args.concurrency);
+        const targetSlots = Math.min(requestedConcurrency, discoveredFlows.length);
+        const leases: Array<{ keep: (id: string) => void; release: () => void }> = [];
+        for (let i = 0; i < targetSlots; i++) {
+          const lease = this.#acquirePhoneSlot();
+          if (!lease) break;
+          leases.push(lease);
+        }
+        if (leases.length === 0) {
+          return jsonText({ ok: false, error: PHONE_LIMIT_ERROR }, true);
+        }
+        try {
+          const { legTimeoutSeconds, includeImages, ...rest } = args;
+          const result = await phoneShard(config, ctx, {
+            ...rest,
+            flows: discoveredFlows,
+            concurrency: leases.length,
+            ...(legTimeoutSeconds !== undefined ? { legTimeoutMs: legTimeoutSeconds * 1000 } : {}),
+            onProgress: progress.emit,
+            onShardDone: (shardIndex) => {
+              leases[shardIndex]?.release();
+            },
+            ...job,
+          });
+          const allShots = result.legs.flatMap((leg) => leg.shots);
+          const legs = result.legs.map(({ shots, ...leg }) => ({
+            ...leg,
+            shots: shots.map(({ path, caption }) => ({ path, caption })),
+          }));
+          return phoneResult(
+            {
+              ...result,
+              legs,
+            },
+            allShots,
+            includeImages ?? false,
+          );
+        } finally {
+          for (const lease of leases) lease.release();
+        }
+      },
       true,
     );
   }

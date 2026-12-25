@@ -20,7 +20,7 @@ import { runRemote } from "./presets/run.js";
 import { iosCheck, iosExec, iosInit, iosRun } from "./presets/ios.js";
 import {
   clearPooledPhones, createNamedSnapshot, deleteNamedSnapshot, ensureImage, formatSnapshotSize,
-  listNamedSnapshots, listPooledPhones, phoneAt, phoneUp, phoneVerify, projectIsolationKey,
+  listNamedSnapshots, listPooledPhones, phoneAt, phoneShard, phoneUp, phoneVerify, projectIsolationKey,
   removePooledPhone, restoreNamedSnapshot,
 } from "./phone/index.js";
 import { localSink } from "./sinks/index.js";
@@ -44,6 +44,8 @@ Usage: agenthaul [--config <file>] <command> [args]
                                    boot a cloud phone (running phone.prepare unless --no-prepare); prints its id
   phone verify [flow] [--snapshot <name[@version]>] [--pr <n>] [--sink <name>] [--title <text>] [--prefix <path>] [--fail-on <text>]... [--out <dir>] [--no-prepare] [--keep-on-failure] [--reuse-phone] [--phone <id>] [--reuse-scope <scope>] [--keep-phone] [--arg key=value]...
                                    atomic flow: boot (or opt-in reuse), prepare, Maestro, logcat, publish, and cleanup
+  phone shard [flow|dir] [--flows <a,b,...>] [--concurrency <n>] [--snapshot <name[@version]>] [--leg-timeout <sec>] [--pr <n>] [--sink <name>] [--title <text>] [--prefix <path>] [--fail-on <text>]... [--out <dir>] [--no-prepare] [--arg key=value]... [--json]
+                                   shard Maestro flows across parallel cloud phones (one flow per phone) with a merged report
   phone pool [list|clear] [--scope <scope>] [--all] [--json]
                                    inspect or destroy opt-in reusable phones for this project
   phone snapshot create <id> <name> [--app <pkg>] [--description <text>] [--retention <n>] [--no-validate] [--json]
@@ -262,6 +264,60 @@ async function phone(config: AgenthaulConfig, ctx: Ctx, args: Parsed, argv: read
       for (const s of r.shots) process.stdout.write(`${s.path}\n`);
     }
     if (!r.ok && r.error) log(r.error);
+    return r.ok ? 0 : 1;
+  }
+  if (sub === "shard") {
+    const flow = id;
+    const rawFlows = args.flags.get("flows");
+    const flows = rawFlows?.flatMap((entry) => entry.split(",").map((s) => s.trim()).filter(Boolean));
+    if (rawFlows !== undefined && flows?.length === 0) {
+      throw new Error("Invalid --flows: no flow names given.");
+    }
+    const concurrencyRaw = one(args, "concurrency");
+    const concurrency = concurrencyRaw !== undefined ? parsePositiveInt(concurrencyRaw, "--concurrency") : undefined;
+    const snapshot = one(args, "snapshot");
+    const legTimeoutRaw = one(args, "leg-timeout");
+    const legTimeoutMs = legTimeoutRaw !== undefined ? parsePositiveInt(legTimeoutRaw, "--leg-timeout") * 1000 : undefined;
+    const prRaw = one(args, "pr");
+    const pr = prRaw !== undefined ? parsePositiveInt(prRaw, "--pr") : undefined;
+    const sink = one(args, "sink");
+    const title = one(args, "title");
+    const prefix = one(args, "prefix");
+    const failOn = args.flags.get("fail-on");
+    const out = one(args, "out");
+    const skipPrepare = one(args, "no-prepare") === "true";
+    const prepArgs = parseKeyValueArgs(args.flags.get("arg"));
+    const asJson = one(args, "json") === "true";
+    const r = await withCliSignal((signal) =>
+      phoneShard(config, ctx, {
+        ...(flow !== undefined ? { flow } : {}),
+        ...(flows !== undefined ? { flows } : {}),
+        ...(concurrency !== undefined ? { concurrency } : {}),
+        ...(snapshot !== undefined ? { snapshot } : {}),
+        ...(legTimeoutMs !== undefined ? { legTimeoutMs } : {}),
+        ...(pr !== undefined ? { pr } : {}),
+        ...(sink !== undefined ? { sink } : {}),
+        ...(title !== undefined ? { title } : {}),
+        ...(prefix !== undefined ? { prefix } : {}),
+        ...(failOn !== undefined ? { failOn } : {}),
+        ...(out !== undefined ? { out } : {}),
+        ...(skipPrepare ? { skipPrepare: true } : {}),
+        ...(prepArgs !== undefined ? { args: prepArgs } : {}),
+        signal,
+      }),
+    );
+    if (asJson) {
+      const jsonPayload = {
+        ...r,
+        legs: r.legs.map(({ shots, ...leg }) => ({
+          ...leg,
+          shots: shots.map(({ path, caption }) => ({ path, caption })),
+        })),
+      };
+      process.stdout.write(`${JSON.stringify(jsonPayload, null, 2)}\n`);
+    } else {
+      process.stdout.write(r.reportMarkdown);
+    }
     return r.ok ? 0 : 1;
   }
   if (sub === "pool") {

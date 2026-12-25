@@ -309,6 +309,7 @@ describe("MCP protocol & dynamic tool registration", () => {
       "agenthaul_phone_snapshot",
       "agenthaul_phone_act",
       "agenthaul_phone_maestro",
+      "agenthaul_phone_shard",
       "agenthaul_job",
       "agenthaul_publish",
       "agenthaul_reap",
