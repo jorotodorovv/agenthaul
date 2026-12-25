@@ -26,7 +26,32 @@ export type { PhoneVerifyOptions, PhoneVerifyResult } from "./pool/verify.js";
 export { ensureImage, currentSnapshot, resolveImageExpoSdk, type SnapshotInfo } from "./lifecycle/image.js";
 export { normalizeExpoSdk, parseExpoGoStatus, type ExpoGoStatus, type NormalizedExpoSdk } from "./android/expo.js";
 export { getSnapshotHealth, isSnapshotQuarantined, clearSnapshotHealth, type SnapshotHealthKey, type SnapshotHealthRecord, type SnapshotRecoveryOptions } from "./lifecycle/snapshot-health.js";
-export { listPooledPhones, clearPooledPhones, projectIsolationKey, claimIdleForRetirement, releaseRetirementClaim } from "./pool/ledger.js";
+export {
+  DEFAULT_SNAPSHOT_RETENTION,
+  createNamedSnapshot,
+  listNamedSnapshots,
+  resolveNamedSnapshot,
+  restoreNamedSnapshot,
+  deleteNamedSnapshot,
+  quarantineNamedSnapshot,
+  parseSnapshotRef,
+  formatSnapshotSize,
+  namedSnapshotHealthKey,
+  type NamedSnapshotRef,
+  type SnapshotLibraryOptions,
+  type CreateNamedSnapshotOptions,
+  type CreateNamedSnapshotResult,
+  type ListNamedSnapshotsOptions,
+  type RestoreNamedSnapshotOptions,
+  type RestoreNamedSnapshotResult,
+  type DeleteNamedSnapshotOptions,
+  type DeleteNamedSnapshotResult,
+} from "./lifecycle/snapshot-library.js";
+export type { NamedSnapshotHealthStatus, NamedSnapshotRecord } from "./store/snapshot-library.js";
+export {
+  listPooledPhones, clearPooledPhones, projectIsolationKey, claimIdleForRetirement, releaseRetirementClaim,
+  PROJECT_LABEL, claimExplicitPhone, releasePooledPhone,
+} from "./pool/ledger.js";
 export type { PooledPhone, PoolCriteria } from "./pool/types.js";
 export { parseUiDump, type UiNode } from "./android/ui.js";
 export { phoneConfigSchema, type PhoneConfig } from "./config.js";

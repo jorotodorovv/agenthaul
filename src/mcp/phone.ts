@@ -10,7 +10,9 @@ import { observer } from "../core/telemetry.js";
 import {
   DEFAULT_SHARD_CONCURRENCY, MAX_SHARD_CONCURRENCY,
   type Phone, PhoneActStepSchema, phoneAt, phoneShard, phoneUp, type PhoneShot, phoneVerify,
-  listPooledPhones, projectIsolationKey, removePooledPhone, wasPooledPhoneDeleted,
+  createNamedSnapshot, deleteNamedSnapshot, formatSnapshotSize, listNamedSnapshots, restoreNamedSnapshot,
+  PROJECT_LABEL, claimExplicitPhone, listPooledPhones, projectIsolationKey, releasePooledPhone,
+  removePooledPhone, wasPooledPhoneDeleted,
 } from "../phone/index.js";
 import { releasePhones, reserve } from "./slots.js";
 import { jsonText, type McpToolResult, type RegisterTool, type ToolCallContext, type toolFields } from "./tools.js";
@@ -178,6 +180,9 @@ export class PhoneTools {
         .boolean()
         .exactOptional()
         .describe("Keep a newly booted phone alive in the reusable pool after verification succeeds (implied by reusePhone: true)."),
+      snapshot: text
+        .exactOptional()
+        .describe("Optional named snapshot to restore (`<name>` or `<name>@<version>`, e.g. `logged-in` or `logged-in@2`)."),
       includeImages: z.boolean().optional(),
       ...prepareFields,
       ...asyncFields,
@@ -292,6 +297,9 @@ export class PhoneTools {
     const phoneSessionSchema = z.object({
       action: z.enum(["up", "down", "list"]),
       id: text.exactOptional(),
+      snapshot: text
+        .exactOptional()
+        .describe("Optional named snapshot to restore on `up` (`<name>` or `<name>@<version>`)."),
       ...prepareFields,
       ...asyncFields,
     });
@@ -338,6 +346,160 @@ export class PhoneTools {
           }
           throw error;
         }
+      },
+      true,
+    );
+
+    const phoneSnapshotSchema = z.object({
+      action: z.enum(["create", "list", "restore", "delete"]),
+      name: text.exactOptional().describe("Snapshot name (`logged-in`) or pinned version (`logged-in@2`). Required for create, restore, delete; optional filter for list."),
+      phoneId: text.exactOptional().describe("Running phone VM ID to capture from (required for action `create`)."),
+      appPackage: text.exactOptional().describe("Android package name metadata for `create`."),
+      description: text.exactOptional().describe("Optional human-readable description for `create`."),
+      retention: z.number().int().positive().exactOptional().describe("Max versions to retain for this snapshot name (default 3)."),
+      validate: z.boolean().exactOptional().describe("Validate newly captured snapshot on a fresh VM before marking healthy (default true)."),
+      includeQuarantined: z.boolean().exactOptional().describe("Include quarantined snapshots in `list` output (default true)."),
+      ...prepareFields,
+      ...asyncFields,
+    });
+    register(
+      "agenthaul_phone_snapshot",
+      "Manage named, versioned emulator snapshots: `create` from a prepared phone, `list` with metadata and sizes, `restore` onto a fresh phone session, or `delete`.",
+      phoneSnapshotSchema,
+      async (args, { progress, ...job }) => {
+        if (args.action === "list") {
+          const snapshots = listNamedSnapshots(phoneConfig, ctx, {
+            ...(args.name !== undefined ? { name: args.name } : {}),
+            ...(args.includeQuarantined !== undefined ? { includeQuarantined: args.includeQuarantined } : {}),
+          }).map((s) => ({ ...s, sizeFormatted: formatSnapshotSize(s.sizeBytes) }));
+          return jsonText({ ok: true, action: "list", snapshots });
+        }
+        if (args.action === "create") {
+          if (!args.phoneId || !args.name) {
+            return jsonText({ ok: false, error: 'Action "create" requires both "phoneId" and "name".' }, true);
+          }
+          const phoneId = args.phoneId;
+          const snapName = args.name;
+          const effectiveValidate = args.validate ?? phoneConfig.snapshots?.validate ?? true;
+          return this.#withPhoneLock(phoneId, async () => {
+            const tracked = this.#activePhones.get(phoneId);
+            let pooledLease: { leaseId: string } | undefined;
+            if (!tracked) {
+              const allPooled = listPooledPhones({ provider: phoneConfig.machine.provider.name });
+              const poolEntry = allPooled.find((p) => p.machineId === phoneId);
+              if (poolEntry) {
+                if (poolEntry.projectKey !== projectKey) {
+                  return jsonText({ ok: false, error: `Phone ${phoneId} belongs to a different project and cannot be snapshotted.` }, true);
+                }
+                if (poolEntry.status !== "idle") {
+                  return jsonText({ ok: false, error: `Phone ${phoneId} is ${poolEntry.status} and cannot be snapshotted.` }, true);
+                }
+                const claimed = claimExplicitPhone(phoneId, {
+                  projectKey: poolEntry.projectKey,
+                  scope: poolEntry.scope,
+                  provider: poolEntry.provider,
+                  avd: poolEntry.avd,
+                  snapshotSlug: poolEntry.snapshotSlug,
+                  expoSdk: poolEntry.expoSdk,
+                });
+                pooledLease = { leaseId: claimed.leaseId };
+              } else {
+                const providerList = phoneConfig.machine.provider.list;
+                if (!providerList) {
+                  return jsonText(
+                    { ok: false, error: `Phone ${phoneId} is not an active session in this MCP worker or owned by this project.` },
+                    true,
+                  );
+                }
+                const machines = await raceAbort(providerList.call(phoneConfig.machine.provider), job.signal);
+                const found = machines.find((m) => m.id === phoneId);
+                if (!found || found.labels[PROJECT_LABEL] !== projectKey) {
+                  return jsonText(
+                    { ok: false, error: `Phone ${phoneId} is not owned by this project and cannot be snapshotted.` },
+                    true,
+                  );
+                }
+              }
+            }
+
+            let validationSlot: { keep: (id: string) => void; release: () => void } | undefined;
+            if (effectiveValidate) {
+              validationSlot = this.#acquirePhoneSlot();
+              if (!validationSlot) {
+                if (pooledLease) releasePooledPhone(phoneId, pooledLease.leaseId);
+                return jsonText({ ok: false, error: PHONE_LIMIT_ERROR }, true);
+              }
+            }
+
+            try {
+              progress.emit(`Creating snapshot "${snapName}" from phone ${phoneId}...`);
+              const result = await createNamedSnapshot(phoneConfig, ctx, tracked ?? phoneId, snapName, {
+                ...(args.appPackage !== undefined ? { appPackage: args.appPackage } : {}),
+                ...(args.description !== undefined ? { description: args.description } : {}),
+                ...(args.retention !== undefined ? { retention: args.retention } : {}),
+                ...(args.validate !== undefined ? { validate: args.validate } : {}),
+                restartAfterCapture: Boolean(tracked || pooledLease),
+                signal: job.signal,
+                ...(job.onMachine !== undefined ? { onMachine: job.onMachine } : {}),
+              });
+              return jsonText({
+                ok: true,
+                action: "create",
+                snapshot: { ...result.snapshot, sizeFormatted: formatSnapshotSize(result.snapshot.sizeBytes) },
+                pruned: result.pruned.map((p) => `${p.name}@${p.version}`),
+                ...(result.pruneErrors?.length
+                  ? {
+                      pruneErrors: result.pruneErrors.map((e) => ({
+                        snapshot: `${e.snapshot.name}@${e.snapshot.version}`,
+                        error: e.error,
+                      })),
+                    }
+                  : {}),
+              });
+            } finally {
+              validationSlot?.release();
+              if (pooledLease) releasePooledPhone(phoneId, pooledLease.leaseId);
+            }
+          });
+        }
+        if (args.action === "restore") {
+          if (!args.name) {
+            return jsonText({ ok: false, error: 'Action "restore" requires "name" (e.g. "logged-in" or "logged-in@2").' }, true);
+          }
+          const ref = args.name;
+          return this.#withPhoneSlot(async (keep) => {
+            progress.emit(`Restoring snapshot "${ref}"...`);
+            const { phone, snapshot } = await restoreNamedSnapshot(phoneConfig, ctx, ref, {
+              skipPrepare: args.skipPrepare ?? true,
+              ...(args.args !== undefined ? { args: args.args } : {}),
+              signal: job.signal,
+              ...(job.onMachine !== undefined ? { onMachine: job.onMachine } : {}),
+            });
+            if (this.shuttingDown || job.signal.aborted) {
+              await phone.machine.destroy().catch(() => undefined);
+              return jsonText({ ok: false, action: "restore", error: "MCP server is shutting down." }, true);
+            }
+            this.#activePhones.set(phone.machine.id, phone);
+            keep(phone.machine.id);
+            progress.emit(`Restored phone ready (${phone.machine.id})`);
+            return jsonText({
+              ok: true,
+              action: "restore",
+              id: phone.machine.id,
+              snapshot: { ...snapshot, sizeFormatted: formatSnapshotSize(snapshot.sizeBytes) },
+            });
+          });
+        }
+        if (!args.name) {
+          return jsonText({ ok: false, error: 'Action "delete" requires "name" (e.g. "logged-in" or "logged-in@2").' }, true);
+        }
+        const result = await deleteNamedSnapshot(phoneConfig, ctx, args.name);
+        return jsonText({
+          ok: result.errors.length === 0,
+          action: "delete",
+          deleted: result.deleted.map((d) => `${d.name}@${d.version}`),
+          errors: result.errors.map((e) => ({ snapshot: `${e.snapshot.name}@${e.snapshot.version}`, error: e.error })),
+        }, result.errors.length > 0);
       },
       true,
     );
@@ -399,7 +561,7 @@ export class PhoneTools {
         .describe(`Maximum concurrent cloud phones (1..${MAX_SHARD_CONCURRENCY}, default ${DEFAULT_SHARD_CONCURRENCY}).`),
       snapshot: text
         .exactOptional()
-        .describe("Optional named snapshot / Quick Boot snapshot to restore on every leg."),
+        .describe("Optional named snapshot to restore on every leg (<name> or <name>@<version>, e.g. logged-in or logged-in@2)."),
       legTimeoutSeconds: z
         .number()
         .int()

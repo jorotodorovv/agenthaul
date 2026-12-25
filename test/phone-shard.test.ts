@@ -5,19 +5,24 @@ import { join } from "node:path";
 import {
   DEFAULT_SHARD_CONCURRENCY,
   MAX_SHARD_CONCURRENCY,
+  createNamedSnapshot,
   discoverMaestroFlows,
   formatShardReport,
   localSink,
   normalizeConcurrency,
   phoneShard,
+  phoneUp,
   shardWork,
+  withUsageLedger,
   type AgenthaulConfig,
   type Ctx,
+  type ImageStore,
   type Machine,
   type PhoneConfig,
   type PhoneVerifyResult,
   type Provider,
 } from "../src/index.js";
+import { fakePhoneProvider } from "./helpers.js";
 
 function makeTempProject(flows: Record<string, string>): string {
   const dir = mkdtempSync(join(tmpdir(), "agenthaul-shard-test-"));
@@ -199,7 +204,7 @@ describe("phoneShard", () => {
     const publishDir = mkdtempSync(join(tmpdir(), "agenthaul-shard-pub-"));
     const sink = localSink({ dir: publishDir });
 
-    const seenSnapshots: Array<string | false | undefined> = [];
+    const seenSnapshots: Array<string | undefined> = [];
     let active = 0;
     let peak = 0;
 
@@ -209,10 +214,10 @@ describe("phoneShard", () => {
       sink: "default",
       sinks: { default: sink },
       title: "CI Mobile Suite",
-      runLeg: async (flow, legConfig, _ctx, legOpts): Promise<PhoneVerifyResult> => {
+      runLeg: async (flow, _legConfig, _ctx, legOpts): Promise<PhoneVerifyResult> => {
         active += 1;
         peak = Math.max(peak, active);
-        seenSnapshots.push(legConfig.quickBoot);
+        seenSnapshots.push(legOpts.snapshot);
         const machineId = `vm-${flow.replace(/[^a-z0-9]/gi, "-")}`;
         legOpts.onMachine?.(fakeMachine(machineId));
         await new Promise((r) => setTimeout(r, 25));
@@ -349,5 +354,101 @@ describe("phoneShard", () => {
     expect(md).toContain("billed **4.50m** (modal)");
     expect(md).toContain("est. **$0.0198**");
     expect(md).toContain("| `.maestro/checkout.yaml` | TIMEOUT | 2m 0s | `vm-2` |");
+  });
+
+  test("resolves and pins a named snapshot from the #63 snapshot library across all legs and fails fast when missing", async () => {
+    const root = makeTempProject({
+      ".maestro/01-home.yaml": "appId: com.app\n",
+      ".maestro/02-settings.yaml": "appId: com.app\n",
+    });
+    const ledgerPath = join(root, "agenthaul.db");
+
+    const base = fakePhoneProvider();
+    let snapSeq = 0;
+    const staged = new Map<string, { id: string; label: string }>();
+    const createdFrom: Array<{ id: string; from?: string }> = [];
+    const destroyedIds: string[] = [];
+
+    const images: ImageStore = {
+      async get(name: string) {
+        for (const s of staged.values()) {
+          if (s.label === name) return { id: s.id, label: s.label };
+        }
+        return undefined;
+      },
+      async save(_machineId: string, _name: string, label: string) {
+        const id = `snap-${++snapSeq}`;
+        staged.set(id, { id, label });
+      },
+      async stage(_machineId: string, label: string) {
+        const id = `snap-${++snapSeq}`;
+        staged.set(id, { id, label });
+        return { id, label };
+      },
+      async remove(id: string) {
+        staged.delete(id);
+      },
+    };
+
+    const provider: Provider = {
+      ...base.provider,
+      images,
+      async create(input) {
+        const id = await base.provider.create(input);
+        createdFrom.push({ id, ...(input.from !== undefined ? { from: input.from } : {}) });
+        return id;
+      },
+      async destroy(id) {
+        destroyedIds.push(id);
+        return base.provider.destroy(id);
+      },
+      async exec(id, script, opts) {
+        if (script.includes("ro.build.version.sdk")) {
+          return { code: 0, stdout: "api=35\nmodel=Pixel_8\nlocale=en-US\nsize=1073741824\n", stderr: "", timedOut: false };
+        }
+        if (script.includes("snapshot.pb")) {
+          return { code: 0, stdout: "yes\n", stderr: "", timedOut: false };
+        }
+        return base.provider.exec(id, script, opts);
+      },
+    };
+
+    const phoneConfig: PhoneConfig = {
+      machine: { provider, from: "base-img", lifetimeMinutes: 10 },
+      maestro: { dir: ".maestro" },
+    };
+    const ctx = makeCtx(root);
+
+    await withUsageLedger(ledgerPath, async () => {
+      // Missing snapshot fails fast before creating any VMs.
+      await expect(phoneShard(phoneConfig, ctx, { snapshot: "does-not-exist", concurrency: 2 })).rejects.toThrow(
+        /not found/i,
+      );
+      expect(createdFrom.length).toBe(0);
+
+      // Boot a phone and create a named snapshot "logged-in" (v1).
+      const sourcePhone = await phoneUp(phoneConfig, ctx);
+      const snap = await createNamedSnapshot(phoneConfig, ctx, sourcePhone.machine.id, "logged-in", { validate: false });
+      await sourcePhone.machine.destroy();
+
+      const beforeShardCreates = createdFrom.length;
+      const beforeShardDestroys = destroyedIds.length;
+
+      const result = await phoneShard(phoneConfig, ctx, {
+        snapshot: "logged-in",
+        concurrency: 2,
+      });
+
+      expect(result.ok).toBe(true);
+      expect(result.passed).toBe(2);
+      expect(result.snapshot).toBe("logged-in@1");
+      expect(result.reportMarkdown).toContain("snapshot `logged-in@1`");
+
+      const shardCreates = createdFrom.slice(beforeShardCreates);
+      const shardDestroys = destroyedIds.slice(beforeShardDestroys);
+      expect(shardCreates.length).toBe(2);
+      expect(shardCreates.every((c) => c.from === snap.snapshot.snapshotId)).toBe(true);
+      expect(shardDestroys.sort()).toEqual(shardCreates.map((c) => c.id).sort());
+    });
   });
 });

@@ -123,6 +123,8 @@ export {
   DEFAULT_SHARD_CONCURRENCY, MAX_SHARD_CONCURRENCY, discoverMaestroFlows, formatShardReport, normalizeConcurrency, shardWork,
   ensureImage, currentSnapshot, resolveImageExpoSdk, normalizeExpoSdk, parseExpoGoStatus,
   getSnapshotHealth, isSnapshotQuarantined, clearSnapshotHealth,
+  DEFAULT_SNAPSHOT_RETENTION, createNamedSnapshot, listNamedSnapshots, resolveNamedSnapshot,
+  restoreNamedSnapshot, deleteNamedSnapshot, quarantineNamedSnapshot, parseSnapshotRef, formatSnapshotSize,
   listPooledPhones, clearPooledPhones, projectIsolationKey, parseUiDump,
 } from "./phone/index.js";
 export type {
@@ -131,6 +133,9 @@ export type {
   PhoneShardOptions, PhoneShardResult, ShardCostSummary, ShardLegResult, ShardWorkOptions, ShardWorkOutcome, ShardWorkerContext,
   SnapshotInfo, ExpoGoStatus, NormalizedExpoSdk, SnapshotHealthKey,
   SnapshotHealthRecord, SnapshotRecoveryOptions, PooledPhone, PoolCriteria, UiNode,
+  NamedSnapshotRef, NamedSnapshotRecord, NamedSnapshotHealthStatus, SnapshotLibraryOptions,
+  CreateNamedSnapshotOptions, CreateNamedSnapshotResult, ListNamedSnapshotsOptions,
+  RestoreNamedSnapshotOptions, RestoreNamedSnapshotResult, DeleteNamedSnapshotOptions, DeleteNamedSnapshotResult,
 } from "./phone/index.js";
 
 export { McpServer, createMcpServer } from "./mcp/server.js";

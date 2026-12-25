@@ -105,6 +105,21 @@ sudo -n rm -f "$avd_dir"/*.lock >/dev/null 2>&1 || rm -f "$avd_dir"/*.lock >/dev
     return bootEmulator(this, signal, options);
   }
 
+  /** Reload a saved Quick Boot snapshot inside a running emulator so its RAM/disk return to the captured baseline. */
+  async restoreQuickBootSnapshot(name: string): Promise<void> {
+    const load = await this.adbRun(["emu", "avd", "snapshot", "load", name], 60_000);
+    if (!load.ok) {
+      const detail = load.stderr.trim() || load.stdout.trim() || `exit ${load.code ?? "null"}`;
+      throw new Error(`Failed to reload emulator Quick Boot snapshot "${name}": ${detail}`);
+    }
+    const wait = await this.adbRun(["wait-for-device"], 30_000);
+    if (!wait.ok) {
+      const detail = wait.stderr.trim() || wait.stdout.trim() || `exit ${wait.code ?? "null"}`;
+      throw new Error(`Device did not come online after reloading Quick Boot snapshot "${name}": ${detail}`);
+    }
+    await this.dismissAnr();
+  }
+
   /** Inspect installed Expo Go state (`pm path` + `dumpsys package`), rejecting broken `pkg=null` records. */
   async inspectExpoGo(): Promise<ExpoGoStatus> {
     const r = await this.machine.sh(expoGoInspectScript(this.adb), { timeoutMs: 30_000 });

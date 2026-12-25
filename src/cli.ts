@@ -19,7 +19,9 @@ import { runCheck } from "./presets/check.js";
 import { runRemote } from "./presets/run.js";
 import { iosCheck, iosExec, iosInit, iosRun } from "./presets/ios.js";
 import {
-  clearPooledPhones, ensureImage, listPooledPhones, phoneAt, phoneShard, phoneUp, phoneVerify, projectIsolationKey, removePooledPhone,
+  clearPooledPhones, createNamedSnapshot, deleteNamedSnapshot, ensureImage, formatSnapshotSize,
+  listNamedSnapshots, listPooledPhones, phoneAt, phoneShard, phoneUp, phoneVerify, projectIsolationKey,
+  removePooledPhone, restoreNamedSnapshot,
 } from "./phone/index.js";
 import { localSink } from "./sinks/index.js";
 import { jobSummary, markdownTable, parseArtifactArg, publishPrReport, upload } from "./reporters/index.js";
@@ -38,14 +40,22 @@ Usage: agenthaul [--config <file>] <command> [args]
   usage [--month YYYY-MM] [--all] [--provider <name>] [--ledger <path>] [--json]
                                    summarize monthly machine-minutes and phone-hours against free-tier budgets
 
-  phone up [--no-prepare] [--arg key=value]...
+  phone up [--snapshot <name[@version]>] [--no-prepare] [--arg key=value]...
                                    boot a cloud phone (running phone.prepare unless --no-prepare); prints its id
-  phone verify [flow] [--pr <n>] [--sink <name>] [--title <text>] [--prefix <path>] [--fail-on <text>]... [--out <dir>] [--no-prepare] [--keep-on-failure] [--reuse-phone] [--phone <id>] [--reuse-scope <scope>] [--keep-phone] [--arg key=value]...
+  phone verify [flow] [--snapshot <name[@version]>] [--pr <n>] [--sink <name>] [--title <text>] [--prefix <path>] [--fail-on <text>]... [--out <dir>] [--no-prepare] [--keep-on-failure] [--reuse-phone] [--phone <id>] [--reuse-scope <scope>] [--keep-phone] [--arg key=value]...
                                    atomic flow: boot (or opt-in reuse), prepare, Maestro, logcat, publish, and cleanup
-  phone shard [flow|dir] [--flows <a,b,...>] [--concurrency <n>] [--snapshot <name>] [--leg-timeout <sec>] [--pr <n>] [--sink <name>] [--title <text>] [--prefix <path>] [--fail-on <text>]... [--out <dir>] [--no-prepare] [--arg key=value]... [--json]
+  phone shard [flow|dir] [--flows <a,b,...>] [--concurrency <n>] [--snapshot <name[@version]>] [--leg-timeout <sec>] [--pr <n>] [--sink <name>] [--title <text>] [--prefix <path>] [--fail-on <text>]... [--out <dir>] [--no-prepare] [--arg key=value]... [--json]
                                    shard Maestro flows across parallel cloud phones (one flow per phone) with a merged report
   phone pool [list|clear] [--scope <scope>] [--all] [--json]
                                    inspect or destroy opt-in reusable phones for this project
+  phone snapshot create <id> <name> [--app <pkg>] [--description <text>] [--retention <n>] [--no-validate] [--json]
+                                   capture a named, versioned snapshot from a running phone
+  phone snapshot list [name] [--no-quarantined] [--json]
+                                   list named snapshots with metadata, sizes and health status
+  phone snapshot restore <name[@version]> [--prepare] [--arg key=value]...
+                                   restore a named snapshot onto a fresh phone; prints its id
+  phone snapshot delete <name[@version]> [--json]
+                                   delete one snapshot version or all versions of a name
   phone open <id> <url>            open an exp:// or https:// URL in Expo Go (--browser: default handler)
   phone ui <id>                    on-screen labels with tap points ("x y label")
   phone tap <id> <label> [n] [--retries <n>] [--retry-delay-ms <ms>]
@@ -200,9 +210,11 @@ async function phone(config: AgenthaulConfig, ctx: Ctx, args: Parsed, argv: read
   const [sub, id, ...more] = args.positional;
   if (sub === "up") {
     const skipPrepare = one(args, "no-prepare") === "true";
+    const snapshot = one(args, "snapshot");
     const prepArgs = parseKeyValueArgs(args.flags.get("arg"));
     const p = await phoneUp(phoneConfig, ctx, {
       ...(skipPrepare ? { skipPrepare: true } : {}),
+      ...(snapshot !== undefined ? { snapshot } : {}),
       ...(prepArgs !== undefined ? { args: prepArgs } : {}),
     });
     await p.machine.close();
@@ -211,6 +223,7 @@ async function phone(config: AgenthaulConfig, ctx: Ctx, args: Parsed, argv: read
   }
   if (sub === "verify") {
     const flow = id;
+    const snapshot = one(args, "snapshot");
     const prRaw = one(args, "pr");
     const pr = prRaw !== undefined ? parsePositiveInt(prRaw, "--pr") : undefined;
     const sink = one(args, "sink");
@@ -228,6 +241,7 @@ async function phone(config: AgenthaulConfig, ctx: Ctx, args: Parsed, argv: read
     const r = await withCliSignal((signal) =>
       phoneVerify(config, ctx, {
         ...(flow !== undefined ? { flow } : {}),
+        ...(snapshot !== undefined ? { snapshot } : {}),
         ...(pr !== undefined ? { pr } : {}),
         ...(sink !== undefined ? { sink } : {}),
         ...(title !== undefined ? { title } : {}),
@@ -348,6 +362,94 @@ async function phone(config: AgenthaulConfig, ctx: Ctx, args: Parsed, argv: read
       return res.errors.length ? 1 : 0;
     }
     throw new Error(`Unknown phone pool action: ${action}. Use \`list\` or \`clear\`.`);
+  }
+  if (sub === "snapshot") {
+    const action = id ?? "list";
+    const asJson = one(args, "json") === "true";
+    if (action === "create") {
+      const targetPhoneId = need(more[0], "phone id (usage: phone snapshot create <phone-id> <name>)");
+      const snapName = need(more[1], "snapshot name (usage: phone snapshot create <phone-id> <name>)");
+      const appPackage = one(args, "app");
+      const description = one(args, "description");
+      const retentionRaw = one(args, "retention");
+      const retention = retentionRaw !== undefined ? parsePositiveInt(retentionRaw, "--retention") : undefined;
+      const validate = one(args, "no-validate") === "true" ? false : undefined;
+      const result = await withCliSignal((signal) =>
+        createNamedSnapshot(phoneConfig, ctx, targetPhoneId, snapName, {
+          ...(appPackage !== undefined ? { appPackage } : {}),
+          ...(description !== undefined ? { description } : {}),
+          ...(retention !== undefined ? { retention } : {}),
+          ...(validate !== undefined ? { validate } : {}),
+          signal,
+        }),
+      );
+      if (asJson) {
+        process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+      } else {
+        process.stdout.write(`${result.snapshot.name}@${result.snapshot.version}\n`);
+      }
+      return 0;
+    }
+    if (action === "list") {
+      const snapName = more[0];
+      const includeQuarantined = one(args, "no-quarantined") !== "true";
+      const snapshots = listNamedSnapshots(phoneConfig, ctx, {
+        ...(snapName !== undefined ? { name: snapName } : {}),
+        includeQuarantined,
+      });
+      if (asJson) {
+        process.stdout.write(`${JSON.stringify({ snapshots }, null, 2)}\n`);
+      } else if (!snapshots.length) {
+        log(snapName ? `No snapshots found for "${snapName}".` : "No named snapshots found for this project.");
+      } else {
+        for (const s of snapshots) {
+          const parts = [
+            `${s.name}@${s.version}`,
+            s.healthStatus,
+            `size=${formatSnapshotSize(s.sizeBytes)}`,
+            ...(s.apiLevel ? [`api=${s.apiLevel}`] : []),
+            `device=${s.deviceProfile ?? s.avd}`,
+            ...(s.locale ? [`locale=${s.locale}`] : []),
+            ...(s.appPackage ? [`app=${s.appPackage}`] : []),
+            `created=${s.createdAt}`,
+          ];
+          process.stdout.write(`${parts.join("\t")}\n`);
+        }
+      }
+      return 0;
+    }
+    if (action === "restore") {
+      const ref = need(more[0], "snapshot name (usage: phone snapshot restore <name[@version]>)");
+      const runPrepare = one(args, "prepare") === "true";
+      const prepArgs = parseKeyValueArgs(args.flags.get("arg"));
+      const { phone: restored } = await withCliSignal((signal) =>
+        restoreNamedSnapshot(phoneConfig, ctx, ref, {
+          skipPrepare: !runPrepare,
+          ...(prepArgs !== undefined ? { args: prepArgs } : {}),
+          signal,
+        }),
+      );
+      await restored.machine.close();
+      process.stdout.write(`${restored.machine.id}\n`);
+      return 0;
+    }
+    if (action === "delete") {
+      const ref = need(more[0], "snapshot name (usage: phone snapshot delete <name[@version]>)");
+      const result = await deleteNamedSnapshot(phoneConfig, ctx, ref);
+      if (asJson) {
+        process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+      } else {
+        for (const d of result.deleted) process.stdout.write(`${d.name}@${d.version}\n`);
+        if (!result.deleted.length && !result.errors.length) {
+          log(`No matching snapshots found for "${ref}".`);
+        }
+        for (const err of result.errors) {
+          log(`Failed to delete ${err.snapshot.name}@${err.snapshot.version}: ${err.error}`);
+        }
+      }
+      return result.errors.length ? 1 : 0;
+    }
+    throw new Error(`Unknown phone snapshot action: ${action}. Use \`create\`, \`list\`, \`restore\` or \`delete\`.`);
   }
   if (sub === "image") {
     await ensureImage(phoneConfig, ctx, { full: one(args, "full") === "true" });
@@ -707,6 +809,9 @@ export async function main(argv: readonly string[]): Promise<number> {
     "read-only",
     "write-env",
     "no-prepare",
+    "prepare",
+    "no-validate",
+    "no-quarantined",
     "keep-on-failure",
     "reuse-phone",
     "keep-phone",

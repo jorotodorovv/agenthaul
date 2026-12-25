@@ -21,6 +21,7 @@ import {
 } from "./host.js";
 import type { PhoneConfig } from "./config.js";
 import type { DevicePlatform, MobileDevice } from "./platform.js";
+import { resolveNamedSnapshot } from "./lifecycle/snapshot-library.js";
 import { verifyDevice, type PhoneVerifyOptions, type PhoneVerifyResult } from "./pool/verify.js";
 import type { Phone } from "./android/device.js";
 import type { PhoneShot } from "./types.js";
@@ -276,8 +277,8 @@ export interface PhoneShardOptions<D extends MobileDevice = Phone> {
   /** Maximum concurrent cloud phones. Default `4` (capped at `32`). */
   concurrency?: number;
   /**
-   * Optional named snapshot / Quick Boot snapshot to restore on every leg so all legs start
-   * from identical device state. Integrates with the #63 snapshot library once available.
+   * Optional named snapshot to restore on every leg (`<name>` or `<name>@<version>`, e.g. `logged-in` or `logged-in@2`).
+   * Resolved and pinned to a single version before launching legs so every leg starts from identical device state.
    */
   snapshot?: string;
   /** Optional per-leg timeout in milliseconds. Timed-out legs fail in isolation. */
@@ -439,11 +440,13 @@ export async function shardDeviceFlows<D extends MobileDevice>(
   const outDir = options.out ? resolve(options.out) : mkdtempSync(join(tmpdir(), "agenthaul-phone-shard-"));
   mkdirSync(outDir, { recursive: true });
 
-  // When a named snapshot is requested, pass it through as the Quick Boot snapshot on each leg.
-  // Once #63 (named snapshot library) lands, this hook will resolve the snapshot from the store.
-  const effectivePhoneConfig: PhoneConfig = options.snapshot
-    ? { ...phoneConfig, quickBoot: options.snapshot }
-    : phoneConfig;
+  // Resolve and pin a named snapshot once up front on the real verify path so every leg
+  // restores the exact same version (and missing/quarantined snapshots fail fast before booting VMs).
+  let pinnedSnapshot = options.snapshot;
+  if (options.snapshot && !options.runLeg) {
+    const resolved = resolveNamedSnapshot(phoneConfig, ctx, options.snapshot);
+    pinnedSnapshot = `${resolved.name}@${resolved.version}`;
+  }
 
   const providerName = phoneConfig.machine.provider.name;
   const providerBudget: ProviderBudget | undefined = usage?.budgets?.[providerName];
@@ -463,6 +466,7 @@ export async function shardDeviceFlows<D extends MobileDevice>(
       const legOptions: PhoneVerifyOptions<D> = {
         flow,
         out: legOutDir,
+        ...(pinnedSnapshot !== undefined ? { snapshot: pinnedSnapshot } : {}),
         ...(options.failOn !== undefined ? { failOn: options.failOn } : {}),
         ...(options.skipPrepare !== undefined ? { skipPrepare: options.skipPrepare } : {}),
         ...(options.args !== undefined ? { args: options.args } : {}),
@@ -477,7 +481,7 @@ export async function shardDeviceFlows<D extends MobileDevice>(
       };
 
       const started = Date.now();
-      const res = await runLegFn(flow, effectivePhoneConfig, ctx, legOptions);
+      const res = await runLegFn(flow, phoneConfig, ctx, legOptions);
       const durationMs = Math.max(0, Date.now() - started);
       const machineId = acquiredMachineIds.get(workerCtx.index) ?? res.machineId;
       let published: Published[] | undefined = res.published;
@@ -588,7 +592,7 @@ export async function shardDeviceFlows<D extends MobileDevice>(
     failed,
     cancelled: cancelledCount,
     concurrency: Math.min(concurrency, flows.length),
-    ...(options.snapshot !== undefined ? { snapshot: options.snapshot } : {}),
+    ...(pinnedSnapshot !== undefined ? { snapshot: pinnedSnapshot } : {}),
     wallClockMs,
     outDir,
     legs,

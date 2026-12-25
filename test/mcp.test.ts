@@ -306,6 +306,7 @@ describe("MCP protocol & dynamic tool registration", () => {
     expect((await listTools(phoneOnly)).map((t) => t.name)).toEqual([
       "agenthaul_phone_verify",
       "agenthaul_phone_session",
+      "agenthaul_phone_snapshot",
       "agenthaul_phone_act",
       "agenthaul_phone_maestro",
       "agenthaul_phone_shard",
