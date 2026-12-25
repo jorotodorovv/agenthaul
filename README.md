@@ -17,7 +17,7 @@ Machines come from five built-in providers: [Freestyle](https://freestyle.sh) VM
 ## Why
 
 - **Your laptop stays usable.** Five agents running `turbo test` at once will melt a laptop. On a remote machine they queue fairly and reuse a warm cache.
-- **Agents get a real phone.** `phone ui` lists on-screen labels with tap points, `phone tap` taps by label, and `phone shot` saves a PNG the agent can look at. Maestro flows run on the same phone.
+- **Agents get a real phone.** `phone ui` lists on-screen labels with tap points, `phone tap` taps by label, and `phone shot` saves a PNG the agent can look at. Maestro flows run on the same phone, and the phone lifecycle is property-tested against VM leaks, double-destroys, and concurrent task races.
 - **Results land where reviewers look.** `publish` uploads screenshots to a GitHub branch or any S3-compatible bucket and comments them on the PR as a table.
 
 ## Install
