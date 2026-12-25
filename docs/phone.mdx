@@ -41,6 +41,25 @@ bunx agenthaul phone pool clear --scope pr-123
 - **Health checks and state resets:** Before reuse, agenthaul verifies emulator/ADB/PackageManager/network/Expo Go health; both before reuse and after each verification, it scrubs app data (`am force-stop` + `pm clear` on Expo Go, configured `appId`, `phone.reuse.clearPackages`, and installed browser packages), clipboard (where supported by the Android image), `logcat -c`, and `/tmp` artifacts. If a phone is unhealthy or any state reset step fails, it is retired and destroyed immediately so credentials never leak.
 - **Bounded lifetime:** Pooled phones enforce hard provider TTL (`phone.reuse.maxLifetimeMinutes`, default `45`, capped by `machine.lifetimeMinutes`), idle expiry (`idleTimeoutMinutes`, default `15`), max reuse count (`maxReuses`, default `10`), `phone pool clear`, `agenthaul reap`, and MCP server shutdown cleanup.
 
+## Shard flows across parallel phones
+
+`phone shard` runs a Maestro suite across several cloud phones at once, one flow per phone, and merges the results into one report.
+
+```sh
+bunx agenthaul phone shard .maestro --concurrency 4 --snapshot logged-in@2 --leg-timeout 600 --pr 123
+bunx agenthaul phone shard --flows .maestro/home.yaml,.maestro/settings.yaml --json
+```
+
+- **Flow discovery:** Pass a directory or a single flow file. The default is `phone.maestro.dir`, else `.maestro`. A directory shards its top-level `*.yaml` and `*.yml` files in sorted order, skipping `config.yaml`. `--flows` takes an explicit list (comma-separated or repeated) and overrides discovery.
+- **Bounded fan-out:** `--concurrency` sets the maximum number of phones running at once. It defaults to `4` and is capped at `32`. agenthaul never boots more phones than there are flows. Queued flows start as earlier legs finish.
+- **Disposable legs:** Each leg runs the same steps as `phone verify` on its own fresh phone (`phone.prepare` unless `--no-prepare`, Maestro, `logcat --fail-on`) and destroys the phone afterwards.
+- **Identical starting state:** `--snapshot <name[@version]>` restores a [named snapshot](/docs/phone#named-versioned-snapshot-library) on every leg. agenthaul resolves the name to one version before booting any phone, so every leg starts from the same state. A missing or quarantined snapshot fails the run before any phone boots.
+- **Failure isolation:** A failing leg fails only itself. `--leg-timeout <sec>` aborts a leg that runs too long and marks it `TIMEOUT` without cancelling its siblings. Pressing Ctrl+C cancels running legs, skips queued ones and tears down every phone.
+- **Merged report:** stdout gets a Markdown report titled `Phone Shard Report` (override with `--title`). It shows passed, failed and cancelled counts, wall-clock time, billed machine-minutes from the [usage ledger](/docs/usage), and estimated cost and vCPU-hours when the provider budget defines them. A table lists each flow with its status, duration, phone id, evidence and error. `--json` prints the full result instead. In GitHub Actions the report is also added to the job summary.
+- **Evidence:** Screenshots land in `--out <dir>` (default: a temporary directory), one `NN-<flow>` subdirectory per leg. With `--pr` or `--sink`, each leg uploads its screenshots under `<prefix>/NN-<flow>` (prefix `pr-<n>` with `--pr`, else `uploads`). With `--pr`, agenthaul posts the merged report to the pull request as one comment or PR artifact.
+
+`phone shard` exits `0` only when every leg passes.
+
 ## Publish evidence
 
 ```sh

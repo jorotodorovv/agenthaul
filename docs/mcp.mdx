@@ -132,6 +132,7 @@ To avoid schema bloat, the server only registers tools backed by your config. In
 | `agenthaul_check` | `check` is configured |
 | `agenthaul_run` | `run` or `check` is configured |
 | `agenthaul_phone_verify`, `agenthaul_phone_session`, `agenthaul_phone_act`, `agenthaul_phone_maestro` | `phone` is configured (`agenthaul_phone_verify` supports opt-in `reusePhone`, `phoneId`, `reuseScope`, and `keepPhone` with health checks and state resets; `agenthaul_phone_session` `list` includes `pooled` reusable phones) |
+| `agenthaul_phone_shard` | `phone` is configured |
 | `agenthaul_job` | `check`, `run`, or `phone` is configured |
 | `agenthaul_publish` | `sinks`, `phone`, or `ios` is configured |
 | `agenthaul_reap`, `agenthaul_probe` | any machine is configured |
@@ -155,6 +156,12 @@ Poll or manage detached/async jobs with `agenthaul_job`:
 - `agenthaul_job({ action: "list" })` — lists active and recently finished jobs.
 
 Sending MCP `notifications/cancelled` while an initial synchronous call is still waiting (before background handoff), or shutting down the server, aborts in-flight phone verification/session startup, checks, and remote commands and destroys their ephemeral VMs (ignoring `keepOnFailure`). Once a job is detached (or started with `async: true`), cancelling an `agenthaul_job` `wait` call only stops waiting; it leaves the background job running until it finishes, is cancelled via `agenthaul_job`, or the server shuts down.
+
+### Sharded phone runs
+
+`agenthaul_phone_shard` is the MCP form of [`phone shard`](/docs/phone#shard-flows-across-parallel-phones). It takes `flow` or `flows`, `concurrency` (1 to 32, default 4), `snapshot`, `legTimeoutSeconds`, `pr`, `sink`, `title`, `prefix`, `failOn`, `out`, `skipPrepare` and `args`. It returns the merged result, including `reportMarkdown` and per-leg results. Screenshots are attached inline only with `includeImages: true`. Prefer `async: true` and poll with `agenthaul_job`.
+
+Each leg takes one phone slot. On the shared HTTP server, a call takes as many free slots under `--max-phones` as it can, up to `concurrency`, and runs that many legs at once. Remaining flows queue on the slots the call holds. When no slot is free, the call fails with the phone limit error.
 
 ## phone.prepare and phone.act
 
