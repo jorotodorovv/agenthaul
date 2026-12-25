@@ -37,6 +37,7 @@ import type { PooledPhone } from "./types.js";
 import { phoneProgress, timed } from "../timing/stages.js";
 import type { DevicePlatform, MobileDevice } from "../platform.js";
 import { attachDevice, prepareDevice, startDevice } from "../lifecycle/session.js";
+import { resolveNamedSnapshot } from "../lifecycle/snapshot-library.js";
 import type { Phone } from "../android/device.js";
 import type { PhoneActResult, PhoneActStep, PhoneShot } from "../types.js";
 
@@ -69,6 +70,8 @@ export interface PhoneVerifyOptions<D extends MobileDevice = Phone> {
   reuseScope?: string;
   /** Keep a newly booted phone alive in the reusable pool after verification succeeds too. Implied by `reusePhone: true`. */
   keepPhone?: boolean;
+  /** Optional named snapshot to restore (`<name>` or `<name>@<version>`, e.g. `logged-in` or `logged-in@2`). */
+  snapshot?: string;
   /** Optional key-value arguments forwarded to `phone.prepare(phone, { ...ctx, args })`. */
   args?: Record<string, string>;
   /** Sinks map used when `config` is a `PhoneConfig` instead of an `AgenthaulConfig`. */
@@ -142,19 +145,32 @@ async function acquireForVerify<D extends MobileDevice>(
   const { signal, onMachine, phoneId, reusePhone, keepPhone, reuseScope, resolveTrackedPhone } = options;
   const wantPool = Boolean(reusePhone || keepPhone);
 
-  // Default disposable flow: boot a fresh VM (including prepare), destroy when done.
-  if (!phoneId && !wantPool) {
-    phoneProgress("Booting cloud phone...");
+  const resolvedNamed = options.snapshot ? resolveNamedSnapshot(phoneConfig, ctx, options.snapshot) : undefined;
+  const canReuseNamedSnapshot = !resolvedNamed || Boolean(resolvedNamed.quickBoot);
+  if (phoneId && resolvedNamed && !canReuseNamedSnapshot) {
+    throw new Error(
+      `Disk-only snapshot "${resolvedNamed.name}@${resolvedNamed.version}" cannot be restored onto an existing phone (${phoneId}); omit phoneId to boot a fresh VM from the snapshot.`,
+    );
+  }
+
+  // Default disposable flow (or disk-only named snapshot, which cannot restore its baseline onto a cleared pooled phone):
+  // boot a fresh VM (including prepare), destroy when done.
+  if ((!phoneId && !wantPool) || !canReuseNamedSnapshot) {
+    phoneProgress(options.snapshot ? `Restoring cloud phone from snapshot "${options.snapshot}"...` : "Booting cloud phone...");
     const phone = await startDevice(platform, phoneConfig, ctx, {
       ...(options.skipPrepare !== undefined ? { skipPrepare: options.skipPrepare } : {}),
       ...(options.args !== undefined ? { args: options.args } : {}),
+      ...(resolvedNamed ? { snapshot: `${resolvedNamed.name}@${resolvedNamed.version}` } : {}),
       ...(signal !== undefined ? { signal } : {}),
       ...(onMachine !== undefined ? { onMachine } : {}),
     });
     return { phone, reused: false, pooled: false, explicit: false, tracked: false };
   }
 
-  const criteria = platform.poolCriteria(phoneConfig, ctx, reuseScope ?? "default");
+  const snapshotCriteriaSlug = resolvedNamed
+    ? `named:${resolvedNamed.name}@${resolvedNamed.version}:${resolvedNamed.snapshotId}`
+    : undefined;
+  const criteria = platform.poolCriteria(phoneConfig, ctx, reuseScope ?? "default", snapshotCriteriaSlug);
   const bounds = reuseBounds(phoneConfig);
 
   // Explicit phoneId reuse: require an existing managed pool record in this shared ledger,
@@ -179,7 +195,25 @@ async function acquireForVerify<D extends MobileDevice>(
       if (!health.ok) {
         throw new Error(`Phone ${phoneId} is unhealthy (${health.reason ?? "unknown"}) and cannot be reused.`);
       }
-      await raceAbort(timed("phone reset", () => currentPhone.resetState()), signal);
+      if (resolvedNamed?.quickBoot) {
+        if (!currentPhone.restoreQuickBootSnapshot) {
+          throw new Error(
+            `Phone ${phoneId} does not support restoring Quick Boot snapshot "${resolvedNamed.name}@${resolvedNamed.version}" in place.`,
+          );
+        }
+        const qbName = resolvedNamed.quickBoot;
+        const restoreQb = currentPhone.restoreQuickBootSnapshot.bind(currentPhone);
+        await raceAbort(timed("Quick Boot", () => restoreQb(qbName)), signal);
+        const restoredHealth = await raceAbort(
+          timed("phone health", () => currentPhone.healthCheck(), (h) => ({ failed: !h.ok, ...(h.ok ? {} : { reason: "unhealthy" as const }) })),
+          signal,
+        );
+        if (!restoredHealth.ok) {
+          throw new Error(`Phone ${phoneId} is unhealthy after restoring snapshot "${resolvedNamed.name}@${resolvedNamed.version}" (${restoredHealth.reason ?? "unknown"}).`);
+        }
+      } else {
+        await raceAbort(timed("phone reset", () => currentPhone.resetState()), signal);
+      }
       await raceAbort(currentPhone.installConfiguredApp(), signal);
       return {
         phone: currentPhone,
@@ -283,7 +317,27 @@ async function acquireForVerify<D extends MobileDevice>(
           await retireCandidate();
           continue;
         }
-        await raceAbort(timed("phone reset", () => currentPhone.resetState()), signal);
+        if (resolvedNamed?.quickBoot) {
+          if (!currentPhone.restoreQuickBootSnapshot) {
+            log(`Retiring pooled phone ${candidateId}: platform does not support restoring Quick Boot snapshot in place.`);
+            await retireCandidate();
+            continue;
+          }
+          const qbName = resolvedNamed.quickBoot;
+          const restoreQb = currentPhone.restoreQuickBootSnapshot.bind(currentPhone);
+          await raceAbort(timed("Quick Boot", () => restoreQb(qbName)), signal);
+          const restoredHealth = await raceAbort(
+            timed("phone health", () => currentPhone.healthCheck(), (h) => ({ failed: !h.ok, ...(h.ok ? {} : { reason: "unhealthy" as const }) })),
+            signal,
+          );
+          if (!restoredHealth.ok) {
+            log(`Retiring pooled phone ${candidateId}: unhealthy after restoring snapshot "${resolvedNamed.name}@${resolvedNamed.version}" (${restoredHealth.reason ?? "unhealthy"}).`);
+            await retireCandidate();
+            continue;
+          }
+        } else {
+          await raceAbort(timed("phone reset", () => currentPhone.resetState()), signal);
+        }
         await raceAbort(currentPhone.installConfiguredApp(), signal);
         await timed("phone reuse", () => Promise.resolve(), () => ({ reason: "reused" }));
         return {
@@ -312,6 +366,7 @@ async function acquireForVerify<D extends MobileDevice>(
   await timed("phone reuse", () => Promise.resolve(), () => ({ reason: "booted" }));
   const phone = await startDevice(platform, phoneConfig, ctx, {
     skipPrepare: true,
+    ...(resolvedNamed ? { snapshot: `${resolvedNamed.name}@${resolvedNamed.version}` } : {}),
     lifetimeMinutes: bounds.lifetimeMinutes,
     labels: {
       [PROJECT_LABEL]: criteria.projectKey,

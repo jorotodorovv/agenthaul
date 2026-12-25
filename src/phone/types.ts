@@ -83,6 +83,8 @@ export interface PhoneUpOptions {
   labels?: Record<string, string>;
   /** Optional hard lifetime override in minutes (capped by config when lower). */
   lifetimeMinutes?: number;
+  /** Optional named snapshot to restore (`<name>` or `<name>@<version>`, e.g. `logged-in` or `logged-in@2`). */
+  snapshot?: string;
 }
 
 export interface PhoneBootOptions {
