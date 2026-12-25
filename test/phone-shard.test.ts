@@ -5,6 +5,7 @@ import { join } from "node:path";
 import {
   DEFAULT_SHARD_CONCURRENCY,
   MAX_SHARD_CONCURRENCY,
+  createMcpServer,
   createNamedSnapshot,
   discoverMaestroFlows,
   formatShardReport,
@@ -21,8 +22,10 @@ import {
   type PhoneConfig,
   type PhoneVerifyResult,
   type Provider,
+  type Sink,
 } from "../src/index.js";
-import { fakePhoneProvider } from "./helpers.js";
+import { main } from "../src/cli.js";
+import { connectMcp, fakePhoneProvider, gitRepo } from "./helpers.js";
 
 function makeTempProject(flows: Record<string, string>): string {
   const dir = mkdtempSync(join(tmpdir(), "agenthaul-shard-test-"));
@@ -100,8 +103,10 @@ describe("normalizeConcurrency", () => {
 });
 
 describe("discoverMaestroFlows", () => {
-  test("discovers sorted top-level YAML flows and ignores subflows directory", () => {
+  test("discovers sorted top-level YAML flows, excludes workspace config.yaml, and ignores subflows directory", () => {
     const root = makeTempProject({
+      ".maestro/config.yaml": "flows:\n  - '*'\n",
+      ".maestro/config.yml": "flows:\n  - '*'\n",
       ".maestro/02-checkout.yaml": "appId: com.example\n",
       ".maestro/01-login.yml": "appId: com.example\n",
       ".maestro/README.md": "# docs\n",
@@ -111,7 +116,7 @@ describe("discoverMaestroFlows", () => {
     expect(discoverMaestroFlows(root)).toEqual([".maestro/01-login.yml", ".maestro/02-checkout.yaml"]);
   });
 
-  test("supports single flow file and explicit flows list", () => {
+  test("supports single flow file and explicit flows list, and rejects an explicitly empty flows list", () => {
     const root = makeTempProject({
       ".maestro/a.yaml": "appId: a\n",
       ".maestro/b.yaml": "appId: b\n",
@@ -122,12 +127,27 @@ describe("discoverMaestroFlows", () => {
       ".maestro/b.yaml",
       ".maestro/a.yaml",
     ]);
+    expect(() => discoverMaestroFlows(root, undefined, [])).toThrow(/empty/i);
   });
 
   test("throws on missing path or directory with no flows", () => {
     const root = makeTempProject({ ".maestro/notes.txt": "none\n" });
     expect(() => discoverMaestroFlows(root, ".maestro/missing.yaml")).toThrow(/not found/);
     expect(() => discoverMaestroFlows(root, ".maestro")).toThrow(/No Maestro flow YAML files/);
+  });
+
+  test("CLI rejects explicitly empty --flows selection instead of running the whole suite", async () => {
+    const root = gitRepo({
+      ".maestro/a.yaml": "appId: a\n",
+      "agenthaul.config.mjs": `export default { phone: { machine: { provider: { name: "fake", maxExecMs: 1000, create: async () => "x", lookup: async () => { throw new Error("x"); }, wake: async () => {}, exec: async () => ({ code: 0, stdout: "", stderr: "", timedOut: false }), write: async () => {}, read: async () => new Uint8Array(), destroy: async () => {} } } } };\n`,
+    });
+    const prevCwd = process.cwd();
+    process.chdir(root);
+    try {
+      await expect(main(["phone", "shard", "--flows", " , "])).rejects.toThrow(/Invalid --flows/);
+    } finally {
+      process.chdir(prevCwd);
+    }
   });
 });
 
@@ -192,64 +212,167 @@ describe("shardWork", () => {
     expect(outcomes[3]?.ok).toBe(true);
     expect(outcomes[3]?.value).toBe("passed:ok-2");
   });
+
+  test("rejects invalid legTimeoutMs values before arming timers", async () => {
+    for (const invalid of [0, -10, Number.NaN, Number.POSITIVE_INFINITY, 1.5, 2_147_483_648]) {
+      await expect(shardWork(["a"], async (x) => x, { concurrency: 1, legTimeoutMs: invalid })).rejects.toThrow(
+        /Invalid legTimeoutMs/,
+      );
+    }
+  });
+
+  test("isolates throwing progress callbacks without aborting sibling legs", async () => {
+    const finished: string[] = [];
+    const outcomes = await shardWork(
+      ["a", "b"],
+      async (item) => {
+        await new Promise((r) => setTimeout(r, 15));
+        finished.push(item);
+        return `ok:${item}`;
+      },
+      {
+        concurrency: 2,
+        onLegStart: (index) => {
+          if (index === 1) throw new Error("callback boom");
+        },
+        onLegEnd: () => {
+          throw new Error("end callback boom");
+        },
+      },
+    );
+    expect(finished.sort()).toEqual(["a", "b"]);
+    expect(outcomes.every((o) => o.ok)).toBe(true);
+  });
+
+  test("records timeout/cancellation when leg signal aborts before worker resolves", async () => {
+    let cleanedUp = false;
+    const outcomes = await shardWork(
+      ["late-cleanup"],
+      async (_item, { signal }) => {
+        await new Promise<void>((resolve) => {
+          signal.addEventListener("abort", () => {
+            setTimeout(() => {
+              cleanedUp = true;
+              resolve();
+            }, 15);
+          });
+        });
+        return "resolved-after-timeout";
+      },
+      { concurrency: 1, legTimeoutMs: 20 },
+    );
+
+    expect(cleanedUp).toBe(true);
+    expect(outcomes[0]?.ok).toBe(false);
+    expect(outcomes[0]?.timedOut).toBe(true);
+    expect(outcomes[0]?.error).toContain("Timed out");
+  });
 });
 
 describe("phoneShard", () => {
-  test("shards flows across parallel phones, passes snapshot, computes cost, and merges report", async () => {
+  test("shards flows across parallel phones, pins snapshot for injected runners, computes cost, and merges report", async () => {
     const root = makeTempProject({
       ".maestro/01-auth.yaml": "appId: com.app\n",
       ".maestro/02-feed.yaml": "appId: com.app\n",
       ".maestro/03-profile.yaml": "appId: com.app\n",
     });
+    const ledgerPath = join(root, "agenthaul.db");
     const publishDir = mkdtempSync(join(tmpdir(), "agenthaul-shard-pub-"));
     const sink = localSink({ dir: publishDir });
+
+    // Seed a named snapshot for provider "modal" so injected runners also get pinned snapshot resolution.
+    const base = fakePhoneProvider();
+    let snapSeq = 0;
+    const staged = new Map<string, { id: string; label: string }>();
+    const modalImages: ImageStore = {
+      async get(name: string) {
+        for (const s of staged.values()) {
+          if (s.label === name) return { id: s.id, label: s.label };
+        }
+        return undefined;
+      },
+      async save(_m, _n, label) {
+        const id = `snap-${++snapSeq}`;
+        staged.set(id, { id, label });
+      },
+      async stage(_m, label) {
+        const id = `snap-${++snapSeq}`;
+        staged.set(id, { id, label });
+        return { id, label };
+      },
+      async remove(id) {
+        staged.delete(id);
+      },
+    };
+    const modalSeedProvider: Provider = {
+      ...base.provider,
+      name: "modal",
+      images: modalImages,
+      async exec(id, script, opts) {
+        if (script.includes("ro.build.version.sdk")) {
+          return { code: 0, stdout: "api=35\nmodel=Pixel_8\nlocale=en-US\nsize=1073741824\n", stderr: "", timedOut: false };
+        }
+        if (script.includes("snapshot.pb")) {
+          return { code: 0, stdout: "yes\n", stderr: "", timedOut: false };
+        }
+        return base.provider.exec(id, script, opts);
+      },
+    };
+    const seedPhoneConfig: PhoneConfig = { machine: { provider: modalSeedProvider, from: "base-img", lifetimeMinutes: 10 } };
 
     const seenSnapshots: Array<string | undefined> = [];
     let active = 0;
     let peak = 0;
 
-    const result = await phoneShard(makeConfig("modal"), makeCtx(root), {
-      concurrency: 2,
-      snapshot: "logged-in",
-      sink: "default",
-      sinks: { default: sink },
-      title: "CI Mobile Suite",
-      runLeg: async (flow, _legConfig, _ctx, legOpts): Promise<PhoneVerifyResult> => {
-        active += 1;
-        peak = Math.max(peak, active);
-        seenSnapshots.push(legOpts.snapshot);
-        const machineId = `vm-${flow.replace(/[^a-z0-9]/gi, "-")}`;
-        legOpts.onMachine?.(fakeMachine(machineId));
-        await new Promise((r) => setTimeout(r, 25));
-        const shotPath = join(legOpts.out!, "screen.png");
-        writeFileSync(shotPath, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
-        active -= 1;
-        return {
-          ok: true,
-          outDir: legOpts.out!,
-          machineId,
-          maestro: { code: 0, files: [shotPath] },
-          shots: [{ path: shotPath, bytes: new Uint8Array([0x89, 0x50, 0x4e, 0x47]), caption: "home" }],
-        };
-      },
-    });
+    await withUsageLedger(ledgerPath, async () => {
+      const ctx = makeCtx(root);
+      const src = await phoneUp(seedPhoneConfig, ctx);
+      await createNamedSnapshot(seedPhoneConfig, ctx, src.machine.id, "logged-in", { validate: false });
+      await src.machine.destroy();
 
-    expect(peak).toBeLessThanOrEqual(2);
-    expect(seenSnapshots).toEqual(["logged-in", "logged-in", "logged-in"]);
-    expect(result.ok).toBe(true);
-    expect(result.total).toBe(3);
-    expect(result.passed).toBe(3);
-    expect(result.failed).toBe(0);
-    expect(result.cancelled).toBe(0);
-    expect(result.snapshot).toBe("logged-in");
-    expect(result.cost.provider).toBe("modal");
-    expect(result.cost.totalBilledMinutes).toBeGreaterThan(0);
-    expect(result.cost.estimatedUsd).toBeGreaterThanOrEqual(0);
-    expect(result.published?.length).toBe(3);
-    expect(result.reportMarkdown).toContain("### CI Mobile Suite (PASS)");
-    expect(result.reportMarkdown).toContain("snapshot `logged-in`");
-    expect(result.reportMarkdown).toContain(".maestro/01-auth.yaml");
-    expect(result.reportMarkdown).toContain("vm--maestro-01-auth-yaml");
+      const result = await phoneShard(makeConfig("modal"), ctx, {
+        concurrency: 2,
+        snapshot: "logged-in",
+        sink: "default",
+        sinks: { default: sink },
+        title: "CI Mobile Suite",
+        runLeg: async (flow, _legConfig, _ctx, legOpts): Promise<PhoneVerifyResult> => {
+          active += 1;
+          peak = Math.max(peak, active);
+          seenSnapshots.push(legOpts.snapshot);
+          const machineId = `vm-${flow.replace(/[^a-z0-9]/gi, "-")}`;
+          legOpts.onMachine?.(fakeMachine(machineId));
+          await new Promise((r) => setTimeout(r, 25));
+          const shotPath = join(legOpts.out!, "screen.png");
+          writeFileSync(shotPath, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+          active -= 1;
+          return {
+            ok: true,
+            outDir: legOpts.out!,
+            machineId,
+            maestro: { code: 0, files: [shotPath] },
+            shots: [{ path: shotPath, bytes: new Uint8Array([0x89, 0x50, 0x4e, 0x47]), caption: "home" }],
+          };
+        },
+      });
+
+      expect(peak).toBeLessThanOrEqual(2);
+      expect(seenSnapshots).toEqual(["logged-in@1", "logged-in@1", "logged-in@1"]);
+      expect(result.ok).toBe(true);
+      expect(result.total).toBe(3);
+      expect(result.passed).toBe(3);
+      expect(result.failed).toBe(0);
+      expect(result.cancelled).toBe(0);
+      expect(result.snapshot).toBe("logged-in@1");
+      expect(result.cost.provider).toBe("modal");
+      expect(result.cost.totalBilledMinutes).toBeGreaterThan(0);
+      expect(result.cost.estimatedUsd).toBeGreaterThanOrEqual(0);
+      expect(result.published?.length).toBe(3);
+      expect(result.reportMarkdown).toContain("### CI Mobile Suite (PASS)");
+      expect(result.reportMarkdown).toContain("snapshot `logged-in@1`");
+      expect(result.reportMarkdown).toContain(".maestro/01-auth.yaml");
+      expect(result.reportMarkdown).toContain("vm--maestro-01-auth-yaml");
+    });
   });
 
   test("tears down every leased phone on suite cancellation and marks queued legs cancelled", async () => {
@@ -450,5 +573,228 @@ describe("phoneShard", () => {
       expect(shardCreates.every((c) => c.from === snap.snapshot.snapshotId)).toBe(true);
       expect(shardDestroys.sort()).toEqual(shardCreates.map((c) => c.id).sort());
     });
+  });
+
+  test("drains pending acquisition and late disposal before starting the next flow or returning", async () => {
+    const root = makeTempProject({
+      ".maestro/01-slow-create.yaml": "appId: com.app\n",
+      ".maestro/02-second.yaml": "appId: com.app\n",
+    });
+    const ledgerPath = join(root, "agenthaul.db");
+    const base = fakePhoneProvider();
+    const events: string[] = [];
+    let createCount = 0;
+
+    const provider: Provider = {
+      ...base.provider,
+      async create(input) {
+        const idx = ++createCount;
+        events.push(`create-start:${idx}`);
+        if (idx === 1) {
+          // Exceed legTimeoutMs so raceResource aborts while create is still pending.
+          await new Promise((r) => setTimeout(r, 120));
+        }
+        const id = await base.provider.create(input);
+        events.push(`create-done:${idx}:${id}`);
+        return id;
+      },
+      async destroy(id) {
+        events.push(`destroy-start:${id}`);
+        await new Promise((r) => setTimeout(r, 25));
+        await base.provider.destroy(id);
+        events.push(`destroy-done:${id}`);
+      },
+    };
+
+    const phoneConfig: PhoneConfig = {
+      machine: { provider, from: "base-img", lifetimeMinutes: 10 },
+      maestro: { dir: ".maestro" },
+    };
+
+    await withUsageLedger(ledgerPath, async () => {
+      const result = await phoneShard(phoneConfig, makeCtx(root), {
+        concurrency: 1,
+        legTimeoutMs: 65,
+      });
+
+      expect(result.legs[0]?.ok).toBe(false);
+      expect(result.legs[0]?.timedOut).toBe(true);
+      expect(result.legs[1]?.ok).toBe(true);
+
+      // Leg 1's late-created phone MUST be completely destroyed before leg 2 even starts creating a phone.
+      const firstDestroyDone = events.findIndex((e) => e.startsWith("destroy-done:phone-vm-1"));
+      const secondCreateStart = events.indexOf("create-start:2");
+      expect(firstDestroyDone).toBeGreaterThan(-1);
+      expect(secondCreateStart).toBeGreaterThan(firstDestroyDone);
+    });
+  });
+
+  test("preserves verification results on publish failure, interrupts hanging upload on timeout, and reports failed leg progress accurately", async () => {
+    const root = makeTempProject({
+      ".maestro/01-fail-upload.yaml": "appId: com.app\n",
+      ".maestro/02-hang-upload.yaml": "appId: com.app\n",
+    });
+    const progressMessages: string[] = [];
+    let putCalls = 0;
+    const flakySink: Sink = {
+      name: "flaky",
+      async put(key) {
+        putCalls += 1;
+        if (key.includes("01-fail-upload")) {
+          throw new Error("S3 503 unavailable");
+        }
+        // Hang forever on leg 2 upload; legTimeoutMs must interrupt it.
+        return await new Promise<{ url: string }>(() => {});
+      },
+    };
+
+    const result = await phoneShard(makeConfig("modal"), makeCtx(root), {
+      concurrency: 2,
+      legTimeoutMs: 80,
+      sink: "default",
+      sinks: { default: flakySink },
+      onProgress: (msg) => progressMessages.push(msg),
+      runLeg: async (flow, _legConfig, _ctx, legOpts): Promise<PhoneVerifyResult> => {
+        const machineId = `vm-${flow.includes("01") ? "1" : "2"}`;
+        legOpts.onMachine?.(fakeMachine(machineId));
+        const shotPath = join(legOpts.out!, "shot.png");
+        writeFileSync(shotPath, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+        if (flow.includes("01")) {
+          return {
+            ok: false,
+            outDir: legOpts.out!,
+            machineId,
+            maestro: { code: 1, files: [shotPath] },
+            shots: [{ path: shotPath, bytes: new Uint8Array([0x89, 0x50, 0x4e, 0x47]) }],
+            error: "Maestro exited with code 1.",
+          };
+        }
+        return {
+          ok: true,
+          outDir: legOpts.out!,
+          machineId,
+          maestro: { code: 0, files: [shotPath] },
+          shots: [{ path: shotPath, bytes: new Uint8Array([0x89, 0x50, 0x4e, 0x47]) }],
+        };
+      },
+    });
+
+    expect(putCalls).toBe(2);
+    // Leg 1 preserved verification metadata + Maestro error alongside publishError.
+    expect(result.legs[0]?.ok).toBe(false);
+    expect(result.legs[0]?.shots.length).toBe(1);
+    expect(result.legs[0]?.maestro?.code).toBe(1);
+    expect(result.legs[0]?.error).toContain("Maestro exited with code 1.");
+    expect(result.legs[0]?.publishError).toContain("S3 503 unavailable");
+    // Leg 2 timed out during upload without hanging the suite, while preserving shots.
+    expect(result.legs[1]?.ok).toBe(false);
+    expect(result.legs[1]?.timedOut).toBe(true);
+    expect(result.legs[1]?.shots.length).toBe(1);
+    // Progress message for leg 1 reported (fail), NOT (pass).
+    expect(progressMessages.some((m) => m.includes("Finished flow 1/2 (fail)"))).toBe(true);
+    expect(progressMessages.some((m) => m.includes("Finished flow 1/2 (pass)"))).toBe(false);
+  });
+
+  test("bills 0 minutes when acquisition fails without a phone, and excludes upload wait from ledger-based billing", async () => {
+    const root = makeTempProject({
+      ".maestro/01-fail-acquire.yaml": "appId: com.app\n",
+    });
+    const ledgerPath = join(root, "agenthaul.db");
+
+    // Case 1: acquisition fails before any phone exists -> 0 billed minutes.
+    const failingResult = await phoneShard(makeConfig("modal"), makeCtx(root), {
+      concurrency: 1,
+      runLeg: async () => {
+        await new Promise((r) => setTimeout(r, 40));
+        throw new Error("provider quota exceeded");
+      },
+    });
+    expect(failingResult.ok).toBe(false);
+    expect(failingResult.cost.totalBilledMinutes).toBe(0);
+    expect(failingResult.cost.totalPhoneHours).toBe(0);
+
+    // Case 2: real Machine session with slow upload after destroy -> billed duration comes from ledger, not upload wait.
+    const base = fakePhoneProvider();
+    const slowSink: Sink = {
+      name: "slow",
+      async put() {
+        await new Promise((r) => setTimeout(r, 150));
+        return { url: "https://example.test/shot.png" };
+      },
+    };
+    const phoneConfig: PhoneConfig = {
+      machine: { provider: base.provider, from: "base-img", lifetimeMinutes: 10 },
+      maestro: { dir: ".maestro" },
+    };
+    await withUsageLedger(ledgerPath, async () => {
+      const res = await phoneShard(
+        { phone: phoneConfig, sinks: { default: slowSink }, usage: { ledgerPath } },
+        makeCtx(root),
+        { concurrency: 1, sink: "default" },
+      );
+      expect(res.ok).toBe(true);
+      // Ledger duration is phone boot+maestro+destroy (~few ms on fake provider), far smaller than the 150ms upload wait.
+      expect(res.cost.totalBilledMinutes * 60_000).toBeLessThan(150);
+    });
+  });
+
+  test("MCP agenthaul_phone_shard enforces shared maxPhones slots against interactive sessions and concurrent shards", async () => {
+    const root = makeTempProject({
+      ".maestro/01.yaml": "appId: com.app\n",
+      ".maestro/02.yaml": "appId: com.app\n",
+    });
+    const base = fakePhoneProvider();
+    let activeCreates = 0;
+    let peakCreates = 0;
+    const provider: Provider = {
+      ...base.provider,
+      async create(input) {
+        activeCreates += 1;
+        peakCreates = Math.max(peakCreates, activeCreates);
+        await new Promise((r) => setTimeout(r, 30));
+        return base.provider.create(input);
+      },
+      async destroy(id) {
+        activeCreates -= 1;
+        return base.provider.destroy(id);
+      },
+    };
+    const server = createMcpServer(
+      { phone: { machine: { provider, from: "base-img", lifetimeMinutes: 10 }, maestro: { dir: ".maestro" } } },
+      makeCtx(root),
+      { handleSignals: false, maxPhones: 1 },
+    );
+    const client = await connectMcp(server);
+    try {
+      // Open an interactive phone occupying the single maxPhones slot.
+      const upRes = await client.callTool({ name: "agenthaul_phone_session", arguments: { action: "up" } });
+      const upPayload = JSON.parse((upRes.content as Array<{ text: string }>)[0]!.text) as { ok: boolean; id: string };
+      expect(upPayload.ok).toBe(true);
+
+      // While that slot is occupied, agenthaul_phone_shard must be rejected instead of exceeding maxPhones.
+      const blockedRes = await client.callTool({
+        name: "agenthaul_phone_shard",
+        arguments: { concurrency: 2 },
+      });
+      expect(blockedRes.isError).toBe(true);
+      expect((blockedRes.content as Array<{ text: string }>)[0]!.text).toContain("Phone limit reached");
+
+      // Release the interactive phone; now two simultaneous shard calls compete for the single slot.
+      await client.callTool({ name: "agenthaul_phone_session", arguments: { action: "down", id: upPayload.id } });
+      const [first, second] = await Promise.all([
+        client.callTool({ name: "agenthaul_phone_shard", arguments: { concurrency: 2 } }),
+        client.callTool({ name: "agenthaul_phone_shard", arguments: { concurrency: 2 } }),
+      ]);
+      const errors = [first.isError === true, second.isError === true];
+      expect(errors.filter(Boolean).length).toBe(1);
+      expect(peakCreates).toBe(1);
+
+      // After both settle, the slot is released so a subsequent shard succeeds.
+      const afterRes = await client.callTool({ name: "agenthaul_phone_shard", arguments: { concurrency: 1 } });
+      expect(afterRes.isError).not.toBe(true);
+    } finally {
+      await client.close();
+      await server.close();
+    }
   });
 });

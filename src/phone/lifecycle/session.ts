@@ -60,12 +60,20 @@ export async function startDevice<D extends MobileDevice>(
     : usesConfiguredImage
       ? (resolvedSnapshot?.id ?? config.image?.snapshot)
       : explicitFrom;
+  const disposeLate = (m: Machine) => {
+    try {
+      onMachine?.(m);
+    } catch {
+      // Never prevent destroying a late-acquired machine if onMachine throws.
+    }
+    return m.destroy();
+  };
   let machine: Machine;
   try {
     machine = await raceResource(
       timed("VM create", () => acquire(makeSpec(initialFrom), "phone")),
       signal,
-      (m) => m.destroy(),
+      disposeLate,
     );
   } catch (error) {
     const store = config.machine.provider.images;
@@ -79,7 +87,7 @@ export async function startDevice<D extends MobileDevice>(
     machine = await raceResource(
       timed("VM create", () => acquire(makeSpec(refreshed.id), "phone")),
       signal,
-      (m) => m.destroy(),
+      disposeLate,
     );
   }
   onMachine?.(machine);

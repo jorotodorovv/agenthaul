@@ -9,6 +9,7 @@ import { isNotFound } from "../core/provider.js";
 import { observer } from "../core/telemetry.js";
 import {
   DEFAULT_SHARD_CONCURRENCY, MAX_SHARD_CONCURRENCY,
+  discoverMaestroFlows, normalizeConcurrency,
   type Phone, PhoneActStepSchema, phoneAt, phoneShard, phoneUp, type PhoneShot, phoneVerify,
   createNamedSnapshot, deleteNamedSnapshot, formatSnapshotSize, listNamedSnapshots, restoreNamedSnapshot,
   PROJECT_LABEL, claimExplicitPhone, listPooledPhones, projectIsolationKey, releasePooledPhone,
@@ -566,6 +567,7 @@ export class PhoneTools {
         .number()
         .int()
         .positive()
+        .max(2_147_483)
         .exactOptional()
         .describe("Optional per-leg timeout in seconds (timed-out legs fail in isolation)."),
       pr: z.number().int().positive().exactOptional(),
@@ -584,33 +586,50 @@ export class PhoneTools {
       "Shard a Maestro flow suite across multiple parallel cloud Android phones (one flow per phone) with a concurrency cap, failure isolation, guaranteed teardown, cost visibility, and a merged report. Prefer `async: true`.",
       phoneShardSchema,
       async (args, { progress, ...job }) => {
-        const requestedConcurrency = args.concurrency ?? DEFAULT_SHARD_CONCURRENCY;
-        const effectiveConcurrency =
-          this.maxPhones !== undefined ? Math.min(requestedConcurrency, this.maxPhones) : requestedConcurrency;
-        if (effectiveConcurrency < 1) {
+        if (this.shuttingDown || job.signal.aborted) {
+          return jsonText({ ok: false, error: "MCP server is shutting down." }, true);
+        }
+        const discoveredFlows = discoverMaestroFlows(ctx.root, args.flow ?? phoneConfig.maestro?.dir, args.flows);
+        const requestedConcurrency = normalizeConcurrency(args.concurrency);
+        const targetSlots = Math.min(requestedConcurrency, discoveredFlows.length);
+        const leases: Array<{ keep: (id: string) => void; release: () => void }> = [];
+        for (let i = 0; i < targetSlots; i++) {
+          const lease = this.#acquirePhoneSlot();
+          if (!lease) break;
+          leases.push(lease);
+        }
+        if (leases.length === 0) {
           return jsonText({ ok: false, error: PHONE_LIMIT_ERROR }, true);
         }
-        const { legTimeoutSeconds, includeImages, ...rest } = args;
-        const result = await phoneShard(config, ctx, {
-          ...rest,
-          concurrency: effectiveConcurrency,
-          ...(legTimeoutSeconds !== undefined ? { legTimeoutMs: legTimeoutSeconds * 1000 } : {}),
-          onProgress: progress.emit,
-          ...job,
-        });
-        const allShots = result.legs.flatMap((leg) => leg.shots);
-        const legs = result.legs.map(({ shots, ...leg }) => ({
-          ...leg,
-          shots: shots.map(({ path, caption }) => ({ path, caption })),
-        }));
-        return phoneResult(
-          {
-            ...result,
-            legs,
-          },
-          allShots,
-          includeImages ?? false,
-        );
+        try {
+          const { legTimeoutSeconds, includeImages, ...rest } = args;
+          const result = await phoneShard(config, ctx, {
+            ...rest,
+            flows: discoveredFlows,
+            concurrency: leases.length,
+            ...(legTimeoutSeconds !== undefined ? { legTimeoutMs: legTimeoutSeconds * 1000 } : {}),
+            onProgress: progress.emit,
+            onShardDone: (shardIndex) => {
+              leases[shardIndex]?.release();
+            },
+            ...job,
+          });
+          const allShots = result.legs.flatMap((leg) => leg.shots);
+          const legs = result.legs.map(({ shots, ...leg }) => ({
+            ...leg,
+            shots: shots.map(({ path, caption }) => ({ path, caption })),
+          }));
+          return phoneResult(
+            {
+              ...result,
+              legs,
+            },
+            allShots,
+            includeImages ?? false,
+          );
+        } finally {
+          for (const lease of leases) lease.release();
+        }
       },
       true,
     );

@@ -270,6 +270,9 @@ async function phone(config: AgenthaulConfig, ctx: Ctx, args: Parsed, argv: read
     const flow = id;
     const rawFlows = args.flags.get("flows");
     const flows = rawFlows?.flatMap((entry) => entry.split(",").map((s) => s.trim()).filter(Boolean));
+    if (rawFlows !== undefined && flows?.length === 0) {
+      throw new Error("Invalid --flows: no flow names given.");
+    }
     const concurrencyRaw = one(args, "concurrency");
     const concurrency = concurrencyRaw !== undefined ? parsePositiveInt(concurrencyRaw, "--concurrency") : undefined;
     const snapshot = one(args, "snapshot");
@@ -288,7 +291,7 @@ async function phone(config: AgenthaulConfig, ctx: Ctx, args: Parsed, argv: read
     const r = await withCliSignal((signal) =>
       phoneShard(config, ctx, {
         ...(flow !== undefined ? { flow } : {}),
-        ...(flows?.length ? { flows } : {}),
+        ...(flows !== undefined ? { flows } : {}),
         ...(concurrency !== undefined ? { concurrency } : {}),
         ...(snapshot !== undefined ? { snapshot } : {}),
         ...(legTimeoutMs !== undefined ? { legTimeoutMs } : {}),

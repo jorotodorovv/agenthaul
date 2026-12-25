@@ -4,6 +4,7 @@ import { basename, join, relative, resolve } from "node:path";
 import {
   type AgenthaulConfig,
   type Ctx,
+  collapseSessions,
   estimateUnits,
   errorMessage,
   jobSummary,
@@ -13,9 +14,13 @@ import {
   type ProviderBudget,
   type Published,
   publishPrReport,
+  raceAbort,
+  readUsageLedger,
+  resolveLedgerPath,
   type Sink,
   throwIfAborted,
   upload,
+  withDisposalDrain,
   type Artifact,
   type UsageConfig,
 } from "./host.js";
@@ -32,6 +37,17 @@ export const DEFAULT_SHARD_CONCURRENCY = 4;
 /** Hard upper bound on concurrent sharded phones to prevent accidental unbounded fan-out. */
 export const MAX_SHARD_CONCURRENCY = 32;
 
+/** Maximum per-leg timeout in milliseconds accepted by Node's `setTimeout` (signed 32-bit int max). */
+const MAX_LEG_TIMEOUT_MS = 2_147_483_647;
+
+function safeNotify(fn: () => void): void {
+  try {
+    fn();
+  } catch {
+    // Progress and lifecycle callback failures must never abort sharded execution or skip teardown.
+  }
+}
+
 export interface ShardWorkerContext {
   /** 0-based index of this item in the input array. */
   index: number;
@@ -41,17 +57,19 @@ export interface ShardWorkerContext {
   signal: AbortSignal;
 }
 
-export interface ShardWorkOptions {
+export interface ShardWorkOptions<R = unknown> {
   /** Maximum number of legs running concurrently (1..MAX_SHARD_CONCURRENCY). */
   concurrency: number;
-  /** Optional per-leg timeout in milliseconds. Timed-out legs fail in isolation without cancelling siblings. */
+  /** Optional per-leg timeout in milliseconds (`1..2147483647`). Timed-out legs fail in isolation without cancelling siblings. */
   legTimeoutMs?: number;
   /** Optional suite-wide abort signal. Cancels in-flight legs and skips queued legs. */
   signal?: AbortSignal;
   /** Optional callback when a leg starts. */
   onLegStart?: (index: number, shardIndex: number) => void;
   /** Optional callback when a leg finishes (pass, fail, timeout, or cancel). */
-  onLegEnd?: (index: number, ok: boolean) => void;
+  onLegEnd?: (index: number, ok: boolean, value?: R) => void;
+  /** Optional callback invoked when a shard worker slot finishes all of its assigned legs. */
+  onWorkerDone?: (shardIndex: number) => void;
 }
 
 export interface ShardWorkOutcome<T, R> {
@@ -79,6 +97,14 @@ export function normalizeConcurrency(concurrency: number | undefined): number {
   return value;
 }
 
+function normalizeLegTimeoutMs(legTimeoutMs: number | undefined): number | undefined {
+  if (legTimeoutMs === undefined) return undefined;
+  if (!Number.isInteger(legTimeoutMs) || legTimeoutMs < 1 || legTimeoutMs > MAX_LEG_TIMEOUT_MS) {
+    throw new Error(`Invalid legTimeoutMs "${legTimeoutMs}" (expected an integer between 1 and ${MAX_LEG_TIMEOUT_MS}).`);
+  }
+  return legTimeoutMs;
+}
+
 /**
  * Generic concurrency-capped sharding orchestrator.
  *
@@ -91,9 +117,10 @@ export function normalizeConcurrency(concurrency: number | undefined): number {
 export async function shardWork<T, R>(
   items: readonly T[],
   worker: (item: T, ctx: ShardWorkerContext) => Promise<R>,
-  options: ShardWorkOptions,
+  options: ShardWorkOptions<R>,
 ): Promise<ShardWorkOutcome<T, R>[]> {
   const concurrency = normalizeConcurrency(options.concurrency);
+  const legTimeoutMs = normalizeLegTimeoutMs(options.legTimeoutMs);
   const results = new Array<ShardWorkOutcome<T, R>>(items.length);
   if (items.length === 0) return results;
 
@@ -101,74 +128,98 @@ export async function shardWork<T, R>(
   const workerCount = Math.min(concurrency, items.length);
 
   const runWorker = async (shardIndex: number): Promise<void> => {
-    for (;;) {
-      const index = nextIndex++;
-      if (index >= items.length) return;
-      const item = items[index] as T;
+    try {
+      for (;;) {
+        const index = nextIndex++;
+        if (index >= items.length) return;
+        const item = items[index] as T;
 
-      if (options.signal?.aborted) {
-        results[index] = {
-          item,
-          index,
-          ok: false,
-          durationMs: 0,
-          cancelled: true,
-          error: "Cancelled before start.",
+        if (options.signal?.aborted) {
+          results[index] = {
+            item,
+            index,
+            ok: false,
+            durationMs: 0,
+            cancelled: true,
+            error: "Cancelled before start.",
+          };
+          safeNotify(() => options.onLegEnd?.(index, false));
+          continue;
+        }
+
+        const legController = new AbortController();
+        let timedOut = false;
+
+        const onSuiteAbort = () => {
+          legController.abort(options.signal?.reason ?? new Error("Sharded run cancelled."));
         };
-        options.onLegEnd?.(index, false);
-        continue;
-      }
-
-      const legController = new AbortController();
-      let timedOut = false;
-
-      const onSuiteAbort = () => {
-        legController.abort(options.signal?.reason ?? new Error("Sharded run cancelled."));
-      };
-      if (options.signal) {
-        options.signal.addEventListener("abort", onSuiteAbort, { once: true });
-      }
-
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      if (options.legTimeoutMs !== undefined && options.legTimeoutMs > 0) {
-        timer = setTimeout(() => {
-          timedOut = true;
-          legController.abort(new Error(`Leg timed out after ${options.legTimeoutMs}ms.`));
-        }, options.legTimeoutMs);
-        timer.unref?.();
-      }
-
-      const started = Date.now();
-      options.onLegStart?.(index, shardIndex);
-      try {
-        const value = await worker(item, { index, shardIndex, signal: legController.signal });
-        const durationMs = Math.max(0, Date.now() - started);
-        results[index] = { item, index, ok: true, value, durationMs };
-        options.onLegEnd?.(index, true);
-      } catch (err) {
-        const durationMs = Math.max(0, Date.now() - started);
-        const cancelled = Boolean(options.signal?.aborted) && !timedOut;
-        const message = timedOut
-          ? `Timed out after ${options.legTimeoutMs}ms.`
-          : cancelled
-            ? "Cancelled."
-            : errorMessage(err);
-        results[index] = {
-          item,
-          index,
-          ok: false,
-          durationMs,
-          ...(timedOut ? { timedOut: true } : {}),
-          ...(cancelled ? { cancelled: true } : {}),
-          error: message,
-        };
-        options.onLegEnd?.(index, false);
-      } finally {
-        if (timer !== undefined) clearTimeout(timer);
         if (options.signal) {
-          options.signal.removeEventListener("abort", onSuiteAbort);
+          options.signal.addEventListener("abort", onSuiteAbort, { once: true });
+        }
+
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        if (legTimeoutMs !== undefined) {
+          timer = setTimeout(() => {
+            timedOut = true;
+            legController.abort(new Error(`Leg timed out after ${legTimeoutMs}ms.`));
+          }, legTimeoutMs);
+          timer.unref?.();
+        }
+
+        const started = Date.now();
+        try {
+          safeNotify(() => options.onLegStart?.(index, shardIndex));
+          const value = await worker(item, { index, shardIndex, signal: legController.signal });
+          const durationMs = Math.max(0, Date.now() - started);
+          if (legController.signal.aborted) {
+            const cancelled = Boolean(options.signal?.aborted) && !timedOut;
+            const message = timedOut
+              ? `Timed out after ${legTimeoutMs}ms.`
+              : cancelled
+                ? "Cancelled."
+                : errorMessage(legController.signal.reason ?? new Error("Aborted."));
+            results[index] = {
+              item,
+              index,
+              ok: false,
+              value,
+              durationMs,
+              ...(timedOut ? { timedOut: true } : {}),
+              ...(cancelled ? { cancelled: true } : {}),
+              error: message,
+            };
+            safeNotify(() => options.onLegEnd?.(index, false, value));
+          } else {
+            results[index] = { item, index, ok: true, value, durationMs };
+            safeNotify(() => options.onLegEnd?.(index, true, value));
+          }
+        } catch (err) {
+          const durationMs = Math.max(0, Date.now() - started);
+          const cancelled = Boolean(options.signal?.aborted) && !timedOut;
+          const message = timedOut
+            ? `Timed out after ${legTimeoutMs}ms.`
+            : cancelled
+              ? "Cancelled."
+              : errorMessage(err);
+          results[index] = {
+            item,
+            index,
+            ok: false,
+            durationMs,
+            ...(timedOut ? { timedOut: true } : {}),
+            ...(cancelled ? { cancelled: true } : {}),
+            error: message,
+          };
+          safeNotify(() => options.onLegEnd?.(index, false));
+        } finally {
+          if (timer !== undefined) clearTimeout(timer);
+          if (options.signal) {
+            options.signal.removeEventListener("abort", onSuiteAbort);
+          }
         }
       }
+    } finally {
+      safeNotify(() => options.onWorkerDone?.(shardIndex));
     }
   };
 
@@ -183,7 +234,10 @@ export async function shardWork<T, R>(
  *   while a directory returns its sorted top-level `*.yaml` / `*.yml` files (matching `packFlows`).
  */
 export function discoverMaestroFlows(root: string, target?: string, flows?: readonly string[]): string[] {
-  if (flows?.length) {
+  if (flows !== undefined) {
+    if (flows.length === 0) {
+      throw new Error("No Maestro flows specified (flows list is empty).");
+    }
     return flows.map((flow) => {
       const abs = resolve(root, flow);
       if (!existsSync(abs) || !statSync(abs).isFile()) {
@@ -207,7 +261,7 @@ export function discoverMaestroFlows(root: string, target?: string, flows?: read
   }
 
   const discovered = readdirSync(abs)
-    .filter((name) => /\.ya?ml$/i.test(name))
+    .filter((name) => /\.ya?ml$/i.test(name) && !/^config\.ya?ml$/i.test(name))
     .map((name) => join(abs, name))
     .filter((full) => statSync(full).isFile())
     .sort()
@@ -232,6 +286,8 @@ export interface ShardLegResult {
   logcat?: { text: string; hits: string[] };
   shots: PhoneShot[];
   published?: Published[];
+  /** Set when publishing evidence failed after verification completed (preserving verification results). */
+  publishError?: string;
   error?: string;
   timedOut?: boolean;
   cancelled?: boolean;
@@ -309,6 +365,8 @@ export interface PhoneShardOptions<D extends MobileDevice = Phone> {
   signal?: AbortSignal;
   /** Called as soon as any leg acquires an ephemeral machine. */
   onMachine?: (machine: Machine) => void;
+  /** Internal hook called when a shard worker slot finishes all of its assigned legs (e.g. to release MCP slots early). */
+  onShardDone?: (shardIndex: number) => void;
   /**
    * Optional custom per-leg runner (defaults to `verifyDevice` for Maestro flows).
    * Enables non-Maestro drivers and deterministic unit testing.
@@ -427,6 +485,7 @@ export async function shardDeviceFlows<D extends MobileDevice>(
 
   const { phoneConfig, sinks, usage } = resolveShardInputs(config, options.sinks, options.usage);
   const concurrency = normalizeConcurrency(options.concurrency);
+  const legTimeoutMs = normalizeLegTimeoutMs(options.legTimeoutMs);
   const flows = discoverMaestroFlows(ctx.root, options.flow ?? phoneConfig.maestro?.dir, options.flows);
 
   const wantPublish = options.pr !== undefined || options.sink !== undefined;
@@ -437,25 +496,28 @@ export async function shardDeviceFlows<D extends MobileDevice>(
     if (!sink) throw new Error(`No sink named ${sinkName} in the config.`);
   }
 
-  const outDir = options.out ? resolve(options.out) : mkdtempSync(join(tmpdir(), "agenthaul-phone-shard-"));
-  mkdirSync(outDir, { recursive: true });
-
-  // Resolve and pin a named snapshot once up front on the real verify path so every leg
-  // restores the exact same version (and missing/quarantined snapshots fail fast before booting VMs).
-  let pinnedSnapshot = options.snapshot;
-  if (options.snapshot && !options.runLeg) {
+  // Resolve and pin a named snapshot once up front before booting any phones so every leg
+  // (including injected runners) receives the exact same version and missing/quarantined snapshots fail fast.
+  let pinnedSnapshot: string | undefined;
+  if (options.snapshot !== undefined) {
     const resolved = resolveNamedSnapshot(phoneConfig, ctx, options.snapshot);
     pinnedSnapshot = `${resolved.name}@${resolved.version}`;
   }
+
+  const outDir = options.out ? resolve(options.out) : mkdtempSync(join(tmpdir(), "agenthaul-phone-shard-"));
+  mkdirSync(outDir, { recursive: true });
 
   const providerName = phoneConfig.machine.provider.name;
   const providerBudget: ProviderBudget | undefined = usage?.budgets?.[providerName];
   const runLegFn = options.runLeg ?? ((_flow, legCfg, legCtx, legOpts) => verifyDevice(platform, legCfg, legCtx, legOpts));
 
-  options.onProgress?.(`Sharding ${flows.length} flow(s) across up to ${Math.min(concurrency, flows.length)} phone(s)...`);
+  safeNotify(() => options.onProgress?.(`Sharding ${flows.length} flow(s) across up to ${Math.min(concurrency, flows.length)} phone(s)...`));
   const suiteStarted = Date.now();
 
   const acquiredMachineIds = new Map<number, string>();
+  const legVerifyDurations = new Map<number, number>();
+  const seenSessions = new Set<string>();
+  const acquiredSessions: Array<{ legIndex: number; provider: string; machineId: string; startedAtIso: string }> = [];
 
   const outcomes = await shardWork(
     flows,
@@ -473,32 +535,35 @@ export async function shardDeviceFlows<D extends MobileDevice>(
         signal: workerCtx.signal,
         onMachine: (machine) => {
           acquiredMachineIds.set(workerCtx.index, machine.id);
-          options.onMachine?.(machine);
+          if (machine.provider?.name && machine.startedAt instanceof Date) {
+            const startedAtIso = machine.startedAt.toISOString();
+            const key = `${machine.provider.name}\0${machine.id}\0${startedAtIso}`;
+            if (!seenSessions.has(key)) {
+              seenSessions.add(key);
+              acquiredSessions.push({
+                legIndex: workerCtx.index,
+                provider: machine.provider.name,
+                machineId: machine.id,
+                startedAtIso,
+              });
+            }
+          }
+          safeNotify(() => options.onMachine?.(machine));
         },
         ...(options.onProgress
-          ? { onProgress: (msg: string) => options.onProgress?.(`[${flow}] ${msg}`) }
+          ? { onProgress: (msg: string) => safeNotify(() => options.onProgress?.(`[${flow}] ${msg}`)) }
           : {}),
       };
 
       const started = Date.now();
-      const res = await runLegFn(flow, phoneConfig, ctx, legOptions);
-      const durationMs = Math.max(0, Date.now() - started);
-      const machineId = acquiredMachineIds.get(workerCtx.index) ?? res.machineId;
-      let published: Published[] | undefined = res.published;
-      if (sink && res.shots.length > 0 && !published) {
-        const artifacts: Artifact[] = res.shots.map((s) => ({
-          file: s.path,
-          ...(s.caption !== undefined ? { description: s.caption } : {}),
-        }));
-        const basePrefix = options.prefix ?? (options.pr !== undefined ? `pr-${options.pr}` : "uploads");
-        const legPrefix = `${basePrefix}/${sanitizeLegDir(flow, workerCtx.index)}`;
-        published = await upload(
-          sink,
-          artifacts,
-          legPrefix,
-          options.pr !== undefined ? { pr: options.pr } : undefined,
-        );
+      let res: PhoneVerifyResult;
+      try {
+        res = await withDisposalDrain(() => runLegFn(flow, phoneConfig, ctx, legOptions));
+      } finally {
+        legVerifyDurations.set(workerCtx.index, Math.max(0, Date.now() - started));
       }
+      const durationMs = legVerifyDurations.get(workerCtx.index) ?? Math.max(0, Date.now() - started);
+      const machineId = acquiredMachineIds.get(workerCtx.index) ?? res.machineId;
       const leg: ShardLegResult = {
         id: flow,
         ok: res.ok,
@@ -509,21 +574,51 @@ export async function shardDeviceFlows<D extends MobileDevice>(
         ...(res.maestro !== undefined ? { maestro: res.maestro } : {}),
         ...(res.logcat !== undefined ? { logcat: res.logcat } : {}),
         shots: res.shots,
-        ...(published !== undefined ? { published } : {}),
+        ...(res.published !== undefined ? { published: res.published } : {}),
         ...(res.error !== undefined ? { error: res.error } : {}),
       };
+
+      if (sink && res.shots.length > 0 && !leg.published && !workerCtx.signal.aborted) {
+        try {
+          const artifacts: Artifact[] = res.shots.map((s) => ({
+            file: s.path,
+            ...(s.caption !== undefined ? { description: s.caption } : {}),
+          }));
+          const basePrefix = options.prefix ?? (options.pr !== undefined ? `pr-${options.pr}` : "uploads");
+          const legPrefix = `${basePrefix}/${sanitizeLegDir(flow, workerCtx.index)}`;
+          leg.published = await raceAbort(
+            upload(
+              sink,
+              artifacts,
+              legPrefix,
+              options.pr !== undefined ? { pr: options.pr } : undefined,
+            ),
+            workerCtx.signal,
+          );
+        } catch (publishErr) {
+          if (workerCtx.signal.aborted) {
+            return leg;
+          }
+          const publishMsg = `Failed to publish evidence: ${errorMessage(publishErr)}`;
+          leg.publishError = publishMsg;
+          leg.ok = false;
+          leg.error = leg.error ? `${leg.error} ${publishMsg}` : publishMsg;
+        }
+      }
       return leg;
     },
     {
       concurrency,
-      ...(options.legTimeoutMs !== undefined ? { legTimeoutMs: options.legTimeoutMs } : {}),
+      ...(legTimeoutMs !== undefined ? { legTimeoutMs } : {}),
       ...(signal !== undefined ? { signal } : {}),
       onLegStart: (index, shardIndex) => {
-        options.onProgress?.(`Starting flow ${index + 1}/${flows.length} on shard #${shardIndex + 1}: ${flows[index]}`);
+        safeNotify(() => options.onProgress?.(`Starting flow ${index + 1}/${flows.length} on shard #${shardIndex + 1}: ${flows[index]}`));
       },
-      onLegEnd: (index, ok) => {
-        options.onProgress?.(`Finished flow ${index + 1}/${flows.length} (${ok ? "pass" : "fail"}): ${flows[index]}`);
+      onLegEnd: (index, workerOk, leg) => {
+        const ok = workerOk && (leg?.ok ?? false);
+        safeNotify(() => options.onProgress?.(`Finished flow ${index + 1}/${flows.length} (${ok ? "pass" : "fail"}): ${flows[index]}`));
       },
+      ...(options.onShardDone !== undefined ? { onWorkerDone: options.onShardDone } : {}),
     },
   );
 
@@ -533,11 +628,22 @@ export async function shardDeviceFlows<D extends MobileDevice>(
     if (outcome.ok && outcome.value) {
       return outcome.value;
     }
+    if (outcome.value) {
+      const error = outcome.error ?? outcome.value.error;
+      return {
+        ...outcome.value,
+        ok: false,
+        ...(error !== undefined ? { error } : {}),
+        ...(outcome.timedOut ? { timedOut: true } : {}),
+        ...(outcome.cancelled ? { cancelled: true } : {}),
+      };
+    }
     const machineId = acquiredMachineIds.get(index);
+    const verifyDurationMs = legVerifyDurations.get(index) ?? outcome.durationMs;
     return {
       id: outcome.item,
       ok: false,
-      durationMs: outcome.durationMs,
+      durationMs: verifyDurationMs,
       provider: providerName,
       ...(machineId !== undefined ? { machineId } : {}),
       outDir: join(outDir, sanitizeLegDir(outcome.item, index)),
@@ -548,7 +654,8 @@ export async function shardDeviceFlows<D extends MobileDevice>(
     };
   });
 
-  // Aggregate cost across all legs using the existing usage ledger estimator.
+  // Aggregate billed usage from this run's correlated usage ledger sessions (keeping flow-attempt
+  // duration separate from billed usage so failed pre-VM acquisitions bill 0 and upload waits never skew cost).
   let totalBilledMinutes = 0;
   let totalPhoneHours = 0;
   let vcpuHoursSum = 0;
@@ -556,9 +663,10 @@ export async function shardDeviceFlows<D extends MobileDevice>(
   let estimatedUsdSum = 0;
   let hasEstimatedUsd = false;
 
-  for (const leg of legs) {
-    if (leg.durationMs <= 0) continue;
-    const units = estimateUnits(providerName, "phone", leg.durationMs, providerBudget);
+  const accumulateUnits = (provider: string, purpose: string, durationMs: number) => {
+    if (durationMs <= 0) return;
+    const budget = usage?.budgets?.[provider] ?? (provider === providerName ? providerBudget : undefined);
+    const units = estimateUnits(provider, purpose, durationMs, budget);
     totalBilledMinutes += units.machineMinutes;
     totalPhoneHours += units.phoneHours;
     if (units.vcpuHours !== undefined) {
@@ -568,6 +676,42 @@ export async function shardDeviceFlows<D extends MobileDevice>(
     if (units.estimatedUsd !== undefined) {
       estimatedUsdSum += units.estimatedUsd;
       hasEstimatedUsd = true;
+    }
+  };
+
+  if (acquiredSessions.length > 0) {
+    const ledgerPath = resolveLedgerPath(usage?.ledgerPath);
+    const ledgerRecords = ledgerPath ? collapseSessions(readUsageLedger(ledgerPath).records) : [];
+    const consumedRecordIds = new Set<string>();
+    const fallbackLegIndices = new Set<number>();
+
+    for (const session of acquiredSessions) {
+      const match = ledgerRecords.find(
+        (r) =>
+          !consumedRecordIds.has(r.sessionId) &&
+          r.provider === session.provider &&
+          r.machineId === session.machineId &&
+          r.startedAt === session.startedAtIso,
+      );
+      if (match) {
+        consumedRecordIds.add(match.sessionId);
+        accumulateUnits(match.provider, match.purpose, match.durationMs);
+      } else {
+        fallbackLegIndices.add(session.legIndex);
+      }
+    }
+
+    for (const legIndex of fallbackLegIndices) {
+      const fallbackMs = legVerifyDurations.get(legIndex) ?? 0;
+      accumulateUnits(providerName, "phone", fallbackMs);
+    }
+  } else {
+    // Injected custom runners may report a stub machineId without real Machine ledger sessions.
+    // Only legs that actually acquired a machine contribute billed time (using verification duration, excluding upload).
+    for (let i = 0; i < legs.length; i++) {
+      const leg = legs[i];
+      if (!leg?.machineId) continue;
+      accumulateUnits(providerName, "phone", legVerifyDurations.get(i) ?? leg.durationMs);
     }
   }
 
@@ -606,17 +750,24 @@ export async function shardDeviceFlows<D extends MobileDevice>(
   let prCommentUrl: string | undefined;
   let prArtifactUrl: string | undefined;
   if (sink && options.pr !== undefined && !signal?.aborted) {
-    const report = await publishPrReport(sink, {
-      pr: options.pr,
-      body: reportMarkdown,
-      title,
-    });
-    if (report.kind === "artifact") {
-      prArtifactUrl = report.url;
-      log(`Published PR artifact: ${prArtifactUrl}`);
-    } else {
-      prCommentUrl = report.url;
-      log(`Commented: ${prCommentUrl}`);
+    try {
+      const report = await raceAbort(
+        publishPrReport(sink, {
+          pr: options.pr,
+          body: reportMarkdown,
+          title,
+        }),
+        signal,
+      );
+      if (report.kind === "artifact") {
+        prArtifactUrl = report.url;
+        log(`Published PR artifact: ${prArtifactUrl}`);
+      } else {
+        prCommentUrl = report.url;
+        log(`Commented: ${prCommentUrl}`);
+      }
+    } catch (publishErr) {
+      if (!signal?.aborted) throw publishErr;
     }
   }
   if (jobSummary(reportMarkdown)) log("Added to the GitHub job summary.");
