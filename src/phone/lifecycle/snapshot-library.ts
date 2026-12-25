@@ -62,6 +62,8 @@ export interface CreateNamedSnapshotOptions extends SnapshotLibraryOptions {
   retention?: number;
   /** Validate the newly captured snapshot on a fresh VM before marking it healthy. Defaults to `phone.snapshots.validate ?? true`. */
   validate?: boolean;
+  /** Restart the source emulator after capture (recommended for live interactive sessions). Default `false`. */
+  restartAfterCapture?: boolean;
   /** Abort signal. */
   signal?: AbortSignal;
   /** Called when an ephemeral validator VM is acquired. */
@@ -71,6 +73,7 @@ export interface CreateNamedSnapshotOptions extends SnapshotLibraryOptions {
 export interface CreateNamedSnapshotResult {
   snapshot: NamedSnapshotRecord;
   pruned: NamedSnapshotRecord[];
+  pruneErrors?: Array<{ snapshot: NamedSnapshotRecord; error: string }>;
 }
 
 export interface ListNamedSnapshotsOptions extends SnapshotLibraryOptions {
@@ -274,6 +277,7 @@ export function quarantineNamedSnapshot(
       provider: record.provider,
       name: record.name,
       version: record.version,
+      snapshotId: record.snapshotId,
     },
     {
       healthStatus: "quarantined",
@@ -330,16 +334,22 @@ export async function createNamedSnapshot(
     : phoneOrId;
 
   let metadata: DeviceMetadata;
-  let snapshotId: string;
+  let capturedSnapshotId: string | undefined;
+  let emulatorStopped = false;
+  let captureError: unknown;
+  let hasCaptureError = false;
+  let restartError: unknown;
   try {
     metadata = await raceAbort(collectDeviceMetadata(phone), signal);
     if (quickBoot !== false) {
       log(`Saving emulator Quick Boot state "${quickBoot}" for snapshot "${name}"...`);
       const saveRes = await raceAbort(phone.adbRun(["emu", "avd", "snapshot", "save", quickBoot], 120_000), signal);
       if (!saveRes.ok) {
-        log(`WARNING: \`adb emu avd snapshot save ${quickBoot}\` exited ${saveRes.code ?? "null"}; continuing with disk capture.`);
+        const detail = saveRes.stderr.trim() || saveRes.stdout.trim() || `exit ${saveRes.code ?? "null"}`;
+        throw new Error(`Failed to save emulator Quick Boot state "${quickBoot}" for snapshot "${name}": ${detail}`);
       }
     }
+    emulatorStopped = true;
     await raceAbort(phone.stopEmulator(), signal);
     await raceAbort(phone.machine.must("sync"), signal);
 
@@ -351,7 +361,7 @@ export async function createNamedSnapshot(
         signal,
         (s) => store.remove(s.id).catch(() => {}),
       );
-      snapshotId = staged.id;
+      capturedSnapshotId = staged.id;
     } else {
       const slug = `agenthaul-${projectKey}-${name}-${Date.now()}`;
       await raceAbort(timed("image stage", () => store.save(phone.machine.id, slug, captureLabel)), signal);
@@ -359,12 +369,48 @@ export async function createNamedSnapshot(
       if (!saved) {
         throw new Error(`Provider ${providerName} saved snapshot "${slug}" but returned no snapshot ID.`);
       }
-      snapshotId = saved.id;
+      capturedSnapshotId = saved.id;
     }
+  } catch (error) {
+    hasCaptureError = true;
+    captureError = error;
+    throw error;
   } finally {
+    if (options.restartAfterCapture && emulatorStopped && !signal?.aborted) {
+      try {
+        await phone.boot(signal, quickBoot === false ? { skipQuickBoot: true } : {});
+      } catch (err) {
+        if (hasCaptureError) {
+          log(`WARNING: Failed to restart source emulator on ${phone.machine.id} after capture error (${errorMessage(captureError)}): ${errorMessage(err)}.`);
+        } else {
+          restartError = err;
+        }
+      }
+    }
     if (attachedHere) {
       await phone.machine.close().catch(() => {});
     }
+  }
+
+  if (!capturedSnapshotId) {
+    throw new Error(`Snapshot capture for "${name}" did not return a snapshot ID.`);
+  }
+  const snapshotId = capturedSnapshotId;
+
+  const removeCapturedSnapshot = async (context: string) => {
+    await store.remove(snapshotId).catch((removeErr) => {
+      if (!isNotFound(removeErr)) {
+        log(`WARNING: Failed to delete ${context} snapshot ${snapshotId}: ${errorMessage(removeErr)}.`);
+      }
+    });
+  };
+
+  if (restartError !== undefined) {
+    await removeCapturedSnapshot("unrecorded");
+    throw new Error(
+      `Failed to restart source emulator on ${phone.machine.id} after snapshot capture: ${errorMessage(restartError)}`,
+      { cause: restartError },
+    );
   }
 
   const createdAt = new Date((options.now ?? Date.now)()).toISOString();
@@ -391,45 +437,71 @@ export async function createNamedSnapshot(
     try {
       await timed("image validate", () => validateCapturedSnapshot(config, ctx, snapshotId, quickBoot, signal, onMachine));
     } catch (error) {
+      if (signal?.aborted) {
+        await removeCapturedSnapshot("cancelled");
+        throw error;
+      }
       const reason = errorMessage(error);
-      const { record: inserted } = insertNamedSnapshotRecord(
-        { ...baseRecord, healthStatus: "quarantined", quarantinedAt: createdAt, quarantineReason: reason },
-        options.ledgerPath,
-      );
-      quarantineNamedSnapshot(inserted, reason, options);
-      await store.remove(snapshotId).catch((removeErr) => {
-        if (!isNotFound(removeErr)) {
-          log(`WARNING: Failed to delete rejected snapshot ${snapshotId}: ${errorMessage(removeErr)}.`);
+      let versionLabel = "";
+      try {
+        const { record: inserted } = insertNamedSnapshotRecord(
+          { ...baseRecord, healthStatus: "quarantined", quarantinedAt: createdAt, quarantineReason: reason },
+          options.ledgerPath,
+        );
+        versionLabel = `v${inserted.version}, `;
+        try {
+          quarantineNamedSnapshot(inserted, reason, options);
+        } catch (quarantineErr) {
+          log(`WARNING: Failed to persist quarantine state for "${name}" (${snapshotId}): ${errorMessage(quarantineErr)}.`);
         }
-      });
+      } catch (insertErr) {
+        log(`WARNING: Failed to record rejected snapshot "${name}" (${snapshotId}) in ledger: ${errorMessage(insertErr)}.`);
+      } finally {
+        await removeCapturedSnapshot("rejected");
+      }
       throw new Error(
-        `Snapshot "${name}" (v${inserted.version}, ${snapshotId}) failed validation and was quarantined: ${reason}`,
+        `Snapshot "${name}" (${versionLabel}${snapshotId}) failed validation and was quarantined: ${reason}`,
         { cause: error },
       );
     }
   }
 
-  const { record, versions } = insertNamedSnapshotRecord({ ...baseRecord, healthStatus: "healthy" }, options.ledgerPath);
+  let record: NamedSnapshotRecord;
+  let versions: NamedSnapshotRecord[];
+  try {
+    ({ record, versions } = insertNamedSnapshotRecord({ ...baseRecord, healthStatus: "healthy" }, options.ledgerPath));
+  } catch (insertErr) {
+    await removeCapturedSnapshot("unrecorded");
+    throw insertErr;
+  }
   clearSnapshotHealth(namedSnapshotHealthKey(record), {
     ...(options.now ? { now: options.now } : {}),
     ...(options.ledgerPath !== undefined ? { ledgerPath: options.ledgerPath } : {}),
   });
 
-  // Prune older healthy/unverified versions beyond `retention` (keep newest `retention` versions).
-  const activeVersions = versions.filter((v) => v.healthStatus !== "quarantined");
-  const toPrune = activeVersions.slice(retention);
+  // Bound total stored versions (including quarantined ones) to `retention` so provider storage stays bounded.
+  const toPrune = versions.slice(retention);
   const pruned: NamedSnapshotRecord[] = [];
+  const pruneErrors: Array<{ snapshot: NamedSnapshotRecord; error: string }> = [];
   for (const old of toPrune) {
     try {
       await store.remove(old.snapshotId);
     } catch (removeErr) {
       if (!isNotFound(removeErr)) {
-        log(`WARNING: Could not delete pruned snapshot ${old.name}@${old.version} (${old.snapshotId}): ${errorMessage(removeErr)}.`);
+        const errMsg = errorMessage(removeErr);
+        pruneErrors.push({ snapshot: old, error: errMsg });
+        log(`WARNING: Could not delete pruned snapshot ${old.name}@${old.version} (${old.snapshotId}): ${errMsg}.`);
         continue;
       }
     }
     deleteNamedSnapshotRecord(
-      { projectKey: old.projectKey, provider: old.provider, name: old.name, version: old.version },
+      {
+        projectKey: old.projectKey,
+        provider: old.provider,
+        name: old.name,
+        version: old.version,
+        snapshotId: old.snapshotId,
+      },
       options.ledgerPath,
     );
     pruned.push(old);
@@ -440,7 +512,11 @@ export async function createNamedSnapshot(
       record.sizeBytes !== undefined ? `, ${formatSnapshotSize(record.sizeBytes)}` : ""
     })${pruned.length ? `; pruned ${pruned.length} older version(s)` : ""}.`,
   );
-  return { snapshot: record, pruned };
+  return {
+    snapshot: record,
+    pruned,
+    ...(pruneErrors.length ? { pruneErrors } : {}),
+  };
 }
 
 /** List named snapshots for this project and provider, enriched with live health status. */
@@ -564,10 +640,12 @@ export async function restoreNamedSnapshot(
   onMachine?.(machine);
 
   const phone = new Phone(machine, config, ctx);
+  let snapshotHealthy = false;
   try {
     await phone.boot(signal, {
       snapshotId: snapshot.snapshotId,
       snapshotSlug: namedSnapshotSlug(snapshot.name),
+      ...(snapshot.quickBoot !== undefined ? { skipColdFallback: true } : { skipQuickBoot: true }),
     });
     throwIfAborted(signal);
     const health = await raceAbort(
@@ -581,6 +659,7 @@ export async function restoreNamedSnapshot(
       ...(options.now ? { now: options.now } : {}),
       ...(options.ledgerPath !== undefined ? { ledgerPath: options.ledgerPath } : {}),
     });
+    snapshotHealthy = true;
     const prepare = config.prepare;
     if (options.skipPrepare === false && prepare) {
       await raceAbort(
@@ -592,10 +671,16 @@ export async function restoreNamedSnapshot(
     }
     return { phone, snapshot };
   } catch (error) {
-    if (!signal?.aborted) {
+    if (!snapshotHealthy && !signal?.aborted) {
       const reason = errorMessage(error);
-      quarantineNamedSnapshot(snapshot, reason, options);
-      log(`Quarantined snapshot "${snapshot.name}@${snapshot.version}" (${snapshot.snapshotId}) after restore failure: ${reason}`);
+      try {
+        quarantineNamedSnapshot(snapshot, reason, options);
+        log(`Quarantined snapshot "${snapshot.name}@${snapshot.version}" (${snapshot.snapshotId}) after restore failure: ${reason}`);
+      } catch (quarantineErr) {
+        log(
+          `WARNING: Failed to persist quarantine for snapshot "${snapshot.name}@${snapshot.version}" (${snapshot.snapshotId}): ${errorMessage(quarantineErr)}`,
+        );
+      }
     }
     try {
       await timed("cleanup", () => machine.destroy());
@@ -642,6 +727,7 @@ export async function deleteNamedSnapshot(
         provider: target.provider,
         name: target.name,
         version: target.version,
+        snapshotId: target.snapshotId,
       },
       options.ledgerPath,
     );

@@ -83,11 +83,16 @@ export async function startDevice<D extends MobileDevice>(
     );
   }
   onMachine?.(machine);
+  let snapshotHealthy = false;
   try {
     const phone = platform.create(machine, config, ctx);
     await phone.boot(signal, {
       ...(resolvedNamedSnapshot
-        ? { snapshotId: resolvedNamedSnapshot.snapshotId, snapshotSlug: namedSnapshotSlug(resolvedNamedSnapshot.name) }
+        ? {
+            snapshotId: resolvedNamedSnapshot.snapshotId,
+            snapshotSlug: namedSnapshotSlug(resolvedNamedSnapshot.name),
+            ...(resolvedNamedSnapshot.quickBoot !== undefined ? { skipColdFallback: true } : { skipQuickBoot: true }),
+          }
         : usesConfiguredImage && resolvedSnapshot && config.image?.snapshot
           ? { snapshotId: resolvedSnapshot.id, snapshotSlug: config.image.snapshot }
           : {}),
@@ -99,18 +104,25 @@ export async function startDevice<D extends MobileDevice>(
         throw new Error(`Restored phone from snapshot "${resolvedNamedSnapshot.name}@${resolvedNamedSnapshot.version}" failed health check: ${health.reason ?? "unhealthy"}`);
       }
       recordQuickBootSuccess(namedSnapshotHealthKey(resolvedNamedSnapshot));
+      snapshotHealthy = true;
     }
     await raceAbort(phone.installConfiguredApp(), signal);
     await prepareDevice(platform, config, phone, ctx, options);
     throwIfAborted(signal);
     return phone;
   } catch (error) {
-    if (resolvedNamedSnapshot && !signal?.aborted) {
+    if (resolvedNamedSnapshot && !snapshotHealthy && !signal?.aborted) {
       const reason = errorMessage(error);
-      quarantineNamedSnapshot(resolvedNamedSnapshot, reason);
-      log(
-        `Quarantined snapshot "${resolvedNamedSnapshot.name}@${resolvedNamedSnapshot.version}" (${resolvedNamedSnapshot.snapshotId}) after restore failure: ${reason}`,
-      );
+      try {
+        quarantineNamedSnapshot(resolvedNamedSnapshot, reason);
+        log(
+          `Quarantined snapshot "${resolvedNamedSnapshot.name}@${resolvedNamedSnapshot.version}" (${resolvedNamedSnapshot.snapshotId}) after restore failure: ${reason}`,
+        );
+      } catch (quarantineErr) {
+        log(
+          `WARNING: Failed to persist quarantine for snapshot "${resolvedNamedSnapshot.name}@${resolvedNamedSnapshot.version}" (${resolvedNamedSnapshot.snapshotId}): ${errorMessage(quarantineErr)}`,
+        );
+      }
     }
     try {
       await timed("cleanup", () => machine.destroy());

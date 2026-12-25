@@ -10,7 +10,8 @@ import { observer } from "../core/telemetry.js";
 import {
   type Phone, PhoneActStepSchema, phoneAt, phoneUp, type PhoneShot, phoneVerify,
   createNamedSnapshot, deleteNamedSnapshot, formatSnapshotSize, listNamedSnapshots, restoreNamedSnapshot,
-  listPooledPhones, projectIsolationKey, removePooledPhone, wasPooledPhoneDeleted,
+  PROJECT_LABEL, claimExplicitPhone, listPooledPhones, projectIsolationKey, releasePooledPhone,
+  removePooledPhone, wasPooledPhoneDeleted,
 } from "../phone/index.js";
 import { releasePhones, reserve } from "./slots.js";
 import { jsonText, type McpToolResult, type RegisterTool, type ToolCallContext, type toolFields } from "./tools.js";
@@ -374,27 +375,90 @@ export class PhoneTools {
         }
         if (args.action === "create") {
           if (!args.phoneId || !args.name) {
-            return jsonText({ ok: false, error: 'Actions "create" requires both "phoneId" and "name".' }, true);
+            return jsonText({ ok: false, error: 'Action "create" requires both "phoneId" and "name".' }, true);
           }
           const phoneId = args.phoneId;
           const snapName = args.name;
+          const effectiveValidate = args.validate ?? phoneConfig.snapshots?.validate ?? true;
           return this.#withPhoneLock(phoneId, async () => {
-            progress.emit(`Creating snapshot "${snapName}" from phone ${phoneId}...`);
             const tracked = this.#activePhones.get(phoneId);
-            const result = await createNamedSnapshot(phoneConfig, ctx, tracked ?? phoneId, snapName, {
-              ...(args.appPackage !== undefined ? { appPackage: args.appPackage } : {}),
-              ...(args.description !== undefined ? { description: args.description } : {}),
-              ...(args.retention !== undefined ? { retention: args.retention } : {}),
-              ...(args.validate !== undefined ? { validate: args.validate } : {}),
-              signal: job.signal,
-              ...(job.onMachine !== undefined ? { onMachine: job.onMachine } : {}),
-            });
-            return jsonText({
-              ok: true,
-              action: "create",
-              snapshot: { ...result.snapshot, sizeFormatted: formatSnapshotSize(result.snapshot.sizeBytes) },
-              pruned: result.pruned.map((p) => `${p.name}@${p.version}`),
-            });
+            let pooledLease: { leaseId: string } | undefined;
+            if (!tracked) {
+              const allPooled = listPooledPhones({ provider: phoneConfig.machine.provider.name });
+              const poolEntry = allPooled.find((p) => p.machineId === phoneId);
+              if (poolEntry) {
+                if (poolEntry.projectKey !== projectKey) {
+                  return jsonText({ ok: false, error: `Phone ${phoneId} belongs to a different project and cannot be snapshotted.` }, true);
+                }
+                if (poolEntry.status !== "idle") {
+                  return jsonText({ ok: false, error: `Phone ${phoneId} is ${poolEntry.status} and cannot be snapshotted.` }, true);
+                }
+                const claimed = claimExplicitPhone(phoneId, {
+                  projectKey: poolEntry.projectKey,
+                  scope: poolEntry.scope,
+                  provider: poolEntry.provider,
+                  avd: poolEntry.avd,
+                  snapshotSlug: poolEntry.snapshotSlug,
+                  expoSdk: poolEntry.expoSdk,
+                });
+                pooledLease = { leaseId: claimed.leaseId };
+              } else {
+                const providerList = phoneConfig.machine.provider.list;
+                if (!providerList) {
+                  return jsonText(
+                    { ok: false, error: `Phone ${phoneId} is not an active session in this MCP worker or owned by this project.` },
+                    true,
+                  );
+                }
+                const machines = await raceAbort(providerList.call(phoneConfig.machine.provider), job.signal);
+                const found = machines.find((m) => m.id === phoneId);
+                if (!found || found.labels[PROJECT_LABEL] !== projectKey) {
+                  return jsonText(
+                    { ok: false, error: `Phone ${phoneId} is not owned by this project and cannot be snapshotted.` },
+                    true,
+                  );
+                }
+              }
+            }
+
+            let validationSlot: { keep: (id: string) => void; release: () => void } | undefined;
+            if (effectiveValidate) {
+              validationSlot = this.#acquirePhoneSlot();
+              if (!validationSlot) {
+                if (pooledLease) releasePooledPhone(phoneId, pooledLease.leaseId);
+                return jsonText({ ok: false, error: PHONE_LIMIT_ERROR }, true);
+              }
+            }
+
+            try {
+              progress.emit(`Creating snapshot "${snapName}" from phone ${phoneId}...`);
+              const result = await createNamedSnapshot(phoneConfig, ctx, tracked ?? phoneId, snapName, {
+                ...(args.appPackage !== undefined ? { appPackage: args.appPackage } : {}),
+                ...(args.description !== undefined ? { description: args.description } : {}),
+                ...(args.retention !== undefined ? { retention: args.retention } : {}),
+                ...(args.validate !== undefined ? { validate: args.validate } : {}),
+                restartAfterCapture: Boolean(tracked || pooledLease),
+                signal: job.signal,
+                ...(job.onMachine !== undefined ? { onMachine: job.onMachine } : {}),
+              });
+              return jsonText({
+                ok: true,
+                action: "create",
+                snapshot: { ...result.snapshot, sizeFormatted: formatSnapshotSize(result.snapshot.sizeBytes) },
+                pruned: result.pruned.map((p) => `${p.name}@${p.version}`),
+                ...(result.pruneErrors?.length
+                  ? {
+                      pruneErrors: result.pruneErrors.map((e) => ({
+                        snapshot: `${e.snapshot.name}@${e.snapshot.version}`,
+                        error: e.error,
+                      })),
+                    }
+                  : {}),
+              });
+            } finally {
+              validationSlot?.release();
+              if (pooledLease) releasePooledPhone(phoneId, pooledLease.leaseId);
+            }
           });
         }
         if (args.action === "restore") {

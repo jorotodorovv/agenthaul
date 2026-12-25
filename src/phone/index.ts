@@ -31,7 +31,10 @@ export {
   type DeleteNamedSnapshotResult,
 } from "./lifecycle/snapshot-library.js";
 export type { NamedSnapshotHealthStatus, NamedSnapshotRecord } from "./store/snapshot-library.js";
-export { listPooledPhones, clearPooledPhones, projectIsolationKey, claimIdleForRetirement, releaseRetirementClaim } from "./pool/ledger.js";
+export {
+  listPooledPhones, clearPooledPhones, projectIsolationKey, claimIdleForRetirement, releaseRetirementClaim,
+  PROJECT_LABEL, claimExplicitPhone, releasePooledPhone,
+} from "./pool/ledger.js";
 export type { PooledPhone, PoolCriteria } from "./pool/types.js";
 export { parseUiDump, type UiNode } from "./android/ui.js";
 export { phoneConfigSchema, type PhoneConfig } from "./config.js";

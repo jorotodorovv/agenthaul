@@ -1,8 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
+import { main } from "../src/cli.js";
 import { makeCtx, type AgenthaulConfig, type PhoneConfig } from "../src/config.js";
 import type { ImageStore, Provider } from "../src/core/provider.js";
-import { withUsageLedger } from "../src/core/usage.js";
+import { openLedger, withUsageLedger } from "../src/core/usage.js";
 import { createMcpServer } from "../src/mcp/server.js";
 import {
   createNamedSnapshot,
@@ -22,12 +23,17 @@ import { connectMcp, fakePhoneProvider, tempDir } from "./helpers.js";
 function makeSnapshotProvider(options: {
   failValidateOnBoot?: (from?: string) => boolean;
   failHealthCheckOnId?: (id: string) => boolean;
+  failQuickBootSave?: () => boolean;
+  missingQuickBootOnFrom?: (from?: string) => boolean;
+  failStage?: () => boolean;
 } = {}) {
   const base = fakePhoneProvider();
   let snapSeq = 0;
   const stagedSnapshots = new Map<string, { id: string; label: string; machineId: string }>();
   const removedIds: string[] = [];
   const createdFrom: Array<{ id: string; from?: string }> = [];
+  const destroyedIds: string[] = [];
+  const execLog: Array<{ id: string; script: string }> = [];
 
   const images: ImageStore = {
     async get(name: string) {
@@ -37,10 +43,12 @@ function makeSnapshotProvider(options: {
       return undefined;
     },
     async save(machineId: string, _name: string, label: string) {
+      if (options.failStage?.()) throw new Error("stage failed");
       const id = `snap-${++snapSeq}`;
       stagedSnapshots.set(id, { id, label, machineId });
     },
     async stage(machineId: string, label: string) {
+      if (options.failStage?.()) throw new Error("stage failed");
       const id = `snap-${++snapSeq}`;
       stagedSnapshots.set(id, { id, label, machineId });
       return { id, label };
@@ -61,8 +69,16 @@ function makeSnapshotProvider(options: {
       createdFrom.push({ id, ...(input.from !== undefined ? { from: input.from } : {}) });
       return id;
     },
+    async destroy(id) {
+      destroyedIds.push(id);
+      return base.provider.destroy(id);
+    },
     async exec(id, script, opts) {
+      execLog.push({ id, script });
       const from = machineFrom.get(id);
+      if (script.includes("emu avd snapshot save") && options.failQuickBootSave?.()) {
+        return { code: 1, stdout: "", stderr: "KO: snapshot save failed", timedOut: false };
+      }
       if (script.includes("ro.build.version.sdk")) {
         return {
           code: 0,
@@ -72,6 +88,9 @@ function makeSnapshotProvider(options: {
         };
       }
       if (script.includes("snapshot.pb")) {
+        if (options.missingQuickBootOnFrom?.(from)) {
+          return { code: 1, stdout: "", stderr: "", timedOut: false };
+        }
         return { code: 0, stdout: "", stderr: "", timedOut: false };
       }
       if (options.failValidateOnBoot?.(from) && script.includes("sys.boot_completed")) {
@@ -90,7 +109,7 @@ function makeSnapshotProvider(options: {
     },
   };
 
-  return { provider, base, stagedSnapshots, removedIds, createdFrom };
+  return { provider, base, stagedSnapshots, removedIds, createdFrom, destroyedIds, execLog };
 }
 
 function makePhoneConfig(provider: Provider, overrides: Partial<PhoneConfig> = {}): PhoneConfig {
@@ -178,25 +197,174 @@ describe("Named, versioned emulator snapshot library", () => {
     });
   });
 
-  test("retention policy automatically prunes older versions beyond maxVersions", async () => {
+  test("version numbers remain strictly monotonic after deleting highest or all versions", async () => {
     const dir = tempDir();
     const ledger = join(dir, "usage.db");
     const ctx = makeCtx(dir);
-    const { provider, stagedSnapshots, removedIds } = makeSnapshotProvider();
-    const phoneConfig = makePhoneConfig(provider, { snapshots: { maxVersions: 2, validate: false } });
+    const { provider } = makeSnapshotProvider();
+    const phoneConfig = makePhoneConfig(provider, { snapshots: { validate: false } });
+
+    await withUsageLedger(ledger, async () => {
+      const prepared = await phoneUp(phoneConfig, ctx);
+      const v1 = await createNamedSnapshot(phoneConfig, ctx, prepared, "pinned");
+      const v2 = await createNamedSnapshot(phoneConfig, ctx, prepared, "pinned");
+      expect([v1.snapshot.version, v2.snapshot.version]).toEqual([1, 2]);
+
+      await deleteNamedSnapshot(phoneConfig, ctx, "pinned@2");
+      const v3 = await createNamedSnapshot(phoneConfig, ctx, prepared, "pinned");
+      expect(v3.snapshot.version).toBe(3);
+
+      await deleteNamedSnapshot(phoneConfig, ctx, "pinned");
+      expect(listNamedSnapshots(phoneConfig, ctx, { name: "pinned" })).toHaveLength(0);
+
+      const v4 = await createNamedSnapshot(phoneConfig, ctx, prepared, "pinned");
+      expect(v4.snapshot.version).toBe(4);
+
+      await prepared.machine.destroy();
+    });
+  });
+
+  test("failed Quick Boot save aborts capture instead of publishing stale state", async () => {
+    const dir = tempDir();
+    const ledger = join(dir, "usage.db");
+    const ctx = makeCtx(dir);
+    const { provider, stagedSnapshots } = makeSnapshotProvider({ failQuickBootSave: () => true });
+    const phoneConfig = makePhoneConfig(provider, { snapshots: { validate: false } });
+
+    await withUsageLedger(ledger, async () => {
+      const prepared = await phoneUp(phoneConfig, ctx);
+      await expect(createNamedSnapshot(phoneConfig, ctx, prepared, "bad-save")).rejects.toThrow(/Failed to save emulator Quick Boot state/i);
+      expect(stagedSnapshots.size).toBe(0);
+      expect(listNamedSnapshots(phoneConfig, ctx)).toHaveLength(0);
+      await prepared.machine.destroy();
+    });
+  });
+
+  test("named restore requires Quick Boot when capture saved Quick Boot state and quarantines on missing Quick Boot", async () => {
+    const dir = tempDir();
+    const ledger = join(dir, "usage.db");
+    const ctx = makeCtx(dir);
+    let missingQuickBoot = false;
+    const { provider } = makeSnapshotProvider({
+      missingQuickBootOnFrom: (from) => missingQuickBoot && Boolean(from?.startsWith("snap-")),
+    });
+    const phoneConfig = makePhoneConfig(provider, { snapshots: { validate: false } });
+
+    await withUsageLedger(ledger, async () => {
+      const prepared = await phoneUp(phoneConfig, ctx);
+      const created = await createNamedSnapshot(phoneConfig, ctx, prepared, "qb-required");
+      expect(created.snapshot.quickBoot).toBe("ready");
+
+      // Simulate missing Quick Boot state on restore -> must fail & quarantine rather than cold-booting silently.
+      missingQuickBoot = true;
+      await expect(restoreNamedSnapshot(phoneConfig, ctx, "qb-required@1")).rejects.toThrow(/Quick Boot snapshot "ready" is missing/i);
+      expect(isSnapshotQuarantined(namedSnapshotHealthKey(created.snapshot))).toBe(true);
+      expect(listNamedSnapshots(phoneConfig, ctx, { name: "qb-required" })[0]?.healthStatus).toBe("quarantined");
+
+      await prepared.machine.destroy();
+    });
+  });
+
+  test("prepare failures after healthy boot do not quarantine the snapshot", async () => {
+    const dir = tempDir();
+    const ledger = join(dir, "usage.db");
+    const ctx = makeCtx(dir);
+    const { provider, destroyedIds } = makeSnapshotProvider();
+    let failPrepare = false;
+    const phoneConfig = makePhoneConfig(provider, {
+      snapshots: { validate: false },
+      prepare: () => {
+        if (failPrepare) throw new Error("downstream app prepare failed");
+      },
+    });
+
+    await withUsageLedger(ledger, async () => {
+      const prepared = await phoneUp(phoneConfig, ctx, { skipPrepare: true });
+      const created = await createNamedSnapshot(phoneConfig, ctx, prepared, "healthy-base");
+
+      failPrepare = true;
+      await expect(restoreNamedSnapshot(phoneConfig, ctx, "healthy-base@1", { skipPrepare: false })).rejects.toThrow(
+        /downstream app prepare failed/,
+      );
+      expect(isSnapshotQuarantined(namedSnapshotHealthKey(created.snapshot))).toBe(false);
+      expect(listNamedSnapshots(phoneConfig, ctx, { name: "healthy-base" })[0]?.healthStatus).toBe("healthy");
+
+      await expect(phoneUp(phoneConfig, ctx, { snapshot: "healthy-base@1" })).rejects.toThrow(/downstream app prepare failed/);
+      expect(isSnapshotQuarantined(namedSnapshotHealthKey(created.snapshot))).toBe(false);
+      expect(destroyedIds.length).toBeGreaterThanOrEqual(2);
+
+      // Once prepare is fixed, the snapshot still restores cleanly.
+      failPrepare = false;
+      const restored = await restoreNamedSnapshot(phoneConfig, ctx, "healthy-base@1", { skipPrepare: false });
+      expect(restored.snapshot.version).toBe(1);
+      await restored.phone.machine.destroy();
+      await prepared.machine.destroy();
+    });
+  });
+
+  test("retention policy automatically prunes older versions including quarantined ones", async () => {
+    const dir = tempDir();
+    const ledger = join(dir, "usage.db");
+    const ctx = makeCtx(dir);
+    let failHealth = false;
+    const { provider, stagedSnapshots, removedIds } = makeSnapshotProvider({
+      failHealthCheckOnId: () => failHealth,
+    });
+    const phoneConfig = makePhoneConfig(provider, { snapshots: { maxVersions: 1, validate: false } });
 
     await withUsageLedger(ledger, async () => {
       const prepared = await phoneUp(phoneConfig, ctx);
       const v1 = await createNamedSnapshot(phoneConfig, ctx, prepared, "seeded");
-      const v2 = await createNamedSnapshot(phoneConfig, ctx, prepared, "seeded");
-      const v3 = await createNamedSnapshot(phoneConfig, ctx, prepared, "seeded");
+      // Quarantine v1 via failed restore (provider image still exists at this point).
+      failHealth = true;
+      await expect(restoreNamedSnapshot(phoneConfig, ctx, "seeded@1")).rejects.toThrow(/health check/i);
+      expect(stagedSnapshots.has(v1.snapshot.snapshotId)).toBe(true);
 
-      expect(v1.pruned).toHaveLength(0);
-      expect(v2.pruned).toHaveLength(0);
-      expect(v3.pruned.map((p) => p.version)).toEqual([1]);
+      // Creating v2 with maxVersions: 1 prunes quarantined v1 from both provider and ledger.
+      failHealth = false;
+      const v2 = await createNamedSnapshot(phoneConfig, ctx, prepared, "seeded");
+      expect(v2.pruned.map((p) => p.version)).toEqual([1]);
       expect(removedIds).toContain(v1.snapshot.snapshotId);
       expect(stagedSnapshots.has(v1.snapshot.snapshotId)).toBe(false);
-      expect(listNamedSnapshots(phoneConfig, ctx).map((s) => s.version)).toEqual([3, 2]);
+      expect(listNamedSnapshots(phoneConfig, ctx, { name: "seeded" }).map((s) => s.version)).toEqual([2]);
+
+      await prepared.machine.destroy();
+    });
+  });
+
+  test("ledger write failure on create cleans up captured image and on restore still destroys VM", async () => {
+    const dir = tempDir();
+    const ledger = join(dir, "usage.db");
+    const ctx = makeCtx(dir);
+    let failHealth = false;
+    const { provider, stagedSnapshots, removedIds, destroyedIds } = makeSnapshotProvider({
+      failHealthCheckOnId: () => failHealth,
+    });
+    const phoneConfig = makePhoneConfig(provider, { snapshots: { validate: false } });
+
+    await withUsageLedger(ledger, async () => {
+      const prepared = await phoneUp(phoneConfig, ctx);
+      const created = await createNamedSnapshot(phoneConfig, ctx, prepared, "ro-test");
+      expect(created.snapshot.version).toBe(1);
+
+      // Make SQLite connection read-only to force ledger write failures reliably.
+      const db = openLedger(ledger);
+      db.exec("PRAGMA query_only = ON");
+      try {
+        // Create fails during ledger insert and cleans up the captured provider image.
+        const stagedBefore = stagedSnapshots.size;
+        await expect(createNamedSnapshot(phoneConfig, ctx, prepared, "ro-test")).rejects.toThrow();
+        expect(stagedSnapshots.size).toBe(stagedBefore);
+        expect(removedIds.length).toBeGreaterThanOrEqual(1);
+
+        // Restore fails health check; quarantine write fails, yet VM is still destroyed and original health error is preserved.
+        failHealth = true;
+        const destroyedBefore = destroyedIds.length;
+        await expect(restoreNamedSnapshot(phoneConfig, ctx, "ro-test@1")).rejects.toThrow(/health check/i);
+        expect(destroyedIds.length).toBe(destroyedBefore + 1);
+      } finally {
+        db.exec("PRAGMA query_only = OFF");
+      }
 
       await prepared.machine.destroy();
     });
@@ -219,10 +387,8 @@ describe("Named, versioned emulator snapshot library", () => {
       expect(listed).toHaveLength(1);
       expect(listed[0]?.healthStatus).toBe("quarantined");
       expect(isSnapshotQuarantined(namedSnapshotHealthKey(listed[0]!))).toBe(true);
-      // Provider storage was freed for the rejected snapshot.
       expect(removedIds).toContain(listed[0]!.snapshotId);
 
-      // Resolving or restoring the quarantined snapshot refuses immediately.
       expect(() => resolveNamedSnapshot(phoneConfig, ctx, "broken-state")).toThrow(/quarantined/i);
       expect(() => resolveNamedSnapshot(phoneConfig, ctx, "broken-state@1")).toThrow(/quarantined/i);
       await expect(restoreNamedSnapshot(phoneConfig, ctx, "broken-state")).rejects.toThrow(/quarantined/i);
@@ -245,16 +411,13 @@ describe("Named, versioned emulator snapshot library", () => {
       const prepared = await phoneUp(phoneConfig, ctx);
       const created = await createNamedSnapshot(phoneConfig, ctx, prepared, "flaky-state");
 
-      // Simulate unhealthy state on restore.
       failHealth = true;
       await expect(restoreNamedSnapshot(phoneConfig, ctx, "flaky-state@1")).rejects.toThrow(/health check/i);
 
-      // Snapshot is now quarantined in both snapshot_health and the library ledger.
       expect(isSnapshotQuarantined(namedSnapshotHealthKey(created.snapshot))).toBe(true);
       const listed = listNamedSnapshots(phoneConfig, ctx, { name: "flaky-state" });
       expect(listed[0]?.healthStatus).toBe("quarantined");
 
-      // Even if health would succeed later, the quarantined snapshot is never silently served.
       failHealth = false;
       await expect(restoreNamedSnapshot(phoneConfig, ctx, "flaky-state")).rejects.toThrow(/quarantined/i);
       await expect(phoneUp(phoneConfig, ctx, { snapshot: "flaky-state@1" })).rejects.toThrow(/quarantined/i);
@@ -263,11 +426,11 @@ describe("Named, versioned emulator snapshot library", () => {
     });
   });
 
-  test("phoneVerify integrates named snapshots with the reusable pool", async () => {
+  test("phoneVerify restores named Quick Boot baseline on pool reuse and boots fresh for disk-only snapshots", async () => {
     const dir = tempDir();
     const ledger = join(dir, "usage.db");
     const ctx = makeCtx(dir);
-    const { provider, createdFrom } = makeSnapshotProvider();
+    const { provider, createdFrom, execLog } = makeSnapshotProvider();
     const phoneConfig = makePhoneConfig(provider, { snapshots: { validate: false } });
     const config: AgenthaulConfig = { phone: phoneConfig };
 
@@ -286,7 +449,8 @@ describe("Named, versioned emulator snapshot library", () => {
       expect(run1.pooled).toBe(true);
       expect(createdFrom.at(-1)?.from).toBe(snap.snapshot.snapshotId);
 
-      // Second verify requesting the same snapshot version reuses that pooled phone.
+      // Second verify reuses the pooled phone AND reloads the saved Quick Boot baseline before verification.
+      const logStart = execLog.length;
       const run2 = await phoneVerify(config, ctx, {
         snapshot: "logged-in@1",
         reusePhone: true,
@@ -295,32 +459,91 @@ describe("Named, versioned emulator snapshot library", () => {
       expect(run2.ok).toBe(true);
       expect(run2.reused).toBe(true);
       expect(run2.machineId).toBe(run1.machineId);
+      const run2Scripts = execLog.slice(logStart).map((e) => e.script);
+      expect(run2Scripts.some((s) => s.includes("emu avd snapshot load ready"))).toBe(true);
+
+      // Disk-only snapshot (quickBoot: false) never reuses a cleared pooled phone.
+      const diskOnlyConfig = makePhoneConfig(provider, { quickBoot: false, snapshots: { validate: false } });
+      const diskPrepared = await phoneUp(diskOnlyConfig, ctx);
+      await createNamedSnapshot(diskOnlyConfig, ctx, diskPrepared, "disk-only");
+      await diskPrepared.machine.destroy();
+
+      const diskRun1 = await phoneVerify({ phone: diskOnlyConfig }, ctx, {
+        snapshot: "disk-only@1",
+        reusePhone: true,
+        steps: [{ action: "wait", ms: 0 }],
+      });
+      expect(diskRun1.ok).toBe(true);
+      expect(diskRun1.pooled).toBeUndefined();
+      expect(diskRun1.reused).toBeUndefined();
     });
   });
 
-  test("MCP agenthaul_phone_snapshot tool supports create, list, restore, and delete", async () => {
+  test("MCP agenthaul_phone_snapshot enforces maxPhones, restarts tracked phone, and blocks unowned phones", async () => {
     const dir = tempDir();
     const ledger = join(dir, "usage.db");
-    const { provider } = makeSnapshotProvider();
-    const phoneConfig = makePhoneConfig(provider, { snapshots: { validate: false } });
+    let failStage = false;
+    const { provider, execLog } = makeSnapshotProvider({ failStage: () => failStage });
+    const phoneConfig = makePhoneConfig(provider, { snapshots: { validate: true } });
     const config: AgenthaulConfig = { phone: phoneConfig };
 
     await withUsageLedger(ledger, async () => {
-      const server = createMcpServer(config, makeCtx(dir));
+      // maxPhones: 1 -> source phone occupies the only slot, so validated create is rejected without stopping source.
+      const server = createMcpServer(config, makeCtx(dir), { maxPhones: 1 });
       const client = await connectMcp(server);
       try {
         const upRes = await client.callTool({ name: "agenthaul_phone_session", arguments: { action: "up" } });
         const upData = JSON.parse((upRes.content as Array<{ text: string }>)[0]!.text);
         expect(upData.ok).toBe(true);
 
-        const createRes = await client.callTool({
+        // Rejects foreign/unowned phone ID.
+        const foreignRes = await client.callTool({
+          name: "agenthaul_phone_snapshot",
+          arguments: { action: "create", phoneId: "foreign-vm-999", name: "stolen", validate: false },
+        });
+        const foreignData = JSON.parse((foreignRes.content as Array<{ text: string }>)[0]!.text);
+        expect(foreignData.ok).toBe(false);
+        expect(foreignData.error).toMatch(/not owned|not an active session/i);
+
+        // Rejects validated capture when maxPhones: 1 has no spare slot for validator VM.
+        const blockedRes = await client.callTool({
           name: "agenthaul_phone_snapshot",
           arguments: { action: "create", phoneId: upData.id, name: "empty" },
+        });
+        const blockedData = JSON.parse((blockedRes.content as Array<{ text: string }>)[0]!.text);
+        expect(blockedData.ok).toBe(false);
+        expect(blockedData.error).toMatch(/Phone limit reached/i);
+
+        // Capture with validate: false succeeds AND restarts the tracked source emulator.
+        const beforeCapture = execLog.length;
+        const createRes = await client.callTool({
+          name: "agenthaul_phone_snapshot",
+          arguments: { action: "create", phoneId: upData.id, name: "empty", validate: false },
         });
         const createData = JSON.parse((createRes.content as Array<{ text: string }>)[0]!.text);
         expect(createData.ok).toBe(true);
         expect(createData.snapshot.name).toBe("empty");
         expect(createData.snapshot.version).toBe(1);
+        const captureScripts = execLog.slice(beforeCapture).filter((e) => e.id === upData.id).map((e) => e.script);
+        const stopIdx = captureScripts.findIndex((s) => s.includes("pkill"));
+        const restartIdx = captureScripts.findIndex((s, i) => i > stopIdx && s.includes("sys.boot_completed"));
+        expect(stopIdx).toBeGreaterThan(-1);
+        expect(restartIdx).toBeGreaterThan(stopIdx);
+
+        // Capture failure after stopping emulator also restarts the tracked source emulator.
+        failStage = true;
+        const beforeFail = execLog.length;
+        const failRes = await client.callTool({
+          name: "agenthaul_phone_snapshot",
+          arguments: { action: "create", phoneId: upData.id, name: "empty", validate: false },
+        });
+        expect(failRes.isError).toBe(true);
+        const failScripts = execLog.slice(beforeFail).filter((e) => e.id === upData.id).map((e) => e.script);
+        const failStopIdx = failScripts.findIndex((s) => s.includes("pkill"));
+        const failRestartIdx = failScripts.findIndex((s, i) => i > failStopIdx && s.includes("sys.boot_completed"));
+        expect(failStopIdx).toBeGreaterThan(-1);
+        expect(failRestartIdx).toBeGreaterThan(failStopIdx);
+        failStage = false;
 
         const listRes = await client.callTool({
           name: "agenthaul_phone_snapshot",
@@ -330,6 +553,9 @@ describe("Named, versioned emulator snapshot library", () => {
         expect(listData.ok).toBe(true);
         expect(listData.snapshots).toHaveLength(1);
         expect(listData.snapshots[0].sizeFormatted).toBe("1.50 GB");
+
+        // Close source phone to free the single slot before restoring.
+        await client.callTool({ name: "agenthaul_phone_session", arguments: { action: "down", id: upData.id } });
 
         const restoreRes = await client.callTool({
           name: "agenthaul_phone_snapshot",
@@ -350,5 +576,24 @@ describe("Named, versioned emulator snapshot library", () => {
         await client.close();
       }
     });
+  });
+
+  test("CLI parses --no-validate, --no-quarantined, and --prepare as boolean flags", async () => {
+    const dir = tempDir();
+    // Without a config file, `main` still parses flags first; if any flag were missing from `booleans`,
+    // `parseArgs` would throw "--<flag> needs a value" before loading config.
+    for (const argv of [
+      ["phone", "snapshot", "create", "vm-1", "snap-a", "--no-validate"],
+      ["phone", "snapshot", "list", "--no-quarantined"],
+      ["phone", "snapshot", "restore", "snap-a", "--prepare"],
+    ]) {
+      const prevCwd = process.cwd();
+      process.chdir(dir);
+      try {
+        await expect(main(argv)).rejects.not.toThrow(/needs a value/);
+      } finally {
+        process.chdir(prevCwd);
+      }
+    }
   });
 });

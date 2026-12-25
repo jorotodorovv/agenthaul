@@ -37,12 +37,18 @@ export interface NamedSnapshotKey {
   provider: string;
   name: string;
   version: number;
+  snapshotId?: string;
 }
 
 const memoryStore = new Map<string, NamedSnapshotRecord>();
+const memorySequenceStore = new Map<string, number>();
 
-function compositeKey(key: NamedSnapshotKey): string {
+function compositeKey(key: Omit<NamedSnapshotKey, "snapshotId">): string {
   return `${key.projectKey}\0${key.provider}\0${key.name}\0${key.version}`;
+}
+
+function sequenceKey(key: { projectKey: string; provider: string; name: string }): string {
+  return `${key.projectKey}\0${key.provider}\0${key.name}`;
 }
 
 function storeTarget(ledgerOverride?: string): { kind: "db"; path: string } | { kind: "memory" } {
@@ -60,6 +66,13 @@ function ensureTable(path: string) {
     snapshot_id TEXT NOT NULL,
     record TEXT NOT NULL,
     PRIMARY KEY(project_key, provider, name, version)
+  )`);
+  db.exec(`CREATE TABLE IF NOT EXISTS phone_snapshot_sequences (
+    project_key TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    name TEXT NOT NULL,
+    last_version INTEGER NOT NULL,
+    PRIMARY KEY(project_key, provider, name)
   )`);
   return db;
 }
@@ -89,7 +102,8 @@ export function insertNamedSnapshotRecord(
 ): { record: NamedSnapshotRecord; versions: NamedSnapshotRecord[] } {
   const target = storeTarget(ledgerOverride);
   if (target.kind === "memory") {
-    let maxVersion = 0;
+    const seqKey = sequenceKey(input);
+    let maxVersion = memorySequenceStore.get(seqKey) ?? 0;
     const existing: NamedSnapshotRecord[] = [];
     for (const rec of memoryStore.values()) {
       if (rec.projectKey === input.projectKey && rec.provider === input.provider && rec.name === input.name) {
@@ -97,20 +111,35 @@ export function insertNamedSnapshotRecord(
         existing.push(rec);
       }
     }
-    const record: NamedSnapshotRecord = { ...input, version: maxVersion + 1 };
+    const nextVersion = maxVersion + 1;
+    memorySequenceStore.set(seqKey, nextVersion);
+    const record: NamedSnapshotRecord = { ...input, version: nextVersion };
     memoryStore.set(compositeKey(record), record);
     return { record, versions: sortRecords([...existing, record]) };
   }
 
   const db = ensureTable(target.path);
   return db.transaction(() => {
-    const row = db.get<{ max_version: number | null }>(
+    const seqRow = db.get<{ last_version: number }>(
+      "SELECT last_version FROM phone_snapshot_sequences WHERE project_key=? AND provider=? AND name=?",
+      input.projectKey,
+      input.provider,
+      input.name,
+    );
+    const maxRow = db.get<{ max_version: number | null }>(
       "SELECT MAX(version) AS max_version FROM phone_snapshots WHERE project_key=? AND provider=? AND name=?",
       input.projectKey,
       input.provider,
       input.name,
     );
-    const nextVersion = (row?.max_version ?? 0) + 1;
+    const nextVersion = Math.max(seqRow?.last_version ?? 0, maxRow?.max_version ?? 0) + 1;
+    db.run(
+      "INSERT OR REPLACE INTO phone_snapshot_sequences(project_key, provider, name, last_version) VALUES(?,?,?,?)",
+      input.projectKey,
+      input.provider,
+      input.name,
+      nextVersion,
+    );
     const record: NamedSnapshotRecord = { ...input, version: nextVersion };
     db.run(
       "INSERT INTO phone_snapshots(project_key, provider, name, version, snapshot_id, record) VALUES(?,?,?,?,?,?)",
@@ -209,6 +238,7 @@ export function updateNamedSnapshotHealthRecord(
   if (target.kind === "memory") {
     const existing = memoryStore.get(compositeKey(key));
     if (!existing) return undefined;
+    if (key.snapshotId !== undefined && existing.snapshotId !== key.snapshotId) return undefined;
     const next: NamedSnapshotRecord = {
       ...existing,
       healthStatus: health.healthStatus,
@@ -225,13 +255,22 @@ export function updateNamedSnapshotHealthRecord(
   if (!existsSync(target.path)) return undefined;
   const db = ensureTable(target.path);
   return db.transaction(() => {
-    const row = db.get<{ record: string }>(
-      "SELECT record FROM phone_snapshots WHERE project_key=? AND provider=? AND name=? AND version=?",
-      key.projectKey,
-      key.provider,
-      key.name,
-      key.version,
-    );
+    const row = key.snapshotId !== undefined
+      ? db.get<{ record: string }>(
+          "SELECT record FROM phone_snapshots WHERE project_key=? AND provider=? AND name=? AND version=? AND snapshot_id=?",
+          key.projectKey,
+          key.provider,
+          key.name,
+          key.version,
+          key.snapshotId,
+        )
+      : db.get<{ record: string }>(
+          "SELECT record FROM phone_snapshots WHERE project_key=? AND provider=? AND name=? AND version=?",
+          key.projectKey,
+          key.provider,
+          key.name,
+          key.version,
+        );
     if (!row) return undefined;
     const existing = JSON.parse(row.record) as NamedSnapshotRecord;
     const next: NamedSnapshotRecord = {
@@ -244,14 +283,26 @@ export function updateNamedSnapshotHealthRecord(
       delete next.quarantinedAt;
       delete next.quarantineReason;
     }
-    db.run(
-      "UPDATE phone_snapshots SET record=? WHERE project_key=? AND provider=? AND name=? AND version=?",
-      JSON.stringify(next),
-      key.projectKey,
-      key.provider,
-      key.name,
-      key.version,
-    );
+    if (key.snapshotId !== undefined) {
+      db.run(
+        "UPDATE phone_snapshots SET record=? WHERE project_key=? AND provider=? AND name=? AND version=? AND snapshot_id=?",
+        JSON.stringify(next),
+        key.projectKey,
+        key.provider,
+        key.name,
+        key.version,
+        key.snapshotId,
+      );
+    } else {
+      db.run(
+        "UPDATE phone_snapshots SET record=? WHERE project_key=? AND provider=? AND name=? AND version=?",
+        JSON.stringify(next),
+        key.projectKey,
+        key.provider,
+        key.name,
+        key.version,
+      );
+    }
     return next;
   });
 }
@@ -260,18 +311,32 @@ export function updateNamedSnapshotHealthRecord(
 export function deleteNamedSnapshotRecord(key: NamedSnapshotKey, ledgerOverride?: string): void {
   const target = storeTarget(ledgerOverride);
   if (target.kind === "memory") {
+    const existing = memoryStore.get(compositeKey(key));
+    if (!existing) return;
+    if (key.snapshotId !== undefined && existing.snapshotId !== key.snapshotId) return;
     memoryStore.delete(compositeKey(key));
     return;
   }
   if (!existsSync(target.path)) return;
   const db = ensureTable(target.path);
-  db.run(
-    "DELETE FROM phone_snapshots WHERE project_key=? AND provider=? AND name=? AND version=?",
-    key.projectKey,
-    key.provider,
-    key.name,
-    key.version,
-  );
+  if (key.snapshotId !== undefined) {
+    db.run(
+      "DELETE FROM phone_snapshots WHERE project_key=? AND provider=? AND name=? AND version=? AND snapshot_id=?",
+      key.projectKey,
+      key.provider,
+      key.name,
+      key.version,
+      key.snapshotId,
+    );
+  } else {
+    db.run(
+      "DELETE FROM phone_snapshots WHERE project_key=? AND provider=? AND name=? AND version=?",
+      key.projectKey,
+      key.provider,
+      key.name,
+      key.version,
+    );
+  }
 }
 
 

@@ -7,6 +7,7 @@ import type { PhoneActOptions, PhoneActResult, PhoneActStep, PhoneBootOptions, P
 export interface MobileDevice {
   readonly machine: Machine;
   boot(signal?: AbortSignal, options?: PhoneBootOptions): Promise<void>;
+  restoreQuickBootSnapshot(name: string): Promise<void>;
   healthCheck(): Promise<PhoneHealthResult>;
   resetState(): Promise<void>;
   installConfiguredApp(): Promise<void>;
