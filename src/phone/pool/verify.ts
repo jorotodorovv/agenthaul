@@ -196,8 +196,14 @@ async function acquireForVerify<D extends MobileDevice>(
         throw new Error(`Phone ${phoneId} is unhealthy (${health.reason ?? "unknown"}) and cannot be reused.`);
       }
       if (resolvedNamed?.quickBoot) {
+        if (!currentPhone.restoreQuickBootSnapshot) {
+          throw new Error(
+            `Phone ${phoneId} does not support restoring Quick Boot snapshot "${resolvedNamed.name}@${resolvedNamed.version}" in place.`,
+          );
+        }
         const qbName = resolvedNamed.quickBoot;
-        await raceAbort(timed("Quick Boot", () => currentPhone.restoreQuickBootSnapshot(qbName)), signal);
+        const restoreQb = currentPhone.restoreQuickBootSnapshot.bind(currentPhone);
+        await raceAbort(timed("Quick Boot", () => restoreQb(qbName)), signal);
         const restoredHealth = await raceAbort(
           timed("phone health", () => currentPhone.healthCheck(), (h) => ({ failed: !h.ok, ...(h.ok ? {} : { reason: "unhealthy" as const }) })),
           signal,
@@ -312,8 +318,14 @@ async function acquireForVerify<D extends MobileDevice>(
           continue;
         }
         if (resolvedNamed?.quickBoot) {
+          if (!currentPhone.restoreQuickBootSnapshot) {
+            log(`Retiring pooled phone ${candidateId}: platform does not support restoring Quick Boot snapshot in place.`);
+            await retireCandidate();
+            continue;
+          }
           const qbName = resolvedNamed.quickBoot;
-          await raceAbort(timed("Quick Boot", () => currentPhone.restoreQuickBootSnapshot(qbName)), signal);
+          const restoreQb = currentPhone.restoreQuickBootSnapshot.bind(currentPhone);
+          await raceAbort(timed("Quick Boot", () => restoreQb(qbName)), signal);
           const restoredHealth = await raceAbort(
             timed("phone health", () => currentPhone.healthCheck(), (h) => ({ failed: !h.ok, ...(h.ok ? {} : { reason: "unhealthy" as const }) })),
             signal,
