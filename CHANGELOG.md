@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.4.4](https://github.com/jorotodorovv/agenthaul/compare/v0.4.3...v0.4.4) (2026-12-25)
+
+
+### Features
+
+* **phone:** add named, versioned emulator snapshot library ([#63](https://github.com/jorotodorovv/agenthaul/issues/63)) ([a486fcb](https://github.com/jorotodorovv/agenthaul/commit/a486fcbca07aadb02811963cbf131e07b8e45ead))
+* **phone:** add parallel flow sharding across cloud phones ([8af359b](https://github.com/jorotodorovv/agenthaul/commit/8af359bba58d0e3a7037acc395a0e277b6669445))
+* **phone:** named, versioned emulator snapshot library ([944e499](https://github.com/jorotodorovv/agenthaul/commit/944e4992016ebb76f0fef1ad123e9e77cf84d35a))
+* **phone:** parallel flow sharding across cloud phones ([025fe31](https://github.com/jorotodorovv/agenthaul/commit/025fe31aa30f4b8b2f8455e96930ddb99b449e44))
+
+
+### Bug Fixes
+
+* **phone:** address CodeRabbit review findings on flow sharding ([70586da](https://github.com/jorotodorovv/agenthaul/commit/70586da41f8380dc06af2a4c6575c5b5d95681ef))
+* **phone:** address CodeRabbit review findings on snapshot library ([5e332b9](https://github.com/jorotodorovv/agenthaul/commit/5e332b9603a0ba2c9af58cac6005495671812f5b))
+* **phone:** make MobileDevice.restoreQuickBootSnapshot optional ([936da7e](https://github.com/jorotodorovv/agenthaul/commit/936da7ec3e6cbfd3faf43f79f0234ee2f1312f2f))
+
 ## [0.4.3](https://github.com/jorotodorovv/agenthaul/compare/v0.4.2...v0.4.3) (2026-12-24)
 
 
