@@ -117,6 +117,8 @@ Work that outlasts a provider's per-command limit (Freestyle allows 5 minutes, I
 
 API keys default to `FREESTYLE_API_KEY`, `INSTABOX_API_KEY`, and `MODAL_TOKEN_ID` / `MODAL_TOKEN_SECRET` (or `~/.modal.toml` for Modal) in the environment; pass `fromEnv(...)` to read them from `.env.local` too.
 
+[T3 on Instabox](docs/providers/instabox.mdx#t3-on-instabox) shows how to run commands from a local agent on a disposable `t3os` box, connect to a remote T3 workspace over port 3774, and restore either from a snapshot.
+
 For ephemeral checks on Modal with persistent cache volumes:
 
 ```ts
