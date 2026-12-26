@@ -26,6 +26,62 @@ export default defineConfig({
 | `baseUrl` | API base URL. Defaults to `INSTABOX_API_URL`, else `https://api.instabox.sh`. |
 | `template` | Template for new machines when a spec gives no `from`: a snapshot id (`sn_...`) or a template id. |
 
+## T3 on Instabox
+
+Run `bun add -d agenthaul` in your repo and export `INSTABOX_API_KEY` locally using a [workspace API key](https://instabox.sh/docs/api-keys). Keep the key out of the VM. Choose `t3os` for the free plan or `t3` for the [template](https://instabox.sh/docs/templates) with T3 Code already serving on port 3774.
+
+```ts agenthaul.config.ts
+import { defineConfig, defineTool } from "agenthaul";
+import { instabox } from "agenthaul/instabox";
+
+const provider = instabox({ template: "t3os" });
+export default defineConfig({
+  check: {
+    machine: { provider, lifetimeMinutes: 30 },
+    steps: { smoke: "pwd && uname -s" },
+  },
+  tools: {
+    t3box: defineTool({
+      description: "Create a T3 workspace that expires after two hours",
+      run: async () => ({
+        id: await provider.create({ labels: {}, lifetimeMinutes: 120 }),
+      }),
+    }),
+  },
+});
+```
+
+### Keep agents local
+
+Run `bunx agenthaul check smoke` to test provisioning. For T3, register `bunx agenthaul mcp` as a stdio server in the repo with the key in its environment (see [MCP setup](/docs/mcp)). Ask the agent to call:
+
+```js
+agenthaul_run({ command: "uname -s > kernel.txt", artifacts: ["kernel.txt"] })
+```
+
+Each call leases a fresh box, syncs the working tree, runs there and deletes the box after copying requested files back. Check for `Linux` in `agenthaul-artifacts/kernel.txt`. Use `agenthaul_publish` separately if you want to share the file. On Free, finish this run before creating a workspace.
+
+### Run agents on the box
+
+Run `bunx agenthaul tool t3box` once (MCP `agenthaul_tool_t3box({})`). Save the returned ID as `BOX`. This tool creates a separate workspace without syncing your checkout. It survives the tool call. Use the Instabox CLI with the same key:
+
+```sh
+export BOX='replace-with-returned-id'
+npx instabox@latest ssh "$BOX"
+```
+
+On the box, clone your repo and enter it. If nothing listens on 3774, run `npx t3@latest --no-browser --host 127.0.0.1 --port 3774` there (requires Node and npm). Keep that shell open. For an existing server, use `t3 pair` as the server user if pairing is required. Keep pairing credentials private.
+
+In another local terminal, leave `npx instabox@latest port-forward "$BOX" 3774` running. Open `http://127.0.0.1:3774` in your browser and complete pairing if prompted. Open the remote checkout in T3 and authenticate your agent there. Threads and worktrees now live on the box. No public port is needed.
+
+Save your work before the two-hour deletion deadline. Stop the tunnel and run `npx instabox@latest rm "$BOX"` when done. To reuse an existing box for checks, replace the entire machine spec with `machine: { provider, persistent: { id: "YOUR_BOX_ID" } }`. This attaches and wakes only, and cannot extend a deletion deadline. Keep interactive work outside the check sync directory.
+
+### Restore a prepared workspace
+
+Prepare a clean box **before signing in** with repos, dependencies, toolchains and non-secret T3 settings. Exclude credentials, auth state, shell history containing secrets and private keys. Save it in Instabox via the Instabox CLI with `npx instabox@latest snapshot save "$BOX" --name t3-dev-v1` and record the snapshot ID from Instabox.
+
+Set `template: "sn_..."` to that ID for both paths, or add `from: "sn_..."` to just the ephemeral check machine to override the template. New boxes restore the prepared disk in seconds without reinstalling everything. Snapshot creation and naming happen in Instabox. Keep secret values in the local environment or ignored `.env.local`. Allowlist names separately in `check.forwardEnv` and `run.forwardEnv`. Runs inherit only the check machine by default. To forward a token to runs, add `run: { machine: { provider }, forwardEnv: ["NPM_TOKEN"] }` alongside `check`. This does not sign in an interactive T3 server.
+
 ## Limits
 
 - **Free tier:** 1 machine (4 vCPU / 8 GiB / 20 GiB disk), 5 snapshots, 100 GiB egress a month; fixed 30-minute idle pause; 120 to 480 minutes max runtime with cooldown.

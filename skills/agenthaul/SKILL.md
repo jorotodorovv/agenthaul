@@ -14,6 +14,13 @@ Use the connected MCP tools or the project's CLI installation. For a global inst
 - Parallel runs queue for a shared machine. "Waiting for machine ...: N run(s) ahead" is normal; do not retry or cancel.
 - `agenthaul run -- <command>` runs anything else remotely. Add `--artifact 'glob'` to copy outputs back.
 
+## T3 on Instabox
+
+- Use the [T3 on Instabox config](https://github.com/jorotodorovv/agenthaul/blob/main/docs/providers/instabox.mdx#t3-on-instabox) with local `INSTABOX_API_KEY`. Choose `instabox({ template: "t3os" })` on Free or `"t3"` for a prestarted T3 server. Free has one machine slot.
+- For local agents use an ephemeral `check.machine` and call `agenthaul_run({ command: "uname -s > kernel.txt", artifacts: ["kernel.txt"] })`. It syncs the workspace, returns artifacts and deletes the box.
+- For remote threads use the example’s custom `agenthaul_tool_t3box({})` once. Save its ID, clone the repo over Instabox SSH and start T3 on loopback port 3774 if needed. Tunnel with `instabox port-forward "$BOX" 3774` and connect locally at `http://127.0.0.1:3774`. Keep pairing tokens private. Save work and remove the box before its two-hour expiry.
+- Snapshot only clean, signed-out workspaces with `instabox snapshot save "$BOX" --name t3-dev-v1`. Restore with the `sn_...` ID as `template` or ephemeral `from`. Allowlist secrets separately in `check.forwardEnv` and `run.forwardEnv`.
+
 ## Phone
 
 Prefer the atomic `phone verify` flow whenever you want to boot a phone, run `phone.prepare` + Maestro + `logcat --fail-on`, optionally publish screenshots, and guarantee VM deletion on every exit path:
