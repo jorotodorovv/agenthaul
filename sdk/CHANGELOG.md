@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.3](https://github.com/jorotodorovv/agenthaul/compare/sdk-v0.1.2...sdk-v0.1.3) (2026-12-27)
+
+
+### Features
+
+* **phone:** adapt Android Quick Boot to snapshot read speed ([612b7c3](https://github.com/jorotodorovv/agenthaul/commit/612b7c3297c28dc3a42f70f3c9b0fecbe6ce1b8b))
+* **phone:** adapt Android Quick Boot to snapshot read speed ([e116c51](https://github.com/jorotodorovv/agenthaul/commit/e116c51157ac53850fbc1d0ca619fb53b7996f75))
+
 ## [0.1.2](https://github.com/jorotodorovv/agenthaul/compare/sdk-v0.1.1...sdk-v0.1.2) (2026-12-24)
 
 
