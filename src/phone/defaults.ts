@@ -1,5 +1,6 @@
 import { quote } from "./host.js";
 import type { PhoneConfig } from "./config.js";
+import { DEFAULT_QUICK_BOOT_MIN_THROUGHPUT_MBPS, DEFAULT_QUICK_BOOT_TIMEOUT_SECONDS } from "./android/storage.js";
 
 export function phoneDefaults(config: PhoneConfig) {
   return {
@@ -7,7 +8,11 @@ export function phoneDefaults(config: PhoneConfig) {
     sdk: config.sdkDir ?? "/home/ubuntu/Android/Sdk",
     user: config.user ?? "ubuntu",
     quickBoot: config.quickBoot === false ? (false as const) : (config.quickBoot ?? "ready"),
-    quickBootTimeoutSeconds: config.quickBootTimeoutSeconds ?? 20,
+    quickBootTimeoutSeconds: config.quickBootTimeoutSeconds ?? DEFAULT_QUICK_BOOT_TIMEOUT_SECONDS,
+    quickBootMinThroughputMBps:
+      config.quickBootMinThroughputMBps === false
+        ? (false as const)
+        : (config.quickBootMinThroughputMBps ?? DEFAULT_QUICK_BOOT_MIN_THROUGHPUT_MBPS),
     bootTimeoutSeconds: config.bootTimeoutSeconds ?? 300,
   };
 }

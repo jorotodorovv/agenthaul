@@ -96,6 +96,8 @@ export interface PhoneBootOptions {
   snapshotId?: string;
   /** Snapshot slug behind this VM's image, used for automatic quarantine tracking. */
   snapshotSlug?: string;
+  /** Optional VM creation latency in milliseconds, used as a secondary cold-storage hint when the disk probe is unavailable. */
+  vmCreateMs?: number;
 }
 
 export interface PhoneHealthResult {

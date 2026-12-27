@@ -142,7 +142,8 @@ describe("Phone.boot and Quick Boot", () => {
     const fake = fakePhoneProvider();
     expect(phoneDefaults({ machine: { provider: fake.provider } })).toMatchObject({
       quickBoot: "ready",
-      quickBootTimeoutSeconds: 20,
+      quickBootTimeoutSeconds: 60,
+      quickBootMinThroughputMBps: 64,
       bootTimeoutSeconds: 300,
     });
     expect(
@@ -150,11 +151,13 @@ describe("Phone.boot and Quick Boot", () => {
         machine: { provider: fake.provider },
         quickBoot: false,
         quickBootTimeoutSeconds: 30,
+        quickBootMinThroughputMBps: false,
         bootTimeoutSeconds: 420,
       }),
     ).toMatchObject({
       quickBoot: false,
       quickBootTimeoutSeconds: 30,
+      quickBootMinThroughputMBps: false,
       bootTimeoutSeconds: 420,
     });
 
@@ -165,12 +168,50 @@ describe("Phone.boot and Quick Boot", () => {
             machine: { provider: fake.provider, from: "snap", lifetimeMinutes: 30 },
             quickBoot: false,
             quickBootTimeoutSeconds: 30,
+            quickBootMinThroughputMBps: 80,
             bootTimeoutSeconds: 420,
+            image: { snapshot: "my-snap", label: () => "v1", ramMb: 3072 },
           },
         },
         "test.ts",
       ),
     ).not.toThrow();
+
+    expect(() =>
+      validateConfig(
+        {
+          phone: {
+            machine: { provider: fake.provider, from: "snap", lifetimeMinutes: 30 },
+            quickBootMinThroughputMBps: false,
+          },
+        },
+        "test.ts",
+      ),
+    ).not.toThrow();
+
+    expect(() =>
+      validateConfig(
+        {
+          phone: {
+            machine: { provider: fake.provider, from: "snap", lifetimeMinutes: 30 },
+            quickBootMinThroughputMBps: 0,
+          },
+        },
+        "test.ts",
+      ),
+    ).toThrow(/Invalid test\.ts: phone\.quickBootMinThroughputMBps/);
+
+    expect(() =>
+      validateConfig(
+        {
+          phone: {
+            machine: { provider: fake.provider, from: "snap", lifetimeMinutes: 30 },
+            image: { snapshot: "my-snap", label: () => "v1", ramMb: 512 },
+          },
+        },
+        "test.ts",
+      ),
+    ).toThrow(/Invalid test\.ts: phone\.image\.ramMb/);
 
     expect(() =>
       validateConfig(
