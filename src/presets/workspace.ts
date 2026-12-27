@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { sleepAbortable, throwIfAborted } from "../core/abort.js";
 import type { PersistentSpec } from "../core/machine.js";
-import type { MachineInfo, Provider } from "../core/provider.js";
+import type { MachineInfo, MachineState, Provider } from "../core/provider.js";
 import {
   SUSPEND_RESERVATION_SECONDS,
   clearSuspendScript,
@@ -168,45 +168,83 @@ bash -eo pipefail -c ${quote(config.idleCheck ?? "echo idle")}`;
     if (reserving) {
       if (status === "idle" && token !== undefined) {
         options?.onSuspendSubmitted?.(id);
+        const heartbeatController = new AbortController();
         let heartbeatStopped = false;
-        let inflightRenew: Promise<void> | undefined;
-        const renewIntervalMs = Math.max(200, Math.floor(((reservationSeconds - 1) * 1000) / 3));
-        const renewTimeoutMs = Math.min(10_000, Math.max(1_000, Math.floor((reservationSeconds * 1000) / 2)));
+        let inflightTick: Promise<void> | undefined;
+        let lookupInflight: Promise<MachineState | undefined> | undefined;
+        let lookupStalled = false;
+        const minLifetimeMs = (reservationSeconds - 1) * 1000;
+        const renewIntervalMs = Math.max(200, Math.floor(minLifetimeMs / 4));
+        const lookupTimeoutMs = Math.min(5_000, Math.max(100, Math.floor(minLifetimeMs / 4)));
+        const renewTimeoutMs = Math.min(10_000, Math.max(1_000, Math.floor(minLifetimeMs / 2)));
         const renewScript = renewSuspendScript(MACHINE_QUEUE, token, reservationSeconds);
-        let timer: ReturnType<typeof setInterval> | undefined = setInterval(() => {
-          if (heartbeatStopped || inflightRenew) return;
-          inflightRenew = (async () => {
-            const state = await provider.lookup({ id }).then(m => m.state, () => undefined);
-            if (heartbeatStopped || state !== "running") {
-              if (state !== undefined && state !== "running") {
-                heartbeatStopped = true;
-                if (timer !== undefined) {
-                  clearInterval(timer);
-                  timer = undefined;
-                }
-              }
-              return;
-            }
-            const r = await provider.exec(id, renewScript, { timeoutMs: renewTimeoutMs }).catch(() => undefined);
-            if (r && r.code === 0 && r.stdout.trim() === "lost") {
-              heartbeatStopped = true;
-              if (timer !== undefined) {
-                clearInterval(timer);
-                timer = undefined;
-              }
-            }
-          })().finally(() => {
-            inflightRenew = undefined;
-          });
-        }, renewIntervalMs);
-        timer.unref();
-        const stopHeartbeat = async () => {
+        let timer: ReturnType<typeof setInterval> | undefined;
+        const cancelHeartbeat = () => {
           heartbeatStopped = true;
           if (timer !== undefined) {
             clearInterval(timer);
             timer = undefined;
           }
-          await inflightRenew?.catch(() => undefined);
+          if (!heartbeatController.signal.aborted) heartbeatController.abort();
+        };
+        timer = setInterval(() => {
+          if (heartbeatStopped || inflightTick) return;
+          inflightTick = (async () => {
+            if (!lookupInflight) {
+              lookupStalled = false;
+              const pending = provider
+                .lookup({ id })
+                .then(
+                  m => {
+                    if (m.state !== "running") cancelHeartbeat();
+                    return m.state;
+                  },
+                  () => undefined,
+                )
+                .finally(() => {
+                  if (lookupInflight === pending) {
+                    lookupInflight = undefined;
+                    lookupStalled = false;
+                  }
+                });
+              lookupInflight = pending;
+            }
+            if (!lookupStalled && lookupInflight) {
+              const timedOut = Symbol("timeout");
+              let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+              let finishTimeout!: () => void;
+              const timeoutPromise = new Promise<typeof timedOut>(resolve => {
+                finishTimeout = () => resolve(timedOut);
+                timeoutTimer = setTimeout(finishTimeout, lookupTimeoutMs);
+                timeoutTimer.unref();
+                heartbeatController.signal.addEventListener("abort", finishTimeout, { once: true });
+              });
+              let state: MachineState | undefined | typeof timedOut;
+              try {
+                state = await Promise.race([lookupInflight, timeoutPromise]);
+              } finally {
+                if (timeoutTimer !== undefined) clearTimeout(timeoutTimer);
+                heartbeatController.signal.removeEventListener("abort", finishTimeout);
+              }
+              if (heartbeatStopped) return;
+              if (state === timedOut) {
+                lookupStalled = true;
+              } else if (state !== undefined && state !== "running") {
+                cancelHeartbeat();
+                return;
+              }
+            }
+            if (heartbeatStopped) return;
+            const r = await provider.exec(id, renewScript, { timeoutMs: renewTimeoutMs }).catch(() => undefined);
+            if (r && r.code === 0 && r.stdout.trim() === "lost") cancelHeartbeat();
+          })().finally(() => {
+            inflightTick = undefined;
+          });
+        }, renewIntervalMs);
+        timer.unref();
+        const stopHeartbeat = async () => {
+          cancelHeartbeat();
+          await inflightTick?.catch(() => undefined);
         };
         try {
           await provider.suspend(id);

@@ -344,6 +344,71 @@ test("suspension reservation heartbeat keeps an in-flight suspend protected past
   }
 });
 
+test("delayed heartbeat lookup beyond reservation TTL still keeps in-flight suspend protected", async () => {
+  const { config, home, provider, calls, getState, setState } = fixture("running");
+  let suspendInFlight = false;
+  let releaseDelayedLookup!: () => void;
+  let delayedLookupStarted!: () => void;
+  const lookupStarted = new Promise<void>(r => { delayedLookupStarted = r; });
+  provider.lookup = async () => {
+    // Stall the suspending host's heartbeat lookup well past the 2-second reservation TTL.
+    if (suspendInFlight) {
+      delayedLookupStarted();
+      await new Promise<void>(r => { releaseDelayedLookup = r; });
+    }
+    return { id: "local", state: getState() };
+  };
+
+  // A separate host's provider sees the same VM filesystem and state without suffering the lookup stall.
+  const remoteProvider = localProvider(home);
+  remoteProvider.lookup = async () => ({ id: "local", state: getState() });
+  remoteProvider.wake = async id => { calls.push("wake " + id); setState("running"); };
+
+  let finishSuspend!: () => void;
+  let suspendEntered!: () => void;
+  const entered = new Promise<void>(r => { suspendEntered = r; });
+  provider.suspend = async id => {
+    calls.push("suspend " + id);
+    suspendInFlight = true;
+    suspendEntered();
+    await new Promise<void>(r => { finishSuspend = r; });
+    suspendInFlight = false;
+    setState("paused");
+  };
+
+  const suspendPromise = workspace({ machine: config.machine }, "suspend", undefined, undefined, {
+    reservationSeconds: 2,
+  });
+  await entered;
+
+  let acquired = false;
+  const leasePromise = takeLease(new Machine(remoteProvider, "local", false), MACHINE_QUEUE, {
+    leaseMinutes: 5,
+    pollMs: 50,
+  }).then(lease => {
+    acquired = true;
+    return lease;
+  });
+
+  // Confirm the heartbeat lookup actually stalled, then wait 2.5s (> 2s reservation TTL) while it stays stalled.
+  await lookupStarted;
+  await Bun.sleep(2_500);
+  expect(acquired).toBe(false);
+
+  // Suspension finishes while the stalled lookup is STILL unresolved; workspace suspend must not hang on it.
+  finishSuspend();
+  expect((await suspendPromise).state).toBe("paused");
+  releaseDelayedLookup();
+
+  const lease = await leasePromise;
+  try {
+    expect(acquired).toBe(true);
+    expect(calls).toEqual(["suspend local", "wake local"]);
+  } finally {
+    await lease.release();
+  }
+});
+
 test("cross-host wake race: workspace up preserves an unknown remote suspension reservation written right after wake", async () => {
   const { config, home, provider, calls, setState } = fixture("paused");
   const dir = join(home, ".agenthaul/lease/machine");

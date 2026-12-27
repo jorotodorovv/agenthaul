@@ -14,8 +14,8 @@ import type { Machine } from "./machine.js";
  */
 export const STALE_TICKET_SECONDS = 90;
 export const STALE_LEASE_SECONDS = 90;
-/** Short heartbeat TTL for suspension reservations, renewed while the VM stays running during suspend. */
-export const SUSPEND_RESERVATION_SECONDS = 30;
+/** Heartbeat TTL for suspension reservations, renewed while suspension is in flight. */
+export const SUSPEND_RESERVATION_SECONDS = 90;
 
 const MAX_COMPLETED_SUSPEND_TOKENS = 100;
 const completedSuspendTokens = new Set<string>();
