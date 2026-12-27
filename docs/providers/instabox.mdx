@@ -26,6 +26,98 @@ export default defineConfig({
 | `baseUrl` | API base URL. Defaults to `INSTABOX_API_URL`, else `https://api.instabox.sh`. |
 | `template` | Template for new machines when a spec gives no `from`: a snapshot id (`sn_...`) or a template id. |
 
+## T3 on Instabox
+
+Run `bun add -d agenthaul` in your repo and export `INSTABOX_API_KEY` locally using a [workspace API key](https://instabox.sh/docs/api-keys). Keep the key out of the VM. Choose `t3os` for the free plan or `t3` for the [template](https://instabox.sh/docs/templates) with T3 Code already serving on port 3774.
+
+```ts agenthaul.config.ts
+import { defineConfig, defineTool } from "agenthaul";
+import { instabox } from "agenthaul/instabox";
+
+const provider = instabox({ template: "t3os" });
+export default defineConfig({
+  check: {
+    machine: { provider, lifetimeMinutes: 30 },
+    steps: { smoke: "pwd && uname -s" },
+  },
+  tools: {
+    t3box: defineTool({
+      description: "Create a T3 workspace that expires after two hours",
+      run: async () => ({
+        id: await provider.create({ labels: {}, lifetimeMinutes: 120 }),
+      }),
+    }),
+  },
+});
+```
+
+### Keep agents local
+
+Run `bunx agenthaul check smoke` to test provisioning. For T3, register `bunx agenthaul mcp` as a stdio server in the repo with the key in its environment (see [MCP setup](/docs/mcp)). Ask the agent to call:
+
+```js
+agenthaul_run({ command: "uname -s > kernel.txt", artifacts: ["kernel.txt"] })
+```
+
+Each call leases a fresh box, syncs the working tree, runs there and deletes the box after copying requested files back. Check for `Linux` in `agenthaul-artifacts/kernel.txt`. Use `agenthaul_publish` separately if you want to share the file. On Free, finish this run before creating a workspace.
+
+### Run agents on the box
+
+Run `bunx agenthaul tool t3box` once (MCP `agenthaul_tool_t3box({})`). Save the returned ID as `BOX`. This tool creates a separate workspace without syncing your checkout. It survives the tool call. Use the Instabox CLI with the same key:
+
+```sh
+export BOX='replace-with-returned-id'
+npx instabox@latest ssh "$BOX"
+```
+
+On the box, clone your repo and enter it. If nothing listens on 3774, run `npx t3@latest --no-browser --host 127.0.0.1 --port 3774` there (requires Node and npm). Keep that shell open. For an existing server, use `t3 pair` as the server user if pairing is required. Keep pairing credentials private.
+
+In another local terminal, leave `npx instabox@latest port-forward "$BOX" 3774` running. Open `http://127.0.0.1:3774` in your browser and complete pairing if prompted. Open the remote checkout in T3 and authenticate your agent there. Threads and worktrees now live on the box. No public port is needed.
+
+Save your work before the two-hour deletion deadline. Stop the tunnel and run `npx instabox@latest rm "$BOX"` when done. To reuse an existing box for checks, replace the entire machine spec with `machine: { provider, persistent: { id: "YOUR_BOX_ID" } }`. This attaches and wakes only, and cannot extend a deletion deadline. Keep interactive work outside the check sync directory.
+
+### Suspend a persistent T3 workspace
+
+An open T3 client can keep a VM active through background traffic. For a reusable workspace, create a dedicated machine once with `npx instabox@latest create --name dev-box --template t3os`. The two-hour box above still expires even when paused. On Free, remove it before provisioning a replacement.
+
+Install T3 on the VM with `npm install -g t3` if needed. Run `t3 serve --host 127.0.0.1 --port 3774` under a service or in a detached session, clone the repo and open it as a T3 project. Configure the local agenthaul MCP server to manage that existing VM.
+
+```ts agenthaul.config.ts
+import { defineConfig } from "agenthaul";
+import { instabox } from "agenthaul/instabox";
+
+export default defineConfig({
+  workspace: {
+    machine: { provider: instabox(), persistent: { name: "dev-box" } },
+  },
+});
+```
+
+Let the local T3 orchestrator decide when work is finished. Add the following instructions to the project that delegates work:
+
+1. Call `agenthaul_workspace({ action: "up" })` before delegating. Reopen the private tunnel if needed and start the task in T3.
+2. Wait for every remote thread, child task and background job on the VM to finish. Collect the results. Leave the VM running if a thread needs input, another user is active or any task's state is uncertain.
+3. Call `agenthaul_workspace({ action: "suspend" })` once the VM is free. Agenthaul refuses suspension while its queue has active or waiting work. Use `agenthaul_workspace({ action: "status" })` to confirm the pause without waking the VM.
+
+These calls are explicit. Connecting T3 alone does not install a completion hook. If multiple orchestrators share the VM, configure a [workspace idle check](/docs/configuration#workspace) that covers all of them before enabling automatic suspension.
+
+### Restore a prepared workspace
+
+Start from a separate, clean machine (not the T3 box you used interactively above). Create one and record its returned ID as `CLEAN_BOX`:
+
+```sh
+npx instabox@latest create --name t3-base --template t3os
+export CLEAN_BOX='replace-with-returned-id'
+```
+
+Prepare `"$CLEAN_BOX"` **before signing in** with repos, dependencies, toolchains and non-secret T3 settings. Exclude credentials, auth state, shell history containing secrets and private keys. Save the snapshot in Instabox, record the returned `sn_...` snapshot ID, and remove `"$CLEAN_BOX"` afterward if you do not plan to reuse it:
+
+```sh
+npx instabox@latest snapshot save "$CLEAN_BOX" --name t3-dev-v1
+```
+
+Set `template: "sn_..."` to that ID for both paths, or add `from: "sn_..."` to just the ephemeral check machine to override the template. New boxes restore the prepared disk in seconds without reinstalling everything. Snapshot creation and naming happen in Instabox. Keep secret values in the local environment or ignored `.env.local`. Allowlist names separately in `check.forwardEnv` and `run.forwardEnv`. Runs inherit only the check machine by default. To forward a token to runs, add `run: { machine: { provider }, forwardEnv: ["NPM_TOKEN"] }` alongside `check`. This does not sign in an interactive T3 server.
+
 ## Limits
 
 - **Free tier:** 1 machine (4 vCPU / 8 GiB / 20 GiB disk), 5 snapshots, 100 GiB egress a month; fixed 30-minute idle pause; 120 to 480 minutes max runtime with cooldown.

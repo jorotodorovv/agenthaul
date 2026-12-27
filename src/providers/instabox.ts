@@ -274,6 +274,10 @@ export function instabox(options: InstaboxOptions = {}): Provider {
       if (action) await settle(await json({ method: "POST", path: `${machinePath(id)}/${action}`, idempotent: true }, OperationSchema));
     },
 
+    async suspend(id) {
+      await settle(await json({ method: "POST", path: `${machinePath(id)}/suspend`, idempotent: true }, OperationSchema));
+    },
+
     async exec(id, script, { timeoutMs }): Promise<ExecResult> {
       const stdout: string[] = [];
       const stderr: string[] = [];

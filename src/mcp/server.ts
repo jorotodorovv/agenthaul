@@ -20,6 +20,7 @@ import { probe } from "../core/probe.js";
 import { isNotFound } from "../core/provider.js";
 import { reap } from "../core/reaper.js";
 import { summarizeUsage } from "../core/usage.js";
+import { workspace, workspaceActions } from "../presets/workspace.js";
 import { runCheck } from "../presets/check.js";
 import { claimIdleForRetirement, releaseRetirementClaim, removePooledPhone } from "../phone/index.js";
 import { PhoneTools } from "./phone.js";
@@ -361,6 +362,35 @@ export class McpServer extends SdkServer {
       return { ...(sync && { sync }), ...(config.cache && { cache: config.cache }) };
     };
 
+    const ws = config.workspace;
+    if (ws) {
+      this.#register(
+        "agenthaul_workspace",
+        "Control the persistent workspace. status never wakes it. Use up before delegation. " +
+          (ws.idleCheck
+            ? "suspend checks the queue and idle probe. Use watch with async: true to suspend after sustained idle."
+            : "Only call suspend after confirming all external tasks have finished. Agenthaul checks its own queue."),
+        z.object({ action: z.enum(ws.idleCheck ? workspaceActions : ["status", "up", "suspend"] as const), ...asyncFields }),
+        async ({ action }, { progress, signal, onRemote }) => {
+          let remote: RemoteRun | undefined;
+          try {
+            const info = await workspace(ws, action, signal, message => progress.emit(message), {
+              onSuspendSubmitted: machineId => {
+                remote = { runner: ws.machine.provider.name, id: machineId };
+                onRemote?.(remote);
+              },
+            });
+            return jsonText(info);
+          } catch (error) {
+            if (!remote) throw error;
+            remote.status = "unknown";
+            return jsonText({ ok: false, ...remote, error: errorMessage(error) }, true);
+          }
+        },
+        true,
+      );
+    }
+
     if (config.check) {
       const checkConfig = config.check;
       const checkSchema = z.object({
@@ -462,8 +492,8 @@ export class McpServer extends SdkServer {
         }
       }, true);
     }
-    const hasMachines = Boolean(runMachine || config.phone);
-    if (hasMachines || (ios && process.env.AGENTHAUL_RUN_SCOPE)) {
+    const hasManagedMachines = Boolean(runMachine || config.phone);
+    if (hasManagedMachines || ws || (ios && process.env.AGENTHAUL_RUN_SCOPE)) {
       const jobSchema = z.object({
         action: z.enum(["wait", "cancel", "list"]),
         id: text.exactOptional(),
@@ -630,7 +660,7 @@ export class McpServer extends SdkServer {
       );
     }
 
-    if (hasMachines || (ios && process.env.AGENTHAUL_RUN_SCOPE)) {
+    if (hasManagedMachines || (ios && process.env.AGENTHAUL_RUN_SCOPE)) {
       const reapSchema = z.object({
         dryRun: z.boolean().exactOptional(),
         all: z.boolean().exactOptional(),
@@ -666,7 +696,7 @@ export class McpServer extends SdkServer {
 
     }
 
-    if (hasMachines) {
+    if (runMachine || config.phone) {
       const machines = { check: config.check?.machine, run: runMachine, phone: config.phone?.machine };
       const probeJobs = (["check", "run", "phone"] as const).filter(job => machines[job]);
       this.#register(
@@ -687,7 +717,7 @@ export class McpServer extends SdkServer {
       );
     }
 
-    if (hasMachines || config.usage !== undefined || (ios && process.env.AGENTHAUL_RUN_SCOPE)) {
+    if (hasManagedMachines || config.usage !== undefined || (ios && process.env.AGENTHAUL_RUN_SCOPE)) {
       const usageSchema = z.object({
         month: text.exactOptional(),
         all: z.boolean().exactOptional(),

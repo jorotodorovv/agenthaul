@@ -1,6 +1,6 @@
 ---
 title: "Configuration"
-description: "Every section of agenthaul.config: machines, check, run, phone, ios, sinks, cache, sync, usage, and tools."
+description: "Every section of agenthaul.config: machines, workspace, check, run, phone, ios, sinks, cache, sync, usage, and tools."
 ---
 
 agenthaul reads `agenthaul.config.ts`, `agenthaul.config.mts`, `agenthaul.config.js`, or `agenthaul.config.mjs` in the Git checkout root, `.agenthaul/`, then `tools/agenthaul/`. The first match wins. An explicit `--config <file>` takes precedence. The file must `export default defineConfig({...})`. The config is validated when it loads, and errors name the failing field path.
@@ -9,6 +9,7 @@ agenthaul reads `agenthaul.config.ts`, `agenthaul.config.mts`, `agenthaul.config
 import { defineConfig } from "agenthaul";
 
 export default defineConfig({
+  workspace: { /* persistent machine lifecycle */ },
   check: { /* remote checks */ },
   run: { /* remote commands */ },
   phone: { /* cloud Android phone */ },
@@ -52,6 +53,22 @@ When migrating the examples below, import all built-in provider, runner and sink
 Work that outlasts a provider's per-command limit (Freestyle allows 5 minutes, Instabox 10) runs as a detached job on the machine: agenthaul starts it, then polls for its output, so a 40-minute build or a dropped connection does not kill it.
 
 See [Providers](/docs/providers) for the `provider` value.
+
+## workspace
+
+Use `workspace.machine` with a persistent machine ID or name. `workspace status` reads its state without waking it and `workspace up` resumes it. Suspension requires a provider that supports it, currently Instabox. These commands never provision, sync or delete machines.
+
+By default the caller decides when external work is done and explicitly calls `workspace suspend`. Agenthaul reserves the machine queue, verifies there is no live lease, waiting ticket or active fenced job process group, and keeps new queued runs waiting until the suspension settles (or clears the reservation if suspension fails). It cannot infer whether other external processes on the VM are busy.
+
+For automatic suspension, configure a trusted remote Bash command as `workspace.idleCheck`. It must exit successfully and print exactly `idle` or `busy`. A failure, timeout or unexpected response prevents suspension. This check also applies to explicit `suspend` requests.
+
+| Field | Description |
+| --- | --- |
+| `idleCheck` | Optional remote probe covering all workloads on the machine. Required for `watch`. |
+| `idleSeconds` | Seconds of consecutive idle observations before `watch` suspends once. Defaults to 120. |
+| `timeoutMinutes` | Stop watching without suspending after this many minutes. Defaults to 120. |
+
+Start `agenthaul workspace watch` after dispatching work, or call `agenthaul_workspace({ action: "watch", async: true })` and keep the MCP server running. Busy samples reset the timer. Cancel with Ctrl-C or `agenthaul_job` before reusing the machine interactively; if suspension was already submitted to the provider when cancellation arrives, MCP preserves the provider outcome instead of reporting a local cancellation. Checks cannot see external work started after the final sample.
 
 ## check
 

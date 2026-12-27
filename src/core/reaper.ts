@@ -28,6 +28,8 @@ export interface ReapOptions {
   now?: Date;
   /** Optional usage ledger path override for recording reaped machine lifetimes. */
   ledgerPath?: string;
+  /** Additional persistent specs protected from deletion without adding their providers to the sweep. */
+  protect?: readonly PersistentSpec[];
 }
 
 export interface ReapMachine {
@@ -69,7 +71,7 @@ export interface ReapResult {
   dryRun: boolean;
 }
 
-/** Collect every configured machine spec from `check`, `run`, and `phone`. */
+/** Collect configured check, run, and phone machine specs for provider sweeps. */
 export function specsFromConfig(config: AgenthaulConfig): MachineSpec[] {
   return [config.check?.machine, config.run?.machine, config.phone?.machine].filter((s): s is MachineSpec => s !== undefined);
 }
@@ -137,7 +139,7 @@ export async function reapSpecs(specs: readonly MachineSpec[], options: ReapOpti
     }
     set.add(value);
   };
-  for (const spec of specs) {
+  for (const spec of [...specs, ...(options.protect ?? [])]) {
     if (!isPersistent(spec)) continue;
     const pName = spec.provider.name;
     const list = persistentByProvider.get(pName) ?? [];
@@ -309,8 +311,10 @@ export async function reapSpecs(specs: readonly MachineSpec[], options: ReapOpti
 /** Reap expired (or with `all: true`, all non-persistent) agenthaul machines across a config. */
 export async function reap(config: AgenthaulConfig, options: ReapOptions = {}): Promise<ReapResult> {
   const ledgerPath = options.ledgerPath ?? scopedLedgerPath() ?? config.usage?.ledgerPath;
+  const protect = [...(options.protect ?? []), ...(config.workspace ? [config.workspace.machine] : [])];
   return reapSpecs(specsFromConfig(config), {
     ...options,
+    ...(protect.length ? { protect } : {}),
     ...(ledgerPath !== undefined ? { ledgerPath } : {}),
   });
 }

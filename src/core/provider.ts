@@ -87,6 +87,8 @@ export interface Provider {
   lookup(ref: { id?: string; name?: string }): Promise<MachineInfo>;
   /** Make a paused or stopped machine run again. */
   wake(id: string): Promise<void>;
+  /** Pause a running machine while preserving its processes, when supported. */
+  suspend?(id: string): Promise<void>;
   /** Run a bash script. A non-zero exit is a result, not an error; transport failures throw. */
   exec(id: string, script: string, options: { timeoutMs: number }): Promise<ExecResult>;
   write(id: string, path: string, data: Uint8Array): Promise<void>;

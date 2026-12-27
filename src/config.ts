@@ -3,6 +3,7 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { z } from "zod";
 import { resolveSdk } from "./resolve-sdk.js";
+import type { WorkspaceConfig } from "./presets/workspace.js";
 import type { MachineSpec } from "./core/machine.js";
 import type { BatchRunner } from "./core/runner.js";
 import type { SyncOptions } from "./core/sync.js";
@@ -134,6 +135,7 @@ export async function runCustomTool(tool: CustomToolConfig, rawInput: unknown, c
 }
 
 export interface AgenthaulConfig {
+  workspace?: WorkspaceConfig;
   check?: CheckConfig;
   /** Machine for `agenthaul run`. Default: the check machine. */
   run?: RunConfig;
@@ -269,6 +271,12 @@ const SecretScanConfigSchema = z.union([
 ]);
 
 const AgenthaulConfigSchema = z.object({
+  workspace: z.object({
+    machine: PersistentSpecSchema,
+    idleCheck: z.string().trim().min(1).optional(),
+    idleSeconds: z.number().int().positive().optional(),
+    timeoutMinutes: z.number().positive().optional(),
+  }).optional(),
   check: z
     .object({
       machine: MachineSpecSchema,

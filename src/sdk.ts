@@ -62,6 +62,9 @@ export function defineTool(tool: CustomToolConfig): CustomToolConfig {
 }
 
 export interface AgenthaulConfig extends Pick<Runtime.AgenthaulConfig, "sync" | "usage" | "cache"> {
+  workspace?: Omit<NonNullable<Runtime.AgenthaulConfig["workspace"]>, "machine"> & {
+    machine: Omit<PersistentSpec, "provider"> & { provider: Provider };
+  };
   check?: CheckConfig;
   run?: RunConfig;
   phone?: PhoneConfig;

@@ -90,6 +90,8 @@ export interface MachineSessionOptions {
   startedAt?: Date;
   /** True when obtained via `attach()` rather than `acquire()`. */
   attached?: boolean;
+  /** True when `acquire()` woke this persistent machine from a paused/stopped state. */
+  woke?: boolean;
   /** Optional usage ledger file override. */
   ledgerPath?: string;
   /** Optional clock for deterministic tests. */
@@ -118,6 +120,7 @@ export class Machine {
   readonly #attached: boolean;
   readonly #ledgerPath: string | undefined;
   readonly #now: () => Date;
+  readonly woke: boolean;
   #ended = false;
 
   constructor(
@@ -135,6 +138,7 @@ export class Machine {
     this.#startedAt = session.startedAt ?? this.#now();
     this.#attached = session.attached === true;
     this.#ledgerPath = session.ledgerPath;
+    this.woke = session.woke === true;
   }
 
   /** Timestamp when this machine acquisition started. */
@@ -441,7 +445,8 @@ export async function acquire(spec: MachineSpec, purpose: string, options: Acqui
     ...(id !== undefined ? { id } : {}),
     ...(name !== undefined ? { name } : {}),
   });
-  if (info.state !== "running") {
+  const woke = info.state !== "running";
+  if (woke) {
     log(`Waking ${provider.name} machine ${name ?? info.id}...`);
     await provider.wake(info.id);
   }
@@ -450,6 +455,7 @@ export async function acquire(spec: MachineSpec, purpose: string, options: Acqui
     purpose,
     mode: "persistent",
     startedAt,
+    woke,
     ...(options.ledgerPath !== undefined ? { ledgerPath: options.ledgerPath } : {}),
     ...(options.now !== undefined ? { now: options.now } : {}),
   });
