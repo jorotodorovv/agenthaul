@@ -14,7 +14,7 @@ const columns = [
   col.accessor((r) => r.tool.replace(/^agenthaul_/, ""), { id: "tool", header: "Tool" }),
   col.accessor("status", { id: "status", header: "Status" }),
   col.accessor((r) => r.provider || "—", { id: "provider", header: "Provider" }),
-  col.accessor((r) => (r.root ? `${r.branch || r.sha.slice(0, 7)} · ${r.root}` : "Legacy · checkout unknown"), {
+  col.accessor((r) => (r.root ? `${r.branch || r.sha.slice(0, 7)} · ${r.root}` : "—"), {
     id: "worktree",
     header: "Branch / worktree",
   }),
@@ -116,7 +116,7 @@ export function RunsTable({
                   </td>
                   <td class={r.status}>{r.status}</td>
                   <td>{r.provider || "—"}</td>
-                  <td>{r.root ? `${r.branch || r.sha.slice(0, 7)} · ${r.root}` : "Legacy · checkout unknown"}</td>
+                  <td>{r.root ? `${r.branch || r.sha.slice(0, 7)} · ${r.root}` : "—"}</td>
                   <td>{new Date(r.started).toLocaleString()}</td>
                   <td>{(((r.ended || Date.now()) - r.started) / 1000).toFixed(1)}s</td>
                   <td>
