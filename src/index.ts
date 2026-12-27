@@ -1,6 +1,7 @@
 export { defineConfig, defineTool, loadConfig, makeCtx, runCustomTool, validateConfig } from "./config.js";
 export type { AgenthaulConfig, CheckConfig, CustomToolConfig, IosConfig, PhoneConfig, RunConfig, Ctx } from "./config.js";
 
+export { workspace, type WorkspaceConfig, type WorkspaceOptions } from "./presets/workspace.js";
 export { acquire, attach, ephemeralLabels, AGENTHAUL_LABEL, CREATED_AT_LABEL, EXPIRES_AT_LABEL, LIFETIME_MINUTES_LABEL, Machine } from "./core/machine.js";
 export type {
   MachineSpec,

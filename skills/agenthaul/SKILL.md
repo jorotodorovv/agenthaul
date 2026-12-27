@@ -14,6 +14,13 @@ Use the connected MCP tools or the project's CLI installation. For a global inst
 - Parallel runs queue for a shared machine. "Waiting for machine ...: N run(s) ahead" is normal; do not retry or cancel.
 - `agenthaul run -- <command>` runs anything else remotely. Add `--artifact 'glob'` to copy outputs back.
 
+## Persistent workspaces
+
+- If the project configures a `workspace`, use `agenthaul_workspace({ action: "status" })` to inspect it without waking it. Use `up` to resume it before starting work.
+- When you control all work on the VM, wait for every delegated task and background job to finish before calling `agenthaul_workspace({ action: "suspend" })`. Leave the VM running if another session may still need it. Agenthaul checks its own queue and any configured idle probe.
+- If the project provides an `idleCheck` that covers all work, you can instead start `agenthaul_workspace({ action: "watch", async: true })` once after dispatch. Keep MCP running and use `agenthaul_job` to wait or cancel. Cancel before interactive reuse.
+- CLI equivalents are `agenthaul workspace status`, `up`, `suspend` and, with an idle probe, `watch`.
+
 ## Phone
 
 Prefer the atomic `phone verify` flow whenever you want to boot a phone, run `phone.prepare` + Maestro + `logcat --fail-on`, optionally publish screenshots, and guarantee VM deletion on every exit path:

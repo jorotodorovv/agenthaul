@@ -47,6 +47,16 @@ function sse(frames: [string, unknown][], chunk = 7): Response {
 }
 
 describe("instabox provider", () => {
+  test("suspend waits for the operation and uses an idempotency key", async () => {
+    const { provider, calls } = fakeInstabox({
+      "POST /v1/machines/m1/suspend": () => json({ id: "op1", machineId: "m1", state: "pending" }),
+      "GET /v1/operations/op1": () => json({ id: "op1", machineId: "m1", state: "succeeded" }),
+    });
+    await provider.suspend!("m1");
+    expect(calls[0]!.headers.get("Idempotency-Key")).toBeTruthy();
+    expect(calls).toHaveLength(2);
+  });
+
   test("exec streams SSE into stdout, stderr and the exit code", async () => {
     const { provider, calls } = fakeInstabox({
       "POST /v1/machines/m1/exec": () =>

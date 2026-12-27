@@ -14,7 +14,7 @@ RESET_AVD="${RESET_AVD:-0}"
 SDK="${HOME}/Android/Sdk"
 IMAGE="${ANDROID_SYSTEM_IMAGE:-system-images;android-35;google_apis;x86_64}"
 DEVICE="${ANDROID_DEVICE:-pixel_7}"
-ANDROID_RAM_MB="${ANDROID_RAM_MB:-3072}"
+ANDROID_RAM_MB="${ANDROID_RAM_MB:-2048}"
 ANDROID_CORES="${ANDROID_CORES:-2}"
 CMDLINE_TOOLS_URL="${CMDLINE_TOOLS_URL:-https://dl.google.com/android/repository/commandlinetools-linux-13114758_latest.zip}"
 
@@ -92,6 +92,15 @@ sed -i -E '/^hw\.(ramSize|cpu\.ncore|keyboard|gpu\.enabled|gpu\.mode|camera\.bac
 # Keep guest cores/RAM below host totals (4 vCPU / 8 GiB on Freestyle) to avoid nested-KVM CPU starvation.
 printf 'hw.ramSize = %s\nhw.cpu.ncore = %s\nhw.keyboard = yes\nhw.gpu.enabled = yes\nhw.gpu.mode = swangle_indirect\nhw.camera.back = none\nhw.camera.front = none\n' \
   "${ANDROID_RAM_MB}" "${ANDROID_CORES}" >> "${config}"
+
+# Disable file-backed Quick Boot mmap on Linux so snapshot loads stream sequentially instead of
+# triggering random 4 KiB page faults over copy-on-write / remote snapshot storage.
+# (Emulator 36+ disables this by default on Linux; setting it explicitly keeps older emulators consistent.)
+mkdir -p "${HOME}/.android"
+adv_features="${HOME}/.android/advancedFeatures.ini"
+touch "${adv_features}"
+sed -i -E '/^[[:space:]]*QuickbootFileBacked[[:space:]]*=/d' "${adv_features}"
+printf 'QuickbootFileBacked = off\n' >> "${adv_features}"
 
 adb="${SDK}/platform-tools/adb"
 avd_dir="${HOME}/.android/avd/${AVD}.avd"
@@ -224,9 +233,24 @@ PY
   echo "Verified Expo Go SDK ${EXPO_SDK_MAJOR} (${apk_ver:-unknown}) and cached APK at ${apk_final}."
 fi
 
-# Flush guest /data before taking the Quick Boot snapshot so disk state and RAM state agree.
+# Flush guest /data and drop clean guest page caches (where supported on google_apis/userdebug images)
+# before taking the Quick Boot snapshot so disk state and RAM state agree and APK install/dexopt caches
+# do not bloat ram.bin.
 "${adb}" shell sync || true
 sleep 5
+"${adb}" shell sync || true
+if ! "${adb}" shell "su 0 sh -c 'sync; echo 3 > /proc/sys/vm/drop_caches'" >/dev/null 2>&1; then
+  root_out="$("${adb}" root 2>&1 || true)"
+  if ! printf '%s' "${root_out}" | grep -qi 'cannot run as root'; then
+    sleep 1
+    if timeout 30 "${adb}" wait-for-device >/dev/null 2>&1; then
+      "${adb}" shell "sync; echo 3 > /proc/sys/vm/drop_caches" >/dev/null 2>&1 || true
+      "${adb}" unroot >/dev/null 2>&1 || true
+      sleep 1
+      timeout 30 "${adb}" wait-for-device >/dev/null 2>&1 || true
+    fi
+  fi
+fi
 "${adb}" shell sync || true
 
 if [ -n "${QUICK_BOOT_SNAPSHOT}" ]; then

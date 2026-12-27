@@ -459,10 +459,7 @@ export function App() {
             </section>
             <section>
               <h2>Runs</h2>
-              <small id="archive">
-                {filteredRuns.length} matching runs
-                {data.runs.some((r) => !r.root) ? " · Older records have no checkout attribution." : ""}
-              </small>
+              <small id="archive">{filteredRuns.length} matching runs</small>
               <div class="bar" id="filters">
                 <input
                   id="find"
@@ -518,12 +515,10 @@ export function App() {
             {selectedRun && (
               <section id="detail" ref={detailRef}>
                 <h2 id="title">
-                  {selectedRun.tool} · {selectedRun.root || "Legacy session"}
+                  {selectedRun.tool}
+                  {selectedRun.root ? ` · ${selectedRun.root}` : ""}
                 </h2>
                 <div id="steps" class="bar">
-                  {!selectedRun.root && selectedRun.details?.association && (
-                    <small>{selectedRun.details.association}</small>
-                  )}
                   {selectedRun.stages
                     .filter((s) => s.durationMs != null && !selectedRun.details?.steps)
                     .map((stage) => (

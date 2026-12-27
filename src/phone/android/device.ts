@@ -79,6 +79,7 @@ export class Phone implements MobileDevice {
     await this.machine.sh(
       `a=${quote(this.adb)}
 avd_dir=${avdDirExpr}
+sudo -n pkill -TERM -f '[a]genthaul-ram-prewarm' >/dev/null 2>&1 || pkill -TERM -f '[a]genthaul-ram-prewarm' >/dev/null 2>&1 || true
 sudo -n systemctl stop agenthaul-emulator >/dev/null 2>&1 || true
 sudo -n pkill -TERM -f '[q]emu-system' >/dev/null 2>&1 || pkill -TERM -f '[q]emu-system' >/dev/null 2>&1 || true
 end=$((SECONDS + 4))

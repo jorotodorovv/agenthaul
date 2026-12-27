@@ -226,6 +226,7 @@ async function validateCapturedSnapshot(
   onMachine?: (machine: Machine) => void,
 ): Promise<void> {
   throwIfAborted(signal);
+  const vmCreateStart = performance.now();
   const machine = await raceResource(
     acquire(
       {
@@ -238,11 +239,12 @@ async function validateCapturedSnapshot(
     signal,
     (m) => m.destroy(),
   );
+  const vmCreateMs = Math.round(performance.now() - vmCreateStart);
   onMachine?.(machine);
   const phone = new Phone(machine, config, ctx);
   try {
     log(`Validating named snapshot ${snapshotId} on a fresh VM...`);
-    await phone.boot(signal, quickBoot !== false ? { skipColdFallback: true } : { skipQuickBoot: true });
+    await phone.boot(signal, quickBoot !== false ? { skipColdFallback: true, vmCreateMs } : { skipQuickBoot: true, vmCreateMs });
     const health = await raceAbort(phone.healthCheck(), signal);
     if (!health.ok) {
       throw new Error(`Snapshot health check failed: ${health.reason ?? "unhealthy"}`);
@@ -343,6 +345,10 @@ export async function createNamedSnapshot(
     metadata = await raceAbort(collectDeviceMetadata(phone), signal);
     if (quickBoot !== false) {
       log(`Saving emulator Quick Boot state "${quickBoot}" for snapshot "${name}"...`);
+      await raceAbort(
+        phone.adbRun(["shell", "sync; su 0 sh -c 'sync; echo 3 > /proc/sys/vm/drop_caches' >/dev/null 2>&1 || true"], 30_000).catch(() => undefined),
+        signal,
+      );
       const saveRes = await raceAbort(phone.adbRun(["emu", "avd", "snapshot", "save", quickBoot], 120_000), signal);
       if (!saveRes.ok) {
         const detail = saveRes.stderr.trim() || saveRes.stdout.trim() || `exit ${saveRes.code ?? "null"}`;
@@ -622,6 +628,7 @@ export async function restoreNamedSnapshot(
     ...options.labels,
   };
 
+  const vmCreateStart = performance.now();
   const machine = await raceResource(
     timed("VM create", () =>
       acquire(
@@ -637,12 +644,14 @@ export async function restoreNamedSnapshot(
     signal,
     (m) => m.destroy(),
   );
+  const vmCreateMs = Math.round(performance.now() - vmCreateStart);
   onMachine?.(machine);
 
   const phone = new Phone(machine, config, ctx);
   let snapshotHealthy = false;
   try {
     await phone.boot(signal, {
+      vmCreateMs,
       snapshotId: snapshot.snapshotId,
       snapshotSlug: namedSnapshotSlug(snapshot.name),
       ...(snapshot.quickBoot !== undefined ? { skipColdFallback: true } : { skipQuickBoot: true }),

@@ -1,6 +1,6 @@
 ---
 title: "Configuration"
-description: "Every section of agenthaul.config: machines, check, run, phone, ios, sinks, cache, sync, usage, and tools."
+description: "Every section of agenthaul.config: machines, workspace, check, run, phone, ios, sinks, cache, sync, usage, and tools."
 ---
 
 agenthaul reads `agenthaul.config.ts`, `agenthaul.config.mts`, `agenthaul.config.js`, or `agenthaul.config.mjs` in the Git checkout root, `.agenthaul/`, then `tools/agenthaul/`. The first match wins. An explicit `--config <file>` takes precedence. The file must `export default defineConfig({...})`. The config is validated when it loads, and errors name the failing field path.
@@ -9,6 +9,7 @@ agenthaul reads `agenthaul.config.ts`, `agenthaul.config.mts`, `agenthaul.config
 import { defineConfig } from "agenthaul";
 
 export default defineConfig({
+  workspace: { /* persistent machine lifecycle */ },
   check: { /* remote checks */ },
   run: { /* remote commands */ },
   phone: { /* cloud Android phone */ },
@@ -53,6 +54,22 @@ Work that outlasts a provider's per-command limit (Freestyle allows 5 minutes, I
 
 See [Providers](/docs/providers) for the `provider` value.
 
+## workspace
+
+Use `workspace.machine` with a persistent machine ID or name. `workspace status` reads its state without waking it and `workspace up` resumes it. Suspension requires a provider that supports it, currently Instabox. These commands never provision, sync or delete machines.
+
+By default the caller decides when external work is done and explicitly calls `workspace suspend`. Agenthaul reserves the machine queue, verifies there is no live lease, waiting ticket or active fenced job process group, and keeps new queued runs waiting until the suspension settles (or clears the reservation if suspension fails). It cannot infer whether other external processes on the VM are busy.
+
+For automatic suspension, configure a trusted remote Bash command as `workspace.idleCheck`. It must exit successfully and print exactly `idle` or `busy`. A failure, timeout or unexpected response prevents suspension. This check also applies to explicit `suspend` requests.
+
+| Field | Description |
+| --- | --- |
+| `idleCheck` | Optional remote probe covering all workloads on the machine. Required for `watch`. |
+| `idleSeconds` | Seconds of consecutive idle observations before `watch` suspends once. Defaults to 120. |
+| `timeoutMinutes` | Stop watching without suspending after this many minutes. Defaults to 120. |
+
+Start `agenthaul workspace watch` after dispatching work, or call `agenthaul_workspace({ action: "watch", async: true })` and keep the MCP server running. Busy samples reset the timer. Cancel with Ctrl-C or `agenthaul_job` before reusing the machine interactively; if suspension was already submitted to the provider when cancellation arrives, MCP preserves the provider outcome instead of reporting a local cancellation. Checks cannot see external work started after the final sample.
+
 ## check
 
 | Field | Description |
@@ -80,14 +97,15 @@ See [Providers](/docs/providers) for the `provider` value.
 | Field | Description |
 | --- | --- |
 | `machine` | Ephemeral machine spec on a KVM host (required; a `persistent` spec is rejected). `lifetimeMinutes` defaults to 60. See [Cloud Android phone](/docs/phone). |
-| `image` | Phone image: `snapshot` name, `label` function, and optional `autoRebuild`, `expoSdk` (falls back to `expoGo.sdk`), `warm`, `reuse`, `validate` (default `true` — validates staged snapshot on a fresh VM before promotion), and `recovery` (`quarantineThreshold` default `2`, `maxAutoRebuilds` default `2`, `rebuildCooldownMinutes` default `15`). Leave it out on an SSH host. |
+| `image` | Phone image: `snapshot` name, `label` function, and optional `autoRebuild`, `expoSdk` (falls back to `expoGo.sdk`), `warm`, `reuse`, `validate` (default `true` — validates staged snapshot on a fresh VM before promotion), `ramMb` (guest Android RAM in MiB, default `2048`, sets `ANDROID_RAM_MB`), and `recovery` (`quarantineThreshold` default `2`, `maxAutoRebuilds` default `2`, `rebuildCooldownMinutes` default `15`). Leave it out on an SSH host. |
 | `expoGo` | `{ sdk: () => "58" }` selects the Expo Go version; the verified APK is cached inside the image for fast offline reinstall fallback. |
 | `reuse` | Optional bounds for opt-in phone reuse (`--reuse-phone` / `reusePhone`): `maxLifetimeMinutes` (default `45`, capped by `machine.lifetimeMinutes`), `idleTimeoutMinutes` (default `15`), `maxReuses` (default `10`), and `clearPackages` (extra Android packages cleared via `pm clear` between previews). |
 | `prepare` | Async hook run after boot, for example to open an app URL or sign in. See [MCP server and tools](/docs/mcp#phone-prepare-and-phone-act). |
 | `maestro` | `dir`, `version`, `appId`, and `env` for Maestro flows. |
 | `typeEnvAllowlist` | Exact, case-sensitive environment variable names for CLI `phone type-env` and `typeEnv` actions, including MCP. Defaults to `[]` (deny all). For example, set `typeEnvAllowlist: ["TEST_LOGIN_PIN"]` inside `phone`. |
 | `avd`, `sdkDir`, `user`, `quickBoot` | Emulator location overrides. Defaults: `agenthaul_pixel`, `/home/ubuntu/Android/Sdk`, `ubuntu`, `ready`. Set `quickBoot: false` to skip Quick Boot and cold boot directly. |
-| `quickBootTimeoutSeconds`, `bootTimeoutSeconds` | Boot wait limits in seconds. Defaults: `20` (Quick Boot before immediate cold-boot fallback, with early fatal exit and snapshot-load-failure detection) and `300` (cold boot with full ADB, Android, PackageManager, and network readiness checks). During Quick Boot, reaching the `adb` or `android` milestone extends the deadline (by up to `min(quickBootTimeoutSeconds, 60)` seconds, capped at `bootTimeoutSeconds`) so an actively booting snapshot is not cut off early. |
+| `quickBootTimeoutSeconds`, `bootTimeoutSeconds` | Boot wait limits in seconds. Defaults: `60` (Quick Boot on warm/moderate storage before cold-boot fallback, with early fatal exit and snapshot-load-failure detection) and `300` (cold boot with full ADB, Android, PackageManager, and network readiness checks). During Quick Boot, reaching the `adb` or `android` milestone extends the deadline (by up to `min(quickBootTimeoutSeconds, 60)` seconds, capped at `bootTimeoutSeconds`) so an actively booting snapshot is not cut off early. |
+| `quickBootMinThroughputMBps` | Minimum sequential read throughput in MB/s on `ram.bin` required before launching Quick Boot, or `false` to disable pre-launch storage-warmth gating. Default `64`. When snapshot storage is cold, agenthaul skips directly to cold boot (`cold-storage`) without quarantining the snapshot. |
 
 ## ios
 

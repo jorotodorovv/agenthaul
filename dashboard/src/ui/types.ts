@@ -28,7 +28,6 @@ export interface Run {
   owned?: boolean;
   stages: Stage[];
   details?: {
-    association?: string;
     steps?: CheckStep[];
     url?: string;
     prCommentUrl?: string;
