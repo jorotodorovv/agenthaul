@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.5](https://github.com/jorotodorovv/agenthaul/compare/v0.4.4...v0.4.5) (2026-12-27)
+
+
+### Features
+
+* **workspace:** support explicit and idle-based suspension on Instabox ([#72](https://github.com/jorotodorovv/agenthaul/issues/72)) ([9a82cb7](https://github.com/jorotodorovv/agenthaul/commit/9a82cb709e38013544d500648e8c328cad3eef9b))
+
 ## [0.4.4](https://github.com/jorotodorovv/agenthaul/compare/v0.4.3...v0.4.4) (2026-12-25)
 
 
