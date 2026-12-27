@@ -2,7 +2,9 @@ import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { z } from "zod";
+import { validateConfigCapabilities } from "./capabilities.js";
 import { resolveSdk } from "./resolve-sdk.js";
+import { log } from "./core/log.js";
 import type { WorkspaceConfig } from "./presets/workspace.js";
 import type { MachineSpec } from "./core/machine.js";
 import type { BatchRunner } from "./core/runner.js";
@@ -385,24 +387,58 @@ const AgenthaulConfigSchema = z.object({
 });
 
 /** Validate a loaded config object at runtime, failing fast with clear field paths. */
-export function validateConfig(raw: unknown, source = "agenthaul config"): AgenthaulConfig {
+export function validateConfig(
+  raw: unknown,
+  source = "agenthaul config",
+  options?: { silent?: boolean },
+): AgenthaulConfig {
   const result = AgenthaulConfigSchema.safeParse(raw);
   if (!result.success) {
     const issue = result.error.issues[0];
     const path = issue?.path.length ? `${issue.path.join(".")}: ` : "";
     throw new Error(`Invalid ${source}: ${path}${issue?.message ?? "validation failed"}`);
   }
-  return raw as AgenthaulConfig;
+  const config = raw as AgenthaulConfig;
+  const { errors, warnings } = validateConfigCapabilities(config);
+  if (!options?.silent) {
+    for (const w of warnings) {
+      log(`Warning: ${source}: ${w.path}: ${w.message}${w.suggestion ? ` ${w.suggestion}` : ""}`);
+    }
+  }
+  const first = errors[0];
+  if (first) {
+    throw new Error(`Invalid ${source}: ${first.path}: ${first.message}${first.suggestion ? ` ${first.suggestion}` : ""}`);
+  }
+  return config;
+}
+
+/** Load and validate a specific config file relative to `root` (even outside a git checkout). */
+export async function loadConfigFile(
+  file: string,
+  root: string,
+  options?: { fresh?: boolean; silent?: boolean },
+): Promise<AgenthaulConfig> {
+  const url = pathToFileURL(file);
+  if (options?.fresh) {
+    url.searchParams.set("t", `${Date.now()}-${Math.random().toString(36).slice(2)}`);
+  }
+  const mod = (await import(url.href)) as { default?: unknown };
+  if (!mod.default) throw new Error(`${file} has no default export (use \`export default defineConfig({...})\`).`);
+  return validateConfig(await resolveSdk(mod.default, root), file, {
+    ...(options?.silent !== undefined ? { silent: options.silent } : {}),
+  });
 }
 
 /** Load the config: --config path, otherwise use the conventional project locations. */
-export async function loadConfig(explicit?: string, cwd: string = process.cwd()): Promise<{ config: AgenthaulConfig; root: string; file: string }> {
+export async function loadConfig(
+  explicit?: string,
+  cwd: string = process.cwd(),
+  options?: { fresh?: boolean },
+): Promise<{ config: AgenthaulConfig; root: string; file: string }> {
   const root = repoRoot(cwd);
   const file = explicit ? resolve(cwd, explicit) : discoverConfig(root);
   if (!file || !existsSync(file)) {
     throw new Error(`No agenthaul config found. Create ${CONFIG_FILES[0]} at ${root}, or pass --config <file>.`);
   }
-  const mod = (await import(pathToFileURL(file).href)) as { default?: unknown };
-  if (!mod.default) throw new Error(`${file} has no default export (use \`export default defineConfig({...})\`).`);
-  return { config: validateConfig(await resolveSdk(mod.default), file), root, file };
+  return { config: await loadConfigFile(file, root, options), root, file };
 }

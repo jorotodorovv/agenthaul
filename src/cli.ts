@@ -26,11 +26,14 @@ import {
 } from "./phone/index.js";
 import { localSink } from "./sinks/index.js";
 import { jobSummary, markdownTable, parseArtifactArg, publishPrReport, upload } from "./reporters/index.js";
+import { runInit } from "./init/index.js";
 
 const HELP = `agenthaul - haul heavy dev work off your laptop
 
 Usage: agenthaul [--config <file>] <command> [args]
 
+  init [--provider <name>] [--preset <preset>] [--mode <keep|extend|overwrite>] [--non-interactive] [--no-run] [--json]
+                                   interactive (or flag-driven) setup from zero to first successful run
   check [--skip-secret-scan] [step...]
                                    run the configured checks on the check machine
   run [--skip-secret-scan] [--artifact <glob>]... [--out <dir>] [--timeout <min>] -- <command...>
@@ -822,6 +825,12 @@ export async function main(argv: readonly string[]): Promise<number> {
     "keep-phone",
     "skip-secret-scan",
     "upload-only",
+    "non-interactive",
+    "yes",
+    "run",
+    "no-run",
+    "no-gitignore",
+    "no-write-env",
   ];
   if (firstCommand(argv) !== "tool") booleans.push("json");
   const args = parseArgs(argv, booleans);
@@ -933,6 +942,84 @@ export async function main(argv: readonly string[]): Promise<number> {
   }
   if (command === "usage") {
     return runUsageCommand(args);
+  }
+  if (command === "init") {
+    const providerOpt = one(args, "provider");
+    const presetOpt = one(args, "preset");
+    const sectionOpt = one(args, "section");
+    const modeOpt = one(args, "mode");
+    const formatOpt = one(args, "format");
+    const configOpt = one(args, "config");
+    const envFileOpt = one(args, "env-file");
+    const machineOpt = one(args, "machine");
+    const templateOpt = one(args, "template");
+    const repoOpt = one(args, "repo");
+    const machineTypeOpt = one(args, "machine-type");
+    const imageOpt = one(args, "image");
+    const gpuOpt = one(args, "gpu");
+    const hostOpt = one(args, "host");
+    const userOpt = one(args, "user");
+    const portRaw = one(args, "port");
+    const portOpt = portRaw !== undefined ? parsePositiveInt(portRaw, "--port") : undefined;
+    if (portOpt !== undefined && portOpt > 65535) {
+      throw new Error(`Invalid --port: "${portRaw}" (expected 1..65535).`);
+    }
+    const identityFileOpt = one(args, "identity-file");
+    const snapshotOpt = one(args, "snapshot");
+    const setupOpt = one(args, "setup");
+    const stepsOpt = parseKeyValueArgs(args.flags.get("step"));
+    const nonInteractive = one(args, "non-interactive") === "true";
+    const yes = one(args, "yes") === "true";
+    const force = one(args, "force") === "true";
+    const writeEnv = one(args, "write-env") === "true" && one(args, "no-write-env") !== "true";
+    const runFlag = one(args, "no-run") === "true" ? false : one(args, "run") === "true" ? true : undefined;
+    const noGitignore = one(args, "no-gitignore") === "true";
+    const asJson = one(args, "json") === "true";
+
+    const result = await runInit({
+      ...(providerOpt !== undefined ? { provider: providerOpt } : {}),
+      ...(presetOpt !== undefined ? { preset: presetOpt } : {}),
+      ...(sectionOpt !== undefined ? { section: sectionOpt } : {}),
+      ...(modeOpt !== undefined ? { mode: modeOpt } : {}),
+      ...(formatOpt !== undefined ? { format: formatOpt } : {}),
+      ...(configOpt !== undefined ? { configPath: configOpt } : {}),
+      ...(envFileOpt !== undefined ? { envFile: envFileOpt } : {}),
+      ...(machineOpt !== undefined ? { machine: machineOpt } : {}),
+      ...(templateOpt !== undefined ? { template: templateOpt } : {}),
+      ...(repoOpt !== undefined ? { repo: repoOpt } : {}),
+      ...(machineTypeOpt !== undefined ? { machineType: machineTypeOpt } : {}),
+      ...(imageOpt !== undefined ? { image: imageOpt } : {}),
+      ...(gpuOpt !== undefined ? { gpu: gpuOpt } : {}),
+      ...(hostOpt !== undefined ? { host: hostOpt } : {}),
+      ...(userOpt !== undefined ? { user: userOpt } : {}),
+      ...(portOpt !== undefined ? { port: portOpt } : {}),
+      ...(identityFileOpt !== undefined ? { identityFile: identityFileOpt } : {}),
+      ...(snapshotOpt !== undefined ? { snapshot: snapshotOpt } : {}),
+      ...(setupOpt !== undefined ? { setup: setupOpt } : {}),
+      ...(stepsOpt !== undefined ? { steps: stepsOpt } : {}),
+      nonInteractive,
+      yes,
+      force,
+      writeEnv,
+      ...(runFlag !== undefined ? { run: runFlag } : {}),
+      noGitignore,
+    });
+
+    if (asJson) {
+      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    } else {
+      process.stdout.write(`${result.configPath}\n`);
+      for (const wf of result.workflowFiles) process.stdout.write(`${wf}\n`);
+      log(`Config ${result.status}: ${result.configPath}`);
+      if (result.firstRun.status === "ok") log(`First run: ${result.firstRun.summary}`);
+      else if (result.firstRun.status === "failed") log(`First run failed: ${result.firstRun.error ?? result.firstRun.summary}`);
+      else log(result.firstRun.summary);
+      if (result.nextCommands.length > 0) {
+        log("Next steps:");
+        for (const cmd of result.nextCommands) log(`  ${cmd}`);
+      }
+    }
+    return result.firstRun.status === "failed" ? 1 : 0;
   }
   const { config, root } = await loadConfig(one(args, "config"));
   const ctx = makeCtx(root);

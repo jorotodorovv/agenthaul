@@ -14,6 +14,24 @@ bunx agenthaul phone down "$vm"
 
 Machines come from five built-in providers: [Freestyle](https://freestyle.sh) VMs (through Freestyle's own SDK), [Instabox](https://instabox.sh) machines (through its REST API), [GitHub Codespaces](https://github.com/features/codespaces) (through your `gh` CLI login), [Modal](https://modal.com) Sandboxes (through Modal's TypeScript SDK), and any Linux host you can `ssh` into: Oracle Cloud, a Google Cloud VM, a home server, exe.dev. Adding another is one small interface (see [Providers](#providers)).
 
+## Quick Start
+
+Go from zero to a first verified remote run in one command (works with nothing preinstalled):
+
+```sh
+npx agenthaul init
+# or
+bunx agenthaul init
+```
+
+`init` walks you through choosing a provider (Instabox, Freestyle, GitHub Actions, GitHub Codespaces, Modal, or SSH) with free-tier notes, prompts only for the keys that provider needs (masked, stored in `.env.local` with `0600` permissions, and added to `.gitignore`), writes a ready-to-run config with sensible defaults, validates capability requirements before boot (KVM, GPU, persistence, macOS), and runs a quick smoke test. Re-running `init` safely lets you keep, extend (add another provider), or overwrite your existing config.
+
+For unattended or coding-agent setup, pass flags and supply keys via environment variables or `.env.local`:
+
+```sh
+INSTABOX_API_KEY=... npx agenthaul init --non-interactive --provider instabox --preset t3os --write-env
+```
+
 ## Why
 
 - **Your laptop stays usable.** Five agents running `turbo test` at once will melt a laptop. On a remote machine they queue fairly and reuse a warm cache.
@@ -61,7 +79,7 @@ bun add -d @jorotodorovv/agenthaul
 
 ## Configure
 
-The CLI prefers an explicit `--config <file>`, then searches the Git root, `.agenthaul/` and `tools/agenthaul/` for `agenthaul.config.*`.
+The CLI prefers an explicit `--config <file>`, then searches the Git root, `.agenthaul/` and `tools/agenthaul/` for `agenthaul.config.*`. Configs are also checked against static provider capability metadata at load time (for example, binding `phone` to a non-KVM provider, setting `gpu` on a non-GPU provider, using `persistent` on Modal, or pointing simulator options at a Linux runner fails before boot; host-dependent SSH capabilities warn and suggest `probe`).
 
 Example local `agenthaul.config.ts` at the repository root:
 
@@ -285,6 +303,7 @@ Need to customize the Worker code yourself? Use `bunx agenthaul cache init [dir]
 
 | Command | What it does |
 |---|---|
+| `init [--provider name] [--preset preset] [--mode keep\|extend\|overwrite] [--non-interactive] [--no-run] [--json]` | Interactive or non-interactive onboarding from zero to a validated config, gitignored `.env.local` key storage, and first smoke run. |
 | `check [--skip-secret-scan] [step...]` | Uploads the tree (tracked and untracked files, nothing gitignored, never `.env*`, keys or local settings, after scanning changed files for hardcoded secrets), runs `setup`, then each step. Prints one line per step and the failing log's tail; exits non-zero when any step fails. |
 | `run [--skip-secret-scan] [--artifact glob]... [--out dir] -- <cmd>` | Scans changed files for secrets, runs any command in the uploaded tree, and copies matching files back, even when the command fails. |
 | `workspace <status\|up\|suspend\|watch>` | Inspect, resume or explicitly suspend a persistent workspace. `watch` requires a configured idle probe. |

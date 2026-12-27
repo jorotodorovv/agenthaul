@@ -1,0 +1,189 @@
+import type { AgenthaulConfig } from "./config.js";
+import { isPersistent, type MachineSpec } from "./core/machine.js";
+import type { CapabilitySupport, Provider, ProviderCapabilities } from "./core/provider.js";
+
+export interface RunnerCapabilities {
+  macos: CapabilitySupport;
+  linux: CapabilitySupport;
+}
+
+export const PROVIDER_CAPABILITIES: Readonly<Record<string, ProviderCapabilities>> = {
+  freestyle: { kvm: true, gpu: false, macos: false, persistent: "unknown", snapshots: true, os: "linux" },
+  instabox: { kvm: false, gpu: false, macos: "unknown", persistent: true, snapshots: true, os: "linux" },
+  codespaces: { kvm: false, gpu: false, macos: false, persistent: true, snapshots: false, os: "linux" },
+  modal: { kvm: false, gpu: true, macos: false, persistent: false, snapshots: false, os: "linux" },
+  ssh: { kvm: "unknown", gpu: "unknown", macos: false, persistent: true, snapshots: false, os: "linux" },
+};
+
+export const RUNNER_CAPABILITIES: Readonly<Record<string, RunnerCapabilities>> = {
+  "github-actions": { macos: true, linux: true },
+  codemagic: { macos: true, linux: true },
+};
+
+export interface CapabilityDiagnostic {
+  level: "error" | "warning";
+  path: string;
+  message: string;
+  suggestion?: string;
+}
+
+/** Resolve declared capabilities for a provider, falling back to static metadata or `"unknown"`. */
+export function getProviderCapabilities(
+  provider: Pick<Provider, "name" | "capabilities" | "images">,
+): ProviderCapabilities {
+  if (provider.capabilities) return provider.capabilities;
+  const known = PROVIDER_CAPABILITIES[provider.name];
+  if (known) return known;
+  return {
+    kvm: "unknown",
+    gpu: "unknown",
+    macos: "unknown",
+    persistent: "unknown",
+    snapshots: provider.images ? true : "unknown",
+    os: "unknown",
+  };
+}
+
+/** Validate a `gpu` option passed to a provider against its known or explicit capabilities. */
+export function validateGpuOption(
+  providerName: string,
+  gpu: unknown,
+  explicitCapabilities?: ProviderCapabilities,
+): CapabilityDiagnostic | undefined {
+  if (gpu === undefined) return undefined;
+  const caps = explicitCapabilities ?? PROVIDER_CAPABILITIES[providerName];
+  if (!caps) return undefined;
+  if (caps.gpu === false) {
+    return {
+      level: "error",
+      path: "gpu",
+      message: `Provider "${providerName}" does not support GPUs.`,
+      suggestion: "Use Modal (agenthaul/modal) or an SSH host with a GPU.",
+    };
+  }
+  if (caps.gpu === "unknown" && (providerName in PROVIDER_CAPABILITIES || explicitCapabilities !== undefined)) {
+    return {
+      level: "warning",
+      path: "gpu",
+      message: `Provider "${providerName}" has host-dependent GPU support.`,
+      suggestion: "Run `agenthaul probe` to verify the host has the expected GPU before running workloads.",
+    };
+  }
+  return undefined;
+}
+
+const LINUX_RUNNER_RE = /^(ubuntu-|linux)/i;
+
+/** Cross-check config bindings against provider and runner capability metadata before boot. */
+export function validateConfigCapabilities(config: AgenthaulConfig): {
+  errors: CapabilityDiagnostic[];
+  warnings: CapabilityDiagnostic[];
+} {
+  const errors: CapabilityDiagnostic[] = [];
+  const warnings: CapabilityDiagnostic[] = [];
+  const add = (diag: CapabilityDiagnostic) => {
+    if (diag.level === "error") errors.push(diag);
+    else warnings.push(diag);
+  };
+
+  if (config.phone) {
+    const spec = config.phone.machine;
+    const provider = spec.provider;
+    const caps = getProviderCapabilities(provider);
+    const knownOrExplicit = provider.capabilities !== undefined || provider.name in PROVIDER_CAPABILITIES;
+
+    if (isPersistent(spec)) {
+      add({
+        level: "error",
+        path: "phone.machine",
+        message: "Phone requires an ephemeral machine spec (omit `persistent`), because each phone boots an isolated emulator and cleans up after its lifetime.",
+        suggestion: "Replace `persistent` with `lifetimeMinutes: 60`.",
+      });
+    }
+
+    if (caps.kvm === false) {
+      add({
+        level: "error",
+        path: "phone.machine.provider",
+        message: `Provider "${provider.name}" does not support KVM (/dev/kvm), which is required for the Android emulator.`,
+        suggestion: "Use Freestyle (agenthaul/freestyle) or an SSH host with /dev/kvm.",
+      });
+    } else if (caps.kvm === "unknown" && knownOrExplicit) {
+      add({
+        level: "warning",
+        path: "phone.machine.provider",
+        message: `Provider "${provider.name}" has host-dependent KVM support; the Android emulator requires /dev/kvm.`,
+        suggestion: "Run `agenthaul probe phone` to verify KVM before booting a phone.",
+      });
+    }
+
+    if (config.phone.image && caps.snapshots === false) {
+      add({
+        level: "error",
+        path: "phone.image",
+        message: `Provider "${provider.name}" does not support named machine snapshots required by phone.image.`,
+        suggestion: "Remove phone.image (pre-install the Android SDK/AVD on the host using assets/phone-image.sh) or use Freestyle.",
+      });
+    }
+  }
+
+  const persistentSections: ReadonlyArray<readonly [string, MachineSpec | undefined]> = [
+    ["check", config.check?.machine],
+    ["run", config.run?.machine],
+    ["workspace", config.workspace?.machine],
+  ];
+
+  for (const [section, spec] of persistentSections) {
+    if (!spec || !isPersistent(spec)) continue;
+    const provider = spec.provider;
+    const caps = getProviderCapabilities(provider);
+    const knownOrExplicit = provider.capabilities !== undefined || provider.name in PROVIDER_CAPABILITIES;
+
+    if (caps.persistent === false) {
+      add({
+        level: "error",
+        path: `${section}.machine.persistent`,
+        message: `Provider "${provider.name}" does not support persistent machines (terminated sandboxes cannot be restarted).`,
+        suggestion: "Use an ephemeral machine spec (omit `persistent`) and mount Modal Volumes for persistent caches, or use Instabox, Codespaces, or SSH.",
+      });
+    } else if (caps.persistent === "unknown" && knownOrExplicit) {
+      add({
+        level: "warning",
+        path: `${section}.machine.persistent`,
+        message: `Provider "${provider.name}" only supports persistent VMs on paid plans (free tier is ephemeral only).`,
+        suggestion: "Use an ephemeral machine spec with `lifetimeMinutes` on the free tier.",
+      });
+    }
+  }
+
+  if (config.workspace && !config.workspace.machine.provider.suspend && config.workspace.idleCheck) {
+    add({
+      level: "warning",
+      path: "workspace.machine.provider",
+      message: `Provider "${config.workspace.machine.provider.name}" does not implement suspend(); \`workspace suspend\` and \`workspace watch\` will fail.`,
+      suggestion: "Use a provider with suspend support (such as Instabox) or remove `workspace.idleCheck`.",
+    });
+  }
+
+  if (config.ios?.machine && LINUX_RUNNER_RE.test(config.ios.machine)) {
+    const hasSimulatorOptions = Boolean(
+      config.ios.device ||
+        config.ios.expoGo ||
+        config.ios.appPath ||
+        config.ios.appUrl ||
+        config.ios.buildCommand ||
+        config.ios.maestro,
+    );
+    if (hasSimulatorOptions) {
+      const hasChecks = Boolean(config.ios.checks && Object.keys(config.ios.checks).length > 0);
+      add({
+        level: hasChecks ? "warning" : "error",
+        path: "ios.machine",
+        message: `iOS Simulator requires a macOS runner, not "${config.ios.machine}".`,
+        suggestion: "Use \"macos-latest\" (GitHub Actions) or \"mac_mini_m2\" (Codemagic), and pass --machine ubuntu-latest or linux_x2 only for `agenthaul ios check`.",
+      });
+    }
+  }
+
+  return { errors, warnings };
+}
