@@ -51,14 +51,14 @@ Run T3 Code on a persistent Instabox VM and link it to your local T3 Code so loc
    ```
 
 2. **Bootstrap the box and enable T3 Connect:**
-   On the VM, clone your repo outside `~/.agenthaul/` (for example `~/repos/app`), install dependencies, authenticate `git`/coding agents, install `t3` if missing (`npm install -g t3`), and join your T3 account:
+   On the VM, authenticate `git` (for private repos) and your coding agents, install `t3` if missing (`npm install -g t3`), and join your T3 account:
 
    ```sh
    t3 environment name dev-box
    t3 connect --for you@example.com
    ```
 
-   Approve the request from your local T3 Code app, then open `~/repos/app` as a project on `dev-box`. Because T3 Connect runs through the background service, it reconnects automatically after `suspend` and `up` with no tunnel to manage.
+   Approve the request from your local T3 Code app. Because T3 Connect runs through the background service, it reconnects automatically after `suspend` and `up` with no tunnel to manage.
 
    *(Without T3 Connect, run `t3 serve --host 127.0.0.1 --port 3774` in a detached session on the VM and forward it locally with `npx instabox@latest port-forward "$BOX" 3774`.)*
 
@@ -68,6 +68,10 @@ Run T3 Code on a persistent Instabox VM and link it to your local T3 Code so loc
    ```sh
    t3 environment link --access auto
    ```
+
+   This keeps your local environment name unchanged — `t3 environment name dev-box` only runs on the VM.
+
+   Once linked, you do not need to clone your repo manually: local T3 agents can check `t3_project_list`, clone the repo outside `~/.agenthaul/` (for example `~/repos/app`) with `t3_project_clone`, register it with `t3_project_create`, and install dependencies on the VM automatically.
 
 4. **Add `workspace` mitigation to `agenthaul.config.ts`:**
 
