@@ -209,6 +209,7 @@ async function validateStagedSnapshot(
 ): Promise<void> {
   throwIfAborted(signal);
   const { quickBoot } = phoneDefaults(config);
+  const vmCreateStart = performance.now();
   const machine = await raceResource(
     acquire(
       {
@@ -221,6 +222,7 @@ async function validateStagedSnapshot(
     signal,
     (m) => m.destroy(),
   );
+  const vmCreateMs = Math.round(performance.now() - vmCreateStart);
   onMachine?.(machine);
   const phone = new Phone(machine, config, ctx);
 
@@ -252,7 +254,7 @@ async function validateStagedSnapshot(
   try {
     if (quickBoot !== false) {
       log(`Validating staged snapshot ${stagedId}: Quick Boot restore...`);
-      await phone.boot(signal, { skipColdFallback: true });
+      await phone.boot(signal, { skipColdFallback: true, vmCreateMs });
       await assertExpoGo("Quick Boot");
       await assertExpoCache();
       await raceAbort(phone.stopEmulator(), signal);
@@ -326,6 +328,7 @@ async function buildImage(
         QUICK_BOOT_SNAPSHOT: quickBoot === false ? "" : quickBoot,
         MAESTRO_VERSION: config.maestro?.version ?? "2.13.0",
         RESET_AVD: refreshFromCurrent ? "1" : "0",
+        ...(image.ramMb !== undefined ? { ANDROID_RAM_MB: String(image.ramMb) } : {}),
       });
       // The image's user must exist before setup runs as it.
       await raceAbort(machine.must(`id ${quote(user)} >/dev/null 2>&1 || sudo -n useradd -m -s /bin/bash ${quote(user)}; chmod 0755 /tmp/agenthaul-phone-image.sh`), signal);

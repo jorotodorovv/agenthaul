@@ -14,8 +14,13 @@ export interface PhoneConfig {
   user?: string;
   /** Quick Boot snapshot saved in the image, or `false` to skip Quick Boot and cold boot directly. Default `ready`. */
   quickBoot?: string | false;
-  /** Seconds to wait for Quick Boot before falling back to cold boot. Default `20`. */
+  /** Seconds to wait for Quick Boot before falling back to cold boot. Default `60`. */
   quickBootTimeoutSeconds?: number;
+  /**
+   * Minimum sequential read throughput in MB/s on `ram.bin` required before launching Quick Boot,
+   * or `false` to disable pre-launch cold-storage gating. Default `64`.
+   */
+  quickBootMinThroughputMBps?: number | false;
   /** Seconds to wait for a cold boot before failing. Default `300`. */
   bootTimeoutSeconds?: number;
   /** Expo Go: keep the phone's Expo Go on the app's Expo SDK major version. */
@@ -78,6 +83,8 @@ export interface PhoneConfig {
     reuse?: (currentLabel: string, wantLabel: string) => boolean;
     /** Validate a newly built snapshot on a fresh VM (Quick Boot + cold boot + Expo Go) before promoting. Default `true`. */
     validate?: boolean;
+    /** Guest Android emulator RAM in MiB when building the image (sets `ANDROID_RAM_MB`). Default `2048`. */
+    ramMb?: number;
     /** Quarantine and bounded auto-recovery limits for repeatedly failing Quick Boot snapshots. */
     recovery?: {
       /** Consecutive Quick Boot failures on the same snapshot ID before quarantining it. Default `2`. */
@@ -99,6 +106,7 @@ export function phoneConfigSchema<M extends z.ZodType, H extends z.ZodType>(mach
     user: z.string().optional(),
     quickBoot: z.union([z.string().min(1), z.literal(false)]).optional(),
     quickBootTimeoutSeconds: z.number().int().positive().optional(),
+    quickBootMinThroughputMBps: z.union([z.number().positive(), z.literal(false)]).optional(),
     bootTimeoutSeconds: z.number().int().positive().optional(),
     expoGo: z.object({ sdk: hook }).optional(),
     reuse: z
@@ -133,6 +141,7 @@ export function phoneConfigSchema<M extends z.ZodType, H extends z.ZodType>(mach
         warm: hook.optional(),
         reuse: hook.optional(),
         validate: z.boolean().optional(),
+        ramMb: z.number().int().min(1024).optional(),
         recovery: z
           .object({
             quarantineThreshold: z.number().int().positive().optional(),

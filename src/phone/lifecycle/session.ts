@@ -69,6 +69,7 @@ export async function startDevice<D extends MobileDevice>(
     return m.destroy();
   };
   let machine: Machine;
+  let vmCreateStart = performance.now();
   try {
     machine = await raceResource(
       timed("VM create", () => acquire(makeSpec(initialFrom), "phone")),
@@ -84,17 +85,20 @@ export async function startDevice<D extends MobileDevice>(
     if (!refreshed || refreshed.id === resolvedSnapshot.id) throw error;
     log(`Phone image ${config.image.snapshot} moved from ${resolvedSnapshot.id} to ${refreshed.id} during startup; retrying VM create.`);
     resolvedSnapshot = refreshed;
+    vmCreateStart = performance.now();
     machine = await raceResource(
       timed("VM create", () => acquire(makeSpec(refreshed.id), "phone")),
       signal,
       disposeLate,
     );
   }
+  const vmCreateMs = Math.round(performance.now() - vmCreateStart);
   onMachine?.(machine);
   let snapshotHealthy = false;
   try {
     const phone = platform.create(machine, config, ctx);
     await phone.boot(signal, {
+      vmCreateMs,
       ...(resolvedNamedSnapshot
         ? {
             snapshotId: resolvedNamedSnapshot.snapshotId,

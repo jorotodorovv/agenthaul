@@ -1,5 +1,6 @@
 import { raceAbort, throwIfAborted, errorMessage, joinArgv, quote, log } from "../host.js";
 import { bootOutcome, waitScript } from "./boot.js";
+import { evaluateStorageWarmth, parseStorageProbeOutput, ramPrewarmSnippet, storageWarmthProbeScript } from "./storage.js";
 import { isSnapshotQuarantined, recordQuickBootFailure, recordQuickBootSuccess } from "../lifecycle/snapshot-health.js";
 import { timed } from "../timing/stages.js";
 import { asUser } from "../defaults.js";
@@ -32,23 +33,27 @@ fi`;
 
 export async function bootEmulator(phone: Phone, signal: AbortSignal | undefined, options: PhoneBootOptions): Promise<void> {
   throwIfAborted(signal);
-  const { avd, sdk, user, quickBoot, quickBootTimeoutSeconds, bootTimeoutSeconds } = phone.d;
+  const { avd, sdk, user, quickBoot, quickBootTimeoutSeconds, quickBootMinThroughputMBps, bootTimeoutSeconds } = phone.d;
+  const firstExecStart = performance.now();
   await raceAbort(
     timed("first exec (KVM)", () => phone.machine.must(
       "test -e /dev/kvm || { echo 'No /dev/kvm on this machine: the emulator needs KVM (nested virtualization).' >&2; exit 1; }",
     )),
     signal,
   );
+  const firstExecMs = Math.round(performance.now() - firstExecStart);
   const avdDirExpr = `"$(getent passwd ${quote(user)} | cut -d: -f6)/.android/avd/"${quote(`${avd}.avd`)}`;
   const clearLocks = async () => {
     await phone.machine.sh(
       `avd_dir=${avdDirExpr}; if ! pgrep -f '[q]emu-system' >/dev/null 2>&1; then sudo -n rm -f "$avd_dir"/*.lock >/dev/null 2>&1 || rm -f "$avd_dir"/*.lock >/dev/null 2>&1 || true; fi`,
     );
   };
-  const start = async (flags: string[]): Promise<string> => {
+  const start = async (flags: string[], prewarmRamBinExpr?: string): Promise<string> => {
     const cmd = `${quote(`${sdk}/emulator/emulator`)} -avd ${quote(avd)} -no-window -no-audio -no-boot-anim -no-metrics ${joinArgv(flags)} -gpu swangle_indirect`;
+    const prewarm = prewarmRamBinExpr ? ramPrewarmSnippet(prewarmRamBinExpr) : "";
     const out = await phone.machine.must(
       `since="$(date -u '+%Y-%m-%d %H:%M:%S UTC' 2>/dev/null || true)"; ` +
+        prewarm +
         "if command -v systemd-run >/dev/null && [ -d /run/systemd/system ]; then " +
         `sudo -n systemctl reset-failed agenthaul-emulator >/dev/null 2>&1 || true; ` +
         `sudo -n systemd-run --quiet --unit=agenthaul-emulator -p User=${quote(user)} -E HOME="$(getent passwd ${quote(user)} | cut -d: -f6)" ${cmd}; ` +
@@ -57,9 +62,9 @@ export async function bootEmulator(phone: Phone, signal: AbortSignal | undefined
     );
     return out.trim().split("\n").at(-1)?.trim() ?? "";
   };
-  const attempt = async (flags: string[], limit: number, maxLimit = limit, quickBootSnapshot?: string) => {
+  const attempt = async (flags: string[], limit: number, maxLimit = limit, quickBootSnapshot?: string, prewarmRamBinExpr?: string) => {
     throwIfAborted(signal);
-    const since = await raceAbort(start(flags), signal);
+    const since = await raceAbort(start(flags, prewarmRamBinExpr), signal);
     const effectiveMax = Math.max(limit, maxLimit);
     return raceAbort(
       phone.machine.sh(
@@ -79,55 +84,77 @@ export async function bootEmulator(phone: Phone, signal: AbortSignal | undefined
       : undefined;
   const quarantined = !options.skipQuickBoot && quickBoot !== false && snapshotKey !== undefined && isSnapshotQuarantined(snapshotKey);
 
-  const hasSnapshot = await raceAbort(
+  const probeEnabled = quickBootMinThroughputMBps !== false;
+  const lookup = await raceAbort(
     timed("snapshot lookup", async () => {
-      if (options.skipQuickBoot || quickBoot === false || quarantined) return false;
-      const snapshot = `${avdDirExpr}/snapshots/${quote(quickBoot)}/snapshot.pb`;
-      return (await phone.machine.sh(`test -f ${snapshot}`)).ok;
-    }, (found) =>
-      found
-        ? {}
-        : {
-            reason:
-              options.skipQuickBoot || quickBoot === false
-                ? "disabled"
-                : quarantined
-                  ? "quarantined"
-                  : "missing",
-          }),
+      if (options.skipQuickBoot || quickBoot === false) return { found: false as const, skipReason: "disabled" as const };
+      if (quarantined) return { found: false as const, skipReason: "quarantined" as const };
+      const snapDirExpr = `${avdDirExpr}/snapshots/${quote(quickBoot)}`;
+      const script = probeEnabled
+        ? storageWarmthProbeScript(snapDirExpr)
+        : `test -f ${snapDirExpr}/snapshot.pb`;
+      const res = await phone.machine.sh(script, { timeoutMs: 20_000 });
+      if (!res.ok) return { found: false as const, skipReason: "missing" as const };
+      const probe = probeEnabled ? parseStorageProbeOutput(res.stdout) : undefined;
+      const warmth = evaluateStorageWarmth(probe, {
+        minThroughputMBps: quickBootMinThroughputMBps,
+        quickBootTimeoutSeconds,
+        firstExecMs,
+        ...(options.vmCreateMs !== undefined ? { vmCreateMs: options.vmCreateMs } : {}),
+      });
+      return { found: true as const, warmth };
+    }, (r) => {
+      if (!r.found) return { reason: r.skipReason };
+      return r.warmth.cold ? { reason: "cold-storage" } : {};
+    }),
     signal,
   );
 
   await raceAbort(timed("AVD locks", clearLocks), signal);
-  if (!options.skipQuickBoot && quickBoot !== false && hasSnapshot) {
-    const qb = await timed(
-      "Quick Boot",
-      () => attempt(["-snapshot", quickBoot, "-no-snapshot-save"], quickBootTimeoutSeconds, bootTimeoutSeconds, quickBoot),
-      bootOutcome,
-    );
-    throwIfAborted(signal);
-    if (qb.ok) {
-      if (snapshotKey) recordQuickBootSuccess(snapshotKey);
-      await raceAbort(timed("boot UI", () => phone.dismissAnr()), signal);
-      return;
-    }
-    const outcome = bootOutcome(qb);
-    const reason = outcome.reason ?? "boot failed";
-    if (snapshotKey) {
-      const updated = recordQuickBootFailure(snapshotKey, reason, phone.config.image?.recovery);
-      if (updated.newlyQuarantined) {
+  if (!options.skipQuickBoot && quickBoot !== false && lookup.found) {
+    const { warmth } = lookup;
+    if (warmth.cold && !options.skipColdFallback) {
+      log(`Skipping Quick Boot: snapshot storage is cold (${warmth.reason ?? "slow snapshot storage"}). Cold booting directly.`);
+    } else {
+      let effectiveQbLimit = quickBootTimeoutSeconds;
+      if (warmth.cold && options.skipColdFallback) {
+        const coldCeiling = Math.max(quickBootTimeoutSeconds, bootTimeoutSeconds);
+        const projected = warmth.projectedReadSeconds !== undefined ? Math.ceil(warmth.projectedReadSeconds * 1.6) : 150;
+        effectiveQbLimit = Math.min(coldCeiling, Math.max(quickBootTimeoutSeconds, projected, 150));
         log(
-          `Quarantining Quick Boot snapshot ${snapshotKey.snapshot} (${snapshotKey.snapshotId}) after ${updated.record.consecutiveFailures} consecutive failure(s) (${reason}). Future runs will skip Quick Boot until rebuilt.`,
+          `Snapshot storage is cold (${warmth.reason ?? "slow snapshot storage"}); Quick Boot is required (skipColdFallback), extending Quick Boot timeout to ${effectiveQbLimit}s.`,
         );
       }
+      const ramBinExpr = `${avdDirExpr}/snapshots/${quote(quickBoot)}/ram.bin`;
+      const qb = await timed(
+        "Quick Boot",
+        () => attempt(["-snapshot", quickBoot, "-no-snapshot-save"], effectiveQbLimit, bootTimeoutSeconds, quickBoot, ramBinExpr),
+        bootOutcome,
+      );
+      throwIfAborted(signal);
+      if (qb.ok) {
+        if (snapshotKey) recordQuickBootSuccess(snapshotKey);
+        await raceAbort(timed("boot UI", () => phone.dismissAnr()), signal);
+        return;
+      }
+      const outcome = bootOutcome(qb);
+      const reason = outcome.reason ?? "boot failed";
+      if (snapshotKey) {
+        const updated = recordQuickBootFailure(snapshotKey, reason, phone.config.image?.recovery);
+        if (updated.newlyQuarantined) {
+          log(
+            `Quarantining Quick Boot snapshot ${snapshotKey.snapshot} (${snapshotKey.snapshotId}) after ${updated.record.consecutiveFailures} consecutive failure(s) (${reason}). Future runs will skip Quick Boot until rebuilt.`,
+          );
+        }
+      }
+      if (options.skipColdFallback) {
+        const why = qb.stderr.trim() || reason;
+        const diag = await bootDiagnostics(phone);
+        throw new Error(diag ? `Quick Boot failed (${reason}): ${why}\n${diag}` : `Quick Boot failed (${reason}): ${why}`);
+      }
+      log(`Quick Boot failed (${reason}). Cold booting.`);
+      await raceAbort(timed("emulator stop", () => phone.stopEmulator()), signal);
     }
-    if (options.skipColdFallback) {
-      const why = qb.stderr.trim() || reason;
-      const diag = await bootDiagnostics(phone);
-      throw new Error(diag ? `Quick Boot failed (${reason}): ${why}\n${diag}` : `Quick Boot failed (${reason}): ${why}`);
-    }
-    log(`Quick Boot failed (${reason}). Cold booting.`);
-    await raceAbort(timed("emulator stop", () => phone.stopEmulator()), signal);
   } else if (!options.skipQuickBoot) {
     if (options.skipColdFallback) {
       throw new Error(

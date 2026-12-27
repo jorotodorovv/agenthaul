@@ -16,7 +16,7 @@ type Stage =
 
 interface Outcome {
   failed?: boolean;
-  reason?: undefined | "disabled" | "missing" | "cached" | "stale" | "quarantined" | "auto-recovered" | "recovery skipped"
+  reason?: undefined | "disabled" | "missing" | "cached" | "stale" | "quarantined" | "cold-storage" | "auto-recovered" | "recovery skipped"
     | "emulator stopped" | "snapshot load failed" | "exec timeout"
     | "ADB timeout" | "Android timeout" | "network timeout" | "boot failed" | "no flow marker"
     | "offline cache" | "network" | "reused" | "booted" | "unhealthy" | "expired" | "busy";
