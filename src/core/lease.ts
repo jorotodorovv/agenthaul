@@ -1,4 +1,7 @@
 import { randomUUID } from "node:crypto";
+import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { raceAbort, sleepAbortable, throwIfAborted } from "./abort.js";
 import { log } from "./log.js";
 import { quote } from "./shell.js";
@@ -14,22 +17,79 @@ import type { Machine } from "./machine.js";
  */
 export const STALE_TICKET_SECONDS = 90;
 export const STALE_LEASE_SECONDS = 90;
+/** Covers provider suspend operations up to 10 minutes (e.g. Instabox OPERATION_TIMEOUT_MS) plus margin. */
+export const SUSPEND_RESERVATION_SECONDS = 660;
 
-export function tryScript(
-  name: string,
-  ticket: string,
-  token: string,
-  leaseSeconds: number,
-  options: { clearSuspend?: boolean } = {},
-): string {
-  const clearSuspend = options.clearSuspend ? `rm -f "$d/suspend"\n` : "";
+const activeSuspendTokens = new Set<string>();
+const suspendMarkerDir = join(tmpdir(), "agenthaul-suspend");
+
+function suspendMarkerPath(token: string): string {
+  return join(suspendMarkerDir, `${token}.pid`);
+}
+
+/** Mark a suspension reservation token as actively in flight on this host until its outcome is known. */
+export function beginSuspendReservation(token: string): void {
+  activeSuspendTokens.add(token);
+  try {
+    mkdirSync(suspendMarkerDir, { recursive: true });
+    writeFileSync(suspendMarkerPath(token), `${process.pid}\n`);
+  } catch {
+    // Best effort for cross-process coordination; in-process Set still protects this process.
+  }
+}
+
+/** Clear the local in-flight marker for a suspension reservation token after its outcome has settled. */
+export function endSuspendReservation(token: string): void {
+  activeSuspendTokens.delete(token);
+  try {
+    unlinkSync(suspendMarkerPath(token));
+  } catch {
+    // Already removed or never written.
+  }
+}
+
+/** True when `token` belongs to a suspension currently in flight in this process or another live local process. */
+export function isSuspendActiveLocally(token: string): boolean {
+  if (!token) return false;
+  if (activeSuspendTokens.has(token)) return true;
+  const path = suspendMarkerPath(token);
+  let raw: string;
+  try {
+    raw = readFileSync(path, "utf8").trim();
+  } catch {
+    return false;
+  }
+  const pid = Number(raw);
+  if (!Number.isInteger(pid) || pid <= 0) {
+    try {
+      unlinkSync(path);
+    } catch {
+      // Ignore cleanup race.
+    }
+    return false;
+  }
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EPERM") return true;
+    try {
+      unlinkSync(path);
+    } catch {
+      // Ignore cleanup race.
+    }
+    return false;
+  }
+}
+
+export function tryScript(name: string, ticket: string, token: string, leaseSeconds: number): string {
   return `set -e
 d="$HOME/.agenthaul/lease/"${quote(name)}
 mkdir -p "$d/queue"
 exec 9>"$d/lock"
 flock 9
 now=$(date +%s)
-${clearSuspend}touch "$d/queue/"${quote(ticket)}
+touch "$d/queue/"${quote(ticket)}
 for f in "$d/queue"/*; do
   [ -e "$f" ] || continue
   m=$(stat -c %Y "$f" 2>/dev/null || echo "$now")
@@ -199,7 +259,7 @@ export async function takeLease(
   };
 
   let last = "";
-  let clearSuspendNext = machine.woke;
+  let clearStaleAfterWake = machine.woke;
   let observedSuspendToken: string | undefined;
   for (;;) {
     throwIfAborted(signal);
@@ -207,10 +267,14 @@ export async function takeLease(
       const info = await raceAbort(machine.provider.lookup({ id: machine.id }), signal);
       if (info.state === "paused" || info.state === "stopped") {
         await raceAbort(machine.provider.wake(machine.id), signal);
-        await raceAbort(
-          machine.sh(clearSuspendScript(name, observedSuspendToken || undefined), { timeoutMs: quickTimeoutMs }),
-          signal,
-        ).catch(() => undefined);
+        if (observedSuspendToken) {
+          await raceAbort(
+            machine.sh(clearSuspendScript(name, observedSuspendToken), { timeoutMs: quickTimeoutMs }),
+            signal,
+          ).catch(() => undefined);
+        } else {
+          clearStaleAfterWake = true;
+        }
         observedSuspendToken = undefined;
       } else if (info.state === "starting") {
         if (Date.now() >= deadline) {
@@ -226,11 +290,7 @@ export async function takeLease(
         continue;
       }
     }
-    const attemptScript = clearSuspendNext
-      ? tryScript(name, ticket, token, heartbeatSeconds, { clearSuspend: true })
-      : script;
-    clearSuspendNext = false;
-    const attemptPromise = machine.must(attemptScript, { timeoutMs: quickTimeoutMs });
+    const attemptPromise = machine.must(script, { timeoutMs: quickTimeoutMs });
     let out: string;
     try {
       out = (await raceAbort(attemptPromise, signal)).trim();
@@ -249,10 +309,14 @@ export async function takeLease(
       if (info && info.state !== "running") {
         if (info.state === "paused" || info.state === "stopped") {
           await raceAbort(machine.provider.wake(machine.id), signal);
-          await raceAbort(
-            machine.sh(clearSuspendScript(name, observedSuspendToken || undefined), { timeoutMs: quickTimeoutMs }),
-            signal,
-          ).catch(() => undefined);
+          if (observedSuspendToken) {
+            await raceAbort(
+              machine.sh(clearSuspendScript(name, observedSuspendToken), { timeoutMs: quickTimeoutMs }),
+              signal,
+            ).catch(() => undefined);
+          } else {
+            clearStaleAfterWake = true;
+          }
           observedSuspendToken = undefined;
           continue;
         }
@@ -334,7 +398,19 @@ export async function takeLease(
     const waitParts = out.split(/\s+/);
     const ahead = waitParts[1] ?? out.replace(/^wait /, "");
     const suspending = waitParts[2] === "suspending";
-    observedSuspendToken = suspending ? (waitParts[3] ?? "") : undefined;
+    const suspendOwner = suspending ? (waitParts[3] ?? "") : undefined;
+    if (clearStaleAfterWake) {
+      clearStaleAfterWake = false;
+      if (suspending && suspendOwner && !isSuspendActiveLocally(suspendOwner)) {
+        await raceAbort(
+          machine.sh(clearSuspendScript(name, suspendOwner), { timeoutMs: quickTimeoutMs }),
+          signal,
+        ).catch(() => undefined);
+        observedSuspendToken = undefined;
+        continue;
+      }
+    }
+    observedSuspendToken = suspendOwner;
     const waitKey = suspending ? `${ahead}:suspending` : ahead;
     if (waitKey !== last) {
       const message = suspending
@@ -428,7 +504,7 @@ fi`;
 export function reserveSuspendScript(
   name: string,
   token: string,
-  reserveSeconds: number = STALE_LEASE_SECONDS,
+  reserveSeconds: number = SUSPEND_RESERVATION_SECONDS,
   probeScript?: string,
 ): string {
   const ttl = Math.max(1, Math.round(reserveSeconds));

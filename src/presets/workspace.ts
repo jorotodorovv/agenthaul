@@ -3,8 +3,11 @@ import { sleepAbortable, throwIfAborted } from "../core/abort.js";
 import type { PersistentSpec } from "../core/machine.js";
 import type { MachineInfo, Provider } from "../core/provider.js";
 import {
-  STALE_LEASE_SECONDS,
+  SUSPEND_RESERVATION_SECONDS,
+  beginSuspendReservation,
   clearSuspendScript,
+  endSuspendReservation,
+  isSuspendActiveLocally,
   queueBusyScript,
   reserveSuspendScript,
   suspendStateScript,
@@ -36,13 +39,15 @@ async function clearReservationIfRunning(provider: Provider, id: string, token?:
 
 async function ensureRunning(provider: Provider, initial: MachineInfo, signal?: AbortSignal): Promise<MachineInfo> {
   let current = initial;
-  const deadline = performance.now() + (STALE_LEASE_SECONDS + 30) * 1000;
+  let wokeOnce = false;
+  const deadline = performance.now() + (SUSPEND_RESERVATION_SECONDS + 30) * 1000;
   for (;;) {
     throwIfAborted(signal);
     if (current.state !== "running") {
       await provider.wake(current.id);
-      await provider.exec(current.id, clearSuspendScript(MACHINE_QUEUE), { timeoutMs: PROBE_TIMEOUT_MS }).catch(() => undefined);
-      return provider.lookup({ id: current.id });
+      wokeOnce = true;
+      current = await provider.lookup({ id: current.id });
+      if (current.state !== "running") continue;
     }
     const probe = await provider.exec(current.id, suspendStateScript(MACHINE_QUEUE), { timeoutMs: PROBE_TIMEOUT_MS }).catch(() => undefined);
     const out = probe && probe.code === 0 && !probe.timedOut ? probe.stdout.trim() : "";
@@ -58,6 +63,13 @@ async function ensureRunning(provider: Provider, initial: MachineInfo, signal?: 
       return current;
     }
     const token = out.split(/\s+/)[1];
+    if (wokeOnce) {
+      wokeOnce = false;
+      if (token && !isSuspendActiveLocally(token)) {
+        await provider.exec(current.id, clearSuspendScript(MACHINE_QUEUE, token), { timeoutMs: PROBE_TIMEOUT_MS }).catch(() => undefined);
+        return current;
+      }
+    }
     if (performance.now() >= deadline) {
       throw new Error(`Workspace ${current.id} remained reserved for suspension.`);
     }
@@ -66,7 +78,13 @@ async function ensureRunning(provider: Provider, initial: MachineInfo, signal?: 
     if (current.state === "paused" || current.state === "stopped") {
       throwIfAborted(signal);
       await provider.wake(current.id);
-      await provider.exec(current.id, clearSuspendScript(MACHINE_QUEUE, token || undefined), { timeoutMs: PROBE_TIMEOUT_MS }).catch(() => undefined);
+      if (token) {
+        await provider.exec(current.id, clearSuspendScript(MACHINE_QUEUE, token), { timeoutMs: PROBE_TIMEOUT_MS }).catch(() => undefined);
+      } else {
+        wokeOnce = true;
+        current = await provider.lookup({ id: current.id });
+        continue;
+      }
       return provider.lookup({ id: current.id });
     }
   }
@@ -112,46 +130,55 @@ bash -eo pipefail -c ${quote(config.idleCheck ?? "echo idle")}`;
     const token = reserving ? randomUUID().slice(0, 12) : undefined;
     const script =
       token !== undefined
-        ? reserveSuspendScript(MACHINE_QUEUE, token, STALE_LEASE_SECONDS, config.idleCheck)
+        ? reserveSuspendScript(MACHINE_QUEUE, token, SUSPEND_RESERVATION_SECONDS, config.idleCheck)
         : readOnlyScript;
 
-    let result;
+    if (token !== undefined) beginSuspendReservation(token);
+    let status: string;
+    let now: number;
     try {
-      result = await provider.exec(id, script, { timeoutMs: PROBE_TIMEOUT_MS });
-    } catch (error) {
-      if (token) await clearReservationIfRunning(provider, id, token);
-      throw error;
-    }
-    const status = result.stdout.trim();
-    if (result.timedOut || result.code !== 0 || (status !== "busy" && status !== "idle")) {
-      if (token) await clearReservationIfRunning(provider, id, token);
-      throw new Error("Workspace idle check failed or did not return idle or busy. Refusing to suspend.");
-    }
-    if (signal?.aborted) {
-      if (token && status === "idle") await clearReservationIfRunning(provider, id, token);
-      throwIfAborted(signal);
-    }
-    const now = performance.now();
-    if (now >= deadline) {
-      if (token && status === "idle") await clearReservationIfRunning(provider, id, token);
-      throw new Error("Workspace watch timed out.");
-    }
-    if (status === "busy") idleSince = undefined;
-    else idleSince ??= now;
-
-    if (reserving) {
-      if (status === "idle") {
-        onSuspendSubmitted?.(id);
-        try {
-          await provider.suspend(id);
-        } catch (error) {
-          await clearReservationIfRunning(provider, id, token);
-          throw error;
-        }
-        return provider.lookup({ id });
+      let result;
+      try {
+        result = await provider.exec(id, script, { timeoutMs: PROBE_TIMEOUT_MS });
+      } catch (error) {
+        if (token) await clearReservationIfRunning(provider, id, token);
+        throw error;
       }
-      if (action === "suspend") throw new Error("Workspace is busy. Refusing to suspend.");
-    } else if (idleSince !== undefined && now - idleSince >= grace) {
+      status = result.stdout.trim();
+      if (result.timedOut || result.code !== 0 || (status !== "busy" && status !== "idle")) {
+        if (token) await clearReservationIfRunning(provider, id, token);
+        throw new Error("Workspace idle check failed or did not return idle or busy. Refusing to suspend.");
+      }
+      if (signal?.aborted) {
+        if (token && status === "idle") await clearReservationIfRunning(provider, id, token);
+        throwIfAborted(signal);
+      }
+      now = performance.now();
+      if (now >= deadline) {
+        if (token && status === "idle") await clearReservationIfRunning(provider, id, token);
+        throw new Error("Workspace watch timed out.");
+      }
+      if (status === "busy") idleSince = undefined;
+      else idleSince ??= now;
+
+      if (reserving) {
+        if (status === "idle") {
+          onSuspendSubmitted?.(id);
+          try {
+            await provider.suspend(id);
+          } catch (error) {
+            await clearReservationIfRunning(provider, id, token);
+            throw error;
+          }
+          return provider.lookup({ id });
+        }
+        if (action === "suspend") throw new Error("Workspace is busy. Refusing to suspend.");
+      }
+    } finally {
+      if (token !== undefined) endSuspendReservation(token);
+    }
+
+    if (!reserving && idleSince !== undefined && now - idleSince >= grace) {
       // Grace elapsed during the read-only probe; loop immediately to reserve before suspending.
       current = await provider.lookup({ id });
       continue;

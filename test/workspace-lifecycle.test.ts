@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { makeCtx, validateConfig } from "../src/config.js";
-import { takeLease } from "../src/core/lease.js";
+import { SUSPEND_RESERVATION_SECONDS, takeLease } from "../src/core/lease.js";
 import { acquire, Machine } from "../src/core/machine.js";
 import type { ListedMachine, MachineState } from "../src/core/provider.js";
 import { reap, specsFromConfig } from "../src/core/reaper.js";
@@ -263,6 +263,57 @@ test("workspace up waits for an in-flight suspension and wakes the VM, and acqui
   const lease = await takeLease(machine, MACHINE_QUEUE, { leaseMinutes: 5, pollMs: 25 });
   await lease.release();
   await machine.close();
+});
+
+test("woken machine does not clear a new suspension started before takeLease, and reservation covers 10-minute suspend timeout", async () => {
+  const { config, home, provider, calls, setState } = fixture("paused");
+
+  // 1. Acquire wakes a previously paused machine (e.g. after provider auto-suspend).
+  const machine = await acquire(config.machine, "check");
+  expect(machine.woke).toBe(true);
+
+  // 2. Before takeLease runs, a new suspension starts and holds the reservation while provider.suspend is in flight.
+  let finishSuspend!: () => void;
+  let suspendEntered!: () => void;
+  const entered = new Promise<void>(r => { suspendEntered = r; });
+  provider.suspend = async id => {
+    calls.push("suspend " + id);
+    suspendEntered();
+    await new Promise<void>(r => { finishSuspend = r; });
+    setState("paused");
+  };
+
+  const suspendPromise = workspace({ machine: config.machine }, "suspend");
+  await entered;
+
+  // Verify the written reservation expiry strictly covers Instabox's 10-minute operation timeout (>600s).
+  expect(SUSPEND_RESERVATION_SECONDS).toBeGreaterThan(600);
+  const suspendFile = readFileSync(join(home, ".agenthaul/lease/machine/suspend"), "utf8").trim();
+  const [expiryRaw] = suspendFile.split(/\s+/);
+  const nowSec = Math.floor(Date.now() / 1000);
+  expect(Number(expiryRaw) - nowSec).toBeGreaterThan(600);
+
+  // 3. takeLease on the woken machine must honor the new in-flight reservation instead of clearing it.
+  let acquired = false;
+  const leasePromise = takeLease(machine, MACHINE_QUEUE, { leaseMinutes: 5, pollMs: 25 }).then(lease => {
+    acquired = true;
+    return lease;
+  });
+
+  await Bun.sleep(100);
+  expect(acquired).toBe(false);
+
+  // 4. Once suspension completes, takeLease wakes the VM, clears that completed reservation, and acquires.
+  finishSuspend();
+  expect((await suspendPromise).state).toBe("paused");
+  const lease = await leasePromise;
+  try {
+    expect(acquired).toBe(true);
+    expect(calls).toEqual(["wake local", "suspend local", "wake local"]);
+  } finally {
+    await lease.release();
+    await machine.close();
+  }
 });
 
 test("watch restarts its idle window after new work and rechecks before suspension", async () => {
