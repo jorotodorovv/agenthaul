@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.4.6](https://github.com/jorotodorovv/agenthaul/compare/v0.4.5...v0.4.6) (2026-12-27)
+
+
+### Features
+
+* **phone:** adapt Android Quick Boot to snapshot read speed ([612b7c3](https://github.com/jorotodorovv/agenthaul/commit/612b7c3297c28dc3a42f70f3c9b0fecbe6ce1b8b))
+* **phone:** adapt Android Quick Boot to snapshot read speed ([e116c51](https://github.com/jorotodorovv/agenthaul/commit/e116c51157ac53850fbc1d0ca619fb53b7996f75))
+* **workspace:** add persistent workspace lifecycle and T3-on-Instabox guide ([41e26a7](https://github.com/jorotodorovv/agenthaul/commit/41e26a715cfc3dc7f8a2666c5949bcfb0f0b151c))
+
+
+### Bug Fixes
+
+* **dashboard:** remove legacy ledger entries from run history ([e1f4666](https://github.com/jorotodorovv/agenthaul/commit/e1f46669e51d6820b87270f8dbf95e9d23f7a6cf))
+* **dashboard:** remove legacy ledger entries from run history ([409f1f2](https://github.com/jorotodorovv/agenthaul/commit/409f1f2c92b61ba83e18c05306f9473d58399ead))
+
 ## [0.4.5](https://github.com/jorotodorovv/agenthaul/compare/v0.4.4...v0.4.5) (2026-12-27)
 
 
