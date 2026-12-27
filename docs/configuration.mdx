@@ -58,7 +58,7 @@ See [Providers](/docs/providers) for the `provider` value.
 
 Use `workspace.machine` with a persistent machine ID or name. `workspace status` reads its state without waking it and `workspace up` resumes it. Suspension requires a provider that supports it, currently Instabox. These commands never provision, sync or delete machines.
 
-By default the caller decides when external work is done and explicitly calls `workspace suspend`. Agenthaul checks its queue for a live lease or waiting ticket. It cannot infer whether other processes on the VM are busy.
+By default the caller decides when external work is done and explicitly calls `workspace suspend`. Agenthaul reserves the machine queue, verifies there is no live lease, waiting ticket or active fenced job process group, and keeps new queued runs waiting until the suspension settles (or clears the reservation if suspension fails). It cannot infer whether other external processes on the VM are busy.
 
 For automatic suspension, configure a trusted remote Bash command as `workspace.idleCheck`. It must exit successfully and print exactly `idle` or `busy`. A failure, timeout or unexpected response prevents suspension. This check also applies to explicit `suspend` requests.
 
@@ -68,7 +68,7 @@ For automatic suspension, configure a trusted remote Bash command as `workspace.
 | `idleSeconds` | Seconds of consecutive idle observations before `watch` suspends once. Defaults to 120. |
 | `timeoutMinutes` | Stop watching without suspending after this many minutes. Defaults to 120. |
 
-Start `agenthaul workspace watch` after dispatching work, or call `agenthaul_workspace({ action: "watch", async: true })` and keep the MCP server running. Busy samples reset the timer. Cancel with Ctrl-C or `agenthaul_job` before reusing the machine interactively. Checks cannot see work started after the final sample.
+Start `agenthaul workspace watch` after dispatching work, or call `agenthaul_workspace({ action: "watch", async: true })` and keep the MCP server running. Busy samples reset the timer. Cancel with Ctrl-C or `agenthaul_job` before reusing the machine interactively; if suspension was already submitted to the provider when cancellation arrives, MCP preserves the provider outcome instead of reporting a local cancellation. Checks cannot see external work started after the final sample.
 
 ## check
 

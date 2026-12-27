@@ -135,9 +135,9 @@ To avoid schema bloat, the server only registers tools backed by your config. In
 | `agenthaul_workspace` | [A persistent workspace](/docs/configuration#workspace) is configured. `watch` requires `idleCheck`. |
 | `agenthaul_job` | `check`, `run`, `workspace` or `phone` is configured |
 | `agenthaul_publish` | `sinks`, `phone`, or `ios` is configured |
-| `agenthaul_reap` | any machine is configured |
+| `agenthaul_reap` | `check`, `run` or `phone` is configured |
 | `agenthaul_probe` | `check`, `run` or `phone` is configured |
-| `agenthaul_usage` | any machine or `usage` is configured |
+| `agenthaul_usage` | `check`, `run`, `phone` or `usage` is configured |
 | `agenthaul_cache_status` | `cache` is configured |
 | `agenthaul_tool_<name>` | for every custom tool under `tools` |
 

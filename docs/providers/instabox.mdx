@@ -103,7 +103,18 @@ These calls are explicit. Connecting T3 alone does not install a completion hook
 
 ### Restore a prepared workspace
 
-Prepare a clean box **before signing in** with repos, dependencies, toolchains and non-secret T3 settings. Exclude credentials, auth state, shell history containing secrets and private keys. Save it in Instabox via the Instabox CLI with `npx instabox@latest snapshot save "$BOX" --name t3-dev-v1` and record the snapshot ID from Instabox.
+Start from a separate, clean machine (not the T3 box you used interactively above). Create one and record its returned ID as `CLEAN_BOX`:
+
+```sh
+npx instabox@latest create --name t3-base --template t3os
+export CLEAN_BOX='replace-with-returned-id'
+```
+
+Prepare `"$CLEAN_BOX"` **before signing in** with repos, dependencies, toolchains and non-secret T3 settings. Exclude credentials, auth state, shell history containing secrets and private keys. Save the snapshot in Instabox, record the returned `sn_...` snapshot ID, and remove `"$CLEAN_BOX"` afterward if you do not plan to reuse it:
+
+```sh
+npx instabox@latest snapshot save "$CLEAN_BOX" --name t3-dev-v1
+```
 
 Set `template: "sn_..."` to that ID for both paths, or add `from: "sn_..."` to just the ephemeral check machine to override the template. New boxes restore the prepared disk in seconds without reinstalling everything. Snapshot creation and naming happen in Instabox. Keep secret values in the local environment or ignored `.env.local`. Allowlist names separately in `check.forwardEnv` and `run.forwardEnv`. Runs inherit only the check machine by default. To forward a token to runs, add `run: { machine: { provider }, forwardEnv: ["NPM_TOKEN"] }` alongside `check`. This does not sign in an interactive T3 server.
 
