@@ -4,11 +4,11 @@ import type { PersistentSpec } from "../core/machine.js";
 import type { MachineInfo, Provider } from "../core/provider.js";
 import {
   SUSPEND_RESERVATION_SECONDS,
-  beginSuspendReservation,
   clearSuspendScript,
-  endSuspendReservation,
-  isSuspendActiveLocally,
+  isSuspendCompleted,
+  markSuspendCompleted,
   queueBusyScript,
+  renewSuspendScript,
   reserveSuspendScript,
   suspendStateScript,
 } from "../core/lease.js";
@@ -28,8 +28,16 @@ export interface WorkspaceConfig {
 export const workspaceActions = ["status", "up", "suspend", "watch"] as const;
 type Action = (typeof workspaceActions)[number];
 
+export interface WorkspaceOptions {
+  /** Called immediately before submitting `provider.suspend(id)`. */
+  onSuspendSubmitted?: (machineId: string) => void;
+  /** Override the suspension reservation heartbeat TTL in seconds (default `SUSPEND_RESERVATION_SECONDS`). */
+  reservationSeconds?: number;
+}
+
 const PROBE_TIMEOUT_MS = 30_000;
 const WAKE_POLL_MS = 1_000;
+const WAKE_WAIT_MS = 15 * 60_000;
 
 async function clearReservationIfRunning(provider: Provider, id: string, token?: string): Promise<void> {
   const state = await provider.lookup({ id }).then(info => info.state, () => undefined);
@@ -40,7 +48,7 @@ async function clearReservationIfRunning(provider: Provider, id: string, token?:
 async function ensureRunning(provider: Provider, initial: MachineInfo, signal?: AbortSignal): Promise<MachineInfo> {
   let current = initial;
   let wokeOnce = false;
-  const deadline = performance.now() + (SUSPEND_RESERVATION_SECONDS + 30) * 1000;
+  const deadline = performance.now() + WAKE_WAIT_MS;
   for (;;) {
     throwIfAborted(signal);
     if (current.state !== "running") {
@@ -65,7 +73,7 @@ async function ensureRunning(provider: Provider, initial: MachineInfo, signal?: 
     const token = out.split(/\s+/)[1];
     if (wokeOnce) {
       wokeOnce = false;
-      if (token && !isSuspendActiveLocally(token)) {
+      if (token && isSuspendCompleted(token)) {
         await provider.exec(current.id, clearSuspendScript(MACHINE_QUEUE, token), { timeoutMs: PROBE_TIMEOUT_MS }).catch(() => undefined);
         return current;
       }
@@ -82,10 +90,9 @@ async function ensureRunning(provider: Provider, initial: MachineInfo, signal?: 
         await provider.exec(current.id, clearSuspendScript(MACHINE_QUEUE, token), { timeoutMs: PROBE_TIMEOUT_MS }).catch(() => undefined);
       } else {
         wokeOnce = true;
-        current = await provider.lookup({ id: current.id });
-        continue;
       }
-      return provider.lookup({ id: current.id });
+      current = await provider.lookup({ id: current.id });
+      continue;
     }
   }
 }
@@ -96,7 +103,7 @@ export async function workspace(
   action: Action,
   signal?: AbortSignal,
   progress?: (message: string) => void,
-  onSuspendSubmitted?: (machineId: string) => void,
+  options?: WorkspaceOptions,
 ): Promise<MachineInfo> {
   const { provider, persistent } = config.machine;
   throwIfAborted(signal);
@@ -113,6 +120,7 @@ export async function workspace(
 
   const deadline = performance.now() + (config.timeoutMinutes ?? 120) * 60_000;
   const grace = (config.idleSeconds ?? 120) * 1000;
+  const reservationSeconds = Math.max(2, Math.round(options?.reservationSeconds ?? SUSPEND_RESERVATION_SECONDS));
   let idleSince: number | undefined;
   const readOnlyScript = `${queueBusyScript(MACHINE_QUEUE)}
 bash -eo pipefail -c ${quote(config.idleCheck ?? "echo idle")}`;
@@ -130,52 +138,88 @@ bash -eo pipefail -c ${quote(config.idleCheck ?? "echo idle")}`;
     const token = reserving ? randomUUID().slice(0, 12) : undefined;
     const script =
       token !== undefined
-        ? reserveSuspendScript(MACHINE_QUEUE, token, SUSPEND_RESERVATION_SECONDS, config.idleCheck)
+        ? reserveSuspendScript(MACHINE_QUEUE, token, reservationSeconds, config.idleCheck)
         : readOnlyScript;
 
-    if (token !== undefined) beginSuspendReservation(token);
-    let status: string;
-    let now: number;
+    let result;
     try {
-      let result;
-      try {
-        result = await provider.exec(id, script, { timeoutMs: PROBE_TIMEOUT_MS });
-      } catch (error) {
-        if (token) await clearReservationIfRunning(provider, id, token);
-        throw error;
-      }
-      status = result.stdout.trim();
-      if (result.timedOut || result.code !== 0 || (status !== "busy" && status !== "idle")) {
-        if (token) await clearReservationIfRunning(provider, id, token);
-        throw new Error("Workspace idle check failed or did not return idle or busy. Refusing to suspend.");
-      }
-      if (signal?.aborted) {
-        if (token && status === "idle") await clearReservationIfRunning(provider, id, token);
-        throwIfAborted(signal);
-      }
-      now = performance.now();
-      if (now >= deadline) {
-        if (token && status === "idle") await clearReservationIfRunning(provider, id, token);
-        throw new Error("Workspace watch timed out.");
-      }
-      if (status === "busy") idleSince = undefined;
-      else idleSince ??= now;
+      result = await provider.exec(id, script, { timeoutMs: PROBE_TIMEOUT_MS });
+    } catch (error) {
+      if (token) await clearReservationIfRunning(provider, id, token);
+      throw error;
+    }
+    const status = result.stdout.trim();
+    if (result.timedOut || result.code !== 0 || (status !== "busy" && status !== "idle")) {
+      if (token) await clearReservationIfRunning(provider, id, token);
+      throw new Error("Workspace idle check failed or did not return idle or busy. Refusing to suspend.");
+    }
+    if (signal?.aborted) {
+      if (token && status === "idle") await clearReservationIfRunning(provider, id, token);
+      throwIfAborted(signal);
+    }
+    const now = performance.now();
+    if (now >= deadline) {
+      if (token && status === "idle") await clearReservationIfRunning(provider, id, token);
+      throw new Error("Workspace watch timed out.");
+    }
+    if (status === "busy") idleSince = undefined;
+    else idleSince ??= now;
 
-      if (reserving) {
-        if (status === "idle") {
-          onSuspendSubmitted?.(id);
-          try {
-            await provider.suspend(id);
-          } catch (error) {
-            await clearReservationIfRunning(provider, id, token);
-            throw error;
+    if (reserving) {
+      if (status === "idle" && token !== undefined) {
+        options?.onSuspendSubmitted?.(id);
+        let heartbeatStopped = false;
+        let inflightRenew: Promise<void> | undefined;
+        const renewIntervalMs = Math.max(200, Math.floor(((reservationSeconds - 1) * 1000) / 3));
+        const renewTimeoutMs = Math.min(10_000, Math.max(1_000, Math.floor((reservationSeconds * 1000) / 2)));
+        const renewScript = renewSuspendScript(MACHINE_QUEUE, token, reservationSeconds);
+        let timer: ReturnType<typeof setInterval> | undefined = setInterval(() => {
+          if (heartbeatStopped || inflightRenew) return;
+          inflightRenew = (async () => {
+            const state = await provider.lookup({ id }).then(m => m.state, () => undefined);
+            if (heartbeatStopped || state !== "running") {
+              if (state !== undefined && state !== "running") {
+                heartbeatStopped = true;
+                if (timer !== undefined) {
+                  clearInterval(timer);
+                  timer = undefined;
+                }
+              }
+              return;
+            }
+            const r = await provider.exec(id, renewScript, { timeoutMs: renewTimeoutMs }).catch(() => undefined);
+            if (r && r.code === 0 && r.stdout.trim() === "lost") {
+              heartbeatStopped = true;
+              if (timer !== undefined) {
+                clearInterval(timer);
+                timer = undefined;
+              }
+            }
+          })().finally(() => {
+            inflightRenew = undefined;
+          });
+        }, renewIntervalMs);
+        timer.unref();
+        const stopHeartbeat = async () => {
+          heartbeatStopped = true;
+          if (timer !== undefined) {
+            clearInterval(timer);
+            timer = undefined;
           }
-          return provider.lookup({ id });
+          await inflightRenew?.catch(() => undefined);
+        };
+        try {
+          await provider.suspend(id);
+          await stopHeartbeat();
+          markSuspendCompleted(token);
+        } catch (error) {
+          await stopHeartbeat();
+          await clearReservationIfRunning(provider, id, token);
+          throw error;
         }
-        if (action === "suspend") throw new Error("Workspace is busy. Refusing to suspend.");
+        return provider.lookup({ id });
       }
-    } finally {
-      if (token !== undefined) endSuspendReservation(token);
+      if (action === "suspend") throw new Error("Workspace is busy. Refusing to suspend.");
     }
 
     if (!reserving && idleSince !== undefined && now - idleSince >= grace) {

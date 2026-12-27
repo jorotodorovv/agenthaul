@@ -1,7 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { raceAbort, sleepAbortable, throwIfAborted } from "./abort.js";
 import { log } from "./log.js";
 import { quote } from "./shell.js";
@@ -17,69 +14,25 @@ import type { Machine } from "./machine.js";
  */
 export const STALE_TICKET_SECONDS = 90;
 export const STALE_LEASE_SECONDS = 90;
-/** Covers provider suspend operations up to 10 minutes (e.g. Instabox OPERATION_TIMEOUT_MS) plus margin. */
-export const SUSPEND_RESERVATION_SECONDS = 660;
+/** Short heartbeat TTL for suspension reservations, renewed while the VM stays running during suspend. */
+export const SUSPEND_RESERVATION_SECONDS = 30;
 
-const activeSuspendTokens = new Set<string>();
-const suspendMarkerDir = join(tmpdir(), "agenthaul-suspend");
+const MAX_COMPLETED_SUSPEND_TOKENS = 100;
+const completedSuspendTokens = new Set<string>();
 
-function suspendMarkerPath(token: string): string {
-  return join(suspendMarkerDir, `${token}.pid`);
-}
-
-/** Mark a suspension reservation token as actively in flight on this host until its outcome is known. */
-export function beginSuspendReservation(token: string): void {
-  activeSuspendTokens.add(token);
-  try {
-    mkdirSync(suspendMarkerDir, { recursive: true });
-    writeFileSync(suspendMarkerPath(token), `${process.pid}\n`);
-  } catch {
-    // Best effort for cross-process coordination; in-process Set still protects this process.
+/** Record positive proof that a suspension reservation token has already completed its provider suspend call. */
+export function markSuspendCompleted(token: string): void {
+  if (!token) return;
+  completedSuspendTokens.add(token);
+  if (completedSuspendTokens.size > MAX_COMPLETED_SUSPEND_TOKENS) {
+    const oldest = completedSuspendTokens.values().next().value;
+    if (oldest !== undefined) completedSuspendTokens.delete(oldest);
   }
 }
 
-/** Clear the local in-flight marker for a suspension reservation token after its outcome has settled. */
-export function endSuspendReservation(token: string): void {
-  activeSuspendTokens.delete(token);
-  try {
-    unlinkSync(suspendMarkerPath(token));
-  } catch {
-    // Already removed or never written.
-  }
-}
-
-/** True when `token` belongs to a suspension currently in flight in this process or another live local process. */
-export function isSuspendActiveLocally(token: string): boolean {
-  if (!token) return false;
-  if (activeSuspendTokens.has(token)) return true;
-  const path = suspendMarkerPath(token);
-  let raw: string;
-  try {
-    raw = readFileSync(path, "utf8").trim();
-  } catch {
-    return false;
-  }
-  const pid = Number(raw);
-  if (!Number.isInteger(pid) || pid <= 0) {
-    try {
-      unlinkSync(path);
-    } catch {
-      // Ignore cleanup race.
-    }
-    return false;
-  }
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "EPERM") return true;
-    try {
-      unlinkSync(path);
-    } catch {
-      // Ignore cleanup race.
-    }
-    return false;
-  }
+/** True only when this process positively observed `token` finish `provider.suspend(id)`. */
+export function isSuspendCompleted(token: string): boolean {
+  return Boolean(token) && completedSuspendTokens.has(token);
 }
 
 export function tryScript(name: string, ticket: string, token: string, leaseSeconds: number): string {
@@ -401,7 +354,7 @@ export async function takeLease(
     const suspendOwner = suspending ? (waitParts[3] ?? "") : undefined;
     if (clearStaleAfterWake) {
       clearStaleAfterWake = false;
-      if (suspending && suspendOwner && !isSuspendActiveLocally(suspendOwner)) {
+      if (suspending && suspendOwner && isSuspendCompleted(suspendOwner)) {
         await raceAbort(
           machine.sh(clearSuspendScript(name, suspendOwner), { timeoutMs: quickTimeoutMs }),
           signal,
@@ -580,6 +533,33 @@ final_status=fail
 if [ "$final_status" = idle ]; then echo idle; exit 0; fi
 if [ "$final_status" = busy ]; then echo busy; exit 0; fi
 exit 1`;
+}
+
+/** Extend an active suspension reservation only if `token` still owns it; never recreates a cleared reservation. */
+export function renewSuspendScript(
+  name: string,
+  token: string,
+  reserveSeconds: number = SUSPEND_RESERVATION_SECONDS,
+): string {
+  const ttl = Math.max(1, Math.round(reserveSeconds));
+  const quotedToken = quote(token);
+  return `set -e
+d="$HOME/.agenthaul/lease/"${quote(name)}
+[ -f "$d/suspend" ] || { echo lost; exit 0; }
+{
+  flock 9
+  if [ -f "$d/suspend" ]; then
+    _exp=""; _owner=""
+    read -r _exp _owner < "$d/suspend" || true
+    if [ "\${_owner:-}" = ${quotedToken} ]; then
+      now=$(date +%s)
+      echo "$((now + ${ttl})) "${quotedToken} > "$d/suspend"
+      echo renewed
+      exit 0
+    fi
+  fi
+  echo lost
+} 9>"$d/lock"`;
 }
 
 /** Clear a suspension reservation (matching `token` when supplied). */

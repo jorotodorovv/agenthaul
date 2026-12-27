@@ -374,9 +374,11 @@ export class McpServer extends SdkServer {
         async ({ action }, { progress, signal, onRemote }) => {
           let remote: RemoteRun | undefined;
           try {
-            const info = await workspace(ws, action, signal, message => progress.emit(message), machineId => {
-              remote = { runner: ws.machine.provider.name, id: machineId };
-              onRemote?.(remote);
+            const info = await workspace(ws, action, signal, message => progress.emit(message), {
+              onSuspendSubmitted: machineId => {
+                remote = { runner: ws.machine.provider.name, id: machineId };
+                onRemote?.(remote);
+              },
             });
             return jsonText(info);
           } catch (error) {

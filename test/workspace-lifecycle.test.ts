@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { makeCtx, validateConfig } from "../src/config.js";
-import { SUSPEND_RESERVATION_SECONDS, takeLease } from "../src/core/lease.js";
+import { takeLease } from "../src/core/lease.js";
 import { acquire, Machine } from "../src/core/machine.js";
 import type { ListedMachine, MachineState } from "../src/core/provider.js";
 import { reap, specsFromConfig } from "../src/core/reaper.js";
@@ -265,14 +265,44 @@ test("workspace up waits for an in-flight suspension and wakes the VM, and acqui
   await machine.close();
 });
 
-test("woken machine does not clear a new suspension started before takeLease, and reservation covers 10-minute suspend timeout", async () => {
-  const { config, home, provider, calls, setState } = fixture("paused");
+test("cross-host wake race: woken machine preserves an unknown remote suspension reservation until it settles", async () => {
+  const { config, home, calls, setState } = fixture("paused");
 
   // 1. Acquire wakes a previously paused machine (e.g. after provider auto-suspend).
   const machine = await acquire(config.machine, "check");
   expect(machine.woke).toBe(true);
 
-  // 2. Before takeLease runs, a new suspension starts and holds the reservation while provider.suspend is in flight.
+  // 2. Simulate another host reserving suspension right after wake (token unknown to this host).
+  const dir = join(home, ".agenthaul/lease/machine");
+  mkdirSync(dir, { recursive: true });
+  const expiry = Math.floor(Date.now() / 1000) + 60;
+  writeFileSync(join(dir, "suspend"), `${expiry} remote-host-token\n`);
+
+  // 3. takeLease on the woken machine must NOT treat the unknown remote token as stale.
+  let acquired = false;
+  const leasePromise = takeLease(machine, MACHINE_QUEUE, { leaseMinutes: 5, pollMs: 25 }).then(lease => {
+    acquired = true;
+    return lease;
+  });
+
+  await Bun.sleep(100);
+  expect(acquired).toBe(false);
+  expect(existsSync(join(dir, "suspend"))).toBe(true);
+
+  // 4. Once the remote host's suspension pauses the VM, takeLease wakes it, clears that token, and acquires.
+  setState("paused");
+  const lease = await leasePromise;
+  try {
+    expect(acquired).toBe(true);
+    expect(calls).toEqual(["wake local", "wake local"]);
+  } finally {
+    await lease.release();
+    await machine.close();
+  }
+});
+
+test("suspension reservation heartbeat keeps an in-flight suspend protected past its initial TTL", async () => {
+  const { config, provider, calls, setState } = fixture("running");
   let finishSuspend!: () => void;
   let suspendEntered!: () => void;
   const entered = new Promise<void>(r => { suspendEntered = r; });
@@ -283,37 +313,67 @@ test("woken machine does not clear a new suspension started before takeLease, an
     setState("paused");
   };
 
-  const suspendPromise = workspace({ machine: config.machine }, "suspend");
+  // Start a suspension with a 2-second initial reservation TTL and hold provider.suspend open past that TTL.
+  const suspendPromise = workspace({ machine: config.machine }, "suspend", undefined, undefined, {
+    reservationSeconds: 2,
+  });
   await entered;
 
-  // Verify the written reservation expiry strictly covers Instabox's 10-minute operation timeout (>600s).
-  expect(SUSPEND_RESERVATION_SECONDS).toBeGreaterThan(600);
-  const suspendFile = readFileSync(join(home, ".agenthaul/lease/machine/suspend"), "utf8").trim();
-  const [expiryRaw] = suspendFile.split(/\s+/);
-  const nowSec = Math.floor(Date.now() / 1000);
-  expect(Number(expiryRaw) - nowSec).toBeGreaterThan(600);
-
-  // 3. takeLease on the woken machine must honor the new in-flight reservation instead of clearing it.
   let acquired = false;
-  const leasePromise = takeLease(machine, MACHINE_QUEUE, { leaseMinutes: 5, pollMs: 25 }).then(lease => {
+  const leasePromise = takeLease(new Machine(provider, "local", false), MACHINE_QUEUE, {
+    leaseMinutes: 5,
+    pollMs: 50,
+  }).then(lease => {
     acquired = true;
     return lease;
   });
 
-  await Bun.sleep(100);
+  // Stay in flight for 2.5s (> 2s initial TTL): heartbeat must renew $d/suspend so takeLease stays blocked.
+  await Bun.sleep(2_500);
   expect(acquired).toBe(false);
 
-  // 4. Once suspension completes, takeLease wakes the VM, clears that completed reservation, and acquires.
+  // Once provider.suspend settles and pauses the VM, heartbeat stops and takeLease wakes and acquires.
   finishSuspend();
   expect((await suspendPromise).state).toBe("paused");
   const lease = await leasePromise;
   try {
     expect(acquired).toBe(true);
-    expect(calls).toEqual(["wake local", "suspend local", "wake local"]);
+    expect(calls).toEqual(["suspend local", "wake local"]);
   } finally {
     await lease.release();
-    await machine.close();
   }
+});
+
+test("cross-host wake race: workspace up preserves an unknown remote suspension reservation written right after wake", async () => {
+  const { config, home, provider, calls, setState } = fixture("paused");
+  const dir = join(home, ".agenthaul/lease/machine");
+  let firstWake = true;
+  provider.wake = async id => {
+    calls.push("wake " + id);
+    setState("running");
+    if (firstWake) {
+      firstWake = false;
+      // Another host reserves suspension right after wake with a token unknown to this host.
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "suspend"), `${Math.floor(Date.now() / 1000) + 60} remote-up-token\n`);
+    }
+  };
+
+  let upDone = false;
+  const upPromise = workspace(config, "up").then(info => {
+    upDone = true;
+    return info;
+  });
+
+  await Bun.sleep(120);
+  expect(upDone).toBe(false);
+  expect(existsSync(join(dir, "suspend"))).toBe(true);
+
+  // Remote suspension completes and pauses the VM; workspace up wakes it again and returns running.
+  setState("paused");
+  expect((await upPromise).state).toBe("running");
+  expect(existsSync(join(dir, "suspend"))).toBe(false);
+  expect(calls).toEqual(["wake local", "wake local"]);
 });
 
 test("watch restarts its idle window after new work and rechecks before suspension", async () => {
