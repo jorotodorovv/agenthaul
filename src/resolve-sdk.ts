@@ -54,10 +54,13 @@ async function machine(spec: SDK.CheckConfig["machine"]) {
 export async function resolveSdk(raw: unknown): Promise<unknown> {
   if (!raw || typeof raw !== "object" || !("agenthaulSdk" in raw)) return raw;
   if (raw.agenthaulSdk !== 1) return unsupported("config version");
-  const { check, run, phone, ios, sinks, tools, ...rest } = (raw as ReturnType<typeof SDK.defineConfig>).config;
+  const { workspace, check, run, phone, ios, sinks, tools, ...rest } = (raw as ReturnType<typeof SDK.defineConfig>).config;
   const resolvedPhone: PhoneConfig | undefined = phone && { ...phone, machine: await machine(phone.machine) };
   const config: AgenthaulConfig = {
     ...rest,
+    ...(workspace && { workspace: {
+      ...workspace, machine: { ...workspace.machine, provider: await provider(workspace.machine.provider) },
+    } }),
     ...(check && { check: { ...check, machine: await machine(check.machine) } }),
     ...(run && { run: { ...run, machine: await machine(run.machine) } }),
     ...(resolvedPhone && { phone: resolvedPhone }),

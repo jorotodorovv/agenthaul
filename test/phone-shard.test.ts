@@ -600,7 +600,8 @@ describe("phoneShard", () => {
       },
       async destroy(id) {
         events.push(`destroy-start:${id}`);
-        await new Promise((r) => setTimeout(r, 25));
+        // Only the timed-out acquisition needs delayed disposal. Keep the healthy leg's full budget.
+        if (id === "phone-vm-1") await new Promise((r) => setTimeout(r, 25));
         await base.provider.destroy(id);
         events.push(`destroy-done:${id}`);
       },

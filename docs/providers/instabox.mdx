@@ -76,6 +76,34 @@ In another local terminal, leave `npx instabox@latest port-forward "$BOX" 3774` 
 
 Save your work before the two-hour deletion deadline. Stop the tunnel and run `npx instabox@latest rm "$BOX"` when done. To reuse an existing box for checks, replace the entire machine spec with `machine: { provider, persistent: { id: "YOUR_BOX_ID" } }`. This attaches and wakes only, and cannot extend a deletion deadline. Keep interactive work outside the check sync directory.
 
+### Suspend a persistent T3 workspace
+
+An open T3 client can keep a VM active through background traffic. For a reusable workspace, create a dedicated machine once with `npx instabox@latest create --name dev-box --template t3os`. The two-hour box above still expires even when paused. On Free, remove it before provisioning a replacement.
+
+Install T3 on the VM with `npm install -g t3` if needed. Run `t3 serve --host 127.0.0.1 --port 3774` under a service or in a detached session, clone the repo and open it as a T3 project. Verify that `t3 thread list --project /data/home/my-app --json` works as the VM user. Set the actual remote path in your local config.
+
+```ts agenthaul.config.ts
+import { defineConfig, t3IdleCheck } from "agenthaul";
+import { instabox } from "agenthaul/instabox";
+
+export default defineConfig({
+  workspace: {
+    machine: { provider: instabox(), persistent: { name: "dev-box" } },
+    idleCheck: t3IdleCheck(["/data/home/my-app"]),
+    idleSeconds: 120,
+    timeoutMinutes: 120,
+  },
+});
+```
+
+1. Call `agenthaul_workspace({ action: "up" })` before delegating. Reopen the private tunnel if needed and start the task in T3.
+2. Once work starts, call `agenthaul_workspace({ action: "watch", async: true })` once. The local MCP server must stay running. Use `agenthaul_job` to wait or cancel. From a terminal, run `bunx agenthaul workspace watch` in the foreground instead.
+3. The watcher checks at most 30 seconds apart plus probe time. It resets the idle timer on busy samples and suspends once after the grace period. Timeout, cancellation or probe failure leaves the VM alone. To check immediately, use `workspace suspend`. To inspect without waking, use `workspace status`. Explicit suspensions need `workspace up` to resume.
+
+Include **every** T3 project on the machine. The helper requires Node and T3 on the login PATH and checks for unfinished threads, input requests and pending tasks. A live agenthaul check/run lease or queued ticket also prevents suspension. The guard samples activity. It cannot see unlisted projects, independent shell processes or new work started after its last check. Cancel the watcher before starting unrelated work or reusing the machine interactively.
+
+For other workloads, set `idleCheck` to a trusted remote Bash command that prints exactly `idle` or `busy` and exits zero. Any other output or failure prevents suspension. Workspace commands never create, sync or delete the VM. They leave provider lifetime limits in place.
+
 ### Restore a prepared workspace
 
 Prepare a clean box **before signing in** with repos, dependencies, toolchains and non-secret T3 settings. Exclude credentials, auth state, shell history containing secrets and private keys. Save it in Instabox via the Instabox CLI with `npx instabox@latest snapshot save "$BOX" --name t3-dev-v1` and record the snapshot ID from Instabox.

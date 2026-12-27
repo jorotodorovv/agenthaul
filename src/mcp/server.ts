@@ -20,6 +20,7 @@ import { probe } from "../core/probe.js";
 import { isNotFound } from "../core/provider.js";
 import { reap } from "../core/reaper.js";
 import { summarizeUsage } from "../core/usage.js";
+import { workspace, workspaceActions } from "../presets/workspace.js";
 import { runCheck } from "../presets/check.js";
 import { claimIdleForRetirement, releaseRetirementClaim, removePooledPhone } from "../phone/index.js";
 import { PhoneTools } from "./phone.js";
@@ -361,6 +362,18 @@ export class McpServer extends SdkServer {
       return { ...(sync && { sync }), ...(config.cache && { cache: config.cache }) };
     };
 
+    const ws = config.workspace;
+    if (ws) {
+      this.#register(
+        "agenthaul_workspace",
+        "Control the persistent workspace. status never wakes it. Use up before delegation, then watch with async: true to suspend once idle. suspend checks for idle immediately.",
+        z.object({ action: z.enum(workspaceActions), ...asyncFields }),
+        async ({ action }, { progress, signal }) =>
+          jsonText(await workspace(ws, action, signal, message => progress.emit(message))),
+        true,
+      );
+    }
+
     if (config.check) {
       const checkConfig = config.check;
       const checkSchema = z.object({
@@ -462,7 +475,7 @@ export class McpServer extends SdkServer {
         }
       }, true);
     }
-    const hasMachines = Boolean(runMachine || config.phone);
+    const hasMachines = Boolean(runMachine || config.phone || ws);
     if (hasMachines || (ios && process.env.AGENTHAUL_RUN_SCOPE)) {
       const jobSchema = z.object({
         action: z.enum(["wait", "cancel", "list"]),
@@ -666,7 +679,7 @@ export class McpServer extends SdkServer {
 
     }
 
-    if (hasMachines) {
+    if (runMachine || config.phone) {
       const machines = { check: config.check?.machine, run: runMachine, phone: config.phone?.machine };
       const probeJobs = (["check", "run", "phone"] as const).filter(job => machines[job]);
       this.#register(

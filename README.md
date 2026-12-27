@@ -168,7 +168,7 @@ const cs = codespaces({ repo: "owner/repo", machine: "basicLinux32gb" });
 
 GitHub Free accounts include 120 core-hours/month (60 hours on a 2-core `basicLinux32gb` machine) and 15 GB-month of storage. To conserve free-tier quota, `codespaces()` defaults to a 15-minute idle timeout (`idleTimeoutMinutes: 15`) and immediate deletion on stop (`retentionPeriodHours: 0`) for ephemeral codespaces. The devcontainer image must include an SSH server (GitHub's default universal image does; custom containers can enable `ghcr.io/devcontainers/features/sshd:1`).
 
-A provider is an object with nine members (`name`, `maxExecMs`, `create`, `lookup`, `wake`, `exec`, `write`, `read`, `destroy`, plus optional `list` for reaping and `images` for named snapshots); see [`src/core/provider.ts`](src/core/provider.ts). [`conformance/suite.ts`](conformance/suite.ts) is the test suite every provider must pass.
+A provider is an object with nine members (`name`, `maxExecMs`, `create`, `lookup`, `wake`, `exec`, `write`, `read`, `destroy`, plus optional `suspend` for workspaces, `list` for reaping and `images` for named snapshots); see [`src/core/provider.ts`](src/core/provider.ts). [`conformance/suite.ts`](conformance/suite.ts) is the test suite every provider must pass.
 
 ### Batch CI Runners (iOS Simulator & Checks)
 
@@ -287,6 +287,7 @@ Need to customize the Worker code yourself? Use `bunx agenthaul cache init [dir]
 |---|---|
 | `check [--skip-secret-scan] [step...]` | Uploads the tree (tracked and untracked files, nothing gitignored, never `.env*`, keys or local settings, after scanning changed files for hardcoded secrets), runs `setup`, then each step. Prints one line per step and the failing log's tail; exits non-zero when any step fails. |
 | `run [--skip-secret-scan] [--artifact glob]... [--out dir] -- <cmd>` | Scans changed files for secrets, runs any command in the uploaded tree, and copies matching files back, even when the command fails. |
+| `workspace <status\|up\|suspend\|watch>` | Inspect or resume a persistent workspace, suspend if idle, or wait for sustained idle before suspending. |
 | `probe <check\|run\|phone>` | Reports what the machine actually offers: KVM, CPUs, memory, free disk, sudo, tools. |
 | `phone up [--no-prepare] [--arg k=v]` / `down <id>` | Boots a phone (Quick Boot snapshot, cold boot fallback, then optional `phone.prepare`) and prints its id; deletes it. |
 | `phone verify [flow] [--pr n] [--sink name] [--title text] [--prefix path] [--fail-on text]... [--out dir] [--no-prepare] [--keep-on-failure] [--reuse-phone] [--phone id] [--reuse-scope scope] [--keep-phone] [--arg k=v]...` | Atomic verification flow: `phone up` (or opt-in reuse of a healthy running phone with state reset) → Maestro → `logcat --fail-on` → `publish` (when `--pr` or `--sink` is set and screenshots exist) → guaranteed cleanup (disposable by default; `--keep-on-failure` keeps the VM for debugging on failure). |
@@ -352,10 +353,11 @@ bunx agenthaul mcp                        # starts newline-delimited JSON-RPC 2.
 To avoid schema bloat, `agenthaul mcp` only registers tools backed by your `agenthaul.config.*`. Requests run concurrently (with per-phone serialization for shared phone IDs) and stream MCP `notifications/progress` updates + keepalives when `_meta.progressToken` is supplied:
 
 - `agenthaul_check` (when `check` is configured)
+- `agenthaul_workspace` (when `workspace` is configured, see [automatic suspension](docs/providers/instabox.mdx#suspend-a-persistent-t3-workspace))
 - `agenthaul_run` (when `run` or `check` is configured)
 - `agenthaul_phone_verify`, `agenthaul_phone_session`, `agenthaul_phone_act`, `agenthaul_phone_maestro` (when `phone` is configured)
 - `agenthaul_publish` (when `sinks`, `phone`, or `ios` is configured)
-- `agenthaul_reap`, `agenthaul_probe` (when any machine is configured)
+- `agenthaul_reap` (when any machine is configured), `agenthaul_probe` (for check, run or phone machines)
 - `agenthaul_usage` (when any machine or `usage` is configured)
 - `agenthaul_cache_status` (when `cache` is configured)
 - `agenthaul_tool_<name>` for every custom tool defined under `tools`

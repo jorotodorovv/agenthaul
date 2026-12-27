@@ -8,6 +8,7 @@ import { deployCloudflareCache, writeTokenToEnvLocal } from "./core/cache-deploy
 import { localEnv } from "./core/env.js";
 import { errorMessage, parseJson } from "./core/json.js";
 import { acquire } from "./core/machine.js";
+import { workspace, workspaceActions } from "./presets/workspace.js";
 import { probe } from "./core/probe.js";
 import { formatReapTable, reap } from "./core/reaper.js";
 import type { SyncOptions } from "./core/sync.js";
@@ -34,6 +35,7 @@ Usage: agenthaul [--config <file>] <command> [args]
                                    run the configured checks on the check machine
   run [--skip-secret-scan] [--artifact <glob>]... [--out <dir>] [--timeout <min>] -- <command...>
                                    run any command in your working tree on a remote machine
+  workspace <status|up|suspend|watch>  inspect, resume or safely suspend a persistent workspace
   probe <check|run|phone>          print what the job's machine offers (KVM, CPUs, memory, tools)
   reap [--dry-run|--list] [--all] [--json]
                                    list or delete agenthaul-labelled machines past their lifetime
@@ -979,6 +981,14 @@ export async function main(argv: readonly string[]): Promise<number> {
           signal,
         }),
       );
+    }
+    case "workspace": {
+      const action = workspaceActions.find(value => value === positional[0]);
+      if (!action || positional.length !== 1) throw new Error(`Usage: agenthaul workspace <${workspaceActions.join("|")}>`);
+      const spec = need(config.workspace, "workspace config");
+      const info = await withCliSignal(signal => workspace(spec, action, signal, log));
+      process.stdout.write(JSON.stringify(info) + "\n");
+      return 0;
     }
     case "probe": {
       const job = need(positional[0], "job (check, run or phone)");

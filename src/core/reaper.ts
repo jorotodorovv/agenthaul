@@ -69,9 +69,9 @@ export interface ReapResult {
   dryRun: boolean;
 }
 
-/** Collect every configured machine spec from `check`, `run`, and `phone`. */
+/** Collect all configured machine specs, including protected workspaces. */
 export function specsFromConfig(config: AgenthaulConfig): MachineSpec[] {
-  return [config.check?.machine, config.run?.machine, config.phone?.machine].filter((s): s is MachineSpec => s !== undefined);
+  return [config.workspace?.machine, config.check?.machine, config.run?.machine, config.phone?.machine].filter((s): s is MachineSpec => s !== undefined);
 }
 
 function parseIso(value: string | undefined): number | undefined {

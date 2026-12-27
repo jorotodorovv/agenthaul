@@ -279,3 +279,25 @@ export async function takeLease(
     }
   }
 }
+
+/** Prefix an idle probe with a read-only check for live queue holders and waiters. */
+export function queueBusyScript(name: string): string {
+  return `set -e
+d="$HOME/.agenthaul/lease/"${quote(name)}
+if [ -d "$d" ]; then
+  {
+    flock 9
+    now=$(date +%s)
+    if [ -f "$d/lease" ]; then
+      read -r expiry owner < "$d/lease"
+      [[ "$expiry" =~ ^[0-9]+$ ]] || exit 1
+      if [ "$expiry" -gt "$now" ]; then echo busy; exit 0; fi
+    fi
+    for ticket in "$d/queue"/*; do
+      [ -e "$ticket" ] || continue
+      modified=$(stat -c %Y "$ticket")
+      if [ $((now - modified)) -le ${STALE_TICKET_SECONDS} ]; then echo busy; exit 0; fi
+    done
+  } 9>"$d/lock"
+fi`;
+}

@@ -8,6 +8,7 @@ import { createMcpServer } from "../src/mcp/server.js";
 
 test("SDK configs resolve built-ins and preserve callbacks and tool schemas", async () => {
   const definition = sdk.defineConfig({
+    workspace: { machine: { provider: sdk.instabox(), persistent: { name: "dev" } }, idleCheck: sdk.t3IdleCheck(["/repo"]) },
     check: { machine: { provider: sdk.instabox(), persistent: { name: "checks" } }, steps: { test: "bun test" } },
     run: { machine: { provider: sdk.ssh({ hosts: [{ host: "example.org" }] }) } },
     phone: { machine: { provider: sdk.freestyle() }, expoGo: { sdk: ({ root }) => root } },
@@ -26,6 +27,7 @@ test("SDK configs resolve built-ins and preserve callbacks and tool schemas", as
     },
   });
   const config = validateConfig(await resolveSdk(definition));
+  expect(config.workspace?.machine.provider.suspend).toBeFunction();
   expect(config.check?.machine.provider.name).toBe("instabox");
   expect(config.run?.machine.provider.name).toBe("ssh");
   expect(config.phone?.machine.provider.name).toBe("freestyle");
