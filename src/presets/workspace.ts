@@ -6,8 +6,8 @@ import { MACHINE_QUEUE } from "./check.js";
 
 export interface WorkspaceConfig {
   machine: PersistentSpec;
-  /** Remote bash command. Print exactly "idle" or "busy" and exit successfully. */
-  idleCheck: string;
+  /** Required for watch. Omit when the caller confirms external work has finished before suspend. */
+  idleCheck?: string;
   /** Continuous idle time before watch suspends. Default 120 seconds. */
   idleSeconds?: number;
   /** Stop watching without suspending after this many minutes. Default 120. */
@@ -26,6 +26,9 @@ export async function workspace(
 ): Promise<MachineInfo> {
   const { provider, persistent } = config.machine;
   throwIfAborted(signal);
+  if (action === "watch" && !config.idleCheck?.trim()) {
+    throw new Error("workspace watch requires workspace.idleCheck. Use suspend after confirming external work is finished.");
+  }
   const info = await provider.lookup(persistent);
   const { id } = info;
   if (action === "status") return info;
@@ -44,7 +47,7 @@ export async function workspace(
   let idleSince: number | undefined;
   const script = `${queueBusyScript(MACHINE_QUEUE)}
 set -eo pipefail
-${config.idleCheck}`;
+${config.idleCheck ?? "echo idle"}`;
   let current = info;
   for (;;) {
     throwIfAborted(signal);

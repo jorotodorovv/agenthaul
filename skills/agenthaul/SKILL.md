@@ -17,8 +17,9 @@ Use the connected MCP tools or the project's CLI installation. For a global inst
 ## Persistent workspaces
 
 - If the project configures a `workspace`, use `agenthaul_workspace({ action: "status" })` to inspect it without waking it. Use `up` to resume it before starting work.
-- For automatic suspension, start `agenthaul_workspace({ action: "watch", async: true })` once after work begins. Only use it when the configured idle check covers all work on the machine. Keep the MCP server running and use `agenthaul_job` to wait or cancel. Cancel the watcher before interactive reuse.
-- Use `suspend` to pause immediately if idle. The same actions are available with `agenthaul workspace <status|up|watch|suspend>`.
+- When you control all work on the VM, wait for every delegated task and background job to finish before calling `agenthaul_workspace({ action: "suspend" })`. Leave the VM running if another session may still need it. Agenthaul checks its own queue and any configured idle probe.
+- If the project provides an `idleCheck` that covers all work, you can instead start `agenthaul_workspace({ action: "watch", async: true })` once after dispatch. Keep MCP running and use `agenthaul_job` to wait or cancel. Cancel before interactive reuse.
+- CLI equivalents are `agenthaul workspace status`, `up`, `suspend` and, with an idle probe, `watch`.
 
 ## Phone
 

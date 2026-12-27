@@ -13,7 +13,6 @@ import type { GitHubActionsOptions } from "./runners/github-actions.js";
 import type { GitHubOptions } from "./core/github.js";
 import type { GitHubPrArtifactOptions, S3Options } from "./sinks/index.js";
 
-export { t3IdleCheck } from "./presets/t3.js";
 export { fromEnv } from "./core/env.js";
 export type { Ctx } from "./config.js";
 

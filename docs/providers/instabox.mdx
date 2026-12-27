@@ -80,29 +80,26 @@ Save your work before the two-hour deletion deadline. Stop the tunnel and run `n
 
 An open T3 client can keep a VM active through background traffic. For a reusable workspace, create a dedicated machine once with `npx instabox@latest create --name dev-box --template t3os`. The two-hour box above still expires even when paused. On Free, remove it before provisioning a replacement.
 
-Install T3 on the VM with `npm install -g t3` if needed. Run `t3 serve --host 127.0.0.1 --port 3774` under a service or in a detached session, clone the repo and open it as a T3 project. Verify that `t3 thread list --project /data/home/my-app --json` works as the VM user. Set the actual remote path in your local config.
+Install T3 on the VM with `npm install -g t3` if needed. Run `t3 serve --host 127.0.0.1 --port 3774` under a service or in a detached session, clone the repo and open it as a T3 project. Configure the local agenthaul MCP server to manage that existing VM.
 
 ```ts agenthaul.config.ts
-import { defineConfig, t3IdleCheck } from "agenthaul";
+import { defineConfig } from "agenthaul";
 import { instabox } from "agenthaul/instabox";
 
 export default defineConfig({
   workspace: {
     machine: { provider: instabox(), persistent: { name: "dev-box" } },
-    idleCheck: t3IdleCheck(["/data/home/my-app"]),
-    idleSeconds: 120,
-    timeoutMinutes: 120,
   },
 });
 ```
 
+Let the local T3 orchestrator decide when work is finished. Add the following instructions to the project that delegates work:
+
 1. Call `agenthaul_workspace({ action: "up" })` before delegating. Reopen the private tunnel if needed and start the task in T3.
-2. Once work starts, call `agenthaul_workspace({ action: "watch", async: true })` once. The local MCP server must stay running. Use `agenthaul_job` to wait or cancel. From a terminal, run `bunx agenthaul workspace watch` in the foreground instead.
-3. The watcher checks at most 30 seconds apart plus probe time. It resets the idle timer on busy samples and suspends once after the grace period. Timeout, cancellation or probe failure leaves the VM alone. To check immediately, use `workspace suspend`. To inspect without waking, use `workspace status`. Explicit suspensions need `workspace up` to resume.
+2. Wait for every remote thread, child task and background job on the VM to finish. Collect the results. Leave the VM running if a thread needs input, another user is active or any task's state is uncertain.
+3. Call `agenthaul_workspace({ action: "suspend" })` once the VM is free. Agenthaul refuses suspension while its queue has active or waiting work. Use `agenthaul_workspace({ action: "status" })` to confirm the pause without waking the VM.
 
-Include **every** T3 project on the machine. The helper requires Node and T3 on the login PATH and checks for unfinished threads, input requests and pending tasks. A live agenthaul check/run lease or queued ticket also prevents suspension. The guard samples activity. It cannot see unlisted projects, independent shell processes or new work started after its last check. Cancel the watcher before starting unrelated work or reusing the machine interactively.
-
-For other workloads, set `idleCheck` to a trusted remote Bash command that prints exactly `idle` or `busy` and exits zero. Any other output or failure prevents suspension. Workspace commands never create, sync or delete the VM. They leave provider lifetime limits in place.
+These calls are explicit. Connecting T3 alone does not install a completion hook. If multiple orchestrators share the VM, configure a [workspace idle check](/docs/configuration#workspace) that covers all of them before enabling automatic suspension.
 
 ### Restore a prepared workspace
 

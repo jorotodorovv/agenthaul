@@ -273,7 +273,7 @@ const SecretScanConfigSchema = z.union([
 const AgenthaulConfigSchema = z.object({
   workspace: z.object({
     machine: PersistentSpecSchema,
-    idleCheck: z.string().trim().min(1),
+    idleCheck: z.string().trim().min(1).optional(),
     idleSeconds: z.number().int().positive().optional(),
     timeoutMinutes: z.number().positive().optional(),
   }).optional(),

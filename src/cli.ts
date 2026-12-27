@@ -35,7 +35,7 @@ Usage: agenthaul [--config <file>] <command> [args]
                                    run the configured checks on the check machine
   run [--skip-secret-scan] [--artifact <glob>]... [--out <dir>] [--timeout <min>] -- <command...>
                                    run any command in your working tree on a remote machine
-  workspace <status|up|suspend|watch>  inspect, resume or safely suspend a persistent workspace
+  workspace <status|up|suspend|watch>  manage a persistent workspace (watch requires idleCheck)
   probe <check|run|phone>          print what the job's machine offers (KVM, CPUs, memory, tools)
   reap [--dry-run|--list] [--all] [--json]
                                    list or delete agenthaul-labelled machines past their lifetime

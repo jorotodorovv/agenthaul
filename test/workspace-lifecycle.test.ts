@@ -5,7 +5,6 @@ import { makeCtx, validateConfig } from "../src/config.js";
 import type { MachineState } from "../src/core/provider.js";
 import { specsFromConfig } from "../src/core/reaper.js";
 import { createMcpServer } from "../src/mcp/server.js";
-import { t3IdleCheck } from "../src/presets/t3.js";
 import { workspace, type WorkspaceConfig } from "../src/presets/workspace.js";
 import { connectMcp, localProvider, tempDir } from "./helpers.js";
 
@@ -25,7 +24,7 @@ function fixture(initial: MachineState = "running") {
   return { config, home, calls, provider };
 }
 
-test("workspace requires a named or identified persistent machine and an idle check", () => {
+test("workspace requires a named or identified persistent machine and validates optional idle settings", () => {
   const { config, provider } = fixture();
   expect(specsFromConfig(validateConfig({ workspace: config }))).toEqual([config.machine]);
   for (const invalid of [{ machine: { provider } }, { idleCheck: "" }, { idleSeconds: -1 }, { timeoutMinutes: 0 }]) {
@@ -79,24 +78,33 @@ test("watch restarts its idle window after new work and rechecks before suspensi
   expect(calls).toEqual(["suspend local"]);
 });
 
-test("T3 guard checks all projects, handles odd paths, waits on background tasks and rejects malformed output", async () => {
-  const { home, config, calls } = fixture();
-  expect(() => t3IdleCheck([])).toThrow();
-  const done = { status: "completed", pendingBackgroundTasks: [], waitingForInput: false, blockedOnThreadWait: false };
-  writeFileSync(join(home, "t3"), `#!/bin/bash
-if [[ "$4" == /one ]]; then echo '[]'; else cat "$4"; fi\n`, { mode: 0o755 });
-  const path = join(home, "project ' with spaces");
-  writeFileSync(join(home, "env"), 'export PATH="$HOME:$PATH"\n');
-  config.idleCheck = `BASH_ENV="$HOME/env" ${t3IdleCheck(["/one", path])}`;
-  for (const changes of [{ status: "running" }, { status: "unknown" }, { pendingBackgroundTasks: [{}] }, { waitingForInput: true }, { blockedOnThreadWait: true }]) {
-    writeFileSync(path, JSON.stringify([{ ...done, ...changes }]));
-    await expect(workspace(config, "suspend")).rejects.toThrow(/busy/);
-  }
-  writeFileSync(path, "not json");
-  await expect(workspace(config, "suspend")).rejects.toThrow(/failed/);
-  writeFileSync(path, JSON.stringify([done]));
-  await workspace(config, "suspend");
+test("without a probe only explicit suspension is allowed and the queue still protects active work", async () => {
+  const { config, home, calls } = fixture();
+  const manual = { machine: config.machine };
+  validateConfig({ workspace: manual });
+  await expect(workspace(manual, "watch")).rejects.toThrow(/requires workspace.idleCheck/);
+  const dir = join(home, ".agenthaul/lease/machine");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "lease"), "9999999999 holder\n");
+  await expect(workspace(manual, "suspend")).rejects.toThrow(/busy/);
+  expect(calls).toEqual([]);
+  writeFileSync(join(dir, "lease"), "1 expired\n");
+  expect((await workspace(manual, "suspend")).state).toBe("paused");
   expect(calls).toEqual(["suspend local"]);
+});
+
+test("MCP omits watch when the caller owns the idle decision", async () => {
+  const { config, home, calls } = fixture();
+  const client = await connectMcp(createMcpServer({ workspace: { machine: config.machine } }, makeCtx(home)));
+  try {
+    const tool = (await client.listTools()).tools.find(t => t.name === "agenthaul_workspace");
+    expect(tool?.inputSchema.properties?.action).toMatchObject({ enum: ["status", "up", "suspend"] });
+    const result = await client.callTool({ name: "agenthaul_workspace", arguments: { action: "suspend" } });
+    expect(result.isError).toBeFalsy();
+    expect(calls).toEqual(["suspend local"]);
+  } finally {
+    await client.close();
+  }
 });
 
 test("workspace-only MCP config supports asynchronous watch and job collection", async () => {

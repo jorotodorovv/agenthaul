@@ -2,7 +2,6 @@ export { defineConfig, defineTool, loadConfig, makeCtx, runCustomTool, validateC
 export type { AgenthaulConfig, CheckConfig, CustomToolConfig, IosConfig, PhoneConfig, RunConfig, Ctx } from "./config.js";
 
 export { workspace, type WorkspaceConfig } from "./presets/workspace.js";
-export { t3IdleCheck } from "./presets/t3.js";
 export { acquire, attach, ephemeralLabels, AGENTHAUL_LABEL, CREATED_AT_LABEL, EXPIRES_AT_LABEL, LIFETIME_MINUTES_LABEL, Machine } from "./core/machine.js";
 export type {
   MachineSpec,

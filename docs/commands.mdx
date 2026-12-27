@@ -13,7 +13,7 @@ Flags for agenthaul itself go before `--`. Everything after `--` belongs to the 
 | --- | --- |
 | `check [--skip-secret-scan] [step...]` | Uploads the tree (tracked and untracked files, nothing gitignored, never `.env*`, keys or local settings, after scanning changed files for hardcoded secrets), runs `setup`, then each step. Prints one line per step and the failing log's tail; exits non-zero when any step fails. |
 | `run [--skip-secret-scan] [--artifact glob]... [--out dir] [--timeout min] -- <cmd>` | Scans changed files for secrets, runs any command in the uploaded tree, and copies matching files back (to `./agenthaul-artifacts` unless `--out` is set), even when the command fails. `--timeout` is in minutes and defaults to `run.timeoutMinutes`, else 30. |
-| `workspace <status\|up\|suspend\|watch>` | Inspect or resume a persistent workspace, suspend if idle, or wait for sustained idle before suspending. |
+| `workspace <status\|up\|suspend\|watch>` | Inspect, resume or explicitly suspend a persistent workspace. `watch` requires a configured idle probe. |
 | `probe <check\|run\|phone>` | Reports what the machine actually offers: KVM, CPUs, memory, free disk, sudo, tools. |
 
 ## Android phone

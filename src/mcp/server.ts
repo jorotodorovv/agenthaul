@@ -366,8 +366,11 @@ export class McpServer extends SdkServer {
     if (ws) {
       this.#register(
         "agenthaul_workspace",
-        "Control the persistent workspace. status never wakes it. Use up before delegation, then watch with async: true to suspend once idle. suspend checks for idle immediately.",
-        z.object({ action: z.enum(workspaceActions), ...asyncFields }),
+        "Control the persistent workspace. status never wakes it. Use up before delegation. " +
+          (ws.idleCheck
+            ? "suspend checks the queue and idle probe. Use watch with async: true to suspend after sustained idle."
+            : "Only call suspend after confirming all external tasks have finished. Agenthaul checks its own queue."),
+        z.object({ action: z.enum(ws.idleCheck ? workspaceActions : ["status", "up", "suspend"] as const), ...asyncFields }),
         async ({ action }, { progress, signal }) =>
           jsonText(await workspace(ws, action, signal, message => progress.emit(message))),
         true,
