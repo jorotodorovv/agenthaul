@@ -51,10 +51,8 @@ test("the legacy ledger, markers and phone traces migrate once without changing 
   expect(readUsageLedger(dbPath)).toMatchObject({ skippedLines: 1, records: [{ sessionId: "session" }] });
   const timingRows = db.all<{ record: string }>("SELECT record FROM phone_timings ORDER BY at,rowid").map((r) => JSON.parse(r.record));
   expect(timingRows[1]).toMatchObject({ unlockMs: 1234 });
-  expect(store.list()).toMatchObject([
-    { status: "failed", tool: "phone_verify", root: "", stages: [{ status: "start" }, { durationMs: 60000 }] },
-  ]);
-  expect(store.search("verify failed")).toHaveLength(1);
+  expect(store.list()).toEqual([]);
+  expect(store.search("verify failed")).toEqual([]);
   expect(statSync(dbPath).mode & 0o777).toBe(0o600);
   expect(db.get("PRAGMA journal_mode")).toMatchObject({ journal_mode: "wal" });
   expect(listActiveSessions(dbPath)).toHaveLength(1);
@@ -64,6 +62,72 @@ test("the legacy ledger, markers and phone traces migrate once without changing 
   recordUsageSession({ ...base, ledgerPath: dbPath, outcome: "destroyed" });
   expect(summarizeUsage({ ledgerPath: dbPath, all: true }).totalSessions).toBe(1);
   expect(readFileSync(legacy, "utf8")).toBe(source);
+});
+
+test("legacy-scoped runs are hidden from queries and pruned without removing usage records", () => {
+  const dbPath = join(tempDir(), "agenthaul.db");
+  const db = openLedger(dbPath);
+  const store = new RunStore(db, "scope-a", dashboardHost);
+  recordUsageSession({
+    provider: "test",
+    machineId: "vm-usage",
+    sessionId: "usage-only",
+    mode: "ephemeral",
+    purpose: "phone",
+    outcome: "destroyed",
+    startedAt: new Date(Date.now() - 60000).toISOString(),
+    ledgerPath: dbPath,
+  });
+  db.run(
+    "INSERT INTO phone_timings VALUES(?,?,?)",
+    "trace-1",
+    new Date().toISOString(),
+    JSON.stringify({ runId: "trace-1", stage: "verify", at: new Date().toISOString(), status: "ok", elapsedMs: 10 }),
+  );
+  insertRun(db, "legacy", {
+    id: "job-legacy-row",
+    root: "",
+    project: "",
+    branch: "",
+    sha: "",
+    pid: 0,
+    cancellable: false,
+    started: Date.now() - 5000,
+    ended: Date.now() - 1000,
+    status: "unknown",
+    tool: "phone",
+    provider: "test",
+    stages: [],
+  });
+  appendLog(db, "job-legacy-row", "timing", "verify", 0, "legacy-only-token\n");
+  insertRun(db, "scope-a", {
+    id: "job-real-row",
+    root: "/repo",
+    project: "/repo",
+    branch: "main",
+    sha: "abc1234",
+    pid: process.pid,
+    cancellable: false,
+    started: Date.now() - 4000,
+    ended: Date.now() - 1000,
+    status: "done",
+    tool: "agenthaul_check",
+    provider: "test",
+    stages: [],
+  });
+  appendLog(db, "job-real-row", "stdout", "check", 0, "real-token\n");
+
+  expect(store.list().map((r) => r.id)).toEqual(["job-real-row"]);
+  expect(store.search("legacy-only-token")).toEqual([]);
+  expect(store.search("real-token")).toEqual(["job-real-row"]);
+  expect([...store.logs("job-legacy-row", 0)]).toEqual([]);
+
+  store.prune(30);
+  expect(db.get("SELECT id FROM runs WHERE id='job-legacy-row'")).toBeUndefined();
+  expect(db.get("SELECT id FROM runs WHERE id='job-real-row'")).toMatchObject({ id: "job-real-row" });
+  expect(db.all("SELECT * FROM usage")).toHaveLength(1);
+  expect(db.all("SELECT * FROM phone_timings")).toHaveLength(1);
+  expect(db.all("PRAGMA foreign_key_check")).toEqual([]);
 });
 
 test("FTS handles punctuation, short terms and UTF-8 byte offsets without crossing project scopes", () => {

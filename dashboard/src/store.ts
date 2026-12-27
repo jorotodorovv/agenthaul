@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import type { Database } from "../../src/core/database.js";
@@ -57,7 +56,6 @@ export interface Run {
   details?: Record<string, unknown>;
 }
 
-type Timing = { runId: string; at: string; stage: string; status: string; durationMs?: number; reason?: string };
 type Row = { metadata: string; ended: number | null; status: string; stages: string };
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -140,85 +138,6 @@ export function appendLog(db: Database, id: string, stream: string, step: string
   return offset + Buffer.byteLength(text);
 }
 
-// Legacy ledgers have no repository field. Preserve that uncertainty and only associate a
-// phone trace when its time window contains exactly one phone allocation.
-function importLedger(db: Database, collapseSessions: DashboardHost["collapseSessions"]) {
-  const sessions = collapseSessions(db.all<{ record: string }>("SELECT record FROM usage").map((r) => JSON.parse(r.record)));
-  const traces = new Map<string, Timing[]>();
-  for (const { record } of db.all<{ record: string }>("SELECT record FROM phone_timings ORDER BY at,rowid")) {
-    const row: Timing = JSON.parse(record);
-    const group = traces.get(row.runId) ?? [];
-    group.push(row);
-    traces.set(row.runId, group);
-  }
-  function save(record: UsageRecord | undefined, trace: Timing[] = []) {
-    const first = trace[0],
-      last = trace.at(-1);
-    const source = record?.sessionId ?? first?.runId;
-    if (!source) return;
-    const id = "job-" + createHash("sha256").update(source).digest("hex").slice(0, 32);
-    const started = Date.parse(first?.at ?? record?.startedAt ?? "");
-    const ended = Date.parse(last?.at ?? record?.endedAt ?? "");
-    if (!Number.isFinite(started) || !Number.isFinite(ended)) return;
-    const status =
-      last?.stage === "verify" && last.status !== "start" ? (last.status === "ok" ? "done" : "failed") : "unknown";
-    insertRun(db, "legacy", {
-      id,
-      root: "",
-      project: "",
-      branch: "",
-      sha: "",
-      pid: 0,
-      cancellable: false,
-      started,
-      ended,
-      status,
-      tool: first ? "phone_verify" : (record?.purpose ?? "phone"),
-      ...(record && { provider: record.provider, machine: record.machineId, owned: record.mode === "ephemeral" }),
-      stages: trace.map((t) => ({
-        at: Date.parse(t.at),
-        name: t.stage,
-        status: t.status,
-        ...(t.durationMs !== undefined && { durationMs: t.durationMs }),
-      })),
-      details: {
-        source: "Legacy ledger · checkout unrecorded",
-        outcome: record?.outcome,
-        units: record?.units,
-        trace: first?.runId,
-        ...(record && first && { association: "Matched by timestamp" }),
-      },
-    });
-    let offset = 0;
-    for (const row of trace) {
-      offset = appendLog(
-        db,
-        id,
-        "timing",
-        row.stage,
-        offset,
-        [row.at, row.stage, row.status, row.durationMs == null ? "" : row.durationMs + " ms", row.reason ?? ""]
-          .join(" ")
-          .trim() + "\n",
-      );
-    }
-  }
-  const matched = new Set<string>();
-  for (const trace of traces.values()) {
-    const from = Date.parse(trace[0]?.at ?? "") - 1000,
-      to = Date.parse(trace.at(-1)?.at ?? "");
-    const options = sessions.filter(
-      (r) => r.purpose === "phone" && Date.parse(r.startedAt) >= from && Date.parse(r.startedAt) <= to,
-    );
-    const hit = options.length === 1 ? options[0] : undefined;
-    if (hit && !matched.has(hit.sessionId)) {
-      save(hit, trace);
-      matched.add(hit.sessionId);
-    } else save(undefined, trace);
-  }
-  for (const record of sessions) if (!matched.has(record.sessionId)) save(record);
-}
-
 export class RunStore {
   constructor(
     readonly db: Database,
@@ -232,10 +151,6 @@ export class RunStore {
   }
 
   migrate(dir: string) {
-    this.db.importOnce("legacy-history-v1", () => {
-      importLedger(this.db, this.host.collapseSessions);
-      return 0;
-    });
     if (!existsSync(dir)) return;
     this.db.importOnce(dir, () => {
       let skipped = 0;
@@ -274,61 +189,8 @@ export class RunStore {
             r.id,
           );
       }
-      this.db.run("DELETE FROM runs WHERE scope IN (?,'legacy') AND ended<?", this.scope, Date.now() - days * 86400000);
-    });
-  }
-
-  /**
-   * Insert usage ledger sessions that did not come through the MCP daemon's `track()`
-   * (for example CLI invocations) so they remain visible in the dashboard Runs table.
-   */
-  syncLedger(sessions: readonly UsageRecord[]) {
-    this.db.transaction(() => {
-      for (const record of sessions) {
-        const started = Date.parse(record.startedAt);
-        const ended = Date.parse(record.endedAt);
-        if (!Number.isFinite(started) || !Number.isFinite(ended)) continue;
-        const id = "job-" + createHash("sha256").update(record.sessionId).digest("hex").slice(0, 32);
-        if (this.db.get("SELECT 1 FROM runs WHERE id=?", id)) continue;
-        if (
-          record.machineId &&
-          this.db.get(
-            `SELECT 1 FROM runs
-             WHERE scope=? AND provider=? AND json_extract(metadata,'$.machine')=?
-               AND started <= ? AND coalesce(ended, ?) >= ?`,
-            this.scope,
-            record.provider,
-            record.machineId,
-            ended + 2000,
-            ended,
-            started - 2000,
-          )
-        ) {
-          continue;
-        }
-        insertRun(this.db, "legacy", {
-          id,
-          root: "",
-          project: "",
-          branch: "",
-          sha: "",
-          pid: 0,
-          cancellable: false,
-          started,
-          ended,
-          status: "unknown",
-          tool: record.purpose ?? "phone",
-          provider: record.provider,
-          machine: record.machineId,
-          owned: record.mode === "ephemeral",
-          stages: [],
-          details: {
-            source: "Usage ledger · checkout unrecorded",
-            outcome: record.outcome,
-            units: record.units,
-          },
-        });
-      }
+      this.db.run("DELETE FROM runs WHERE scope='legacy'");
+      this.db.run("DELETE FROM runs WHERE scope=? AND ended<?", this.scope, Date.now() - days * 86400000);
     });
   }
 
@@ -342,7 +204,7 @@ export class RunStore {
   }
 
   list(filters = new URLSearchParams()): Run[] {
-    const clauses = ["scope IN (?,'legacy')"];
+    const clauses = ["scope=?"];
     const params: (string | number)[] = [this.scope];
     for (const key of ["provider", "tool", "status", "root"]) {
       const value = filters.get(key);
@@ -403,7 +265,7 @@ export class RunStore {
     // and SQLite lower() only folds ASCII, so fold case in JavaScript for details and short queries.
     const needle = q.toLowerCase();
     const runs = this.db.all<{ id: string; details: string | null }>(
-      "SELECT id, json_extract(metadata,'$.details') AS details FROM runs WHERE scope IN (?,'legacy') ORDER BY started DESC",
+      "SELECT id, json_extract(metadata,'$.details') AS details FROM runs WHERE scope=? ORDER BY started DESC",
       this.scope,
     );
     const matched = new Set<string>();
@@ -416,7 +278,7 @@ export class RunStore {
         for (;;) {
           const rows = this.db.all<{ id: number; run: string; text: string }>(
             `SELECT logs.id, logs.run, logs.text FROM logs JOIN runs ON runs.id=logs.run
-             WHERE runs.scope IN (?,'legacy') AND logs.id>? ORDER BY logs.id LIMIT 512`,
+             WHERE runs.scope=? AND logs.id>? ORDER BY logs.id LIMIT 512`,
             this.scope,
             cursor,
           );
@@ -432,7 +294,7 @@ export class RunStore {
       const query = '"' + needle.replaceAll('"', '""') + '"';
       for (const row of this.db.all<{ id: string }>(
         `SELECT DISTINCT logs.run AS id FROM log_search JOIN logs ON logs.id=log_search.rowid
-         JOIN runs ON runs.id=logs.run WHERE runs.scope IN (?,'legacy') AND log_search MATCH ?`,
+         JOIN runs ON runs.id=logs.run WHERE runs.scope=? AND log_search MATCH ?`,
         this.scope,
         query,
       )) {
@@ -447,7 +309,7 @@ export class RunStore {
     for (;;) {
       const rows = this.db.all<{ offset: number; text: string }>(
         `SELECT offset,text FROM logs
-        WHERE run=? AND EXISTS(SELECT 1 FROM runs WHERE id=? AND scope IN (?,'legacy'))
+        WHERE run=? AND EXISTS(SELECT 1 FROM runs WHERE id=? AND scope=?)
         AND offset>=coalesce((SELECT max(offset) FROM logs WHERE run=? AND offset<=?),0)
         AND offset+length(CAST(text AS BLOB))>? ORDER BY offset LIMIT 128`,
         id,
