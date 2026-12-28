@@ -1,6 +1,6 @@
 ---
 name: agenthaul
-description: Run repo checks, any heavy command, or a cloud Android phone on a remote machine with the agenthaul CLI instead of this machine. Use when you need to typecheck, test, build, take app screenshots, run Maestro flows, or post screenshots to a pull request.
+description: Use agenthaul via MCP or the CLI to run remote checks, builds and tests. Use when offloading heavy commands, running Maestro flows on cloud Android phones or iOS simulators, or posting screenshots to a pull request.
 ---
 
 # agenthaul
@@ -34,7 +34,7 @@ agenthaul init --non-interactive --provider <instabox|freestyle|github-actions|c
 - If the project provides an `idleCheck` that covers all work, you can instead start `agenthaul_workspace({ action: "watch", async: true })` once after dispatch. Keep MCP running and use `agenthaul_job` to wait or cancel. Cancel before interactive reuse.
 - CLI equivalents are `agenthaul workspace status`, `up`, `suspend` and, with an idle probe, `watch`.
 
-## Phone
+## Android phone
 
 Prefer the atomic `phone verify` flow whenever you want to boot a phone, run `phone.prepare` + Maestro + `logcat --fail-on`, optionally publish screenshots, and guarantee VM deletion on every exit path:
 
@@ -57,12 +57,19 @@ agenthaul phone maestro "$vm" .maestro /tmp/maestro-out
 agenthaul phone logcat "$vm" --fail-on "Font loading failed"
 ```
 
+- On an open MCP session, batch related steps with `agenthaul_phone_act({ id, steps: [{ action: "tap", label: "Settings" }, { action: "ui" }] })`. Inspect the returned UI before continuing. In a `phone.prepare` hook, pass the same steps to `phone.act(steps)` and check `result.ok`.
 - Use `set -e` in shell scripts that chain `phone tap` / `phone type` calls so a missed tap fails fast instead of tapping through the wrong screen.
 - Prefer `phone maestro` for multi-step UI flows instead of chaining many `phone tap` / `phone type` commands.
 - Poll `phone ui` until the screen you expect shows before tapping.
 - `tap` taps whatever is on top at that point; scroll a control out from under a tab bar first (`phone adb "$vm" shell input swipe ...`).
 - For names listed in `phone.typeEnvAllowlist`, type secrets with `phone type-env "$vm" VAR_NAME`; never print them, and never take a screenshot while a password is revealed.
 - Always run `phone down` when finished, on every exit path. Phones also delete themselves after their configured lifetime.
+
+## iOS Simulator
+
+- For projects with an `ios` config, use the configured CI runner. If the workflow is missing, `agenthaul ios init` generates starter files for review and commit before the first run.
+- Run a Maestro flow with `agenthaul_ios_run({ flow: ".maestro/smoke.yaml", async: true })` when available and wait with `agenthaul_job`. The CLI equivalent is `agenthaul ios run --flow .maestro/smoke.yaml --out ios-shots`. Inspect the downloaded screenshots and test reports.
+- Use `agenthaul ios check` for configured `ios.checks` or `agenthaul ios exec -- <command>` for a custom CI command.
 
 ## Remote Cache
 
