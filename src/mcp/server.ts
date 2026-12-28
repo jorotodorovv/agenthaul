@@ -29,6 +29,7 @@ import {
 } from "./tools.js";
 import { runRemote } from "../presets/run.js";
 import { jobSummary, markdownTable, parseArtifactArg, publishPrReport, upload, type Artifact } from "../reporters/index.js";
+import { runEvidence } from "../evidence/index.js";
 import { localSink } from "../sinks/index.js";
 
 const DEFAULT_JOB_WAIT_SECONDS = 60;
@@ -560,6 +561,7 @@ export class McpServer extends SdkServer {
         dir: text.exactOptional(),
         ...publishFields,
         updateComment: z.boolean().optional(),
+        marker: text.exactOptional().describe("Optional HTML comment marker used when updateComment is true."),
         uploadOnly: z
           .boolean()
           .optional()
@@ -573,7 +575,7 @@ export class McpServer extends SdkServer {
           const title = args.title ?? "Screenshots";
           const commentOptions = {
             ...this.#options.github,
-            ...(args.updateComment ? { update: true, marker: `<!-- agenthaul:publish:${title} -->` } : {}),
+            ...(args.updateComment ? { update: true, marker: args.marker ?? `<!-- agenthaul:publish:${title} -->` } : {}),
           };
           const sinkName = args.sink ?? "default";
           const sink =
@@ -664,6 +666,38 @@ export class McpServer extends SdkServer {
             ...(prArtifactUrl !== undefined ? { prArtifactUrl, artifactNumber, artifactName, created } : {}),
             jobSummary: addedJobSummary,
           });
+        },
+      );
+    }
+
+    if (config.evidence?.captures.length) {
+      const evidenceSchema = z.object({
+        captures: strings.exactOptional().describe("Capture names to run (defaults to all configured evidence.captures)."),
+        baseRef: text.exactOptional().describe("Base git ref to compare against."),
+        headRef: text.exactOptional().describe("Head git ref (defaults to current working tree HEAD)."),
+        ...publishFields,
+        marker: text.exactOptional().describe("HTML comment marker used for PR comment upsert."),
+        uploadOnly: z.boolean().optional().describe("Upload paired artifacts and return URLs without posting a PR comment."),
+      });
+      this.#register(
+        "agenthaul_evidence",
+        "Run configured opaque evidence captures on base and head refs, pair collected media by filename, upload via sink, and optionally upsert one tagged PR comment.",
+        evidenceSchema,
+        async (args, { progress }) => {
+          const result = await runEvidence(config, ctx, {
+            ...(args.captures !== undefined ? { captures: args.captures } : {}),
+            ...(args.baseRef !== undefined ? { baseRef: args.baseRef } : {}),
+            ...(args.headRef !== undefined ? { headRef: args.headRef } : {}),
+            ...(args.pr !== undefined ? { pr: args.pr } : {}),
+            ...(args.sink !== undefined ? { sink: args.sink } : {}),
+            ...(args.title !== undefined ? { title: args.title } : {}),
+            ...(args.marker !== undefined ? { marker: args.marker } : {}),
+            ...(args.prefix !== undefined ? { prefix: args.prefix } : {}),
+            ...(args.uploadOnly ? { uploadOnly: true } : {}),
+            ...(this.#options.github !== undefined ? { github: this.#options.github } : {}),
+            onProgress: (msg) => progress.emit(msg),
+          });
+          return jsonText({ ok: true, ...result });
         },
       );
     }
