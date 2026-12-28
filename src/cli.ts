@@ -9,7 +9,7 @@ import { localEnv } from "./core/env.js";
 import { errorMessage, parseJson } from "./core/json.js";
 import { acquire } from "./core/machine.js";
 import { workspace, workspaceActions } from "./presets/workspace.js";
-import { probe } from "./core/probe.js";
+import { checkProbeRequirements, probe } from "./core/probe.js";
 import { formatReapTable, reap } from "./core/reaper.js";
 import type { SyncOptions } from "./core/sync.js";
 import { formatUsageReport, summarizeUsage, withUsageLedger, type UsageConfig } from "./core/usage.js";
@@ -39,7 +39,8 @@ Usage: agenthaul [--config <file>] <command> [args]
   run [--skip-secret-scan] [--artifact <glob>]... [--out <dir>] [--timeout <min>] -- <command...>
                                    run any command in your working tree on a remote machine
   workspace <status|up|suspend|watch>  manage a persistent workspace (watch requires idleCheck)
-  probe <check|run|phone>          print what the job's machine offers (KVM, CPUs, memory, tools)
+  probe <check|run|phone> [--require <cap>]...
+                                   print what the job's machine offers (KVM, GPU, CPUs, memory, tools); exits 1 if a --require check fails
   reap [--dry-run|--list] [--all] [--json]
                                    list or delete agenthaul-labelled machines past their lifetime
   usage [--month YYYY-MM] [--all] [--provider <name>] [--ledger <path>] [--json]
@@ -1083,9 +1084,29 @@ export async function main(argv: readonly string[]): Promise<number> {
     case "probe": {
       const job = need(positional[0], "job (check, run or phone)");
       const spec = job === "phone" ? config.phone?.machine : job === "run" ? (config.run?.machine ?? config.check?.machine) : config.check?.machine;
+      const requirements = args.flags.get("require") ?? [];
       const machine = await acquire(need(spec, `${job} machine in the config`), "probe");
       try {
-        process.stdout.write(`${JSON.stringify({ provider: machine.provider.name, id: machine.id, ...(await probe(machine)) }, null, 2)}\n`);
+        const caps = await probe(machine);
+        const check = requirements.length > 0 ? checkProbeRequirements(caps, requirements) : undefined;
+        process.stdout.write(
+          `${JSON.stringify(
+            {
+              provider: machine.provider.name,
+              id: machine.id,
+              ...caps,
+              ...(check ? { requirements: check } : {}),
+            },
+            null,
+            2,
+          )}\n`,
+        );
+        if (check && !check.ok) {
+          for (const m of check.missing) {
+            process.stderr.write(`probe: missing required capability "${m.requirement}": ${m.reason}\n`);
+          }
+          return 1;
+        }
       } finally {
         await (machine.owned ? machine.destroy() : machine.close());
       }

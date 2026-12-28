@@ -1,14 +1,17 @@
 import { describe, expect, test } from "bun:test";
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
+  formatCapabilityMatrix,
   getProviderCapabilities,
   PROVIDER_CAPABILITIES,
   RUNNER_CAPABILITIES,
   validateConfigCapabilities,
   validateGpuOption,
 } from "../src/capabilities.js";
+import { main as cliMain } from "../src/cli.js";
 import { makeCtx, validateConfig } from "../src/config.js";
+import { checkProbeRequirements, parseProbe } from "../src/core/probe.js";
 import type { Provider } from "../src/core/provider.js";
 import { iosRun } from "../src/presets/ios.js";
 import { resolveSdk } from "../src/resolve-sdk.js";
@@ -47,6 +50,8 @@ describe("provider capability metadata", () => {
       macos: false,
       persistent: "unknown",
       snapshots: true,
+      regions: false,
+      pause: "auto",
       os: "linux",
     });
     expect(PROVIDER_CAPABILITIES.instabox).toEqual({
@@ -55,6 +60,8 @@ describe("provider capability metadata", () => {
       macos: "unknown",
       persistent: true,
       snapshots: true,
+      regions: false,
+      pause: "suspend",
       os: "linux",
     });
     expect(PROVIDER_CAPABILITIES.codespaces).toEqual({
@@ -63,6 +70,8 @@ describe("provider capability metadata", () => {
       macos: false,
       persistent: true,
       snapshots: false,
+      regions: true,
+      pause: "stop",
       os: "linux",
     });
     expect(PROVIDER_CAPABILITIES.modal).toEqual({
@@ -71,6 +80,8 @@ describe("provider capability metadata", () => {
       macos: false,
       persistent: false,
       snapshots: false,
+      regions: false,
+      pause: "none",
       os: "linux",
     });
     expect(PROVIDER_CAPABILITIES.ssh).toEqual({
@@ -79,6 +90,8 @@ describe("provider capability metadata", () => {
       macos: false,
       persistent: true,
       snapshots: false,
+      regions: false,
+      pause: "none",
       os: "linux",
     });
 
@@ -86,8 +99,14 @@ describe("provider capability metadata", () => {
     expect(RUNNER_CAPABILITIES.codemagic).toEqual({ macos: true, linux: true });
   });
 
+  test("README capability matrix matches PROVIDER_CAPABILITIES single source", () => {
+    const readme = readFileSync(join(import.meta.dir, "..", "README.md"), "utf8");
+    const match = readme.match(/<!-- capability-matrix:start -->\n([\s\S]*?)\n<!-- capability-matrix:end -->/);
+    expect(match?.[1]).toBe(formatCapabilityMatrix());
+  });
+
   test("getProviderCapabilities honors explicit declaration and unknown fallbacks", () => {
-    const customCaps = { kvm: true, gpu: true, macos: false, persistent: false, snapshots: false, os: "linux" as const };
+    const customCaps = { kvm: true, gpu: true, macos: false, persistent: false, snapshots: false, regions: true, pause: "suspend" as const, os: "linux" as const };
     expect(getProviderCapabilities(namedProvider("custom", { capabilities: customCaps }))).toEqual(customCaps);
     expect(getProviderCapabilities(namedProvider("modal"))).toEqual(PROVIDER_CAPABILITIES.modal!);
     expect(getProviderCapabilities(namedProvider("unknown-cloud"))).toEqual({
@@ -96,6 +115,8 @@ describe("provider capability metadata", () => {
       macos: "unknown",
       persistent: "unknown",
       snapshots: "unknown",
+      regions: "unknown",
+      pause: "unknown",
       os: "unknown",
     });
     const withImages = namedProvider("unknown-cloud", {
@@ -293,5 +314,93 @@ describe("validateConfigCapabilities", () => {
     });
     expect(validRes.errors).toEqual([]);
     expect(validRes.warnings).toEqual([]);
+  });
+});
+
+describe("probe --require", () => {
+  test("checkProbeRequirements validates kvm, gpu, sudo, systemd, tools and unknown tokens", () => {
+    const caps = parseProbe(
+      "user=u\nhome=/h\narch=x86_64\ncpus=4\nmem=7964\ndisk=15\nkvm=rw\ngpu=true\nsudo=true\nsystemd=false\ntool:git=1\ntool:docker=0\n",
+    );
+    expect(checkProbeRequirements(caps, ["kvm", "gpu", "sudo", "git"])).toEqual({
+      ok: true,
+      required: ["kvm", "gpu", "sudo", "git"],
+      missing: [],
+    });
+
+    const missing = checkProbeRequirements(caps, ["systemd,docker", "tool:docker", "bogus"]);
+    expect(missing.ok).toBe(false);
+    expect(missing.missing.map((m) => m.requirement)).toEqual(["systemd", "docker", "tool:docker", "bogus"]);
+
+    const presentOnlyKvm = parseProbe("kvm=present\ngpu=false\n");
+    const kvmFail = checkProbeRequirements(presentOnlyKvm, ["kvm", "gpu"]);
+    expect(kvmFail.ok).toBe(false);
+    expect(kvmFail.missing[0]?.reason).toContain("not read-write");
+    expect(kvmFail.missing[1]?.reason).toContain("no GPU");
+  });
+
+  test("CLI probe --require returns exit code 0 when met and 1 when missing", async () => {
+    const root = gitRepo({ "README.md": "hi\n" });
+    const cfgPath = join(root, "agenthaul.config.mjs");
+    writeFileSync(
+      cfgPath,
+      `
+export default {
+  check: {
+    machine: {
+      provider: {
+        name: "custom-probe",
+        maxExecMs: 3600_000,
+        async create() { return "m1"; },
+        async lookup() { return { id: "m1", state: "running" }; },
+        async wake() {},
+        async exec() {
+          return {
+            code: 0,
+            stdout: "user=u\\nhome=/h\\narch=x86_64\\ncpus=2\\nmem=4096\\ndisk=20\\nkvm=absent\\ngpu=false\\nsudo=true\\nsystemd=false\\ntool:bash=1\\ntool:git=1\\n",
+            stderr: "",
+            timedOut: false,
+          };
+        },
+        async write() {},
+        async read() { return new Uint8Array(); },
+        async destroy() {},
+      },
+      lifetimeMinutes: 10,
+    },
+    steps: { ok: "true" },
+  },
+};
+`,
+    );
+
+    const out: string[] = [];
+    const err: string[] = [];
+    const origOut = process.stdout.write.bind(process.stdout);
+    const origErr = process.stderr.write.bind(process.stderr);
+    process.stdout.write = ((chunk: string | Uint8Array) => {
+      out.push(String(chunk));
+      return true;
+    }) as typeof process.stdout.write;
+    process.stderr.write = ((chunk: string | Uint8Array) => {
+      err.push(String(chunk));
+      return true;
+    }) as typeof process.stderr.write;
+
+    try {
+      const okCode = await cliMain(["--config", cfgPath, "probe", "check", "--require", "sudo", "--require", "git"]);
+      expect(okCode).toBe(0);
+      expect(JSON.parse(out.join("")).requirements.ok).toBe(true);
+
+      out.length = 0;
+      err.length = 0;
+      const failCode = await cliMain(["--config", cfgPath, "probe", "check", "--require", "kvm"]);
+      expect(failCode).toBe(1);
+      expect(JSON.parse(out.join("")).requirements.ok).toBe(false);
+      expect(err.join("")).toContain('missing required capability "kvm"');
+    } finally {
+      process.stdout.write = origOut;
+      process.stderr.write = origErr;
+    }
   });
 });

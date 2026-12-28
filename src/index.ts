@@ -3,6 +3,7 @@ export type { AgenthaulConfig, CheckConfig, CustomToolConfig, IosConfig, PhoneCo
 export {
   PROVIDER_CAPABILITIES,
   RUNNER_CAPABILITIES,
+  formatCapabilityMatrix,
   getProviderCapabilities,
   validateConfigCapabilities,
   validateGpuOption,
@@ -59,6 +60,7 @@ export { ProviderError, isNotFound } from "./core/provider.js";
 export type {
   CapabilitySupport,
   Provider,
+  PauseSemantics,
   ProviderCapabilities,
   ProviderErrorCode,
   CreateInput,
@@ -81,7 +83,7 @@ export type {
   RefSyncOptions,
 } from "./core/runner.js";
 export { takeLease } from "./core/lease.js";
-export { probe, type Capabilities } from "./core/probe.js";
+export { checkProbeRequirements, probe, type Capabilities, type ProbeRequirementFailure, type ProbeRequirementResult } from "./core/probe.js";
 export { reap, reapSpecs, specsFromConfig, resolveExpiry, formatReapTable, formatDuration } from "./core/reaper.js";
 export type { ReapOptions, ReapMachine, ReapError, ReapResult } from "./core/reaper.js";
 export {

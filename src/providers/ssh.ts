@@ -11,6 +11,7 @@ import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join, posix } from "node:path";
 import { z } from "zod";
+import { getProviderCapabilities } from "../capabilities.js";
 import { ProviderError, type ExecResult, type ListedMachine, type MachineInfo, type Provider } from "../core/provider.js";
 import { tryParseJson } from "../core/json.js";
 import { log } from "../core/log.js";
@@ -139,6 +140,7 @@ export function ssh(options: SshOptions): Provider {
 
   return {
     name: NAME,
+    capabilities: getProviderCapabilities({ name: NAME }),
     maxExecMs: 24 * 3600_000,
 
     async create(input) {

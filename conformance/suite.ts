@@ -3,7 +3,9 @@
 // by the suite) or an existing persistent one (only used, never deleted).
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { randomBytes } from "node:crypto";
+import { getProviderCapabilities } from "../src/capabilities.js";
 import { Machine } from "../src/core/machine.js";
+import { probe } from "../src/core/probe.js";
 import { isNotFound, type Provider } from "../src/core/provider.js";
 import { POLL_CHUNK_BYTES } from "../src/core/jobs.js";
 
@@ -148,6 +150,19 @@ export function providerSuite(label: string, make: () => Provider, options: Suit
       const r = await capped.sh("sleep 4; echo done; echo note >&2", { timeoutMs: 60_000, cwd: scratch });
       expect(r).toMatchObject({ ok: true, code: 0, stdout: "done\n", stderr: "note\n" });
       expect((await machine.sh('ls "$HOME/.agenthaul/jobs" 2>/dev/null | grep -c "^sh-" || true')).stdout.trim()).toBe("0");
+    });
+
+    test("declared provider capabilities match the probed machine", async () => {
+      const declared = getProviderCapabilities(provider);
+      const probed = await probe(machine);
+      if (declared.kvm === true) expect(probed.kvm).toBe("rw");
+      if (declared.kvm === false) expect(probed.kvm).toBe("absent");
+      if (declared.gpu === true) expect(probed.gpu).toBe(true);
+      if (declared.gpu === false) expect(probed.gpu).toBe(false);
+      if (declared.snapshots === true) expect(provider.images).toBeDefined();
+      if (declared.snapshots === false) expect(provider.images).toBeUndefined();
+      if (declared.pause === "suspend") expect(typeof provider.suspend).toBe("function");
+      if (declared.pause === "none") expect(provider.suspend).toBeUndefined();
     });
 
     if (!options.persistent) {

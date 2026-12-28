@@ -143,6 +143,18 @@ Work that outlasts a provider's per-command limit (Freestyle allows 5 minutes, I
 | Modal | `modal({ app?, image?, dockerfileCommands?, cpu?, memoryMiB?, gpu?, idleTimeoutMinutes?, volumes?, tokenId?, tokenSecret? })` from `agenthaul/modal` | Needs the `modal` package. Fast-booting ephemeral sandboxes billed per second; mount persistent Modal Volumes to keep package and build caches warm with zero idle cost. |
 | SSH | `ssh({ hosts, hostKeyChecking?, sshArgs? })` from `agenthaul/ssh` | Any Linux host with bash and `setsid`. See below. |
 
+#### Capability matrix
+
+<!-- capability-matrix:start -->
+| Provider | OS | KVM | GPU | macOS | Persistent | Snapshots | Regions | Pause |
+|---|---|---|---|---|---|---|---|---|
+| freestyle | linux | yes | no | no | host / plan | yes | no | auto |
+| instabox | linux | no | no | host / plan | yes | yes | no | suspend |
+| codespaces | linux | no | no | no | yes | no | yes | stop |
+| modal | linux | no | yes | no | no | no | no | none |
+| ssh | linux | host / plan | host / plan | no | yes | no | no | none |
+<!-- capability-matrix:end -->
+
 API keys default to `FREESTYLE_API_KEY`, `INSTABOX_API_KEY`, and `MODAL_TOKEN_ID` / `MODAL_TOKEN_SECRET` (or `~/.modal.toml` for Modal) in the environment; pass `fromEnv(...)` to read them from `.env.local` too.
 
 Using `t3os` on Instabox? See [Instabox with `t3os`](docs/providers/instabox.mdx#instabox-with-t3os) for the `t3os` preset, when you do not need agenthaul, and what it adds around a persistent box (idle suspend/wake, snapshots, leasing extra machines and cloud phones, PR evidence, and usage caps).
@@ -317,7 +329,7 @@ Need to customize the Worker code yourself? Use `bunx agenthaul cache init [dir]
 | `check [--skip-secret-scan] [step...]` | Uploads the tree (tracked and untracked files, nothing gitignored, never `.env*`, keys or local settings, after scanning changed files for hardcoded secrets), runs `setup`, then each step. Prints one line per step and the failing log's tail; exits non-zero when any step fails. |
 | `run [--skip-secret-scan] [--artifact glob]... [--out dir] -- <cmd>` | Scans changed files for secrets, runs any command in the uploaded tree, and copies matching files back, even when the command fails. |
 | `workspace <status\|up\|suspend\|watch>` | Inspect, resume or explicitly suspend a persistent workspace. `watch` requires a configured idle probe. |
-| `probe <check\|run\|phone>` | Reports what the machine actually offers: KVM, CPUs, memory, free disk, sudo, tools. |
+| `probe <check\|run\|phone> [--require <cap>]...` | Reports what the machine actually offers: KVM, GPU, CPUs, memory, free disk, sudo, tools. With `--require <cap>` (e.g. `kvm`, `gpu`, `sudo`, `systemd`, `docker`, `bun`), exits `0` when all requirements are met and `1` when any requirement is missing. |
 | `phone up [--no-prepare] [--arg k=v]` / `down <id>` | Boots a phone (Quick Boot snapshot, cold boot fallback, then optional `phone.prepare`) and prints its id; deletes it. |
 | `phone verify [flow] [--pr n] [--sink name] [--title text] [--prefix path] [--fail-on text]... [--out dir] [--no-prepare] [--keep-on-failure] [--reuse-phone] [--phone id] [--reuse-scope scope] [--keep-phone] [--arg k=v]...` | Atomic verification flow: `phone up` (or opt-in reuse of a healthy running phone with state reset) → Maestro → `logcat --fail-on` → `publish` (when `--pr` or `--sink` is set and screenshots exist) → guaranteed cleanup (disposable by default; `--keep-on-failure` keeps the VM for debugging on failure). |
 | `phone pool [list\|clear] [--scope scope] [--all] [--json]` | Inspect or destroy opt-in reusable phones in this project's bounded pool. |
