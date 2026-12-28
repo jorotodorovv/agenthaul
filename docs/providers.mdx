@@ -13,9 +13,10 @@ Each job (`check`, `run`, `phone`) binds to one machine spec in your config. You
 | Instabox | No | No | Paid plans | Persistent named machine, warm disk cache | 1 machine, 4 vCPU / 8 GiB / 20 GiB |
 | GitHub Codespaces | No | No | No | Persistent codespace, woken when stopped | 120 core-h/mo (personal Free) |
 | Modal | No | Yes (`gpu` option) | No | Ephemeral sandboxes; persistent Volumes for caches | $30/mo recurring credits (Starter) |
+| boat.dev | Yes (unverified live) | No | No | Stopped = $0, disk kept 14+ days; saved snapshots | 7-day card trial (25h); plans from $20/mo ($0.018–$0.200/hr) |
 | SSH | If the host has `/dev/kvm` | If the host has one | No (Linux hosts) | Host disk and caches stay | $0 on your own or always-free hosts |
 
-Setup guides: [Freestyle](/docs/providers/freestyle), [Instabox](/docs/providers/instabox), [GitHub Codespaces](/docs/providers/codespaces), [Modal](/docs/providers/modal), [SSH](/docs/providers/ssh).
+Setup guides: [Freestyle](/docs/providers/freestyle), [Instabox](/docs/providers/instabox), [GitHub Codespaces](/docs/providers/codespaces), [Modal](/docs/providers/modal), [boat.dev](/docs/providers/boat), [SSH](/docs/providers/ssh).
 
 Notes:
 
@@ -23,9 +24,10 @@ Notes:
 - **Instabox** (`agenthaul/instabox`, no extra package) makes a good shared check machine: one persistent machine, an on-machine FIFO queue shared by parallel agents and CI, auto-wake when suspended.
 - **Codespaces** (`agenthaul/codespaces`) uses your `gh` CLI login, no API key. Stopped codespaces still bill storage, so ephemeral runs default to immediate deletion.
 - **Modal** (`agenthaul/modal`, needs the `modal` package) is serverless containers, not VMs: no KVM, so no Android emulator. It is the GPU option — set `gpu: "A10G"` (or a ranked list like `["H100", "A100", "A10G"]`) on a `check`/`run` machine for GPU batch jobs, billed per second with persistent Volumes for caches.
+- **boat.dev** (`agenthaul/boat`, no extra package) rents EU-hosted Linux KVM VMs (Germany, Finland, France) with `/dev/kvm`, saved snapshots, and per-second billing ($0.018–$0.200/hr; stopped = $0, disk kept 14+ days). No GPU.
 - **SSH** (`agenthaul/ssh`) reaches any Linux host: Oracle Cloud Always Free, a Google Cloud VM, a home server, exe.dev. A persistent spec names one host; an ephemeral spec claims any free host in the pool.
 
-API keys default to `FREESTYLE_API_KEY`, `INSTABOX_API_KEY`, and `MODAL_TOKEN_ID` / `MODAL_TOKEN_SECRET` in the environment; pass `fromEnv(...)` to read them from `.env.local` too.
+API keys default to `FREESTYLE_API_KEY`, `INSTABOX_API_KEY`, `BOAT_API_KEY`, and `MODAL_TOKEN_ID` / `MODAL_TOKEN_SECRET` in the environment; pass `fromEnv(...)` to read them from `.env.local` too.
 
 ## Batch CI runners (iOS)
 

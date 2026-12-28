@@ -179,6 +179,15 @@ export const DEFAULT_PROVIDER_BUDGETS: Readonly<Record<string, ProviderBudget>> 
     vcpus: 4,
     note: "1 concurrent machine (pauses after 30m idle)",
   },
+  boat: {
+    label: "Starter ($20/mo plan)",
+    vcpus: 4,
+    usdPerHour: 0.036,
+    limit: 20,
+    unit: "usd",
+    warnAt: DEFAULT_WARN_AT,
+    note: "EU KVM VMs ($0.036/h default 4 vCPU / 8 GB; $0 when stopped)",
+  },
   ssh: {
     label: "Self-hosted",
     note: "Static SSH host pool",

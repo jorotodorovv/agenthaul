@@ -12,6 +12,7 @@ export const PROVIDER_CAPABILITIES: Readonly<Record<string, ProviderCapabilities
   instabox: { kvm: false, gpu: false, macos: "unknown", persistent: true, snapshots: true, os: "linux" },
   codespaces: { kvm: false, gpu: false, macos: false, persistent: true, snapshots: false, os: "linux" },
   modal: { kvm: false, gpu: true, macos: false, persistent: false, snapshots: false, os: "linux" },
+  boat: { kvm: true, gpu: false, macos: false, persistent: true, snapshots: true, os: "linux" },
   ssh: { kvm: "unknown", gpu: "unknown", macos: false, persistent: true, snapshots: false, os: "linux" },
 };
 

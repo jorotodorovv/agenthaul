@@ -305,6 +305,29 @@ const BUILTIN_RULES: readonly BuiltinRule[] = [
     validate: (m) => !isPlaceholderValue(m[1] ?? ""),
   },
   {
+    id: "boat-api-key",
+    description: "boat.dev API key",
+    pattern: /\bboat_[A-Za-z0-9_-]{20,}\b/g,
+    validate: (m) => {
+      const v = m[0] ?? "";
+      return !isPlaceholderValue(v) && shannonEntropy(v) >= 3.2;
+    },
+  },
+  {
+    id: "boat-api-key",
+    description: "boat.dev API key",
+    pattern: /\b(?:BOAT_API_KEY|boat[_-]?(?:api[_-]?)?key)\b\s*[:=]\s*["']?([A-Za-z0-9._+/=-]{16,})["']?/gi,
+    valueGroup: 1,
+    validate: (m) => !isPlaceholderValue(m[1] ?? ""),
+  },
+  {
+    id: "boat-api-key",
+    description: "boat.dev API key",
+    pattern: /\bboat\s*\([^)\n]*\bapiKey\s*:\s*["']([A-Za-z0-9._+/=-]{16,})["']/g,
+    valueGroup: 1,
+    validate: (m) => !isPlaceholderValue(m[1] ?? ""),
+  },
+  {
     id: "modal-token",
     description: "Modal token secret",
     pattern: /\bas-[A-Za-z0-9]{20,}\b/g,
