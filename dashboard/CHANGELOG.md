@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.3](https://github.com/jorotodorovv/agenthaul/compare/dashboard-v0.1.2...dashboard-v0.1.3) (2026-12-28)
+
+
+### Bug Fixes
+
+* **dashboard:** remove legacy ledger entries from run history ([e1f4666](https://github.com/jorotodorovv/agenthaul/commit/e1f46669e51d6820b87270f8dbf95e9d23f7a6cf))
+* **dashboard:** remove legacy ledger entries from run history ([409f1f2](https://github.com/jorotodorovv/agenthaul/commit/409f1f2c92b61ba83e18c05306f9473d58399ead))
+
 ## [0.1.2](https://github.com/jorotodorovv/agenthaul/compare/dashboard-v0.1.1...dashboard-v0.1.2) (2026-12-25)
 
 
