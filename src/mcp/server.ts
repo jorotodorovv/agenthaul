@@ -531,7 +531,7 @@ export class McpServer extends SdkServer {
       );
     }
 
-    if (Object.keys(config.sinks ?? {}).length || config.phone || config.ios) {
+    if (Object.keys(config.sinks ?? {}).length || config.phone || config.ios || config.evidence?.captures.length) {
       const publishFileSchema = z.union([
         text,
         z.object({
@@ -686,7 +686,7 @@ export class McpServer extends SdkServer {
         "agenthaul_evidence",
         "Run configured opaque evidence captures on base and head refs, pair collected media by filename, upload via sink, and optionally upsert one tagged PR comment.",
         evidenceSchema,
-        async (args, { progress }) => {
+        async (args, { progress, signal }) => {
           const result = await runEvidence(config, ctx, {
             ...(args.captures !== undefined ? { captures: args.captures } : {}),
             ...(args.baseRef !== undefined ? { baseRef: args.baseRef } : {}),
@@ -698,6 +698,7 @@ export class McpServer extends SdkServer {
             ...(args.prefix !== undefined ? { prefix: args.prefix } : {}),
             ...(args.uploadOnly ? { uploadOnly: true } : {}),
             ...(this.#options.github !== undefined ? { github: this.#options.github } : {}),
+            signal,
             onProgress: (msg) => progress.emit(msg),
           });
           return jsonText({ ok: true, ...result });

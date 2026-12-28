@@ -1,6 +1,7 @@
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, relative, resolve } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import type { AgenthaulConfig, Ctx } from "../config.js";
 import type { GitHubOptions } from "../core/github.js";
 import { log } from "../core/log.js";
@@ -83,6 +84,7 @@ export interface EvidenceCommandInput {
   gitRef: string;
   captureName: string;
   outDir: string;
+  signal?: AbortSignal;
 }
 
 export type EvidenceCommandRunner = (input: EvidenceCommandInput) => Promise<void> | void;
@@ -110,6 +112,8 @@ export interface RunEvidenceOptions {
   github?: GitHubOptions;
   /** Optional command runner override (primarily for tests). */
   commandRunner?: EvidenceCommandRunner;
+  /** Optional abort signal to cancel in-flight captures and skip remaining side effects. */
+  signal?: AbortSignal;
   /** Optional progress callback. */
   onProgress?: (message: string) => void;
 }
@@ -146,7 +150,8 @@ export function collectEvidenceFiles(dir: string): string[] {
       if (entry.isDirectory()) {
         walk(full);
       } else if (entry.isFile() && isMediaFile(entry.name)) {
-        files.push(relative(dir, full).split("\\").join("/"));
+        const rel = relative(dir, full);
+        files.push(sep === "/" ? rel : rel.split(sep).join("/"));
       }
     }
   };
@@ -168,6 +173,16 @@ export function pairByFilename(baseDir: string, headDir: string): EvidencePair[]
 }
 
 const escapeCell = (text: string) => text.replace(/\|/g, "\\|").replace(/\r?\n/g, "<br>");
+const escapeLinkLabel = (text: string) => escapeCell(text).replace(/[[\]\\]/g, "\\$&");
+
+function inlineCode(text: string): string {
+  const escaped = escapeCell(text);
+  const runs = escaped.match(/`+/g);
+  const maxRun = runs ? Math.max(...runs.map((r) => r.length)) : 0;
+  const fence = "`".repeat(maxRun + 1);
+  const pad = escaped.startsWith("`") || escaped.endsWith("`") ? " " : "";
+  return `${fence}${pad}${escaped}${pad}${fence}`;
+}
 
 function renderMediaCell(name: string, url: string | undefined): string {
   if (!url) return "_missing_";
@@ -175,7 +190,7 @@ function renderMediaCell(name: string, url: string | undefined): string {
   if (ct.startsWith("image/")) {
     return `<img src="${url}" width="260">`;
   }
-  return `[${escapeCell(name)}](${url})`;
+  return `[${escapeLinkLabel(name)}](${url})`;
 }
 
 /** Render paired base/head captures as a generic Markdown report. */
@@ -198,7 +213,7 @@ export function pairedMarkdownTable(
     const videos: Array<{ label: string; url: string }> = [];
     for (const pair of capture.pairs) {
       lines.push(
-        `| \`${escapeCell(pair.name)}\` | ${renderMediaCell(pair.name, pair.baseUrl)} | ${renderMediaCell(pair.name, pair.headUrl)} |`,
+        `| ${inlineCode(pair.name)} | ${renderMediaCell(pair.name, pair.baseUrl)} | ${renderMediaCell(pair.name, pair.headUrl)} |`,
       );
       if (contentTypeOf(pair.name).startsWith("video/")) {
         if (pair.baseUrl) videos.push({ label: `${pair.name} (base)`, url: pair.baseUrl });
@@ -222,18 +237,95 @@ function defaultBaseRef(root: string): string {
   return "HEAD";
 }
 
-function defaultCommandRunner(input: EvidenceCommandInput): void {
-  const result = runLocal("bash", ["-lc", input.command], {
-    cwd: input.cwd,
-    env: input.env,
+function defaultCommandRunner(input: EvidenceCommandInput): Promise<void> {
+  return new Promise((resolvePromise, rejectPromise) => {
+    if (input.signal?.aborted) {
+      rejectPromise(input.signal.reason ?? new Error("Evidence capture aborted."));
+      return;
+    }
+    const child = spawn("bash", ["-lc", input.command], {
+      cwd: input.cwd,
+      env: input.env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    child.stdout?.on("data", (chunk: Buffer) => stdoutChunks.push(chunk));
+    child.stderr?.on("data", (chunk: Buffer) => stderrChunks.push(chunk));
+
+    const onAbort = () => {
+      child.kill("SIGTERM");
+    };
+    input.signal?.addEventListener("abort", onAbort, { once: true });
+
+    const cleanup = () => {
+      input.signal?.removeEventListener("abort", onAbort);
+    };
+
+    child.on("error", (err) => {
+      cleanup();
+      rejectPromise(err);
+    });
+
+    child.on("close", (code, signalName) => {
+      cleanup();
+      if (input.signal?.aborted) {
+        rejectPromise(input.signal.reason ?? new Error("Evidence capture aborted."));
+        return;
+      }
+      if (code === 0) {
+        resolvePromise();
+        return;
+      }
+      const stderr = Buffer.concat(stderrChunks).toString("utf8").trim();
+      const stdout = Buffer.concat(stdoutChunks).toString("utf8").trim();
+      const detail = (stderr || stdout).slice(-500);
+      const status = code !== null ? `exit code ${code}` : `signal ${signalName ?? "unknown"}`;
+      rejectPromise(
+        new Error(
+          `Evidence capture "${input.captureName}" failed on ${input.refRole} (${input.gitRef}) with ${status}${detail ? `:\n${detail}` : ""}`,
+        ),
+      );
+    });
   });
-  if (result.code !== 0) {
-    const stderr = result.stderr.trim();
-    const stdout = result.stdout.toString().trim();
-    const detail = (stderr || stdout).slice(-500);
-    throw new Error(
-      `Evidence capture "${input.captureName}" failed on ${input.refRole} (${input.gitRef}) with exit code ${result.code}${detail ? `:\n${detail}` : ""}`,
-    );
+}
+
+interface FileSnapshot {
+  mtimeMs: number;
+  size: number;
+}
+
+function snapshotMediaDir(dir: string): Map<string, FileSnapshot> {
+  const map = new Map<string, FileSnapshot>();
+  for (const rel of collectEvidenceFiles(dir)) {
+    const full = resolve(dir, rel);
+    const st = statSync(full);
+    map.set(rel, { mtimeMs: st.mtimeMs, size: st.size });
+  }
+  return map;
+}
+
+function stageNewMedia(
+  sourceDir: string,
+  before: Map<string, FileSnapshot>,
+  destDir: string,
+  removeNewlyCreatedFromSource: boolean,
+): void {
+  mkdirSync(destDir, { recursive: true });
+  for (const rel of collectEvidenceFiles(sourceDir)) {
+    const full = resolve(sourceDir, rel);
+    const st = statSync(full);
+    const prev = before.get(rel);
+    const isNew = !prev;
+    const isModified = prev !== undefined && (prev.mtimeMs !== st.mtimeMs || prev.size !== st.size);
+    if (isNew || isModified) {
+      const target = resolve(destDir, rel);
+      mkdirSync(dirname(target), { recursive: true });
+      copyFileSync(full, target);
+      if (removeNewlyCreatedFromSource && isNew) {
+        rmSync(full, { force: true });
+      }
+    }
   }
 }
 
@@ -306,13 +398,19 @@ export async function runEvidence(
   const marker = options.marker ?? DEFAULT_EVIDENCE_MARKER;
   const prefix = options.prefix ?? (options.pr !== undefined ? `pr-${options.pr}/evidence` : "evidence");
   const runner = options.commandRunner ?? defaultCommandRunner;
+  const signal = options.signal;
   const emit = options.onProgress ?? ((msg: string) => log(msg));
+  const checkAborted = () => {
+    signal?.throwIfAborted();
+  };
 
+  checkAborted();
   const scratchRoot = mkdtempSync(join(tmpdir(), "agenthaul-evidence-out-"));
   const worktrees: string[] = [];
 
   try {
     const baseCwd = options.commandRunner ? ctx.root : resolveWorktree(ctx.root, baseRef, worktrees);
+    checkAborted();
     const headCwd =
       options.commandRunner || !options.headRef || options.headRef === "HEAD"
         ? ctx.root
@@ -320,6 +418,7 @@ export async function runEvidence(
 
     const firstCapture = selected[0];
     if (evidence.setup && firstCapture) {
+      checkAborted();
       emit(`Running evidence setup on base (${baseRef})...`);
       await runner({
         command: evidence.setup,
@@ -329,8 +428,10 @@ export async function runEvidence(
         gitRef: baseRef,
         captureName: "setup",
         outDir: scratchRoot,
+        ...(signal !== undefined ? { signal } : {}),
       });
       if (headCwd !== baseCwd) {
+        checkAborted();
         emit(`Running evidence setup on head (${headRef})...`);
         await runner({
           command: evidence.setup,
@@ -340,23 +441,24 @@ export async function runEvidence(
           gitRef: headRef,
           captureName: "setup",
           outDir: scratchRoot,
+          ...(signal !== undefined ? { signal } : {}),
         });
       }
     }
 
     const publishedCaptures: PublishedEvidenceCapture[] = [];
 
-    for (const capture of selected) {
+    for (const [captureIndex, capture] of selected.entries()) {
+      checkAborted();
       const configuredOutDir = capture.outDir ?? evidence.outDir;
-      const baseOutDir = configuredOutDir
-        ? resolve(baseCwd, configuredOutDir)
-        : join(scratchRoot, capture.name, "base");
-      const headOutDir = configuredOutDir
-        ? resolve(headCwd, configuredOutDir)
-        : join(scratchRoot, capture.name, "head");
+      const stagedBaseDir = join(scratchRoot, String(captureIndex), "base");
+      const stagedHeadDir = join(scratchRoot, String(captureIndex), "head");
+      const baseOutDir = configuredOutDir ? resolve(baseCwd, configuredOutDir) : stagedBaseDir;
+      const headOutDir = configuredOutDir ? resolve(headCwd, configuredOutDir) : stagedHeadDir;
       mkdirSync(baseOutDir, { recursive: true });
       mkdirSync(headOutDir, { recursive: true });
 
+      const beforeBase = configuredOutDir ? snapshotMediaDir(baseOutDir) : undefined;
       emit(`Running capture "${capture.name}" on base (${baseRef})...`);
       await runner({
         command: capture.run,
@@ -366,8 +468,14 @@ export async function runEvidence(
         gitRef: baseRef,
         captureName: capture.name,
         outDir: baseOutDir,
+        ...(signal !== undefined ? { signal } : {}),
       });
+      if (configuredOutDir && beforeBase) {
+        stageNewMedia(baseOutDir, beforeBase, stagedBaseDir, baseOutDir === headOutDir);
+      }
 
+      checkAborted();
+      const beforeHead = configuredOutDir ? snapshotMediaDir(headOutDir) : undefined;
       emit(`Running capture "${capture.name}" on head (${headRef})...`);
       await runner({
         command: capture.run,
@@ -377,13 +485,19 @@ export async function runEvidence(
         gitRef: headRef,
         captureName: capture.name,
         outDir: headOutDir,
+        ...(signal !== undefined ? { signal } : {}),
       });
+      if (configuredOutDir && beforeHead) {
+        stageNewMedia(headOutDir, beforeHead, stagedHeadDir, true);
+      }
 
-      const pairs = pairByFilename(baseOutDir, headOutDir);
+      checkAborted();
+      const pairs = pairByFilename(stagedBaseDir, stagedHeadDir);
       const publishedPairs = await uploadPairs(sink, pairs, `${prefix}/${capture.name}`, options.pr);
       publishedCaptures.push({ name: capture.name, pairs: publishedPairs });
     }
 
+    checkAborted();
     const markdown = pairedMarkdownTable(publishedCaptures, { title, baseRef, headRef });
     let prCommentUrl: string | undefined;
     let prArtifactUrl: string | undefined;
