@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { boat, stateOf } from "../src/providers/boat.js";
 import { PROVIDER_CAPABILITIES } from "../src/capabilities.js";
+import { CREATED_AT_LABEL, EXPIRES_AT_LABEL, LIFETIME_MINUTES_LABEL } from "../src/core/machine.js";
 import { ProviderError } from "../src/core/provider.js";
+import { resolveExpiry } from "../src/core/reaper.js";
 
 function jsonResponse(body: unknown, status = 200, headers?: Record<string, string>): Response {
   return new Response(JSON.stringify(body), {
@@ -248,23 +250,73 @@ describe("boat provider", () => {
     });
   });
 
-  test("images store supports get, save, and remove", async () => {
-    const snaps = new Map<string, { name: string; status: string; snapshotId: string }>();
+  test("images store preserves durable label and distinct versioned IDs on replacement", async () => {
+    const sandboxFiles = new Map<string, Map<string, Uint8Array>>();
+    const snapshotFiles = new Map<string, Map<string, Uint8Array>>();
+    const snaps = new Map<string, { name: string; status: string; snapshotId: string; createdAt: string }>();
+    let snapSeq = 0;
+
     const fakeFetch = asFetch(async (input, init) => {
       const url = new URL(String(input));
       const method = init?.method ?? "GET";
 
+      const fileMatch = url.pathname.match(/^\/api\/v1\/sandboxes\/([^/]+)\/files$/);
+      if (method === "PUT" && fileMatch) {
+        const sandboxId = decodeURIComponent(fileMatch[1]!);
+        const body = JSON.parse(String(init?.body)) as { path: string; content: string; encoding?: string };
+        const bytes =
+          body.encoding === "base64"
+            ? new Uint8Array(Buffer.from(body.content, "base64"))
+            : new TextEncoder().encode(body.content);
+        let files = sandboxFiles.get(sandboxId);
+        if (!files) {
+          files = new Map();
+          sandboxFiles.set(sandboxId, files);
+        }
+        files.set(body.path, bytes);
+        return jsonResponse({ ok: true });
+      }
+
       if (method === "POST" && url.pathname === "/api/v1/saved-snapshots") {
         const body = JSON.parse(String(init?.body)) as { sandboxId: string; name: string };
-        snaps.set(body.name, { name: body.name, status: "ready", snapshotId: "snap_abc123" });
+        const snapshotId = `snap_${++snapSeq}`;
+        const files = sandboxFiles.get(body.sandboxId);
+        if (files) {
+          const copied = new Map<string, Uint8Array>();
+          for (const [k, v] of files) copied.set(k.replace(/^\/home\/user\//, ""), new Uint8Array(v));
+          snapshotFiles.set(snapshotId, copied);
+        }
+        snaps.set(body.name, {
+          name: body.name,
+          status: "ready",
+          snapshotId,
+          createdAt: new Date(Date.UTC(2026, 11, 28, 0, snapSeq, 0)).toISOString(),
+        });
         return jsonResponse({ snapshot: snaps.get(body.name) }, 202);
       }
+
+      if (method === "GET" && url.pathname === "/api/v1/saved-snapshots") {
+        const prefix = url.searchParams.get("namePrefix") ?? "";
+        const matching = [...snaps.values()].filter((s) => s.name.startsWith(prefix)).reverse();
+        return jsonResponse({ snapshots: matching });
+      }
+
       if (method === "GET" && url.pathname.startsWith("/api/v1/saved-snapshots/")) {
         const name = decodeURIComponent(url.pathname.split("/").pop() ?? "");
         const hit = snaps.get(name);
         if (!hit) return jsonResponse({ code: "not_found" }, 404);
         return jsonResponse({ snapshot: hit });
       }
+
+      const snapFileMatch = url.pathname.match(/^\/api\/v1\/snapshots\/([^/]+)\/files$/);
+      if (method === "GET" && snapFileMatch) {
+        const snapshotId = decodeURIComponent(snapFileMatch[1]!);
+        const path = url.searchParams.get("path") ?? "";
+        const data = snapshotFiles.get(snapshotId)?.get(path);
+        if (!data) return jsonResponse({ code: "not_found" }, 404);
+        return new Response(new Uint8Array(data), { status: 200 });
+      }
+
       if (method === "DELETE" && url.pathname.startsWith("/api/v1/saved-snapshots/")) {
         const name = decodeURIComponent(url.pathname.split("/").pop() ?? "");
         if (!snaps.delete(name)) return jsonResponse({ code: "not_found" }, 404);
@@ -273,17 +325,189 @@ describe("boat provider", () => {
       return jsonResponse({}, 404);
     });
 
-    const p = boat({ apiKey: "boat_test_key", baseUrl: "https://boat.test/api/v1", fetch: fakeFetch });
-    expect(p.images).toBeDefined();
-    expect(await p.images!.get("android-v1")).toBeUndefined();
+    const p1 = boat({ apiKey: "boat_test_key", baseUrl: "https://boat.test/api/v1", fetch: fakeFetch });
+    expect(p1.images).toBeDefined();
+    expect(await p1.images!.get("android-v1")).toBeUndefined();
 
-    await p.images!.save("bx_23456789", "android-v1", "Android 35");
-    expect(await p.images!.get("android-v1")).toEqual({ id: "android-v1", label: "snap_abc123" });
+    // First save stores the exact supplied label durably inside the snapshot.
+    await p1.images!.save("bx_23456789", "android-v1", "Android 35");
+    // A brand-new provider instance reads the exact same label and versioned ID from boat.dev.
+    const p2 = boat({ apiKey: "boat_test_key", baseUrl: "https://boat.test/api/v1", fetch: fakeFetch });
+    const first = await p2.images!.get("android-v1");
+    expect(first).toBeDefined();
+    expect(first!.label).toBe("Android 35");
+    expect(first!.id).toMatch(/^[a-z0-9][a-z0-9-]{0,62}$/);
 
-    await p.images!.remove("android-v1");
-    expect(await p.images!.get("android-v1")).toBeUndefined();
+    // Replacement save + old cleanup removes ONLY the previous artifact and keeps the replacement live.
+    await p2.images!.save("bx_98765432", "android-v1", "Android 36", first);
+    await p2.images!.remove(first!.id);
+    const second = await p2.images!.get("android-v1");
+    expect(second).toBeDefined();
+    expect(second!.label).toBe("Android 36");
+    expect(second!.id).not.toBe(first!.id);
+
+    await p2.images!.remove(second!.id);
+    expect(await p2.images!.get("android-v1")).toBeUndefined();
     // Deleting missing snapshot is a no-op.
-    await p.images!.remove("android-v1");
+    await p2.images!.remove(second!.id);
+  });
+
+  test("create retries 409 idempotency_in_progress with the same key and fails fast on other 409s", async () => {
+    const keys: string[] = [];
+    let attempt = 0;
+    const retryFetch = asFetch(async (input, init) => {
+      const url = String(input);
+      if (init?.method === "POST" && url.endsWith("/sandboxes")) {
+        keys.push(new Headers(init.headers).get("Idempotency-Key") ?? "");
+        attempt++;
+        if (attempt === 1) throw new Error("socket closed");
+        if (attempt === 2) return jsonResponse({ code: "idempotency_in_progress", message: "still creating" }, 409);
+        return jsonResponse({ sandbox: { id: "bx_idem1234", state: "ready" } }, 202);
+      }
+      return jsonResponse({}, 404);
+    });
+
+    const p = boat({ apiKey: "boat_test_key", baseUrl: "https://boat.test/api/v1", fetch: retryFetch });
+    expect(await p.create({ labels: {} })).toBe("bx_idem1234");
+    expect(keys.length).toBe(3);
+    expect(keys[0]).toBeTruthy();
+    expect(keys[1]).toBe(keys[0]);
+    expect(keys[2]).toBe(keys[0]);
+
+    let conflictCalls = 0;
+    const otherConflictFetch = asFetch(async () => {
+      conflictCalls++;
+      return jsonResponse({ code: "idempotency_key_reused", message: "body mismatch" }, 409);
+    });
+    const p2 = boat({ apiKey: "boat_test_key", baseUrl: "https://boat.test/api/v1", fetch: otherConflictFetch });
+    await expect(p2.create({ labels: {} })).rejects.toThrow(/idempotency_key_reused/);
+    expect(conflictCalls).toBe(1);
+  });
+
+  test("exec aborts 429 Retry-After wait when execution timeout expires", async () => {
+    const fakeFetch = asFetch(async () =>
+      jsonResponse({ code: "rate_limited", message: "slow down" }, 429, { "Retry-After": "60" }));
+
+    const p = boat({ apiKey: "boat_test_key", baseUrl: "https://boat.test/api/v1", fetch: fakeFetch });
+    const started = Date.now();
+    const res = await p.exec("bx_23456789", "echo hi", { timeoutMs: 30 });
+    const elapsed = Date.now() - started;
+
+    expect(res).toEqual({ code: null, stdout: "", stderr: "", timedOut: true });
+    expect(elapsed).toBeLessThan(300);
+  });
+
+  test("create respects fractional sub-minute lifetimeMinutes and rejects durations under 1s", async () => {
+    let seenTtl: number | undefined;
+    const fakeFetch = asFetch(async (_input, init) => {
+      const body = JSON.parse(String(init?.body)) as { ttlSeconds?: number };
+      seenTtl = body.ttlSeconds;
+      return jsonResponse({ sandbox: { id: "bx_ttl12345", state: "ready" } }, 202);
+    });
+
+    const p = boat({ apiKey: "boat_test_key", baseUrl: "https://boat.test/api/v1", fetch: fakeFetch });
+    await p.create({ lifetimeMinutes: 0.5, labels: {} });
+    expect(seenTtl).toBe(30);
+
+    await expect(p.create({ lifetimeMinutes: 0.005, labels: {} })).rejects.toMatchObject({
+      name: "ProviderError",
+      code: "invalid",
+    });
+  });
+
+  test("wake stops sandbox if readiness fails after this call resumed it", async () => {
+    const calls: string[] = [];
+    let resumed = false;
+    const fakeFetch = asFetch(async (input, init) => {
+      const url = new URL(String(input));
+      const method = init?.method ?? "GET";
+      calls.push(`${method} ${url.pathname}`);
+      if (method === "GET" && url.pathname === "/api/v1/sandboxes/bx_wakefail") {
+        return jsonResponse({
+          sandbox: { id: "bx_wakefail", state: resumed ? "error" : "archived", error: resumed ? "boom" : null },
+        });
+      }
+      if (method === "POST" && url.pathname === "/api/v1/sandboxes/bx_wakefail/resume") {
+        resumed = true;
+        return jsonResponse({ ok: true }, 202);
+      }
+      if (method === "POST" && url.pathname === "/api/v1/sandboxes/bx_wakefail/stop") {
+        return jsonResponse({ ok: true }, 202);
+      }
+      return jsonResponse({}, 404);
+    });
+
+    const p = boat({ apiKey: "boat_test_key", baseUrl: "https://boat.test/api/v1", fetch: fakeFetch });
+    await expect(p.wake("bx_wakefail")).rejects.toThrow(/boom/);
+    expect(calls).toContain("POST /api/v1/sandboxes/bx_wakefail/stop");
+    expect(calls.some((c) => c.startsWith("DELETE "))).toBe(false);
+  });
+
+  test("exec rejects omitted exitCode when not timed out while preserving explicit null", async () => {
+    let mode: "omitted" | "null" = "omitted";
+    const fakeFetch = asFetch(async () =>
+      mode === "omitted"
+        ? jsonResponse({ stdout: "hi", stderr: "", timedOut: false })
+        : jsonResponse({ exitCode: null, stdout: "", stderr: "", timedOut: false }));
+
+    const p = boat({ apiKey: "boat_test_key", baseUrl: "https://boat.test/api/v1", fetch: fakeFetch });
+    await expect(p.exec("bx_23456789", "echo hi", { timeoutMs: 5_000 })).rejects.toThrow(/exitCode/);
+
+    mode = "null";
+    expect(await p.exec("bx_23456789", "echo hi", { timeoutMs: 5_000 })).toEqual({
+      code: null,
+      stdout: "",
+      stderr: "",
+      timedOut: false,
+    });
+  });
+
+  test("list preserves fixed agenthaul_expires_at deadline over extended archiveAfter", async () => {
+    const fakeFetch = asFetch(async () =>
+      jsonResponse({
+        sandboxes: [
+          {
+            id: "bx_extended1",
+            name: "managed-extended",
+            state: "ready",
+            createdAt: "2026-12-28T00:00:00.000Z",
+            archiveAfter: "2026-12-28T01:00:00.000Z",
+            labels: {
+              [EXPIRES_AT_LABEL]: "2026-12-28T00:30:00.000Z",
+            },
+          },
+          {
+            id: "bx_shorter1",
+            name: "managed-shorter-archive",
+            state: "ready",
+            createdAt: "2026-12-28T00:00:00.000Z",
+            archiveAfter: "2026-12-28T00:20:00.000Z",
+            labels: {
+              [EXPIRES_AT_LABEL]: "2026-12-28T00:30:00.000Z",
+            },
+          },
+          {
+            id: "bx_lifetime1",
+            name: "managed-lifetime-label",
+            state: "ready",
+            createdAt: "2026-12-28T00:00:00.000Z",
+            archiveAfter: "2026-12-28T01:00:00.000Z",
+            labels: {
+              [CREATED_AT_LABEL]: "2026-12-28T00:00:00.000Z",
+              [LIFETIME_MINUTES_LABEL]: "30",
+            },
+          },
+        ],
+        pageInfo: { hasMore: false, nextCursor: null },
+      }));
+
+    const p = boat({ apiKey: "boat_test_key", baseUrl: "https://boat.test/api/v1", fetch: fakeFetch });
+    const machines = await p.list!();
+
+    expect(machines[0]?.expiresAt).toBe("2026-12-28T00:30:00.000Z");
+    expect(resolveExpiry(machines[0]!, Date.parse("2026-12-28T00:45:00.000Z")).expired).toBe(true);
+    expect(machines[1]?.expiresAt).toBe("2026-12-28T00:20:00.000Z");
+    expect(machines[2]?.expiresAt).toBe("2026-12-28T00:30:00.000Z");
   });
 
   test("destroy ignores 404 and sends X-Ascii-Confirm-Delete", async () => {

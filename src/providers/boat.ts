@@ -1,9 +1,11 @@
 // boat.dev (https://boat.dev) EU KVM sandboxes through its REST API (https://docs.boat.dev/openapi/boat-v1.yaml).
 // No extra package required; uses plain fetch. Every sandbox is a full Linux KVM VM with /dev/kvm,
 // Docker, systemd, SSH, and saved snapshots, billed per second while running ($0 while stopped, disk kept 14+ days).
-import { randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { z } from "zod";
 import { getProviderCapabilities } from "../capabilities.js";
+import { sleepAbortable, throwIfAborted } from "../core/abort.js";
+import { CREATED_AT_LABEL, EXPIRES_AT_LABEL, LIFETIME_MINUTES_LABEL } from "../core/machine.js";
 import {
   ProviderError,
   type ExecResult,
@@ -45,9 +47,39 @@ const EXEC_CAP_SECONDS = 600;
 const READY_TIMEOUT_MS = 5 * 60_000;
 const SNAPSHOT_TIMEOUT_MS = 10 * 60_000;
 const INLINE_FILE_LIMIT_BYTES = 5 * 1024 * 1024;
+const IMAGE_META_FILE = ".agenthaul-image.json";
+const IMAGE_META_SANDBOX_PATH = `/home/user/${IMAGE_META_FILE}`;
+const VALID_SAVED_SNAPSHOT_NAME_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
 const READY_STATES = new Set(["ready", "idle", "running"]);
 const STARTING_STATES = new Set(["init", "provisioning", "provisioned", "cloning"]);
 const TERMINAL_ERROR_STATES = new Set(["error", "cancelled"]);
+
+let lastSnapshotVersionMs = 0;
+
+function parseIsoMs(value: string | null | undefined): number | undefined {
+  if (!value) return undefined;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : undefined;
+}
+
+/** Deterministic prefix for versioned boat.dev saved snapshots representing a logical image name. */
+function snapshotNamePrefix(name: string): string {
+  const clean =
+    name
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 24) || "img";
+  const hash = createHash("sha256").update(name).digest("hex").slice(0, 8);
+  return `${clean}-${hash}-`;
+}
+
+function makeVersionedSnapshotName(name: string): string {
+  const ts = Math.max(Date.now(), lastSnapshotVersionMs + 1);
+  lastSnapshotVersionMs = ts;
+  const version = `${ts.toString(36).padStart(9, "0")}-${randomBytes(3).toString("hex")}`;
+  return `${snapshotNamePrefix(name)}${version}`;
+}
 
 const fail = (message: string, code: ProviderError["code"], cause?: unknown) =>
   new ProviderError(message, code, NAME, { cause });
@@ -114,10 +146,20 @@ const SavedSnapshotSchema = z.object({
   status: z.string(),
   error: z.string().nullish(),
   snapshotId: z.string().nullish(),
+  createdAt: z.string().nullish(),
 });
 
 const SavedSnapshotInfoResponseSchema = z.object({
   snapshot: SavedSnapshotSchema,
+});
+
+const SavedSnapshotListResponseSchema = z.object({
+  snapshots: z.array(SavedSnapshotSchema),
+});
+
+const ImageMetaSchema = z.object({
+  name: z.string().optional(),
+  label: z.string(),
 });
 
 const ErrorEnvelopeSchema = z.object({
@@ -166,13 +208,15 @@ export function boat(options: BoatOptions = {}): Provider {
     return key;
   };
 
-  /** One API call with bounded retries: 429 always, 5xx and dropped connections only when replay is safe. */
+  /** One API call with bounded retries: 429 always, 5xx/dropped connections/409 idempotency_in_progress when replay is safe. */
   async function send(req: Request): Promise<Response> {
     const url = new URL(base + req.path);
     for (const [k, v] of Object.entries(req.query ?? {})) if (v !== undefined) url.searchParams.set(k, v);
     const idempotencyKey = req.idempotent ? randomUUID() : undefined;
     const replayable = req.method !== "POST" || idempotencyKey !== undefined;
+    const retryDeadline = Date.now() + (req.timeoutMs ?? 60_000);
     for (let attempt = 0; ; attempt++) {
+      throwIfAborted(req.signal);
       const headers = new Headers({
         Authorization: `Bearer ${apiKey()}`,
         "User-Agent": "agenthaul",
@@ -197,8 +241,17 @@ export function boat(options: BoatOptions = {}): Provider {
         });
       } catch (error) {
         if (req.signal?.aborted) throw error;
-        if (replayable && attempt < 4) {
-          await sleep(500 * 2 ** attempt);
+        const remaining = retryDeadline - Date.now();
+        if (replayable && attempt < 4 && remaining > 0) {
+          const waitMs = 500 * 2 ** attempt;
+          if (waitMs >= remaining && !req.signal) {
+            throw fail(
+              `boat.dev ${req.method} ${req.path} failed: ${errorMessage(error)}`,
+              timeout.aborted ? "timeout" : "unavailable",
+              error,
+            );
+          }
+          await sleepAbortable(Math.min(waitMs, remaining), req.signal);
           continue;
         }
         throw fail(
@@ -209,10 +262,22 @@ export function boat(options: BoatOptions = {}): Provider {
       }
       if (res.ok) return res;
       const text = await res.text().catch(() => "");
-      const retry = res.status === 429 || (replayable && [502, 503, 504].includes(res.status));
-      if (retry && attempt < 6) {
+      const parsedErr = tryParseJson(text, ErrorEnvelopeSchema);
+      const errCode = parsedErr?.error?.code ?? parsedErr?.code;
+      const isIdempotencyInProgress =
+        Boolean(idempotencyKey) && res.status === 409 && errCode === "idempotency_in_progress";
+      const retry =
+        res.status === 429 || (replayable && [502, 503, 504].includes(res.status)) || isIdempotencyInProgress;
+      const maxAttempts = isIdempotencyInProgress ? 20 : 6;
+      const remaining = retryDeadline - Date.now();
+      if (retry && attempt < maxAttempts && remaining > 0) {
         const after = Number(res.headers.get("retry-after"));
-        await sleep(Math.max(Number.isFinite(after) ? after * 1000 : 0, 500 * 2 ** attempt));
+        const backoffMs = isIdempotencyInProgress ? Math.min(5_000, 500 * 2 ** attempt) : 500 * 2 ** attempt;
+        const waitMs = Math.max(Number.isFinite(after) ? after * 1000 : 0, backoffMs);
+        if (waitMs >= remaining && !req.signal) {
+          throw errorOf(res.status, text);
+        }
+        await sleepAbortable(Math.min(waitMs, remaining), req.signal);
         continue;
       }
       throw errorOf(res.status, text);
@@ -280,46 +345,139 @@ export function boat(options: BoatOptions = {}): Provider {
     }
   }
 
-  const images: ImageStore = {
-    async get(name) {
+  async function writeFile(id: string, path: string, data: Uint8Array): Promise<void> {
+    if (data.byteLength <= INLINE_FILE_LIMIT_BYTES) {
+      await send({
+        method: "PUT",
+        path: `${sandboxPath(id)}/files`,
+        json: {
+          path,
+          content: Buffer.from(data).toString("base64"),
+          encoding: "base64",
+        },
+        timeoutMs: 300_000,
+      });
+      return;
+    }
+    const { url } = await json(
+      { method: "POST", path: `${sandboxPath(id)}/files/upload-url`, json: { path } },
+      FileUrlResponseSchema,
+    );
+    const res = await doFetch(url, {
+      method: "PUT",
+      body: new Uint8Array(data),
+      signal: AbortSignal.timeout(300_000),
+    });
+    if (!res.ok) {
+      throw fail(
+        `boat.dev signed upload for ${path} failed with ${res.status}`,
+        res.status >= 500 ? "unavailable" : "provider",
+      );
+    }
+  }
+
+  async function readSnapshotMeta(snapshotId: string | null | undefined): Promise<{ name?: string; label: string } | undefined> {
+    if (!snapshotId) return undefined;
+    for (const metaPath of [IMAGE_META_FILE, `home/user/${IMAGE_META_FILE}`]) {
       try {
-        const { snapshot } = await json(
-          { method: "GET", path: `/saved-snapshots/${encodeURIComponent(name)}` },
-          SavedSnapshotInfoResponseSchema,
-        );
-        if (snapshot.status !== "ready") return undefined;
-        return { id: snapshot.name, label: snapshot.snapshotId ?? snapshot.name };
+        const res = await send({
+          method: "GET",
+          path: `/snapshots/${encodeURIComponent(snapshotId)}/files`,
+          query: { path: metaPath },
+        });
+        const text = await res.text();
+        const parsed = tryParseJson(text, ImageMetaSchema);
+        if (parsed) {
+          return { ...(parsed.name !== undefined ? { name: parsed.name } : {}), label: parsed.label };
+        }
+        return undefined;
       } catch (error) {
-        if (error instanceof ProviderError && error.code === "not_found") return undefined;
+        if (error instanceof ProviderError && error.code === "not_found") continue;
         throw error;
       }
+    }
+    return undefined;
+  }
+
+  const images: ImageStore = {
+    async get(name) {
+      const prefix = snapshotNamePrefix(name);
+      const { snapshots } = await json(
+        { method: "GET", path: "/saved-snapshots", query: { namePrefix: prefix } },
+        SavedSnapshotListResponseSchema,
+      );
+      const ready = snapshots
+        .filter((s) => s.status === "ready" && s.name.startsWith(prefix))
+        .sort((a, b) => {
+          const aMs = parseIsoMs(a.createdAt) ?? 0;
+          const bMs = parseIsoMs(b.createdAt) ?? 0;
+          if (bMs !== aMs) return bMs - aMs;
+          return b.name.localeCompare(a.name);
+        });
+      for (const candidate of ready) {
+        const meta = await readSnapshotMeta(candidate.snapshotId);
+        if (meta?.name !== undefined && meta.name !== name) continue;
+        return { id: candidate.name, label: meta?.label ?? "" };
+      }
+      // Fallback for pre-existing saved snapshots created directly under `name`.
+      if (VALID_SAVED_SNAPSHOT_NAME_RE.test(name)) {
+        try {
+          const { snapshot } = await json(
+            { method: "GET", path: `/saved-snapshots/${encodeURIComponent(name)}` },
+            SavedSnapshotInfoResponseSchema,
+          );
+          if (snapshot.status === "ready") {
+            const meta = await readSnapshotMeta(snapshot.snapshotId);
+            if (meta?.name === undefined || meta.name === name) {
+              return { id: snapshot.name, label: meta?.label ?? "" };
+            }
+          }
+        } catch (error) {
+          if (!(error instanceof ProviderError && error.code === "not_found")) throw error;
+        }
+      }
+      return undefined;
     },
 
-    async save(machineId, name) {
+    async save(machineId, name, label, replacing) {
+      await writeFile(
+        machineId,
+        IMAGE_META_SANDBOX_PATH,
+        new TextEncoder().encode(JSON.stringify({ name, label })),
+      );
+      let versionName = makeVersionedSnapshotName(name);
+      if (replacing && versionName === replacing.id) {
+        versionName = makeVersionedSnapshotName(name);
+      }
       await send({
         method: "POST",
         path: "/saved-snapshots",
-        json: { sandboxId: machineId, name },
+        json: { sandboxId: machineId, name: versionName },
       });
       const deadline = Date.now() + SNAPSHOT_TIMEOUT_MS;
       let delayMs = 2_000;
-      for (;;) {
-        const { snapshot } = await json(
-          { method: "GET", path: `/saved-snapshots/${encodeURIComponent(name)}` },
-          SavedSnapshotInfoResponseSchema,
-        );
-        if (snapshot.status === "ready") return;
-        if (snapshot.status === "failed") {
-          throw fail(
-            `boat.dev saved snapshot "${name}" failed${snapshot.error ? `: ${snapshot.error}` : ""}`,
-            "provider",
+      try {
+        for (;;) {
+          const { snapshot } = await json(
+            { method: "GET", path: `/saved-snapshots/${encodeURIComponent(versionName)}` },
+            SavedSnapshotInfoResponseSchema,
           );
+          if (snapshot.status === "ready") return;
+          if (snapshot.status === "failed") {
+            throw fail(
+              `boat.dev saved snapshot "${name}" (${versionName}) failed${snapshot.error ? `: ${snapshot.error}` : ""}`,
+              "provider",
+            );
+          }
+          if (Date.now() > deadline) {
+            throw fail(`boat.dev saved snapshot "${name}" (${versionName}) did not finish in time`, "timeout");
+          }
+          await sleep(delayMs);
+          delayMs = Math.min(5_000, Math.round(delayMs * 1.25));
         }
-        if (Date.now() > deadline) {
-          throw fail(`boat.dev saved snapshot "${name}" did not finish in time`, "timeout");
-        }
-        await sleep(delayMs);
-        delayMs = Math.min(5_000, Math.round(delayMs * 1.25));
+      } catch (error) {
+        await send({ method: "DELETE", path: `/saved-snapshots/${encodeURIComponent(versionName)}` }).catch(() => undefined);
+        throw error;
       }
     },
 
@@ -348,8 +506,15 @@ export function boat(options: BoatOptions = {}): Provider {
         noEnv,
       };
       if (from) body.from = from;
-      if (input.lifetimeMinutes) {
-        body.ttlSeconds = Math.min(2_592_000, Math.max(60, Math.round(input.lifetimeMinutes * 60)));
+      if (input.lifetimeMinutes !== undefined) {
+        if (!Number.isFinite(input.lifetimeMinutes) || input.lifetimeMinutes <= 0) {
+          throw fail("lifetimeMinutes must be a positive number.", "invalid");
+        }
+        const requestedSeconds = Math.floor(input.lifetimeMinutes * 60);
+        if (requestedSeconds < 1) {
+          throw fail("lifetimeMinutes must be at least 1 second for boat.dev.", "invalid");
+        }
+        body.ttlSeconds = Math.min(2_592_000, requestedSeconds);
       }
       const { sandbox } = await json(
         { method: "POST", path: "/sandboxes", json: body, idempotent: true },
@@ -374,6 +539,7 @@ export function boat(options: BoatOptions = {}): Provider {
     async wake(id) {
       const s = await getSandbox(id);
       if (READY_STATES.has(s.state)) return;
+      let resumed = false;
       if (!STARTING_STATES.has(s.state)) {
         await send({
           method: "POST",
@@ -381,8 +547,16 @@ export function boat(options: BoatOptions = {}): Provider {
           json: { type: size },
           idempotent: true,
         });
+        resumed = true;
       }
-      await waitUntilReady(id);
+      try {
+        await waitUntilReady(id);
+      } catch (error) {
+        if (resumed) {
+          await send({ method: "POST", path: `${sandboxPath(id)}/stop` }).catch(() => undefined);
+        }
+        throw error;
+      }
     },
 
     async exec(id, script, { timeoutMs }): Promise<ExecResult> {
@@ -403,8 +577,11 @@ export function boat(options: BoatOptions = {}): Provider {
           CommandResponseSchema,
         );
         const timedOut = res.timedOut === true;
+        if (!timedOut && res.exitCode === undefined) {
+          throw fail("boat.dev command response omitted exitCode", "provider");
+        }
         return {
-          code: !timedOut && res.exitCode !== undefined ? res.exitCode : null,
+          code: timedOut ? null : (res.exitCode ?? null),
           stdout: res.stdout ?? "",
           stderr: res.stderr ?? "",
           timedOut,
@@ -419,33 +596,7 @@ export function boat(options: BoatOptions = {}): Provider {
       }
     },
 
-    async write(id, path, data) {
-      if (data.byteLength <= INLINE_FILE_LIMIT_BYTES) {
-        await send({
-          method: "PUT",
-          path: `${sandboxPath(id)}/files`,
-          json: {
-            path,
-            content: Buffer.from(data).toString("base64"),
-            encoding: "base64",
-          },
-          timeoutMs: 300_000,
-        });
-        return;
-      }
-      const { url } = await json(
-        { method: "POST", path: `${sandboxPath(id)}/files/upload-url`, json: { path } },
-        FileUrlResponseSchema,
-      );
-      const res = await doFetch(url, {
-        method: "PUT",
-        body: new Uint8Array(data),
-        signal: AbortSignal.timeout(300_000),
-      });
-      if (!res.ok) {
-        throw fail(`boat.dev signed upload for ${path} failed with ${res.status}`, res.status >= 500 ? "unavailable" : "provider");
-      }
-    },
+    write: writeFile,
 
     async read(id, path) {
       try {
@@ -498,13 +649,31 @@ export function boat(options: BoatOptions = {}): Provider {
         );
         for (const s of page.sandboxes) {
           if (s.state === "cancelled") continue;
+          const labels = s.labels ?? {};
+          const createdMs = parseIsoMs(s.createdAt) ?? parseIsoMs(labels[CREATED_AT_LABEL]);
+          let fixedExpiresMs = parseIsoMs(labels[EXPIRES_AT_LABEL]);
+          if (fixedExpiresMs === undefined && createdMs !== undefined) {
+            const minutes = Number(labels[LIFETIME_MINUTES_LABEL]);
+            if (Number.isFinite(minutes) && minutes > 0) {
+              fixedExpiresMs = createdMs + Math.round(minutes * 60_000);
+            }
+          }
+          const archiveMs = parseIsoMs(s.archiveAfter);
+          let expiresAt: string | undefined;
+          if (fixedExpiresMs !== undefined && archiveMs !== undefined) {
+            expiresAt = new Date(Math.min(fixedExpiresMs, archiveMs)).toISOString();
+          } else if (fixedExpiresMs !== undefined) {
+            expiresAt = new Date(fixedExpiresMs).toISOString();
+          } else if (s.archiveAfter) {
+            expiresAt = s.archiveAfter;
+          }
           all.push({
             id: s.id,
             ...(s.name ? { name: s.name } : {}),
             state: stateOf(s.state),
-            labels: s.labels ?? {},
+            labels,
             ...(s.createdAt ? { createdAt: s.createdAt } : {}),
-            ...(s.archiveAfter ? { expiresAt: s.archiveAfter } : {}),
+            ...(expiresAt ? { expiresAt } : {}),
           });
         }
         cursor = page.pageInfo?.hasMore ? (page.pageInfo.nextCursor ?? undefined) : undefined;

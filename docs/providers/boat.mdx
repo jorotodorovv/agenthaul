@@ -40,8 +40,8 @@ Pricing as of 2026-12-28 (`docs.boat.dev/pricing`). Billed per second while runn
 | --- | --- | --- | --- | --- | --- |
 | `small` | 2 | 4 GB | 51 GB | $0.018/hr | $20/mo |
 | `default` | 4 | 8 GB | 51 GB | $0.036/hr | $20/mo |
-| `large` | 8 | 16 GB | 51 GB | $0.072/hr | $100/mo |
-| `xlarge` | 16 | 32 GB | 51 GB | $0.200/hr | $250/mo |
+| `large` | 8 | 16 GB | 111 GB | $0.072/hr | $100/mo |
+| `xlarge` | 16 | 32 GB | 251 GB | $0.200/hr | $250/mo |
 
 - **Plans & trial:** Plans start at $20/mo and every plan dollar returns as VM time; overage draws from a prepaid wallet. A 7-day card trial includes 25h of compute.
 - **Regions:** EU only (Germany, Finland, France).
@@ -49,13 +49,15 @@ Pricing as of 2026-12-28 (`docs.boat.dev/pricing`). Billed per second while runn
 
 ## Snapshots
 
+> **Plan requirement:** Creating new saved snapshots requires a **$100/mo or higher** plan (on the $20/mo plan or during the 7-day trial, `POST /saved-snapshots` returns `403 plan_required`). Existing saved snapshots remain bootable on lower plans. Plans include 10 saved snapshots per $20 of plan price per seat; extra saved snapshots bill $0.0448/day from the wallet.
+
 boat.dev's **Saved Snapshots** (`/saved-snapshots`) map onto agenthaul's `ImageStore`:
 
-- `get(name)` checks `GET /saved-snapshots/{name}` and returns `{ id: name, label: snapshotId }` once `status === "ready"`.
-- `save(machineId, name)` calls `POST /saved-snapshots` and polls until `ready`. Re-saving an existing name replaces its artifact.
-- `remove(name)` calls `DELETE /saved-snapshots/{name}`.
+- `save(machineId, name, label)` writes `{ name, label }` metadata to `/home/user/.agenthaul-image.json` on the sandbox, saves a new versioned saved snapshot name (`<slug>-<hash>-<version>`) via `POST /saved-snapshots`, and polls until `ready`. Because each save uses a distinct versioned name, replacing an image leaves the previous artifact intact until the caller explicitly deletes it.
+- `get(name)` lists saved snapshots by prefix (`GET /saved-snapshots?namePrefix=...`, falling back to exact `name` for manually created snapshots), picks the newest `ready` version, and reads its stored label via `GET /snapshots/{snapshotId}/files`.
+- `remove(id)` calls `DELETE /saved-snapshots/{id}`.
 
-**Where it does not map 1:1:** boat.dev saved snapshots do not store a separate freeform `label` string (only `name` matching `^[a-z0-9][a-z0-9-]{0,62}$` and the generated `snapshotId`), and do not expose staged capture (`stage`/`promote`) separately from saving a named snapshot. Sandbox `fork` (`POST /sandboxes/{id}/fork`) is not wired into `ImageStore` because agenthaul boots fresh machines from named snapshots via `create({ from })`.
+**Where it does not map 1:1:** boat.dev does not expose a snapshot rename endpoint, so `stage`/`promote` is not implemented separately from `save`. Sandbox `fork` (`POST /sandboxes/{id}/fork`) is not wired into `ImageStore` because agenthaul boots fresh machines from saved snapshot names via `create({ from })`.
 
 ## KVM & Android emulator status
 
