@@ -13,6 +13,8 @@ import type { SecretScanConfig } from "./core/secrets.js";
 import type { SyncOptions } from "./core/sync.js";
 import { phoneConfigSchema, type PhoneConfig } from "./phone/index.js";
 export type { PhoneConfig } from "./phone/index.js";
+import type { EvidenceConfig } from "./evidence/index.js";
+export type { EvidenceCapture, EvidenceConfig } from "./evidence/index.js";
 import type { Sink } from "./sinks/types.js";
 import { normalizeCacheUrl, type TurboCacheConfig } from "./core/cache.js";
 import { localEnv } from "./core/env.js";
@@ -159,6 +161,8 @@ export interface AgenthaulConfig {
   sinks?: Record<string, Sink>;
   /** Containment and secret-scan settings for `agenthaul_publish` / `agenthaul publish`. */
   publish?: PublishConfig;
+  /** Opaque paired-capture definitions for `agenthaul evidence` / `agenthaul_evidence`. */
+  evidence?: EvidenceConfig;
   /** Turborepo Remote Cache settings, automatically injected into `check` and `run` jobs. */
   cache?: TurboCacheConfig;
   /** Upload filter and pre-upload secret scan settings, on top of .gitignore and the built-in secret patterns. */
@@ -928,6 +932,30 @@ const AgenthaulConfigSchema = z.strictObject({
     .strictObject({
       allowOutsidePaths: z.array(z.string().min(1)).optional(),
       secretScan: SecretScanConfigSchema.optional(),
+    })
+    .optional(),
+  evidence: z
+    .strictObject({
+      captures: z
+        .array(
+          z.strictObject({
+            name: z.string().min(1),
+            run: z.string().min(1),
+            outDir: z.string().min(1).optional(),
+            env: z.record(z.string(), z.string()).optional(),
+          }),
+        )
+        .min(1)
+        .refine(
+          (captures) => new Set(captures.map((c) => c.name)).size === captures.length,
+          "evidence capture names must be unique",
+        ),
+      outDir: z.string().min(1).optional(),
+      baseRef: z.string().min(1).optional(),
+      sink: z.string().min(1).optional(),
+      title: z.string().min(1).optional(),
+      forwardEnv: z.array(z.string()).optional(),
+      setup: z.string().optional(),
     })
     .optional(),
   cache: z

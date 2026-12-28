@@ -84,6 +84,17 @@ agenthaul phone logcat "$vm" --fail-on "Font loading failed"
 - `agenthaul reap` deletes expired agenthaul-labelled machines and prunes stale local session markers whose VMs are already gone; `agenthaul reap --all` deletes all agenthaul-labelled ephemeral machines (never touching configured persistent or unrelated machines). Add `--json` for machine-readable output.
 - `agenthaul usage [--month YYYY-MM] [--all] [--provider <name>] [--json]` summarizes monthly machine-minutes and phone-hours per provider from `~/.agenthaul/usage.jsonl` against default or configured free-tier budgets, warning on stderr when approaching limits.
 
+## Evidence
+
+Define opaque capture units in `agenthaul.config.*` under `evidence.captures` (each `{ name, run, outDir?, env? }`). Agenthaul runs each command on the base ref and head ref (setting `AGENTHAUL_EVIDENCE_OUT`, `AGENTHAUL_EVIDENCE_REF`, `AGENTHAUL_EVIDENCE_GIT_REF`, and `AGENTHAUL_EVIDENCE_CAPTURE`), collects media from each output folder, pairs files by filename, uploads via the configured sink, and upserts one tagged PR comment (`<!-- agenthaul:evidence -->`):
+
+```sh
+agenthaul evidence --pr 123 --capture basket-bg
+```
+
+- MCP equivalent: `agenthaul_evidence({ pr: 123, captures: ["basket-bg"] })`.
+- To compose a custom PR comment layout, pass `--upload-only --json` (MCP: `uploadOnly: true`) to get the paired URLs, write your own Markdown, and upsert with `agenthaul publish --pr 123 --update --marker "<!-- my-evidence -->" --markdown-file report.md` (MCP: `agenthaul_publish({ pr: 123, markdown, updateComment: true, marker: "<!-- my-evidence -->" })`).
+
 ## Publishing
 
 For screenshot reviews, read the Markdown reference supplied by the user or project, or use [the bundled example](references/pr-comment.md) (MCP resource `agenthaul://skill/references/pr-comment.md`). Treat it as a layout example. Choose the groupings, captions and image sizes that best explain this run.
@@ -103,5 +114,6 @@ For a simple automatic table, use `agenthaul publish --pr 123 a.png::"Home" b.pn
   - `agenthaul_check` / `agenthaul_run` for remote repo checks and arbitrary commands.
   - `agenthaul_phone_verify` for one-shot verification with inline PNGs. The VM is destroyed by default. Pass `reusePhone: true` (and optional `reuseScope`) or `phoneId` to opt in to reusing a healthy running phone across related trusted verifications with automatic health checks, exclusive locking, and app/session/logcat state resets between previews. Set `keepOnFailure: true` to keep a failed VM and receive its `machineId`. For interactive debugging, use `agenthaul_phone_session` with batched `agenthaul_phone_act` and `agenthaul_phone_maestro`. Maestro returns inline PNGs and supports `logcatFailOn`. On shared HTTP servers, reconnecting to the same project preserves open phones and detached jobs. Check `agenthaul_phone_session({ action: "list" })` (which also lists `pooled` reusable phones) and `agenthaul_job({ action: "list" })` before starting duplicate work. Close your phone explicitly with `agenthaul_phone_session({ action: "down", id })` when done.
   - For multi-step `agenthaul_check` runs, cold-cache builds, slower providers, image rebuilds, or multi-flow Maestro suites (anything that may approach a client's fixed MCP RPC timeout, e.g. 180s), pass `async: true` to `agenthaul_check`, `agenthaul_run`, `agenthaul_phone_verify`, `agenthaul_phone_session`, or `agenthaul_phone_maestro`, then poll with `agenthaul_job({ action: "wait", id, waitSeconds: 60 })` (max `120`) or cancel with `action: "cancel"`. Even without `async: true`, those tools automatically detach into a background job after `waitSeconds` (default `120`, max `120`) and return a `jobId` — do not fall back to the CLI wrapper for long-running checks or commands.
+  - `agenthaul_evidence` to run configured opaque base/head captures, pair collected media by filename, upload via sink, and upsert one tagged PR comment.
   - `agenthaul_publish` to upload local screenshot files or a directory to the configured sink and optionally post or update (`updateComment: true`) a PR comment with a table or your finished Markdown.
   - `agenthaul_usage` to inspect monthly machine-minutes, phone-hours, and free-tier budgets from the local usage ledger; `agenthaul_reap` / `agenthaul_probe` for machine maintenance; `agenthaul_cache_status` (when `cache` is configured) to verify the remote cache.

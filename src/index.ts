@@ -1,5 +1,5 @@
 export { defineConfig, defineTool, loadConfig, makeCtx, runCustomTool, validateConfig } from "./config.js";
-export type { AgenthaulConfig, CheckConfig, CustomToolConfig, IosConfig, PhoneConfig, PublishConfig, RunConfig, Ctx } from "./config.js";
+export type { AgenthaulConfig, CheckConfig, CustomToolConfig, EvidenceCapture, EvidenceConfig, IosConfig, PhoneConfig, PublishConfig, RunConfig, Ctx } from "./config.js";
 export {
   PROVIDER_CAPABILITIES,
   RUNNER_CAPABILITIES,
@@ -293,6 +293,19 @@ export {
   type CommentOnPrOptions,
   type PublishPrArtifactOptions,
 } from "./reporters/index.js";
+export {
+  collectEvidenceFiles,
+  pairByFilename,
+  pairedMarkdownTable,
+  runEvidence,
+  type EvidenceCommandInput,
+  type EvidenceCommandRunner,
+  type EvidencePair,
+  type EvidenceResult,
+  type PublishedEvidenceCapture,
+  type PublishedEvidencePair,
+  type RunEvidenceOptions,
+} from "./evidence/index.js";
 export { GitHub } from "./core/github.js";
 
 // Providers live in their own entry points: agenthaul/ssh, agenthaul/instabox, agenthaul/freestyle, agenthaul/codespaces, agenthaul/modal.
