@@ -26,14 +26,29 @@ export interface Run {
   provider?: string;
   machine?: string;
   owned?: boolean;
+  files?: number;
+  bytes?: number;
   stages: Stage[];
   details?: {
+    code?: number;
+    error?: string;
     steps?: CheckStep[];
     url?: string;
     prCommentUrl?: string;
-    published?: { url?: string }[];
+    published?: { url?: string; file?: string }[];
+    logsDir?: string;
+    artifactsDir?: string;
+    outDir?: string;
     [key: string]: unknown;
   };
+}
+
+export interface SearchHit {
+  id: string;
+  matchCount: number;
+  stream: string;
+  step: string;
+  snippet: string;
 }
 
 interface DailyRow {
@@ -41,31 +56,141 @@ interface DailyRow {
   provider: string;
   purpose: string;
   count: number;
-  machineMinutes?: number | null;
-  phoneHours?: number | null;
-  vcpuHours?: number | null;
+  machineMinutes: number;
+  phoneHours: number;
+  vcpuHours: number | null;
+  estimatedUsd?: number | null;
+  reapedCount?: number;
+  reapedMinutes?: number;
 }
 
 interface Phone {
-  id?: string;
+  id?: string | null;
   root: string;
+  pid?: number;
 }
 
-interface Budget {
+export type BudgetUnit = "vcpuHours" | "machineMinutes" | "phoneHours" | "usd";
+
+export interface BudgetPlan {
   label?: string;
+  vcpus?: number;
+  usdPerHour?: number;
   limit?: number;
-  used?: number;
-  remaining?: number;
-  unit?: string;
+  unit?: BudgetUnit;
   warnAt?: number;
   note?: string;
 }
 
-interface ProviderUsage {
-  provider: string;
+interface ProviderBudgetUsage {
+  label?: string;
+  unit: BudgetUnit;
+  used: number;
+  limit: number;
+  remaining: number;
+  percentUsed: number;
+  warnAt: number;
+  status: "ok" | "warning" | "exceeded";
+  note?: string;
+}
+
+interface PurposeBreakdown {
+  sessions: number;
+  durationMs: number;
   machineMinutes: number;
-  status?: string;
-  budget?: Budget;
+  phoneHours: number;
+}
+
+export interface ProviderUsage {
+  provider: string;
+  sessions: number;
+  reapedSessions: number;
+  durationMs: number;
+  machineMinutes: number;
+  phoneHours: number;
+  vcpuHours?: number;
+  estimatedUsd?: number;
+  byPurpose: Record<string, PurposeBreakdown>;
+  budget?: ProviderBudgetUsage;
+  status: "ok" | "warning" | "exceeded" | "unmetered";
+  note?: string;
+  warning?: string;
+}
+
+interface UsageSummary {
+  month: string;
+  ledgerPath?: string;
+  totalSessions: number;
+  totalDurationMs: number;
+  totalMachineMinutes: number;
+  totalPhoneHours: number;
+  providers: ProviderUsage[];
+  warnings: string[];
+  skippedLines: number;
+}
+
+export interface ProviderTierBreakdown {
+  completedSessions: number;
+  reapedSessions: number;
+  activeSessions: number;
+  completedMinutes: number;
+  reapedMinutes: number;
+  activeMinutes: number;
+  completedUnits: number;
+  reapedUnits: number;
+  activeUnits: number;
+  vcpus?: number;
+  usdPerHour?: number;
+}
+
+export interface ActiveSessionView {
+  sessionId: string;
+  provider: string;
+  machineId: string;
+  purpose: string;
+  mode: string;
+  startedAt: string;
+  expiresAt?: string;
+  elapsedMs: number;
+  expired: boolean;
+}
+
+interface ResourcesSummary {
+  snapshotHealth: {
+    provider: string;
+    snapshot: string;
+    snapshotId: string;
+    consecutiveFailures: number;
+    rebuildAttempts: number;
+    lastSuccessAt?: string;
+    lastFailureAt?: string;
+    lastError?: string;
+  }[];
+  reusablePhones: {
+    machineId: string;
+    provider: string;
+    scope: string;
+    status: string;
+    reuseCount: number;
+    maxReuses: number;
+    expiresAt?: string;
+  }[];
+  activeLeases: {
+    run: string;
+    state: string;
+    ahead: number | null;
+    updated: number;
+  }[];
+}
+
+export interface UsageResponse {
+  month: string;
+  usage: UsageSummary;
+  usageBreakdown: Record<string, ProviderTierBreakdown>;
+  activeSessions: ActiveSessionView[];
+  availableMonths: string[];
+  plans: Record<string, BudgetPlan>;
+  policyBudgets: string[];
 }
 
 export interface StatusSnapshot {
@@ -73,8 +198,40 @@ export interface StatusSnapshot {
   phones: Phone[];
   maxPhones: number;
   projects: string[];
-  usage: { providers: ProviderUsage[] };
-  plans: Record<string, Budget>;
+  retentionDays?: number;
+  usage: UsageSummary;
+  usageBreakdown?: Record<string, ProviderTierBreakdown>;
+  activeSessions?: ActiveSessionView[];
+  availableMonths?: string[];
+  plans: Record<string, BudgetPlan>;
+  policyBudgets?: string[];
   daily: DailyRow[];
-  sessions: { provider: string; startedAt: string; units: unknown }[];
+  resources?: ResourcesSummary;
+}
+
+export type ViewTab = "logs" | "insights" | "usage" | "resources";
+export type LayoutMode = "split" | "stacked" | "focus";
+export type DensityMode = "comfortable" | "compact";
+export type ThemeMode = "dark" | "light";
+export type ToolCategory = "all" | "check" | "run" | "phone" | "ios" | "tool" | "ops";
+export type TimePreset = "1h" | "24h" | "7d" | "14d" | "30d" | "all" | "custom";
+export type SearchScope = "both" | "logs" | "meta";
+
+export interface AnsiSegment {
+  text: string;
+  cls?: string;
+}
+
+export interface ParsedLogLine {
+  index: number;
+  raw: string;
+  tsRaw: string;
+  tsMs: number | null;
+  stream: string;
+  rawStep: string;
+  step: string;
+  body: string;
+  plain: string;
+  segments: AnsiSegment[];
+  isErrorLike: boolean;
 }
