@@ -37,6 +37,8 @@ export interface BoatOptions {
    * allowlist is passed. Defaults to `true`.
    */
   noEnv?: boolean | undefined;
+  /** Default overall per-request / retry budget in milliseconds. Defaults to 60_000. */
+  requestTimeoutMs?: number | undefined;
   /** For tests. */
   fetch?: typeof fetch;
 }
@@ -208,15 +210,22 @@ export function boat(options: BoatOptions = {}): Provider {
     return key;
   };
 
+  const defaultTimeoutMs = options.requestTimeoutMs ?? 60_000;
+
   /** One API call with bounded retries: 429 always, 5xx/dropped connections/409 idempotency_in_progress when replay is safe. */
   async function send(req: Request): Promise<Response> {
     const url = new URL(base + req.path);
     for (const [k, v] of Object.entries(req.query ?? {})) if (v !== undefined) url.searchParams.set(k, v);
     const idempotencyKey = req.idempotent ? randomUUID() : undefined;
     const replayable = req.method !== "POST" || idempotencyKey !== undefined;
-    const retryDeadline = Date.now() + (req.timeoutMs ?? 60_000);
+    const retryDeadline = Date.now() + (req.timeoutMs ?? defaultTimeoutMs);
+    let lastError: ProviderError | undefined;
     for (let attempt = 0; ; attempt++) {
       throwIfAborted(req.signal);
+      const attemptRemaining = retryDeadline - Date.now();
+      if (attemptRemaining <= 0) {
+        throw lastError ?? fail(`boat.dev ${req.method} ${req.path} timed out`, "timeout");
+      }
       const headers = new Headers({
         Authorization: `Bearer ${apiKey()}`,
         "User-Agent": "agenthaul",
@@ -229,7 +238,7 @@ export function boat(options: BoatOptions = {}): Provider {
         headers.set("Content-Type", "application/json");
         body = JSON.stringify(req.json);
       }
-      const timeout = AbortSignal.timeout(req.timeoutMs ?? 60_000);
+      const timeout = AbortSignal.timeout(attemptRemaining);
       let res: Response;
       try {
         res = await doFetch(url, {
@@ -241,24 +250,22 @@ export function boat(options: BoatOptions = {}): Provider {
         });
       } catch (error) {
         if (req.signal?.aborted) throw error;
-        const remaining = retryDeadline - Date.now();
-        if (replayable && attempt < 4 && remaining > 0) {
-          const waitMs = 500 * 2 ** attempt;
-          if (waitMs >= remaining && !req.signal) {
-            throw fail(
-              `boat.dev ${req.method} ${req.path} failed: ${errorMessage(error)}`,
-              timeout.aborted ? "timeout" : "unavailable",
-              error,
-            );
-          }
-          await sleepAbortable(Math.min(waitMs, remaining), req.signal);
-          continue;
-        }
-        throw fail(
+        const err = fail(
           `boat.dev ${req.method} ${req.path} failed: ${errorMessage(error)}`,
           timeout.aborted ? "timeout" : "unavailable",
           error,
         );
+        const remaining = retryDeadline - Date.now();
+        if (replayable && attempt < 4 && remaining > 0) {
+          const waitMs = 500 * 2 ** attempt;
+          if (waitMs >= remaining && !req.signal) {
+            throw err;
+          }
+          lastError = err;
+          await sleepAbortable(Math.min(waitMs, remaining), req.signal);
+          continue;
+        }
+        throw err;
       }
       if (res.ok) return res;
       const text = await res.text().catch(() => "");
@@ -270,17 +277,19 @@ export function boat(options: BoatOptions = {}): Provider {
         res.status === 429 || (replayable && [502, 503, 504].includes(res.status)) || isIdempotencyInProgress;
       const maxAttempts = isIdempotencyInProgress ? 20 : 6;
       const remaining = retryDeadline - Date.now();
+      const err = errorOf(res.status, text);
       if (retry && attempt < maxAttempts && remaining > 0) {
         const after = Number(res.headers.get("retry-after"));
         const backoffMs = isIdempotencyInProgress ? Math.min(5_000, 500 * 2 ** attempt) : 500 * 2 ** attempt;
         const waitMs = Math.max(Number.isFinite(after) ? after * 1000 : 0, backoffMs);
         if (waitMs >= remaining && !req.signal) {
-          throw errorOf(res.status, text);
+          throw err;
         }
+        lastError = err;
         await sleepAbortable(Math.min(waitMs, remaining), req.signal);
         continue;
       }
-      throw errorOf(res.status, text);
+      throw err;
     }
   }
 

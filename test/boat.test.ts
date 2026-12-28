@@ -384,6 +384,41 @@ describe("boat provider", () => {
     expect(conflictCalls).toBe(1);
   });
 
+  test("idempotency_in_progress retries enforce overall deadline on both backoff and in-flight attempts", async () => {
+    let calls = 0;
+    const hangingRetryFetch = asFetch(async (_input, init) => {
+      calls++;
+      if (calls === 1) {
+        return jsonResponse({ code: "idempotency_in_progress", message: "still creating" }, 409);
+      }
+      // Second attempt hangs until its per-attempt signal (bounded by remaining overall deadline) aborts.
+      return await new Promise<Response>((_resolve, reject) => {
+        const sig = init?.signal;
+        if (sig?.aborted) {
+          reject(sig.reason ?? new Error("aborted"));
+          return;
+        }
+        sig?.addEventListener("abort", () => reject(sig.reason ?? new Error("aborted")), { once: true });
+      });
+    });
+
+    const p = boat({
+      apiKey: "boat_test_key",
+      baseUrl: "https://boat.test/api/v1",
+      requestTimeoutMs: 700,
+      fetch: hangingRetryFetch,
+    });
+    const started = Date.now();
+    await expect(p.create({ labels: {} })).rejects.toMatchObject({
+      name: "ProviderError",
+      code: "timeout",
+    });
+    const elapsed = Date.now() - started;
+    expect(calls).toBe(2);
+    expect(elapsed).toBeGreaterThanOrEqual(550);
+    expect(elapsed).toBeLessThan(1_500);
+  });
+
   test("exec aborts 429 Retry-After wait when execution timeout expires", async () => {
     const fakeFetch = asFetch(async () =>
       jsonResponse({ code: "rate_limited", message: "slow down" }, 429, { "Retry-After": "60" }));
