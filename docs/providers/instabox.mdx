@@ -26,91 +26,15 @@ export default defineConfig({
 | `baseUrl` | API base URL. Defaults to `INSTABOX_API_URL`, else `https://api.instabox.sh`. |
 | `template` | Template for new machines when a spec gives no `from`: a snapshot id (`sn_...`) or a template id. |
 
-## T3 Code on Instabox
+## Instabox with `t3os`
 
-Export `INSTABOX_API_KEY` locally using a [workspace API key](https://instabox.sh/docs/api-keys) (or put it in your ignored `.env.local`). Keep the key **off** the VM. Register agenthaul in T3 Code once via `agenthaul mcp --global` (or per-repo `.mcp.json`; see [MCP setup](/docs/mcp)).
+If you only run one persistent `t3os` box and delegate to it manually from T3 Code, you do not need agenthaul — Instabox and T3 Code handle that directly.
 
-There are two ways to pair T3 Code with Instabox:
+agenthaul is useful around the box when you want:
 
-### 1. Local T3, remote checks
-
-Keep T3 Code, threads and worktrees on your machine and offload heavy checks or commands to Instabox. With `check` configured above, local T3 agents call `agenthaul_check` or `agenthaul_run` to sync your tree, queue on the persistent box, run there and pull artifacts back.
-
-### 2. Remote T3 on a persistent `t3os` box
-
-Run T3 Code on a persistent Instabox VM and link it to your local T3 Code so local threads can delegate work to it. Because T3 Connect and open clients keep background traffic alive (which can prevent Instabox's idle auto-pause), pair it with agenthaul's `workspace` config so your local orchestrator wakes and suspends the box explicitly.
-
-1. **Create the persistent box** (choose `t3os` for the free plan, or `t3` for the [template](https://instabox.sh/docs/templates) with T3 preinstalled):
-   - **Free tier (1-machine limit):** point both `check` and `workspace` at the same persistent `t3os` box (e.g. `dev-box`). Keep your interactive repo clone outside `~/.agenthaul/`. `agenthaul_workspace({ action: "suspend" })` checks the `flock` queue and refuses to suspend while any check or run is active or queued.
-   - **Paid tiers:** create a dedicated workspace box (e.g. `dev-box`) separate from your `check` box so interactive threads do not contend with CI runs.
-
-   ```sh
-   npx instabox@latest create --name dev-box --template t3os
-   export BOX='replace-with-returned-id'
-   npx instabox@latest ssh "$BOX"
-   ```
-
-2. **Bootstrap the box and enable T3 Connect:**
-   On the VM, authenticate `git` (for private repos) and your coding agents, install `t3` if missing (`npm install -g t3`), and join your T3 account:
-
-   ```sh
-   t3 environment name dev-box
-   t3 connect --for you@example.com
-   ```
-
-   Approve the request from your local T3 Code app. Because T3 Connect runs through the background service, it reconnects automatically after `suspend` and `up` with no tunnel to manage.
-
-   *(Without T3 Connect, run `t3 serve --host 127.0.0.1 --port 3774` in a detached session on the VM and forward it locally with `npx instabox@latest port-forward "$BOX" 3774`.)*
-
-3. **Link the box to your local T3 Code environment:**
-   On your local machine, link `dev-box` so local agents can delegate to it (or let an agent prompt you with the in-chat environment link card):
-
-   ```sh
-   t3 environment link --access auto
-   ```
-
-   This keeps your local environment name unchanged — `t3 environment name dev-box` only runs on the VM.
-
-   Once linked, you do not need to clone your repo manually: local T3 agents can check `t3_project_list`, clone the repo outside `~/.agenthaul/` (for example `~/repos/app`) with `t3_project_clone`, register it with `t3_project_create`, and install dependencies on the VM automatically.
-
-4. **Add `workspace` mitigation to `agenthaul.config.ts`:**
-
-   ```ts agenthaul.config.ts
-   import { defineConfig, fromEnv } from "agenthaul";
-   import { instabox } from "agenthaul/instabox";
-
-   const provider = instabox({ apiKey: fromEnv("INSTABOX_API_KEY") });
-
-   export default defineConfig({
-     workspace: {
-       machine: { provider, persistent: { name: "dev-box" } },
-     },
-   });
-   ```
-
-5. **Add the lifecycle rule to your repo's `AGENTS.md`:**
-   1. Call `agenthaul_workspace({ action: "up" })` before delegating, then confirm the linked environment is online (`t3_environment_links`) before calling `delegate_task` with its `environmentId`.
-   2. Wait for every delegated remote thread, child task and background job on the VM to finish and collect results. Leave the VM running if a thread needs input, another user is active or task state is uncertain.
-   3. Call `agenthaul_workspace({ action: "suspend" })` once the VM is free. Agenthaul refuses suspension while its queue has active or waiting work. Use `agenthaul_workspace({ action: "status" })` to confirm `paused` without waking the VM.
-
-These calls are explicit — linking T3 does not install an automatic completion hook. Only add [`workspace.idleCheck`](/docs/configuration#workspace) (for `watch`) if multiple orchestrators or humans share the VM and your probe covers all of them.
-
-### Clean snapshots for fast restores
-
-Start from a **separate, clean machine** (never snapshot a box you already signed in to):
-
-```sh
-npx instabox@latest create --name t3-base --template t3os
-export CLEAN_BOX='replace-with-returned-id'
-```
-
-Prepare `"$CLEAN_BOX"` **before signing in** with repos, dependencies, toolchains and non-secret settings. Exclude credentials, auth state, shell history containing secrets and private keys. Save the snapshot, record the returned `sn_...` ID, and remove `"$CLEAN_BOX"` if you do not need it:
-
-```sh
-npx instabox@latest snapshot save "$CLEAN_BOX" --name t3-dev-v1
-```
-
-Pass `template: "sn_..."` to `instabox(...)` (or `from: "sn_..."` on an ephemeral `check` machine) to restore that disk in seconds. Keep secret values in your local environment or ignored `.env.local` and allowlist names separately in `check.forwardEnv` and `run.forwardEnv` (this forwards env vars to remote runs; it does not sign in an interactive T3 server).
+- **Template preset and snapshots:** Pass `--preset t3os` to `agenthaul init --provider instabox` (or set `template: "t3os"` / `template: "sn_..."` on `instabox(...)`) to use the `t3os` image or restore a clean snapshot.
+- **Idle suspension and wake:** Background traffic from T3 Connect or open clients can prevent Instabox's idle auto-pause. Configure [`workspace`](/docs/configuration#workspace) to wake (`up`) and suspend (`suspend`) the box explicitly via CLI or `agenthaul_workspace`, while refusing to suspend if queued checks are running.
+- **Leasing extra machines and cloud phones:** An agent living on a `t3os` box can use agenthaul (CLI or [MCP](/docs/mcp)) to lease additional check/run machines (such as KVM or GPU hosts on other providers) and cloud Android phones (`phone`), publish screenshot evidence to PRs (`publish`), and track spend against cost caps (`usage`).
 
 ## Limits
 
