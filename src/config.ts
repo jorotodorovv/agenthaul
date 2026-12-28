@@ -62,6 +62,8 @@ export interface IosConfig {
   defaultRunner?: string;
   /** Workflow id/filename on the CI platform. Defaults to the runner's `defaultWorkflow`. */
   workflow?: string;
+  /** Branch/ref on a separate harness repo (skips pushing local repo, sends Maestro flows inline). */
+  harnessRef?: string;
   /** Simulator device name (e.g. `"iPhone 16"`). */
   device?: string;
   /** Runner machine/stack override (e.g. `"macos-latest"`, `"mac_mini_m2"`). */
@@ -307,6 +309,7 @@ const AgenthaulConfigSchema = z.object({
       runners: z.record(z.string(), BatchRunnerShapeSchema).optional(),
       defaultRunner: z.string().min(1).optional(),
       workflow: z.string().min(1).optional(),
+      harnessRef: z.string().min(1).optional(),
       device: z.string().min(1).optional(),
       machine: z.string().min(1).optional(),
       setup: z.string().optional(),

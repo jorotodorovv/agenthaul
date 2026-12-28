@@ -73,6 +73,7 @@ describe("codemagic runner", () => {
       url: "https://codemagic.io/app/app-123/build/b-1",
     });
     expect(calls).toHaveLength(1);
+    expect(calls[0]!.url).toBe("https://api.codemagic.test/api/v3/apps/app-123/builds");
     expect(calls[0]!.headers.get("x-auth-token")).toBe("cm-test-token");
     expect(calls[0]!.headers.get("content-type")).toBe("application/json");
     expect(calls[0]!.body).toEqual({
@@ -112,11 +113,29 @@ describe("codemagic runner", () => {
       id: "b-3",
       url: "https://codemagic.io/app/app-123/build/b-3",
     });
+
+    // Supports Codemagic v3 `{ data: { id } }` envelope and defaults to https://codemagic.io.
+    const seenUrls: string[] = [];
+    const defaultRunner = codemagic({
+      appId: "app-v3",
+      apiToken: "tok-v3",
+      fetch: (async (input: Parameters<typeof fetch>[0]) => {
+        seenUrls.push(String(input));
+        return json({ data: { id: "b-v3" } }, 202);
+      }) as typeof fetch,
+    });
+    expect(await defaultRunner.trigger({ ref: "main", workflow: "agenthaul-ios", env: {} })).toEqual({
+      id: "b-v3",
+      url: "https://codemagic.io/app/app-v3/build/b-v3",
+    });
+    expect(seenUrls).toEqual(["https://codemagic.io/api/v3/apps/app-v3/builds"]);
   });
 
-  test("status maps all Codemagic build states cleanly", async () => {
+  test("status handles v3 data envelope, failure_message, initializing/waiting/skipped, and 202->404 grace", async () => {
     const cases: Array<[string, RunnerStatus]> = [
+      ["initializing", "queued"],
       ["queued", "queued"],
+      ["waiting", "queued"],
       ["preparing", "queued"],
       ["fetching", "queued"],
       ["publishing_wait", "queued"],
@@ -130,6 +149,7 @@ describe("codemagic runner", () => {
       ["cancelled", "cancelled"],
       ["timeout", "timed_out"],
       ["timed_out", "timed_out"],
+      ["skipped", "failed"],
       ["failed", "failed"],
       ["warning", "failed"],
     ];
@@ -138,16 +158,46 @@ describe("codemagic runner", () => {
       expect(mapCodemagicStatus(raw)).toBe(expected);
       const { runner } = fakeCodemagic({
         "GET /api/v3/builds/b-state": () =>
-          json({ build: { _id: "b-state", status: raw, message: `msg:${raw}` } }),
+          json({ data: { id: "b-state", status: raw, failure_message: `fail:${raw}` } }),
       });
       const st = await runner.status("b-state");
       expect(st).toEqual({
         id: "b-state",
         status: expected,
         url: "https://codemagic.io/app/app-123/build/b-state",
-        message: `msg:${raw}`,
+        message: `fail:${raw}`,
       });
     }
+
+    // Legacy `{ build: ... }` envelope still works.
+    const legacy = fakeCodemagic({
+      "GET /api/v3/builds/b-legacy": () =>
+        json({ build: { _id: "b-legacy", status: "finished", message: "ok" } }),
+    });
+    expect(await legacy.runner.status("b-legacy")).toEqual({
+      id: "b-legacy",
+      status: "succeeded",
+      url: "https://codemagic.io/app/app-123/build/b-legacy",
+      message: "ok",
+    });
+
+    // Brief 404 right after 202 trigger maps to queued until the build appears.
+    let polls = 0;
+    const eventual = fakeCodemagic({
+      "POST /api/v3/apps/app-123/builds": () => json({ data: { id: "b-eventual" } }, 202),
+      "GET /api/v3/builds/b-eventual": () => {
+        polls++;
+        if (polls === 1) return json({ detail: "not found" }, 404);
+        if (polls === 2) return json({ data: { id: "b-eventual", status: "building" } });
+        return json({ detail: "gone" }, 404);
+      },
+    });
+    await eventual.runner.trigger({ ref: "main", workflow: "wf", env: {} });
+    expect((await eventual.runner.status("b-eventual")).status).toBe("queued");
+    expect((await eventual.runner.status("b-eventual")).status).toBe("running");
+    const afterSeenErr = await eventual.runner.status("b-eventual").catch((e: unknown) => e);
+    expect(afterSeenErr).toBeInstanceOf(RunnerError);
+    expect((afterSeenErr as RunnerError).code).toBe("not_found");
   });
 
   test("cancel succeeds on 200, 404, and 409 already-completed builds", async () => {
@@ -157,6 +207,7 @@ describe("codemagic runner", () => {
       });
       await expect(runner.cancel("b-1")).resolves.toBeUndefined();
       expect(calls).toHaveLength(1);
+      expect(calls[0]!.url).toBe("https://api.codemagic.test/api/v3/builds/b-1/cancel");
       expect(calls[0]!.headers.get("x-auth-token")).toBe("cm-test-token");
     }
   });
@@ -193,6 +244,62 @@ describe("codemagic runner", () => {
     const signedCall = calls.find((c) => c.url === signedUrl)!;
     expect(signedCall.headers.get("x-auth-token")).toBeNull();
     expect(signedCall.headers.get("authorization")).toBeNull();
+
+    // Supports Codemagic v3 `short_lived_download_url` + `size_in_bytes` directly without auth header.
+    const v3SignedUrl = "https://storage.googleapis.com/cm-artifacts/b-v3/discover.png?Expires=999";
+    const v3 = fakeCodemagic({
+      "GET /api/v3/builds/b-v3": () =>
+        json({
+          data: {
+            id: "b-v3",
+            status: "finished",
+            artifacts: [
+              { name: "discover.png", size_in_bytes: payload.length, short_lived_download_url: v3SignedUrl },
+            ],
+          },
+        }),
+      [`GET ${v3SignedUrl}`]: () => new Response(payload, { status: 200 }),
+    });
+    const v3List = await v3.runner.artifacts("b-v3");
+    expect(v3List).toEqual([{ id: v3SignedUrl, name: "discover.png", sizeBytes: payload.length }]);
+    const v3Bytes = await v3.runner.downloadArtifact("b-v3", v3List[0]!);
+    expect([...v3Bytes]).toEqual([...payload]);
+    const v3DownloadCall = v3.calls.find((c) => c.url === v3SignedUrl)!;
+    expect(v3DownloadCall.headers.get("x-auth-token")).toBeNull();
+    expect(v3.calls.some((c) => c.path.includes("download-url"))).toBe(false);
+  });
+
+  test("logs fetches failed action logs (or script logs) and redacts the API token", async () => {
+    const { runner } = fakeCodemagic({
+      "GET /api/v3/builds/b-fail/actions": () =>
+        json({
+          data: [
+            { id: "act-prep", name: "Preparing", type: "preparing", status: "success" },
+            { id: "act-run", name: "Run agenthaul", type: "script", status: "failed" },
+            { id: "act-skip", name: "Post", type: "finishing", status: "failed" },
+          ],
+        }),
+      "GET /api/v3/builds/b-fail/actions/act-run/log": () =>
+        json({ data: { state: "available", text: "boom with cm-test-token" } }),
+      "GET /api/v3/builds/b-fail/actions/act-skip/log": () =>
+        json({ data: { state: "unavailable", text: null } }),
+      "GET /api/v3/builds/b-ok/actions": () =>
+        json({
+          data: [
+            { id: "act-prep", name: "Preparing", type: "preparing", status: "success" },
+            { id: "act-script", name: "Run agenthaul", type: "script", status: "success" },
+          ],
+        }),
+      "GET /api/v3/builds/b-ok/actions/act-script/log": () =>
+        json({ data: { state: "available", text: "script ok" } }),
+    });
+
+    const failLog = await runner.logs!("b-fail");
+    expect(failLog).toBe("=== Run agenthaul (failed) ===\nboom with [REDACTED]");
+    expect(failLog).not.toContain("cm-test-token");
+
+    const okLog = await runner.logs!("b-ok");
+    expect(okLog).toBe("=== Run agenthaul (success) ===\nscript ok");
   });
 
   test("workflowTemplate generates valid codemagic.yaml for macOS and Linux", () => {
@@ -244,10 +351,11 @@ describe("codemagic runner", () => {
     }
   });
 
-  test("maps HTTP 401/403, 404, 429, and 5xx to typed RunnerError codes", async () => {
+  test("maps HTTP 401/403, 402, 404, 429, and 5xx to typed RunnerError codes", async () => {
     const cases: Array<[number, RunnerError["code"]]> = [
       [401, "auth"],
       [403, "auth"],
+      [402, "quota"],
       [404, "not_found"],
       [429, "quota"],
       [500, "provider"],
@@ -262,6 +370,14 @@ describe("codemagic runner", () => {
       expect((err as RunnerError).code).toBe(code);
       expect((err as RunnerError).runner).toBe("codemagic");
     }
+
+    const v3Err = fakeCodemagic({
+      "GET /api/v3/builds/b-err": () =>
+        json({ status_code: 400, detail: "Validation failed", errors: [{ message: "Bad workflow" }] }, 400),
+    });
+    const err = await v3Err.runner.status("b-err").catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(RunnerError);
+    expect((err as RunnerError).message).toContain("Bad workflow");
   });
 
   test("rejects malformed JSON and schema mismatches with clear errors", async () => {
@@ -289,6 +405,39 @@ describe("codemagic runner", () => {
       .catch((e: unknown) => e);
     expect(err3).toBeInstanceOf(RunnerError);
     expect((err3 as RunnerError).message).toContain("Invalid Codemagic");
+  });
+
+  test("retries transient network errors on GET only and not on POST", async () => {
+    let getAttempts = 0;
+    const getRunner = codemagic({
+      appId: "app-123",
+      apiToken: "cm-test-token",
+      apiUrl: "https://api.codemagic.test",
+      fetch: (async () => {
+        getAttempts++;
+        if (getAttempts === 1) throw new TypeError("fetch failed");
+        return json({ data: { id: "b-retry", status: "building" } });
+      }) as unknown as typeof fetch,
+    });
+    expect(await getRunner.status("b-retry")).toEqual({
+      id: "b-retry",
+      status: "running",
+      url: "https://codemagic.io/app/app-123/build/b-retry",
+    });
+    expect(getAttempts).toBe(2);
+
+    let postAttempts = 0;
+    const postRunner = codemagic({
+      appId: "app-123",
+      apiToken: "cm-test-token",
+      apiUrl: "https://api.codemagic.test",
+      fetch: (async () => {
+        postAttempts++;
+        throw new TypeError("fetch failed");
+      }) as unknown as typeof fetch,
+    });
+    await expect(postRunner.trigger({ ref: "main", workflow: "wf", env: {} })).rejects.toThrow(/fetch failed/);
+    expect(postAttempts).toBe(1);
   });
 
   test("canary API token never leaks into thrown error messages or causes", async () => {

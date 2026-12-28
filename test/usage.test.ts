@@ -700,6 +700,8 @@ describe("monthly rollups, budgets, and formatting", () => {
     expect(DEFAULT_PROVIDER_BUDGETS.freestyle?.limit).toBe(200);
     expect(DEFAULT_PROVIDER_BUDGETS.codespaces?.limit).toBe(120);
     expect(DEFAULT_PROVIDER_BUDGETS.modal?.limit).toBe(30);
+    expect(DEFAULT_PROVIDER_BUDGETS.codemagic?.limit).toBe(500);
+    expect(DEFAULT_PROVIDER_BUDGETS.codemagic?.unit).toBe("machineMinutes");
 
     expect(() =>
       validateConfig(

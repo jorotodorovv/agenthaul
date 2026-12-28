@@ -30,7 +30,7 @@ export default defineConfig({
 | `apiToken` | Codemagic API token. Defaults to `CODEMAGIC_API_TOKEN`. |
 | `workflow` | Workflow id in `codemagic.yaml`. Defaults to `agenthaul-ios`. |
 | `instanceType` | Machine type, such as `mac_mini_m2` or `linux_x2`. Defaults to `mac_mini_m2`. |
-| `apiUrl` | Defaults to `https://api.codemagic.io`. |
+| `apiUrl` | Defaults to `https://codemagic.io`. |
 
 ## Generate the workflow
 
@@ -48,6 +48,10 @@ The starter workflow:
 - Collects `agenthaul-artifacts/**` as build artifacts.
 
 Ctrl-C or a timeout cancels the build immediately, freeing the single free concurrency slot. The API token is never sent to signed download URLs and is redacted from error messages.
+
+## Zero-private-repo-access harness mode
+
+To run iOS Simulator Maestro flows against an Expo Go preview URL without giving Codemagic access to a private repository, register the public `https://github.com/jorotodorovv/agenthaul.git` repo in Codemagic (`provider: "generic"`) and set `harnessRef` (or `env: { AGENTHAUL_HARNESS_REF: "main" }`). `agenthaul ios run` skips pushing a local temporary branch and sends only the secret-scanned Maestro flows inline (`AGENTHAUL_MAESTRO_FLOWS_B64`).
 
 ## Pool with GitHub Actions
 

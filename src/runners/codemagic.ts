@@ -22,7 +22,7 @@ export interface CodemagicOptions {
   workflow?: string | undefined;
   /** Codemagic machine instance type (e.g. `"mac_mini_m2"`, `"linux_x2"`). Default: `"mac_mini_m2"`. */
   instanceType?: string | undefined;
-  /** Codemagic REST API base URL. Default: `"https://api.codemagic.io"`. */
+  /** Codemagic REST API base URL. Default: `"https://codemagic.io"`. */
   apiUrl?: string | undefined;
   /** For tests. */
   fetch?: typeof fetch | undefined;
@@ -31,9 +31,12 @@ export interface CodemagicOptions {
 const NAME = "codemagic";
 const DEFAULT_WORKFLOW = "agenthaul-ios";
 const DEFAULT_INSTANCE_TYPE = "mac_mini_m2";
-const DEFAULT_API_URL = "https://api.codemagic.io";
+const DEFAULT_API_URL = "https://codemagic.io";
 const API_TIMEOUT_MS = 60_000;
 const DOWNLOAD_TIMEOUT_MS = 5 * 60_000;
+const TRIGGER_NOT_FOUND_GRACE_MS = 60_000;
+const MAX_LOG_ACTIONS = 5;
+const GET_RETRY_DELAYS_MS = [250, 750] as const;
 
 const fail = (message: string, code: RunnerErrorCode, cause?: unknown) =>
   new RunnerError(message, code, NAME, cause !== undefined ? { cause } : undefined);
@@ -61,6 +64,7 @@ const TriggerFieldsSchema = z
 const TriggerResponseSchema = z.union([
   TriggerFieldsSchema,
   z.object({ build: TriggerFieldsSchema }),
+  z.object({ data: TriggerFieldsSchema }),
 ]);
 
 const ArtifactItemSchema = z
@@ -72,8 +76,16 @@ const ArtifactItemSchema = z
     size: z.number().nonnegative().optional(),
     size_bytes: z.number().nonnegative().optional(),
     sizeBytes: z.number().nonnegative().optional(),
+    size_in_bytes: z.number().nonnegative().optional(),
+    short_lived_download_url: z
+      .string()
+      .refine((u) => /^https?:\/\//i.test(u), "expected http(s) URL")
+      .optional(),
   })
-  .refine((a) => Boolean(a.id ?? a.artifact_id ?? a["_id"]), "missing artifact id");
+  .refine(
+    (a) => Boolean(a.id ?? a.artifact_id ?? a["_id"] ?? a.short_lived_download_url),
+    "missing artifact id or download url",
+  );
 
 const BuildObjectSchema = z.object({
   id: z.string().min(1).optional(),
@@ -83,6 +95,7 @@ const BuildObjectSchema = z.object({
   appId: z.string().min(1).optional(),
   status: z.string().min(1),
   message: z.string().nullish(),
+  failure_message: z.string().nullish(),
   url: z.string().min(1).optional(),
   web_url: z.string().min(1).optional(),
   build_url: z.string().min(1).optional(),
@@ -93,6 +106,29 @@ type BuildObject = z.infer<typeof BuildObjectSchema>;
 const BuildResponseSchema = z.union([
   BuildObjectSchema,
   z.object({ build: BuildObjectSchema }),
+  z.object({ data: BuildObjectSchema }),
+]);
+
+const ActionItemSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  type: z.string().optional(),
+  status: z.string().nullish(),
+});
+
+const ActionsResponseSchema = z.union([
+  z.array(ActionItemSchema),
+  z.object({ data: z.array(ActionItemSchema) }),
+]);
+
+const ActionLogObjectSchema = z.object({
+  state: z.string().min(1),
+  text: z.string().nullish(),
+});
+
+const ActionLogResponseSchema = z.union([
+  ActionLogObjectSchema,
+  z.object({ data: ActionLogObjectSchema }),
 ]);
 
 const DownloadUrlResponseSchema = z.object({
@@ -109,6 +145,14 @@ const ErrorBodySchema = z.object({
       }),
     ])
     .optional(),
+  errors: z
+    .array(
+      z.object({
+        message: z.string().optional(),
+        detail: z.string().optional(),
+      }),
+    )
+    .optional(),
   message: z.string().optional(),
   detail: z.string().optional(),
 });
@@ -116,7 +160,9 @@ const ErrorBodySchema = z.object({
 /** Map Codemagic build statuses to the shared `RunnerStatus` lifecycle. */
 export function mapCodemagicStatus(raw: string): RunnerStatus {
   switch (raw.trim().toLowerCase()) {
+    case "initializing":
     case "queued":
+    case "waiting":
     case "preparing":
     case "fetching":
     case "publishing_wait":
@@ -136,6 +182,7 @@ export function mapCodemagicStatus(raw: string): RunnerStatus {
     case "timeout":
     case "timed_out":
       return "timed_out";
+    case "skipped":
     case "failed":
     case "warning":
     default:
@@ -146,15 +193,18 @@ export function mapCodemagicStatus(raw: string): RunnerStatus {
 function errorCodeForStatus(status: number): RunnerErrorCode {
   if (status === 401 || status === 403) return "auth";
   if (status === 404) return "not_found";
-  if (status === 429) return "quota";
+  if (status === 402 || status === 429) return "quota";
   if (status === 400 || status === 422) return "invalid";
   return "provider";
 }
 
 function errorOf(status: number, body: string, secret: string): RunnerError {
   const parsed = tryParseJson(body, ErrorBodySchema);
+  const firstError = parsed?.errors?.[0];
   const rawDetail =
     (typeof parsed?.error === "string" ? parsed.error : parsed?.error?.message) ??
+    firstError?.message ??
+    firstError?.detail ??
     parsed?.message ??
     parsed?.detail ??
     "";
@@ -163,8 +213,10 @@ function errorOf(status: number, body: string, secret: string): RunnerError {
   return fail(`Codemagic answered ${status}${detail ? `: ${detail}` : ""}`, code);
 }
 
-function unwrapBuild(data: z.infer<typeof BuildResponseSchema>): BuildObject {
-  return "build" in data ? data.build : data;
+function unwrapEnvelope<T extends object>(data: T | { build: T } | { data: T }): T {
+  if ("data" in data && data.data && typeof data.data === "object") return data.data;
+  if ("build" in data && data.build && typeof data.build === "object") return data.build;
+  return data as T;
 }
 
 function renderWorkflowTemplate(workflow: string, instanceType: string): WorkflowTemplate {
@@ -218,6 +270,8 @@ export function codemagic(options: CodemagicOptions = {}): BatchRunner {
   const defaultWorkflow = options.workflow ?? DEFAULT_WORKFLOW;
   const instanceType = options.instanceType ?? DEFAULT_INSTANCE_TYPE;
   const doFetch = options.fetch ?? fetch;
+  const recentlyTriggered = new Map<string, number>();
+  const downloadUrls = new Map<string, string>();
 
   const optionalAppId = () => (options.appId ?? process.env.CODEMAGIC_APP_ID)?.trim() || undefined;
 
@@ -246,23 +300,32 @@ export function codemagic(options: CodemagicOptions = {}): BatchRunner {
       headers.set("Content-Type", "application/json");
       body = JSON.stringify(req.json);
     }
-    const timeout = AbortSignal.timeout(req.timeoutMs ?? API_TIMEOUT_MS);
-    let res: Response;
-    try {
-      res = await doFetch(url, {
-        method: req.method,
-        headers,
-        ...(body !== undefined ? { body } : {}),
-        signal: timeout,
-      });
-    } catch (error) {
-      const rawMsg = errorMessage(error);
-      const safeCause = rawMsg.includes(token) ? undefined : error;
-      throw fail(
-        `Codemagic ${req.method} ${req.path} failed: ${redact(rawMsg, token)}`,
-        timeout.aborted ? "timeout" : "provider",
-        safeCause,
-      );
+    const maxAttempts = req.method === "GET" ? GET_RETRY_DELAYS_MS.length + 1 : 1;
+    let res!: Response;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      const timeout = AbortSignal.timeout(req.timeoutMs ?? API_TIMEOUT_MS);
+      try {
+        res = await doFetch(url, {
+          method: req.method,
+          headers,
+          ...(body !== undefined ? { body } : {}),
+          signal: timeout,
+        });
+        break;
+      } catch (error) {
+        const isAbort = timeout.aborted || (error instanceof Error && error.name === "AbortError");
+        if (!isAbort && attempt < maxAttempts - 1) {
+          await new Promise((r) => setTimeout(r, GET_RETRY_DELAYS_MS[attempt]));
+          continue;
+        }
+        const rawMsg = errorMessage(error);
+        const safeCause = rawMsg.includes(token) ? undefined : error;
+        throw fail(
+          `Codemagic ${req.method} ${req.path} failed: ${redact(rawMsg, token)}`,
+          timeout.aborted ? "timeout" : "provider",
+          safeCause,
+        );
+      }
     }
     if (res.ok || req.allowStatuses?.includes(res.status)) return res;
     const text = await res.text().catch(() => "");
@@ -284,7 +347,7 @@ export function codemagic(options: CodemagicOptions = {}): BatchRunner {
 
   async function fetchBuild(id: string): Promise<BuildObject> {
     const data = await json({ method: "GET", path: `/api/v3/builds/${encodeURIComponent(id)}` }, BuildResponseSchema);
-    return unwrapBuild(data);
+    return unwrapEnvelope(data);
   }
 
   return {
@@ -308,23 +371,45 @@ export function codemagic(options: CodemagicOptions = {}): BatchRunner {
         },
         TriggerResponseSchema,
       );
-      const fields = "build" in data ? data.build : data;
+      const fields = unwrapEnvelope(data);
       const id = fields.build_id ?? fields.buildId ?? fields["_id"] ?? fields.id;
       if (!id) throw fail("Codemagic trigger response missing build id", "provider");
+      recentlyTriggered.set(id, Date.now());
       const url = fields.url ?? fields.web_url ?? fields.build_url ?? buildWebUrl(appId, id);
       return { id, url };
     },
 
     async status(id): Promise<RunStatus> {
-      const build = await fetchBuild(id);
+      let build: BuildObject;
+      try {
+        build = await fetchBuild(id);
+        recentlyTriggered.delete(id);
+      } catch (error) {
+        const triggeredAt = recentlyTriggered.get(id);
+        if (
+          error instanceof RunnerError &&
+          error.code === "not_found" &&
+          triggeredAt !== undefined &&
+          Date.now() - triggeredAt < TRIGGER_NOT_FOUND_GRACE_MS
+        ) {
+          const appId = optionalAppId();
+          return {
+            id,
+            status: "queued",
+            ...(appId ? { url: buildWebUrl(appId, id) } : {}),
+          };
+        }
+        throw error;
+      }
       const buildId = build.id ?? build["_id"] ?? build.build_id ?? id;
       const appId = build.app_id ?? build.appId ?? optionalAppId();
       const url = build.url ?? build.web_url ?? build.build_url ?? (appId ? buildWebUrl(appId, buildId) : undefined);
+      const message = build.failure_message ?? build.message;
       return {
         id: buildId,
         status: mapCodemagicStatus(build.status),
         ...(url ? { url } : {}),
-        ...(build.message ? { message: build.message } : {}),
+        ...(message ? { message } : {}),
       };
     },
 
@@ -339,9 +424,12 @@ export function codemagic(options: CodemagicOptions = {}): BatchRunner {
     async artifacts(id): Promise<RunnerArtifact[]> {
       const build = await fetchBuild(id);
       return (build.artifacts ?? []).flatMap((a) => {
-        const artifactId = a.id ?? a.artifact_id ?? a["_id"];
+        const artifactId = a.id ?? a.artifact_id ?? a["_id"] ?? a.short_lived_download_url;
         if (!artifactId) return [];
-        const sizeBytes = a.size ?? a.size_bytes ?? a.sizeBytes;
+        if (a.short_lived_download_url) {
+          downloadUrls.set(artifactId, a.short_lived_download_url);
+        }
+        const sizeBytes = a.size_in_bytes ?? a.size ?? a.size_bytes ?? a.sizeBytes;
         return [
           {
             id: artifactId,
@@ -354,13 +442,18 @@ export function codemagic(options: CodemagicOptions = {}): BatchRunner {
 
     async downloadArtifact(_runId, artifact): Promise<Uint8Array> {
       const token = requireApiToken();
-      const { url: downloadUrl } = await json(
-        {
-          method: "GET",
-          path: `/api/v3/artifacts/${encodeURIComponent(artifact.id)}/download-url`,
-        },
-        DownloadUrlResponseSchema,
-      );
+      let downloadUrl =
+        downloadUrls.get(artifact.id) ?? (/^https?:\/\//i.test(artifact.id) ? artifact.id : undefined);
+      if (!downloadUrl) {
+        const legacy = await json(
+          {
+            method: "GET",
+            path: `/api/v3/artifacts/${encodeURIComponent(artifact.id)}/download-url`,
+          },
+          DownloadUrlResponseSchema,
+        );
+        downloadUrl = legacy.url;
+      }
       const timeout = AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS);
       let res: Response;
       try {
@@ -380,6 +473,35 @@ export function codemagic(options: CodemagicOptions = {}): BatchRunner {
         throw errorOf(res.status, text, token);
       }
       return new Uint8Array(await res.arrayBuffer());
+    },
+
+    async logs(id): Promise<string> {
+      const token = requireApiToken();
+      const rawActions = await json(
+        {
+          method: "GET",
+          path: `/api/v3/builds/${encodeURIComponent(id)}/actions`,
+        },
+        ActionsResponseSchema,
+      );
+      const actions = Array.isArray(rawActions) ? rawActions : rawActions.data;
+      const failed = actions.filter((a) => a.status === "failed");
+      const selected = (failed.length ? failed : actions.filter((a) => a.type === "script")).slice(-MAX_LOG_ACTIONS);
+      const sections: string[] = [];
+      for (const action of selected) {
+        const rawLog = await json(
+          {
+            method: "GET",
+            path: `/api/v3/builds/${encodeURIComponent(id)}/actions/${encodeURIComponent(action.id)}/log`,
+          },
+          ActionLogResponseSchema,
+        );
+        const entry = "data" in rawLog ? rawLog.data : rawLog;
+        if (entry.state !== "available" || !entry.text) continue;
+        const statusLabel = action.status ? ` (${action.status})` : "";
+        sections.push(`=== ${action.name}${statusLabel} ===\n${redact(entry.text, token)}`);
+      }
+      return sections.join("\n\n");
     },
 
     workflowTemplate(opts) {

@@ -56,45 +56,84 @@ fi
 run_setup
 
 DEVICE_NAME="${AGENTHAUL_IOS_DEVICE:-iPhone 16}"
-UDID="$(
+SIM_SELECTION="$(
   xcrun simctl list devices available --json | python3 -c '
-import json, sys
+import json, re, sys
 want = sys.argv[1]
 data = json.load(sys.stdin).get("devices", {})
 # Prefer newest iOS runtime first.
-runtimes = sorted(data.keys(), reverse=True)
-fallback = None
+runtimes = sorted((rt for rt in data.keys() if "iOS" in rt), reverse=True)
+
+def score(name):
+    low = name.lower()
+    if name == want:
+        return 0
+    if any(k in low for k in ("duo", "fold", "flip")):
+        return 4
+    if re.fullmatch(r"iPhone \d+", name):
+        return 1
+    if re.search(r"iPhone \d+\s+Pro$", name):
+        return 2
+    return 3
+
+best = None
 for rt in runtimes:
-    if "iOS" not in rt:
-        continue
     for d in data[rt]:
         if not d.get("isAvailable", True):
             continue
-        if d.get("name") == want:
-            print(d["udid"])
+        name = d.get("name", "")
+        if "iPhone" not in name:
+            continue
+        cand = (score(name), name, rt, d["udid"])
+        if cand[0] == 0:
+            print(f"{cand[3]}\t{cand[1]}\t{cand[2]}")
             raise SystemExit(0)
-        if fallback is None and "iPhone" in d.get("name", ""):
-            fallback = d["udid"]
-if fallback:
-    print(fallback)
+        if best is None or cand[0] < best[0]:
+            best = cand
+if best:
+    print(f"{best[3]}\t{best[1]}\t{best[2]}")
     raise SystemExit(0)
 raise SystemExit(1)
 ' "$DEVICE_NAME"
 )"
 
-if [ -z "$UDID" ]; then
+IFS=$'\t' read -r UDID SELECTED_NAME SELECTED_RUNTIME <<< "$SIM_SELECTION"
+if [ -z "${UDID:-}" ]; then
   echo "No available iOS Simulator found (requested: $DEVICE_NAME)." >&2
   xcrun simctl list devices available >&2
   exit 1
 fi
 
-echo ":: Booting iOS Simulator $UDID ($DEVICE_NAME) ::" >&2
+echo ":: Booting iOS Simulator $UDID (${SELECTED_NAME:-$DEVICE_NAME}, ${SELECTED_RUNTIME:-unknown}) ::" >&2
 xcrun simctl boot "$UDID" || true
 xcrun simctl bootstatus "$UDID" -b
 
+sim_screenshot() {
+  local dest="$1"
+  local err
+  if err="$(xcrun simctl io "$UDID" screenshot "$dest" 2>&1)"; then
+    return 0
+  fi
+  if printf '%s' "$err" | grep -q -- '--display='; then
+    local display
+    display="$(printf '%s\n' "$err" | sed -n 's/.*--display=\([0-9A-Za-z_-]*\).* (primary).*/\1/p' | head -n 1 || true)"
+    [ -n "$display" ] || display="$(printf '%s\n' "$err" | sed -n 's/.*--display=\([0-9A-Za-z_-]*\).*/\1/p' | head -n 1 || true)"
+    if [ -n "$display" ]; then
+      xcrun simctl io "$UDID" screenshot --display="$display" "$dest"
+      return $?
+    fi
+  fi
+  printf '%s\n' "$err" >&2
+  return 1
+}
+
+FLOWS_DIR=""
 capture_final() {
-  xcrun simctl io "$UDID" screenshot "$OUT/final.png" >/dev/null 2>&1 || true
+  sim_screenshot "$OUT/final.png" >&2 || true
   xcrun simctl spawn "$UDID" log show --last 2m --style compact >"$OUT/simulator.log" 2>/dev/null || true
+  if [ -n "${FLOWS_DIR:-}" ]; then
+    rm -rf "$FLOWS_DIR"
+  fi
 }
 trap capture_final EXIT
 
@@ -108,13 +147,23 @@ install_app_from_archive() {
     *) tar -xzf "$archive" -C "$unpack_dir" 2>/dev/null || unzip -q "$archive" -d "$unpack_dir" ;;
   esac
   local app
-  app="$(find "$unpack_dir" -maxdepth 4 -name '*.app' -type d | head -n 1)"
+  app="$(find "$unpack_dir" -maxdepth 4 -name '*.app' -type d | head -n 1 || true)"
+  if [ -z "$app" ] && [ -f "$unpack_dir/Info.plist" ]; then
+    # Expo distributes iOS Simulator Expo Go tarballs as raw .app contents at the archive root.
+    local wrapped
+    wrapped="$(mktemp -d)"
+    mv "$unpack_dir" "$wrapped/App.app"
+    unpack_dir="$wrapped"
+    app="$wrapped/App.app"
+  fi
   if [ -z "$app" ]; then
+    rm -rf "$unpack_dir"
     echo "No .app bundle found inside $archive" >&2
     exit 1
   fi
   echo ":: Installing $app onto $UDID ::" >&2
   xcrun simctl install "$UDID" "$app"
+  rm -rf "$unpack_dir"
 }
 
 if [ -n "${AGENTHAUL_IOS_BUILD_CMD:-}" ]; then
@@ -155,18 +204,61 @@ fi
 
 if [ -n "${AGENTHAUL_IOS_OPEN_URL:-}" ]; then
   echo ":: Opening URL on simulator ::" >&2
-  xcrun simctl openurl "$UDID" "$AGENTHAUL_IOS_OPEN_URL"
-  sleep "${AGENTHAUL_IOS_WAIT_SECONDS:-5}"
-  xcrun simctl io "$UDID" screenshot "$OUT/opened.png"
+  OPEN_OK=0
+  for attempt in 1 2 3; do
+    if xcrun simctl openurl "$UDID" "$AGENTHAUL_IOS_OPEN_URL"; then
+      OPEN_OK=1
+      break
+    fi
+    if [ "$attempt" -lt 3 ]; then
+      echo ":: openurl attempt ${attempt} failed; retrying in 2s ::" >&2
+      sleep 2
+    fi
+  done
+  if [ "$OPEN_OK" -ne 1 ]; then
+    echo "Failed to open URL on simulator after 3 attempts." >&2
+    exit 1
+  fi
+  sleep "${AGENTHAUL_IOS_WAIT_SECONDS:-8}"
+  sim_screenshot "$OUT/opened.png"
 fi
 
 if [ -n "${AGENTHAUL_MAESTRO_TARGET:-}" ]; then
-  if [ ! -e "$AGENTHAUL_MAESTRO_TARGET" ]; then
-    echo "Maestro target not found: $AGENTHAUL_MAESTRO_TARGET" >&2
+  MAESTRO_TARGET="$AGENTHAUL_MAESTRO_TARGET"
+  if [ -n "${AGENTHAUL_MAESTRO_FLOWS_B64:-}" ]; then
+    FLOWS_DIR="$(mktemp -d)"
+    MAESTRO_TARGET="$(
+      python3 -c '
+import base64, io, os, sys, tarfile
+flows_dir = os.path.realpath(sys.argv[1])
+target = sys.argv[2]
+raw = base64.b64decode(os.environ["AGENTHAUL_MAESTRO_FLOWS_B64"])
+with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as tf:
+    for m in tf.getmembers():
+        if m.issym() or m.islnk() or m.isdev():
+            raise SystemExit(f"unsafe tar entry type: {m.name}")
+        dest = os.path.realpath(os.path.join(flows_dir, m.name))
+        if dest != flows_dir and not dest.startswith(flows_dir + os.sep):
+            raise SystemExit(f"unsafe tar entry path: {m.name}")
+    tf.extractall(flows_dir)
+resolved = os.path.realpath(os.path.join(flows_dir, target))
+if resolved != flows_dir and not resolved.startswith(flows_dir + os.sep):
+    raise SystemExit(f"Maestro target escapes flows dir: {target}")
+print(resolved)
+' "$FLOWS_DIR" "$MAESTRO_TARGET"
+    )"
+  fi
+  if [ ! -e "$MAESTRO_TARGET" ]; then
+    echo "Maestro target not found: $MAESTRO_TARGET" >&2
     exit 1
   fi
+  MAESTRO_TARGET_ABS="$(
+    python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$MAESTRO_TARGET"
+  )"
   export MAESTRO_CLI_NO_ANALYTICS=1
   export MAESTRO_CLI_ANALYSIS_NOTIFICATION_DISABLED=true
+  export MAESTRO_DISABLE_UPDATE_CHECK=true
+  export MAESTRO_DRIVER_STARTUP_TIMEOUT="${MAESTRO_DRIVER_STARTUP_TIMEOUT:-300000}"
   export PATH="$HOME/.maestro/bin:$PATH"
   if ! command -v maestro >/dev/null 2>&1; then
     echo ":: Installing Maestro CLI (${AGENTHAUL_MAESTRO_VERSION:-2.13.0}) ::" >&2
@@ -191,5 +283,5 @@ for k, v in obj.items():
   fi
   mkdir -p "$OUT/maestro"
   echo ":: Running Maestro flows: $AGENTHAUL_MAESTRO_TARGET ::" >&2
-  maestro "${MAESTRO_ARGS[@]}" "$AGENTHAUL_MAESTRO_TARGET"
+  (cd "$OUT/maestro" && maestro "${MAESTRO_ARGS[@]}" "$MAESTRO_TARGET_ABS")
 fi

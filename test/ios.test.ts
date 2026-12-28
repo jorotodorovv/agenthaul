@@ -13,6 +13,7 @@ import {
   type RunnerArtifact,
   type TriggerInput,
 } from "../src/core/runner.js";
+import { readUsageLedger, withUsageLedger } from "../src/core/usage.js";
 import { iosCheck, iosExec, iosInit, iosRun, pickRunner } from "../src/presets/ios.js";
 import { gitRepo, tempDir } from "./helpers.js";
 
@@ -250,6 +251,93 @@ describe("ios preset", () => {
   test("assets/ios-sim.sh passes bash syntax check", () => {
     const r = runLocal("bash", ["-n", "assets/ios-sim.sh"]);
     expect(r.code).toBe(0);
+  });
+
+  test("harness mode skips withTempBranch, secret-scans inline flows, and flattens raw multi-artifacts", async () => {
+    const repo = gitRepo({
+      ".maestro/01-home.yaml": "appId: host.exp.Exponent\n---\n- takeScreenshot: home\n",
+      ".maestro/subflows/dismiss.yaml": "appId: host.exp.Exponent\n---\n",
+    });
+    const out = tempDir();
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2]);
+    const runner = fakeRunner({
+      async artifacts(): Promise<RunnerArtifact[]> {
+        return [
+          { id: "a1", name: "opened.png" },
+          { id: "a2", name: "final.png" },
+          { id: "a3", name: "report.xml" },
+          { id: "a4", name: "bundle.zip" },
+        ];
+      },
+      async downloadArtifact(_runId, art) {
+        if (art.name === "bundle.zip") return makeZip({ "extra.png": "EXTRA" });
+        if (art.name === "report.xml") return new TextEncoder().encode("<testsuite/>");
+        return pngBytes;
+      },
+    });
+    const config: IosConfig = {
+      runner,
+      harnessRef: "main",
+      expoGo: { sdk: () => "58" },
+      maestro: { dir: ".maestro", appId: "host.exp.Exponent" },
+    };
+
+    const res = await iosRun(config, makeCtx(repo), {
+      url: "exp://u.expo.dev/example",
+      out,
+      pollMs: 5,
+    });
+    expect(res.ok).toBe(true);
+    expect(runner.triggers).toHaveLength(1);
+    expect(runner.triggers[0]!.ref).toBe("main");
+    expect(runner.triggers[0]!.env.AGENTHAUL_HARNESS_REF).toBeUndefined();
+    expect(runner.triggers[0]!.env.AGENTHAUL_MAESTRO_TARGET).toBe(".");
+    expect(runner.triggers[0]!.env.AGENTHAUL_MAESTRO_FLOWS_B64).toBeTruthy();
+
+    // Raw multi-artifacts land directly inside outDir (not outDir/opened.png/opened.png).
+    expect(res.files).toContain(join(out, "opened.png"));
+    expect(res.files).toContain(join(out, "final.png"));
+    expect(res.files).toContain(join(out, "report.xml"));
+    expect(res.files).toContain(join(out, "bundle.zip", "extra.png"));
+    expect(res.screenshots).toEqual([
+      join(out, "bundle.zip", "extra.png"),
+      join(out, "final.png"),
+      join(out, "opened.png"),
+    ]);
+
+    // Backwards-compatible env.AGENTHAUL_HARNESS_REF triggers harness mode and is stripped from remote env.
+    const envHarnessConfig: IosConfig = {
+      runner,
+      env: { AGENTHAUL_HARNESS_REF: "fix/harness" },
+      maestro: { dir: ".maestro" },
+    };
+    await iosRun(envHarnessConfig, makeCtx(repo), { out: tempDir(), pollMs: 5 });
+    expect(runner.triggers[1]!.ref).toBe("fix/harness");
+    expect(runner.triggers[1]!.env.AGENTHAUL_HARNESS_REF).toBeUndefined();
+
+    // Secret scanner blocks inline flows containing credentials.
+    writeFileSync(join(repo, ".maestro/leak.yaml"), 'inputText: "ghp_123456789012345678901234567890123456"\n');
+    await expect(iosRun(config, makeCtx(repo), { out: tempDir(), pollMs: 5 })).rejects.toThrow(/secret scan/i);
+  });
+
+  test("iosRun records usage outside MCP observer context", async () => {
+    const repo = gitRepo({ "package.json": "{}" });
+    const ledgerPath = join(tempDir(), "usage.db");
+    const runner = fakeRunner({ name: "codemagic" });
+
+    await withUsageLedger(ledgerPath, async () => {
+      const res = await iosRun({ runner }, makeCtx(repo), { ref: "main", out: tempDir(), pollMs: 5 });
+      expect(res.ok).toBe(true);
+    });
+
+    const { records } = readUsageLedger(ledgerPath);
+    expect(records).toHaveLength(1);
+    expect(records[0]).toMatchObject({
+      provider: "codemagic",
+      purpose: "ios",
+      outcome: "destroyed",
+      mode: "ephemeral",
+    });
   });
 });
 

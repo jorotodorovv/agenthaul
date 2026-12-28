@@ -1,11 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { consumeActiveSession, recordUsageSession, registerActiveSession } from "../core/usage.js";
 import { observer } from "../core/telemetry.js";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, relative, resolve } from "node:path";
 import type { Ctx, IosConfig } from "../config.js";
 import { isLinuxRunnerMachine } from "../capabilities.js";
 import { log, seconds } from "../core/log.js";
+import { runLocal } from "../core/proc.js";
+import { assertNoSecrets } from "../core/secrets.js";
 import {
   extractArtifact,
   waitForRun,
@@ -14,6 +17,9 @@ import {
   type RunnerStatus,
 } from "../core/runner.js";
 import type { SyncOptions } from "../core/sync.js";
+import { packFlows } from "../phone/index.js";
+
+const MAX_INLINE_FLOWS_BYTES = 512 * 1024;
 
 export interface IosRunOptions {
   onTriggered?: (runner: string, id: string) => void;
@@ -21,6 +27,8 @@ export interface IosRunOptions {
   runner?: string;
   /** Existing Git branch/ref to run on (skips temporary working-tree snapshot). */
   ref?: string;
+  /** Branch/ref on a separate harness repo (skips local git push, sends Maestro flows inline). */
+  harnessRef?: string;
   /** Override simulator device name (e.g. `iPhone 16`). */
   device?: string;
   /** Override runner machine/stack (e.g. `macos-latest`, `mac_mini_m2`). */
@@ -95,6 +103,55 @@ function collectForwardedEnv(config: IosConfig, ctx: Ctx, extra?: Record<string,
   return out;
 }
 
+function isArchiveArtifact(bytes: Uint8Array, name: string): boolean {
+  return (
+    (bytes.length >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4b && (bytes[2] === 0x03 || bytes[2] === 0x05)) ||
+    /\.(zip|tar\.gz|tgz)$/i.test(name)
+  );
+}
+
+function safeArtifactName(name: string): string {
+  const cleaned = name.replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^_+/, "");
+  return cleaned || "artifact";
+}
+
+function disambiguateName(name: string, used: Set<string>): string {
+  const safe = safeArtifactName(name);
+  if (!used.has(safe)) {
+    used.add(safe);
+    return safe;
+  }
+  const dot = safe.lastIndexOf(".");
+  const stem = dot > 0 ? safe.slice(0, dot) : safe;
+  const ext = dot > 0 ? safe.slice(dot) : "";
+  for (let i = 2; ; i++) {
+    const candidate = `${stem}-${i}${ext}`;
+    if (!used.has(candidate)) {
+      used.add(candidate);
+      return candidate;
+    }
+  }
+}
+
+function walkRelative(root: string, dir = root): string[] {
+  return readdirSync(dir).flatMap((entry) => {
+    const full = join(dir, entry);
+    const st = statSync(full);
+    return st.isDirectory() ? walkRelative(root, full) : [relative(root, full).replace(/\\/g, "/")];
+  });
+}
+
+function scanPackedFlows(tar: Buffer, sync?: SyncOptions): void {
+  const tmp = mkdtempSync(join(tmpdir(), "agenthaul-flows-scan-"));
+  try {
+    const x = runLocal("tar", ["-xzf", "-", "-C", tmp], { input: tar });
+    if (x.code !== 0) throw new Error(`Could not inspect packed Maestro flows: ${x.stderr.trim()}`);
+    assertNoSecrets(tmp, walkRelative(tmp), sync);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
 async function runBatchWorkflow(
   runner: BatchRunner,
   workflow: string,
@@ -102,6 +159,7 @@ async function runBatchWorkflow(
   ctx: Ctx,
   options: {
     ref?: string;
+    skipTempBranch?: boolean;
     machine?: string;
     out: string;
     timeoutMinutes: number;
@@ -120,97 +178,106 @@ async function runBatchWorkflow(
   const outDir = resolve(options.out);
   mkdirSync(outDir, { recursive: true });
 
+  const execute = async (ref: string) => {
+    effectiveSignal?.throwIfAborted();
+    const triggeredAt = new Date();
+    const triggered = await runner.trigger({
+      ref,
+      workflow,
+      env,
+      ...(options.machine !== undefined ? { machine: options.machine } : {}),
+    });
+    const sessionId = randomUUID();
+    registerActiveSession({
+      sessionId,
+      provider: runner.name,
+      machineId: triggered.id,
+      purpose: "ios",
+      mode: "ephemeral",
+      startedAt: triggeredAt.toISOString(),
+      lifetimeMinutes: options.timeoutMinutes,
+      expiresAt: new Date(triggeredAt.getTime() + options.timeoutMinutes * 60_000).toISOString(),
+    });
+    log(
+      `Triggered ${runner.name} run ${triggered.id} on ${ref}${triggered.url ? ` (${triggered.url})` : ""}`,
+    );
+    options.onTriggered?.(runner.name, triggered.id);
+    run?.machine(runner.name, triggered.id, false);
+    const final = await waitForRun(runner, triggered.id, {
+      ...(effectiveSignal ? { signal: effectiveSignal, handleSignals: false, confirmCancellation: true } : {}),
+      timeoutMs: options.timeoutMinutes * 60_000,
+      ...(options.pollMs !== undefined ? { pollMs: options.pollMs } : {}),
+    });
+
+    consumeActiveSession(runner.name, triggered.id, undefined, sessionId);
+    recordUsageSession({
+      sessionId,
+      provider: runner.name,
+      machineId: triggered.id,
+      mode: "ephemeral",
+      purpose: "ios",
+      outcome: "destroyed",
+      startedAt: triggeredAt,
+    });
+    const files: string[] = [];
+    const usedNames = new Set<string>();
+    const artifacts = await runner.artifacts(triggered.id).catch((err: unknown) => {
+      log(`Warning: could not list artifacts for ${triggered.id}: ${err instanceof Error ? err.message : String(err)}`);
+      return [];
+    });
+    for (const art of artifacts) {
+      try {
+        const bytes = await runner.downloadArtifact(triggered.id, art);
+        if (artifacts.length === 1) {
+          files.push(...extractArtifact(bytes, outDir, art.name));
+        } else {
+          const uniqueName = disambiguateName(art.name, usedNames);
+          const target = isArchiveArtifact(bytes, art.name) ? join(outDir, uniqueName) : outDir;
+          files.push(...extractArtifact(bytes, target, uniqueName));
+        }
+      } catch (err) {
+        log(`Warning: could not download artifact ${art.name}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+
+    if (final.status !== "succeeded" && runner.logs) {
+      const text = await runner.logs(triggered.id).catch(() => "");
+      if (text) {
+        run?.line?.("stderr", text, "runner");
+        const logFile = join(outDir, "runner.log");
+        writeFileSync(logFile, text);
+        files.push(logFile);
+      }
+    }
+
+    const screenshots = files.filter((f) => /\.png$/i.test(f)).sort();
+    log(
+      `${runner.name} run ${triggered.id} ${final.status} in ${seconds(Date.now() - started)} (${files.length} file(s), ${screenshots.length} screenshot(s))`,
+    );
+    return {
+      ok: final.status === "succeeded",
+      id: triggered.id,
+      runner: runner.name,
+      status: final.status,
+      ...(final.url ?? triggered.url ? { url: final.url ?? triggered.url } : {}),
+      outDir,
+      files,
+      screenshots,
+    };
+  };
+
+  if (options.skipTempBranch) {
+    if (!options.ref) throw new Error("Harness mode requires a target ref/branch.");
+    return execute(options.ref);
+  }
+
   return withTempBranch(
     ctx.root,
     {
       ...(options.ref !== undefined ? { ref: options.ref } : {}),
       ...(options.sync !== undefined ? { sync: options.sync } : {}),
     },
-    async (ref) => {
-      effectiveSignal?.throwIfAborted();
-      const triggeredAt = new Date();
-      const triggered = await runner.trigger({
-        ref,
-        workflow,
-        env,
-        ...(options.machine !== undefined ? { machine: options.machine } : {}),
-      });
-      const sessionId = randomUUID();
-      if (run) {
-        registerActiveSession({
-          sessionId,
-          provider: runner.name,
-          machineId: triggered.id,
-          purpose: "ios",
-          mode: "ephemeral",
-          startedAt: triggeredAt.toISOString(),
-          lifetimeMinutes: options.timeoutMinutes,
-          expiresAt: new Date(triggeredAt.getTime() + options.timeoutMinutes * 60_000).toISOString(),
-        });
-      }
-      log(
-        `Triggered ${runner.name} run ${triggered.id} on ${ref}${triggered.url ? ` (${triggered.url})` : ""}`,
-      );
-      options.onTriggered?.(runner.name, triggered.id);
-      run?.machine(runner.name, triggered.id, false);
-      const final = await waitForRun(runner, triggered.id, {
-        ...(effectiveSignal ? { signal: effectiveSignal, handleSignals: false, confirmCancellation: true } : {}),
-        timeoutMs: options.timeoutMinutes * 60_000,
-        ...(options.pollMs !== undefined ? { pollMs: options.pollMs } : {}),
-      });
-
-      if (run) {
-        consumeActiveSession(runner.name, triggered.id, undefined, sessionId);
-        recordUsageSession({
-          sessionId,
-          provider: runner.name,
-          machineId: triggered.id,
-          mode: "ephemeral",
-          purpose: "ios",
-          outcome: "destroyed",
-          startedAt: triggeredAt,
-        });
-      }
-      const files: string[] = [];
-      const artifacts = await runner.artifacts(triggered.id).catch((err: unknown) => {
-        log(`Warning: could not list artifacts for ${triggered.id}: ${err instanceof Error ? err.message : String(err)}`);
-        return [];
-      });
-      for (const art of artifacts) {
-        try {
-          const bytes = await runner.downloadArtifact(triggered.id, art);
-          const target = artifacts.length === 1 ? outDir : join(outDir, art.name.replace(/[^A-Za-z0-9._-]+/g, "_"));
-          files.push(...extractArtifact(bytes, target, art.name));
-        } catch (err) {
-          log(`Warning: could not download artifact ${art.name}: ${err instanceof Error ? err.message : String(err)}`);
-        }
-      }
-
-      if (final.status !== "succeeded" && runner.logs) {
-        const text = await runner.logs(triggered.id).catch(() => "");
-        if (text) {
-          run?.line?.("stderr", text, "runner");
-          const logFile = join(outDir, "runner.log");
-          writeFileSync(logFile, text);
-          files.push(logFile);
-        }
-      }
-
-      const screenshots = files.filter((f) => /\.png$/i.test(f)).sort();
-      log(
-        `${runner.name} run ${triggered.id} ${final.status} in ${seconds(Date.now() - started)} (${files.length} file(s), ${screenshots.length} screenshot(s))`,
-      );
-      return {
-        ok: final.status === "succeeded",
-        id: triggered.id,
-        runner: runner.name,
-        status: final.status,
-        ...(final.url ?? triggered.url ? { url: final.url ?? triggered.url } : {}),
-        outDir,
-        files,
-        screenshots,
-      };
-    },
+    execute,
   );
 }
 
@@ -225,6 +292,9 @@ export async function iosRun(config: IosConfig, ctx: Ctx, options: IosRunOptions
   const runner = pickRunner(config, options.runner);
   const workflow = options.workflow ?? config.workflow ?? runner.defaultWorkflow ?? "agenthaul-ios";
   const env = collectForwardedEnv(config, ctx);
+  const harnessRef =
+    (options.harnessRef ?? config.harnessRef ?? config.env?.AGENTHAUL_HARNESS_REF)?.trim() || undefined;
+  delete env.AGENTHAUL_HARNESS_REF;
   env.AGENTHAUL_MODE = "ios";
   env.AGENTHAUL_IOS_DEVICE = options.device ?? config.device ?? "iPhone 16";
   if (config.setup) env.AGENTHAUL_SETUP = config.setup;
@@ -237,7 +307,20 @@ export async function iosRun(config: IosConfig, ctx: Ctx, options: IosRunOptions
 
   const flowTarget = options.flow !== undefined ? options.flow : config.maestro?.dir;
   if (flowTarget) {
-    env.AGENTHAUL_MAESTRO_TARGET = flowTarget;
+    if (harnessRef) {
+      const packed = packFlows(resolve(ctx.root, flowTarget), resolve(ctx.root, config.maestro?.dir ?? ".maestro"));
+      scanPackedFlows(packed.tar, options.sync);
+      const encoded = packed.tar.toString("base64");
+      if (encoded.length > MAX_INLINE_FLOWS_BYTES) {
+        throw new Error(
+          `Inline Maestro flows bundle is ${encoded.length} bytes (max ${MAX_INLINE_FLOWS_BYTES} bytes base64).`,
+        );
+      }
+      env.AGENTHAUL_MAESTRO_FLOWS_B64 = encoded;
+      env.AGENTHAUL_MAESTRO_TARGET = packed.entry;
+    } else {
+      env.AGENTHAUL_MAESTRO_TARGET = flowTarget;
+    }
     if (config.maestro?.version) env.AGENTHAUL_MAESTRO_VERSION = config.maestro.version;
     if (config.maestro?.appId) env.AGENTHAUL_MAESTRO_APP_ID = config.maestro.appId;
     const maestroEnv = await config.maestro?.env?.(ctx);
@@ -246,8 +329,10 @@ export async function iosRun(config: IosConfig, ctx: Ctx, options: IosRunOptions
     }
   }
 
+  const ref = options.ref ?? harnessRef;
   return runBatchWorkflow(runner, workflow, env, ctx, {
-    ...(options.ref !== undefined ? { ref: options.ref } : {}),
+    ...(ref !== undefined ? { ref } : {}),
+    ...(harnessRef ? { skipTempBranch: true } : {}),
     ...(effectiveMachine ? { machine: effectiveMachine } : {}),
     out: options.out ?? "agenthaul-ios-artifacts",
     ...(options.onTriggered && { onTriggered: options.onTriggered }),

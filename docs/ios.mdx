@@ -34,7 +34,7 @@ export default defineConfig({
 });
 ```
 
-Generate and commit the starter workflow file(s) once, then trigger runs from your local working tree. Clean pushed branches run directly; dirty working trees are snapshotted to a temporary remote branch (gitignored files and `.env*` secrets never leave your laptop) and deleted when the build finishes.
+Generate and commit the starter workflow file(s) once, then trigger runs from your local working tree. Clean pushed branches run directly; dirty working trees are snapshotted to a temporary remote branch (gitignored files and `.env*` secrets never leave your laptop) and deleted when the build finishes. For Expo Go flows on private repos, you can instead point Codemagic at the public `jorotodorovv/agenthaul` harness (`harnessRef: "main"` or `env: { AGENTHAUL_HARNESS_REF: "main" }`) so only the secret-scanned Maestro flows and preview URL are sent.
 
 ```sh
 bunx agenthaul ios init                                              # writes workflow file(s)
