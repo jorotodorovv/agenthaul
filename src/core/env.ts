@@ -15,7 +15,10 @@ export function parseEnvFile(text: string): Record<string, string> {
     if (value.startsWith('"')) {
       const end = value.match(/^"((?:[^"\\]|\\.)*)"/);
       const inner = end?.[1];
-      value = inner !== undefined ? inner.replace(/\\(["\\])/g, "$1").replace(/\\n/g, "\n") : value.slice(1);
+      value =
+        inner !== undefined
+          ? inner.replace(/\\(["\\nr])/g, (_, ch: string) => (ch === "n" ? "\n" : ch === "r" ? "\r" : ch))
+          : value.slice(1);
     } else if (value.startsWith("'")) {
       const end = value.indexOf("'", 1);
       value = end >= 0 ? value.slice(1, end) : value.slice(1);

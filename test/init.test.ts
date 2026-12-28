@@ -5,7 +5,7 @@ import { createServer } from "node:http";
 import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
-import { loadConfig, loadConfigFile } from "../src/config.js";
+import { discoverConfig, loadConfig, loadConfigFile } from "../src/config.js";
 import { localEnv, parseEnvFile } from "../src/core/env.js";
 import {
   checkAndProtectGitignore,
@@ -113,7 +113,7 @@ describe("init catalog and helpers", () => {
     });
     const d = detectRepoDefaults(root);
     expect(d.setup).toBe("bun install --frozen-lockfile");
-    expect(d.steps).toEqual({ typecheck: "bun run typecheck", lint: "bun run lint", test: "bun test" });
+    expect(d.steps).toEqual({ typecheck: "bun run typecheck", lint: "bun run lint", test: "bun run test" });
     expect(d.defaultModalImage).toBe("oven/bun:1-debian");
     expect(d.isExpoOrMobile).toBe(true);
     expect(d.importMode).toBe("standalone");
@@ -121,6 +121,11 @@ describe("init catalog and helpers", () => {
 
     mkdirSync(join(root, "node_modules", "@agenthaul", "sdk"), { recursive: true });
     expect(detectRepoDefaults(root).importMode).toBe("sdk");
+
+    const noLock = gitRepo({
+      "package.json": JSON.stringify({ scripts: { typecheck: "tsc --noEmit" } }),
+    });
+    expect(detectRepoDefaults(noLock).setup).toBe("npm install");
   });
 });
 
@@ -262,17 +267,76 @@ describe("config generation per provider", () => {
 });
 
 describe("key storage, masking, and gitignore protection", () => {
-  test("writeEnvVars sets 0600 permissions, preserves unrelated lines, and round-trips special characters", () => {
-    const root = gitRepo({ ".env.local": "# existing\nKEEP_ME=hello\nOLD_KEY=old\n" });
+  test("writeEnvVars sets 0600 permissions, updates duplicates, and round-trips special characters", () => {
+    const root = gitRepo({ ".env.local": "# existing\nKEEP_ME=hello\nOLD_KEY=first\nOLD_KEY=second\n" });
     const valueWithSpecials = "val with spaces # and = and \"quotes\"";
-    const res = writeEnvVars(root, { OLD_KEY: "new-val", SPECIAL_KEY: valueWithSpecials });
-    expect(res.keysWritten).toEqual(["OLD_KEY", "SPECIAL_KEY"]);
+    const backslashN = "a \\n";
+    const withCrLf = "line1\r\nline2";
+    const res = writeEnvVars(root, {
+      OLD_KEY: "new-val",
+      SPECIAL_KEY: valueWithSpecials,
+      BS_KEY: backslashN,
+      CRLF_KEY: withCrLf,
+    });
+    expect(res.keysWritten).toEqual(["OLD_KEY", "SPECIAL_KEY", "BS_KEY", "CRLF_KEY"]);
     expect(statSync(res.path).mode & 0o777).toBe(0o600);
-    expect(readFileSync(res.path, "utf8")).toContain("KEEP_ME=hello");
-    const parsed = parseEnvFile(readFileSync(res.path, "utf8"));
+    const writtenText = readFileSync(res.path, "utf8");
+    expect(writtenText).toContain("KEEP_ME=hello");
+    expect(writtenText.match(/^OLD_KEY=/gm)).toHaveLength(1);
+    const parsed = parseEnvFile(writtenText);
     expect(parsed.OLD_KEY).toBe("new-val");
     expect(parsed.SPECIAL_KEY).toBe(valueWithSpecials);
+    expect(parsed.BS_KEY).toBe(backslashN);
+    expect(parsed.CRLF_KEY).toBe(withCrLf);
     expect(localEnv("SPECIAL_KEY", root, {})).toBe(valueWithSpecials);
+    expect(localEnv("OLD_KEY", root, {})).toBe("new-val");
+  });
+
+  test("refuses to write secrets into a git-tracked .env.local", async () => {
+    const repo = gitRepo({ "README.md": "hi\n" }, { ".env.local": "OLD=value\n" });
+    spawnSync("git", ["add", "-f", ".env.local"], { cwd: repo });
+
+    await expect(
+      runInit({
+        cwd: repo,
+        env: { INSTABOX_API_KEY: "ib-secret-never-write" },
+        nonInteractive: true,
+        provider: "instabox",
+        preset: "checks",
+        writeEnv: true,
+        run: false,
+        log: () => {},
+      }),
+    ).rejects.toThrow(/SECURITY ERROR[\s\S]*tracked by git/);
+    expect(readFileSync(join(repo, ".env.local"), "utf8")).toBe("OLD=value\n");
+  });
+
+  test("masked TTY paste buffers consecutive secrets without hanging or leaking", async () => {
+    const repo = gitRepo({ "README.md": "hi\n" });
+    const rawInput = new PassThrough() as PassThrough & { isTTY?: boolean; setRawMode?: (mode: boolean) => void };
+    rawInput.isTTY = true;
+    rawInput.setRawMode = () => {};
+    const out = captureOutput();
+    const idVal = "modal-id-pasted";
+    const secVal = "modal-sec-pasted";
+    // Provider 5 (modal), Preset 1 (checks), both secrets pasted in one chunk, skip run (n)
+    rawInput.end(`5\n1\n${idVal}\n${secVal}\nn\n`);
+
+    const res = await runInit({
+      cwd: repo,
+      env: {},
+      io: { input: rawInput, output: out.stream },
+      interactive: true,
+      hasModalProfile: () => false,
+      log: () => {},
+    });
+
+    expect(res.status).toBe("created");
+    expect(res.envKeysWritten).toEqual(["MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET"]);
+    expect(out.text()).not.toContain(idVal);
+    expect(out.text()).not.toContain(secVal);
+    expect(localEnv("MODAL_TOKEN_ID", repo, {})).toBe(idVal);
+    expect(localEnv("MODAL_TOKEN_SECRET", repo, {})).toBe(secVal);
   });
 
   test("checkAndProtectGitignore adds missing entry, respects existing ignore, and warns on tracked or --no-gitignore", () => {
@@ -489,28 +553,237 @@ describe("re-run behavior (keep, extend, overwrite)", () => {
     expect(extendedPkg.content).toContain('import { defineConfig, fromEnv } from "agenthaul";');
     expect(extendedPkg.content).toContain('import { freestyle } from "agenthaul/freestyle";');
     expect(extendedPkg.content).toContain("phone: {");
+
+    // Targets export default defineConfig, not an earlier unused defineConfig call.
+    const withUnused = [
+      'import { defineConfig, instabox } from "@agenthaul/sdk";',
+      "const unused = defineConfig({});",
+      "export default defineConfig({",
+      "  check: { machine: { provider: instabox() }, steps: { a: 'true' } },",
+      "});",
+      "",
+    ].join("\n");
+    const extendedExported = extendConfigSource(
+      withUnused,
+      makeSelection({ provider: "freestyle", preset: "phone", section: "phone", importMode: "sdk" }),
+    );
+    expect(extendedExported.content).toContain("const unused = defineConfig({});");
+    expect(extendedExported.content.indexOf("phone: {")).toBeGreaterThan(
+      extendedExported.content.indexOf("export default defineConfig({"),
+    );
+
+    // Supports quoted "config": { ... } and never falls back to outer SDK wrapper.
+    const quotedSdk = 'export default { "agenthaulSdk": 1, "config": { check: { steps: {} } } };\n';
+    const extendedQuoted = extendConfigSource(
+      quotedSdk,
+      makeSelection({ provider: "freestyle", preset: "phone", section: "phone", importMode: "standalone" }),
+    );
+    expect(extendedQuoted.content).toContain('"config": {');
+    expect(extendedQuoted.content.indexOf("phone: {")).toBeLessThan(extendedQuoted.content.lastIndexOf("}"));
+
+    const missingInner = "export default { agenthaulSdk: 1 };\n";
+    expect(() =>
+      extendConfigSource(
+        missingInner,
+        makeSelection({ provider: "freestyle", preset: "phone", section: "phone", importMode: "standalone" }),
+      ),
+    ).toThrow(/Could not safely locate/);
+
+    // Aliased import adds unaliased binding when generated code calls freestyle().
+    const aliased = [
+      'import { defineConfig, freestyle as fs } from "@agenthaul/sdk";',
+      "export default defineConfig({",
+      "  check: { machine: { provider: fs() }, steps: { a: 'true' } },",
+      "});",
+      "",
+    ].join("\n");
+    const extendedAliased = extendConfigSource(
+      aliased,
+      makeSelection({ provider: "freestyle", preset: "phone", section: "phone", importMode: "sdk" }),
+    );
+    expect(extendedAliased.content).toContain("freestyle as fs, fromEnv, freestyle");
   });
 
-  test("extend rolls back atomically on unparseable or invalid config edits", async () => {
+  test("extend rejects ambiguous export and leaves valid config and .env.local untouched on post-write validation failure", async () => {
     const repo = gitRepo({ "README.md": "hi\n" });
-    writeEnvVars(repo, { FREESTYLE_API_KEY: "fs-local-key" });
-    const weirdConfig = "const cfg = { check: { steps: { a: 'true' } } };\nexport default cfg;\n";
+    writeEnvVars(repo, { INSTABOX_API_KEY: "ib-orig-local" });
+    const validConfig = generateConfigSource(makeSelection()).content;
     const file = join(repo, "agenthaul.config.mjs");
-    writeFileSync(file, weirdConfig);
+    writeFileSync(file, validConfig);
 
+    // Codespaces validates repo format when resolved inside validateConfigSource (after generation).
     await expect(
       runInit({
         cwd: repo,
         env: {},
         nonInteractive: true,
         mode: "extend",
+        provider: "codespaces",
+        preset: "checks",
+        repo: "not-a-valid-repo",
+        run: false,
+        checkGhAuth: () => true,
+        log: () => {},
+      }),
+    ).rejects.toThrow(/Invalid repo/);
+    expect(readFileSync(file, "utf8")).toBe(validConfig);
+    expect(localEnv("INSTABOX_API_KEY", repo, {})).toBe("ib-orig-local");
+
+    // Valid exported identifier (cannot be edited safely).
+    const validIdentConfig = [
+      `const cfg = ${validConfig.replace(/^\/\/.*\n/, "").replace("export default ", "")}`,
+      "export default cfg;",
+      "",
+    ].join("\n");
+    writeFileSync(file, validIdentConfig);
+    await expect(
+      runInit({
+        cwd: repo,
+        env: { FREESTYLE_API_KEY: "fs-local-key" },
+        nonInteractive: true,
+        mode: "extend",
         provider: "freestyle",
         preset: "phone",
+        writeEnv: true,
         run: false,
         log: () => {},
       }),
-    ).rejects.toThrow(/check\.machine|Could not safely locate/);
-    expect(readFileSync(file, "utf8")).toBe(weirdConfig);
+    ).rejects.toThrow(/Could not safely locate/);
+    expect(readFileSync(file, "utf8")).toBe(validIdentConfig);
+    expect(localEnv("FREESTYLE_API_KEY", repo, {})).toBeUndefined();
+  });
+
+  test("interactive instabox t3os with persistent machine name generates both check and workspace", async () => {
+    const repo = gitRepo({ "README.md": "hi\n" });
+    const input = new PassThrough();
+    const out = captureOutput();
+    // Provider 1 (instabox), Preset 2 (t3os), machine name "dev-box", key, skip run (n)
+    input.end("1\n2\ndev-box\nib-t3os-local\nn\n");
+
+    const res = await runInit({
+      cwd: repo,
+      env: {},
+      io: { input, output: out.stream },
+      interactive: true,
+      log: () => {},
+    });
+
+    expect(res.section).toBe("check");
+    expect(res.extraSections).toEqual(["workspace"]);
+    const loaded = await loadConfig(undefined, repo, { fresh: true });
+    expect(loaded.config.check?.machine).toMatchObject({ persistent: { name: "dev-box" } });
+    expect(loaded.config.workspace?.machine).toMatchObject({ persistent: { name: "dev-box" } });
+  });
+
+  test("rejects custom --env-file, preserves explicit --config on overwrite, and removes superseded config on format change", async () => {
+    const repo = gitRepo({ "README.md": "hi\n" });
+    await expect(
+      runInit({
+        cwd: repo,
+        env: { INSTABOX_API_KEY: "ib-local-key" },
+        nonInteractive: true,
+        provider: "instabox",
+        envFile: "secrets/setup.env",
+        run: false,
+        log: () => {},
+      }),
+    ).rejects.toThrow(/Custom --env-file/);
+
+    // Explicit --config overwrite targets custom.mjs, leaving default agenthaul.config.mjs untouched.
+    const defaultCfg = join(repo, "agenthaul.config.mjs");
+    const defaultContent = generateConfigSource(makeSelection()).content;
+    writeFileSync(defaultCfg, defaultContent);
+    const customCfg = join(repo, "custom.mjs");
+    writeFileSync(customCfg, defaultContent);
+    writeEnvVars(repo, { INSTABOX_API_KEY: "ib-local-key", FREESTYLE_API_KEY: "fs-local-key" });
+
+    const customRes = await runInit({
+      cwd: repo,
+      env: {},
+      nonInteractive: true,
+      mode: "overwrite",
+      configPath: "custom.mjs",
+      provider: "freestyle",
+      preset: "phone",
+      run: false,
+      log: () => {},
+    });
+    expect(customRes.configPath).toBe(customCfg);
+    expect(readFileSync(defaultCfg, "utf8")).toBe(defaultContent);
+    expect(readFileSync(customCfg, "utf8")).toContain("phone:");
+
+    // Overwriting agenthaul.config.ts with --format mjs removes superseded .ts file.
+    const tsRepo = gitRepo({ "README.md": "hi\n" });
+    writeEnvVars(tsRepo, { INSTABOX_API_KEY: "ib-local-key" });
+    const tsCfg = join(tsRepo, "agenthaul.config.ts");
+    writeFileSync(tsCfg, generateConfigSource(makeSelection({ format: "ts" })).content);
+    const mjsRes = await runInit({
+      cwd: tsRepo,
+      env: {},
+      nonInteractive: true,
+      mode: "overwrite",
+      format: "mjs",
+      provider: "instabox",
+      preset: "checks",
+      run: false,
+      log: () => {},
+    });
+    expect(mjsRes.configPath).toBe(join(tsRepo, "agenthaul.config.mjs"));
+    expect(existsSync(tsCfg)).toBe(false);
+    expect(discoverConfig(tsRepo)).toBe(join(tsRepo, "agenthaul.config.mjs"));
+  });
+
+  test("init --mode keep --run respects config.sync.exclude during smoke run", async () => {
+    const fakeHome = tempDir("agenthaul-sync-keep-");
+    const repo = gitRepo(
+      { "README.md": "hi\n" },
+      { "private/secret.txt": "skip-me\n" },
+    );
+    const cfgContent = `
+import { spawnSync } from "node:child_process";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+const home = ${JSON.stringify(fakeHome)};
+const provider = {
+  name: "fake-sync",
+  maxExecMs: 60000,
+  async create() { return "m1"; },
+  async lookup() { return { id: "m1", state: "running" }; },
+  async wake() {},
+  async exec(_id, script) {
+    const r = spawnSync("bash", ["-c", script], { env: { ...process.env, HOME: home }, cwd: home });
+    return { code: r.status ?? 1, stdout: r.stdout.toString(), stderr: r.stderr.toString(), timedOut: false };
+  },
+  async write(_id, path, data) {
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, data);
+  },
+  async read(_id, path) { return readFileSync(path); },
+  async destroy() {},
+};
+export default {
+  check: { machine: { provider, lifetimeMinutes: 5 }, steps: { ok: "true" } },
+  sync: { exclude: ["private/**"] },
+};
+`;
+    writeFileSync(join(repo, "agenthaul.config.mjs"), cfgContent);
+
+    const res = await runInit({
+      cwd: repo,
+      env: {},
+      nonInteractive: true,
+      mode: "keep",
+      run: true,
+      log: () => {},
+    });
+
+    expect(res.status).toBe("kept");
+    expect(res.firstRun.status).toBe("ok");
+    // Verify the excluded file was never extracted into the remote workspace.
+    const checkExcluded = spawnSync("find", [fakeHome, "-name", "secret.txt"]);
+    expect(checkExcluded.stdout.toString("utf8").trim()).toBe("");
+    const checkReadme = spawnSync("find", [fakeHome, "-name", "README.md"]);
+    expect(checkReadme.stdout.toString("utf8").trim()).not.toBe("");
   });
 
   test("overwrite (--force) replaces existing config and non-interactive re-run requires --mode", async () => {

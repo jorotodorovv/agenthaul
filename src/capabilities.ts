@@ -74,6 +74,11 @@ export function validateGpuOption(
 
 const LINUX_RUNNER_RE = /^(ubuntu-|linux)/i;
 
+/** True when a CI runner machine label targets Linux rather than macOS. */
+export function isLinuxRunnerMachine(machine: string): boolean {
+  return LINUX_RUNNER_RE.test(machine);
+}
+
 /** Cross-check config bindings against provider and runner capability metadata before boot. */
 export function validateConfigCapabilities(config: AgenthaulConfig): {
   errors: CapabilityDiagnostic[];
@@ -92,7 +97,7 @@ export function validateConfigCapabilities(config: AgenthaulConfig): {
     const caps = getProviderCapabilities(provider);
     const knownOrExplicit = provider.capabilities !== undefined || provider.name in PROVIDER_CAPABILITIES;
 
-    if (isPersistent(spec)) {
+    if (isPersistent(spec) && spec.persistent) {
       add({
         level: "error",
         path: "phone.machine",
@@ -134,14 +139,14 @@ export function validateConfigCapabilities(config: AgenthaulConfig): {
   ];
 
   for (const [section, spec] of persistentSections) {
-    if (!spec || !isPersistent(spec)) continue;
+    if (!spec || !isPersistent(spec) || !spec.persistent) continue;
     const provider = spec.provider;
     const caps = getProviderCapabilities(provider);
     const knownOrExplicit = provider.capabilities !== undefined || provider.name in PROVIDER_CAPABILITIES;
 
     if (caps.persistent === false) {
       add({
-        level: "error",
+        level: "warning",
         path: `${section}.machine.persistent`,
         message: `Provider "${provider.name}" does not support persistent machines (terminated sandboxes cannot be restarted).`,
         suggestion: "Use an ephemeral machine spec (omit `persistent`) and mount Modal Volumes for persistent caches, or use Instabox, Codespaces, or SSH.",
@@ -165,7 +170,7 @@ export function validateConfigCapabilities(config: AgenthaulConfig): {
     });
   }
 
-  if (config.ios?.machine && LINUX_RUNNER_RE.test(config.ios.machine)) {
+  if (config.ios?.machine && isLinuxRunnerMachine(config.ios.machine)) {
     const hasSimulatorOptions = Boolean(
       config.ios.device ||
         config.ios.expoGo ||
@@ -175,9 +180,8 @@ export function validateConfigCapabilities(config: AgenthaulConfig): {
         config.ios.maestro,
     );
     if (hasSimulatorOptions) {
-      const hasChecks = Boolean(config.ios.checks && Object.keys(config.ios.checks).length > 0);
       add({
-        level: hasChecks ? "warning" : "error",
+        level: "warning",
         path: "ios.machine",
         message: `iOS Simulator requires a macOS runner, not "${config.ios.machine}".`,
         suggestion: "Use \"macos-latest\" (GitHub Actions) or \"mac_mini_m2\" (Codemagic), and pass --machine ubuntu-latest or linux_x2 only for `agenthaul ios check`.",

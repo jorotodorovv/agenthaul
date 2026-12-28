@@ -1,5 +1,6 @@
-import { existsSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { randomUUID } from "node:crypto";
+import { copyFileSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, extname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { z } from "zod";
 import { validateConfigCapabilities } from "./capabilities.js";
@@ -416,17 +417,66 @@ export function validateConfig(
 export async function loadConfigFile(
   file: string,
   root: string,
-  options?: { fresh?: boolean; silent?: boolean },
+  options?: { fresh?: boolean; silent?: boolean; sourceName?: string },
 ): Promise<AgenthaulConfig> {
-  const url = pathToFileURL(file);
+  const sourceName = options?.sourceName ?? file;
+  let importTarget = file;
+  let tempFile: string | undefined;
+  let queryFallback = false;
+
   if (options?.fresh) {
-    url.searchParams.set("t", `${Date.now()}-${Math.random().toString(36).slice(2)}`);
+    const candidate = join(dirname(file), `.agenthaul-fresh-${randomUUID()}${extname(file) || ".mjs"}`);
+    try {
+      copyFileSync(file, candidate);
+      importTarget = candidate;
+      tempFile = candidate;
+    } catch (error) {
+      const code = (error as { code?: unknown } | null)?.code;
+      if (code === "EACCES" || code === "EROFS") {
+        queryFallback = true;
+      } else {
+        throw error;
+      }
+    }
   }
-  const mod = (await import(url.href)) as { default?: unknown };
-  if (!mod.default) throw new Error(`${file} has no default export (use \`export default defineConfig({...})\`).`);
-  return validateConfig(await resolveSdk(mod.default, root), file, {
-    ...(options?.silent !== undefined ? { silent: options.silent } : {}),
-  });
+
+  try {
+    const url = pathToFileURL(importTarget);
+    if (queryFallback) {
+      url.searchParams.set("t", `${Date.now()}-${Math.random().toString(36).slice(2)}`);
+    }
+    const mod = (await import(url.href)) as { default?: unknown };
+    if (!mod.default) throw new Error(`${sourceName} has no default export (use \`export default defineConfig({...})\`).`);
+    return validateConfig(await resolveSdk(mod.default, root), sourceName, {
+      ...(options?.silent !== undefined ? { silent: options.silent } : {}),
+    });
+  } finally {
+    if (tempFile) {
+      rmSync(tempFile, { force: true });
+    }
+  }
+}
+
+/** Validate proposed config source text using a sibling temp file before modifying `targetFile`. */
+export async function validateConfigSource(
+  content: string,
+  targetFile: string,
+  root: string,
+  options?: { silent?: boolean },
+): Promise<AgenthaulConfig> {
+  const dir = dirname(targetFile);
+  if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+  const tempFile = join(dir, `.agenthaul-validate-${randomUUID()}${extname(targetFile) || ".mjs"}`);
+  writeFileSync(tempFile, content);
+  try {
+    return await loadConfigFile(tempFile, root, {
+      fresh: true,
+      sourceName: targetFile,
+      ...(options?.silent !== undefined ? { silent: options.silent } : {}),
+    });
+  } finally {
+    rmSync(tempFile, { force: true });
+  }
 }
 
 /** Load the config: --config path, otherwise use the conventional project locations. */

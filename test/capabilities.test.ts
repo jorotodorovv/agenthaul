@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import {
   getProviderCapabilities,
   PROVIDER_CAPABILITIES,
@@ -6,11 +8,12 @@ import {
   validateConfigCapabilities,
   validateGpuOption,
 } from "../src/capabilities.js";
-import { validateConfig } from "../src/config.js";
+import { makeCtx, validateConfig } from "../src/config.js";
 import type { Provider } from "../src/core/provider.js";
+import { iosRun } from "../src/presets/ios.js";
 import { resolveSdk } from "../src/resolve-sdk.js";
 import * as sdk from "../src/sdk.js";
-import { fakePhoneProvider, localProvider, tempDir } from "./helpers.js";
+import { fakePhoneProvider, gitRepo, localProvider, tempDir } from "./helpers.js";
 
 function namedProvider(name: string, overrides: Partial<Provider> = {}): Provider {
   const base = localProvider(tempDir());
@@ -142,7 +145,7 @@ describe("validateConfigCapabilities", () => {
     ).toThrow(/does not support named machine snapshots/);
   });
 
-  test("rejects persistent machine on phone and on modal", () => {
+  test("rejects persistent machine on phone and warns on modal persistent references", () => {
     const freestyle = namedProvider("freestyle");
     expect(() =>
       validateConfig(
@@ -153,13 +156,12 @@ describe("validateConfigCapabilities", () => {
     ).toThrow(/ephemeral machine spec/);
 
     const modal = namedProvider("modal");
-    expect(() =>
-      validateConfig(
-        { check: { machine: { provider: modal, persistent: { name: "box" } }, steps: { t: "true" } } },
-        "test.ts",
-        { silent: true },
-      ),
-    ).toThrow(/does not support persistent machines/);
+    const res = validateConfigCapabilities({
+      check: { machine: { provider: modal, persistent: { name: "running-sb" } }, steps: { t: "true" } },
+    });
+    expect(res.errors).toEqual([]);
+    expect(res.warnings).toHaveLength(1);
+    expect(res.warnings[0]?.message).toContain("does not support persistent machines");
   });
 
   test("warns on persistent machine on freestyle (paid plans only)", () => {
@@ -172,24 +174,40 @@ describe("validateConfigCapabilities", () => {
     expect(res.warnings[0]?.message).toContain("paid plans");
   });
 
-  test("checks Linux ios.machine against simulator options", () => {
-    const runner = fakeRunner("github-actions");
-    // Simulator-only on Linux -> error.
-    expect(() =>
-      validateConfig(
-        { ios: { runner, machine: "ubuntu-latest", device: "iPhone 16" } },
-        "test.ts",
-        { silent: true },
-      ),
-    ).toThrow(/iOS Simulator requires a macOS runner/);
+  test("warns on Linux ios.machine at config load and enforces effective machine in iosRun", async () => {
+    const triggered: Array<{ machine?: string | undefined }> = [];
+    const runner = {
+      ...fakeRunner("github-actions"),
+      async trigger(input: { machine?: string }) {
+        triggered.push({ machine: input.machine });
+        return { id: "r1" };
+      },
+    };
+    const root = gitRepo({ "README.md": "hi\n" });
+    const ctx = makeCtx(root);
 
-    // Simulator + checks on Linux -> warning only.
-    const mixed = validateConfigCapabilities({
-      ios: { runner, machine: "linux_x2", device: "iPhone 16", checks: { test: "bun test" } },
+    // Simulator-only on Linux warns at config load so --machine macos-latest overrides still work.
+    const simOnly = validateConfigCapabilities({
+      ios: { runner, machine: "ubuntu-latest", device: "iPhone 16" },
     });
-    expect(mixed.errors).toEqual([]);
-    expect(mixed.warnings).toHaveLength(1);
-    expect(mixed.warnings[0]?.path).toBe("ios.machine");
+    expect(simOnly.errors).toEqual([]);
+    expect(simOnly.warnings).toHaveLength(1);
+    expect(simOnly.warnings[0]?.path).toBe("ios.machine");
+
+    // iosRun rejects effective Linux machine before triggering CI.
+    await expect(
+      iosRun({ runner, machine: "ubuntu-latest", device: "iPhone 16" }, ctx, { ref: "main", pollMs: 1 }),
+    ).rejects.toThrow(/iOS Simulator requires a macOS runner/);
+    expect(triggered).toHaveLength(0);
+
+    // Explicit macOS override succeeds.
+    const ok = await iosRun(
+      { runner, machine: "ubuntu-latest", device: "iPhone 16" },
+      ctx,
+      { ref: "main", machine: "macos-latest", pollMs: 1 },
+    );
+    expect(ok.ok).toBe(true);
+    expect(triggered).toEqual([{ machine: "macos-latest" }]);
 
     // Checks-only on Linux -> clean.
     const checksOnly = validateConfigCapabilities({
@@ -197,6 +215,40 @@ describe("validateConfigCapabilities", () => {
     });
     expect(checksOnly.errors).toEqual([]);
     expect(checksOnly.warnings).toEqual([]);
+  });
+
+  test("resolveSdk preserves exported GH_TOKEN precedence over .env.local GITHUB_TOKEN", async () => {
+    const root = gitRepo({ "README.md": "hi\n" });
+    writeFileSync(join(root, ".env.local"), "GITHUB_TOKEN=dotenv-gh-token\n");
+    const prevGh = process.env.GH_TOKEN;
+    const prevGithub = process.env.GITHUB_TOKEN;
+    delete process.env.GITHUB_TOKEN;
+    process.env.GH_TOKEN = "exported-gh-token";
+    const originalFetch = globalThis.fetch;
+    let seenAuth = "";
+    globalThis.fetch = (async (_url: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      seenAuth = new Headers(init?.headers).get("authorization") ?? "";
+      return new Response(JSON.stringify({ workflow_runs: [] }), { status: 200 });
+    }) as typeof fetch;
+    try {
+      const resolved = (await resolveSdk(
+        sdk.defineConfig({
+          ios: {
+            runner: sdk.githubActions({ repo: "acme/app" }),
+            checks: { test: "true" },
+          },
+        }),
+        root,
+      )) as { ios: { runner: { status: (id: string) => Promise<unknown> } } };
+      await resolved.ios.runner.status("123").catch(() => undefined);
+      expect(seenAuth).toBe("Bearer exported-gh-token");
+    } finally {
+      globalThis.fetch = originalFetch;
+      if (prevGh === undefined) delete process.env.GH_TOKEN;
+      else process.env.GH_TOKEN = prevGh;
+      if (prevGithub === undefined) delete process.env.GITHUB_TOKEN;
+      else process.env.GITHUB_TOKEN = prevGithub;
+    }
   });
 
   test("validateGpuOption and resolveSdk reject gpu on non-GPU providers", async () => {

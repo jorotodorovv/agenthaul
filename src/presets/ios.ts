@@ -4,6 +4,7 @@ import { observer } from "../core/telemetry.js";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import type { Ctx, IosConfig } from "../config.js";
+import { isLinuxRunnerMachine } from "../capabilities.js";
 import { log, seconds } from "../core/log.js";
 import {
   extractArtifact,
@@ -36,6 +37,7 @@ export interface IosRunOptions {
   timeoutMinutes?: number;
   /** Poll interval in milliseconds. */
   pollMs?: number;
+  signal?: AbortSignal;
   sync?: SyncOptions;
 }
 
@@ -50,6 +52,7 @@ export interface IosExecOptions {
   timeoutMinutes?: number;
   pollMs?: number;
   env?: Record<string, string>;
+  signal?: AbortSignal;
   sync?: SyncOptions;
 }
 
@@ -104,10 +107,14 @@ async function runBatchWorkflow(
     timeoutMinutes: number;
     onTriggered?: (runner: string, id: string) => void;
     pollMs?: number;
+    signal?: AbortSignal;
     sync?: SyncOptions;
   },
 ): Promise<IosBatchResult> {
   const run = observer.getStore();
+  const signals = [run?.signal, options.signal].filter((s): s is AbortSignal => s !== undefined);
+  const effectiveSignal = signals.length === 0 ? undefined : signals.length === 1 ? signals[0] : AbortSignal.any(signals);
+  effectiveSignal?.throwIfAborted();
   run?.admit(runner.name);
   const started = Date.now();
   const outDir = resolve(options.out);
@@ -120,7 +127,7 @@ async function runBatchWorkflow(
       ...(options.sync !== undefined ? { sync: options.sync } : {}),
     },
     async (ref) => {
-      run?.signal.throwIfAborted();
+      effectiveSignal?.throwIfAborted();
       const triggeredAt = new Date();
       const triggered = await runner.trigger({
         ref,
@@ -147,7 +154,7 @@ async function runBatchWorkflow(
       options.onTriggered?.(runner.name, triggered.id);
       run?.machine(runner.name, triggered.id, false);
       const final = await waitForRun(runner, triggered.id, {
-        ...(run && { signal: run.signal, handleSignals: false, confirmCancellation: true }),
+        ...(effectiveSignal ? { signal: effectiveSignal, handleSignals: false, confirmCancellation: true } : {}),
         timeoutMs: options.timeoutMinutes * 60_000,
         ...(options.pollMs !== undefined ? { pollMs: options.pollMs } : {}),
       });
@@ -209,6 +216,12 @@ async function runBatchWorkflow(
 
 /** Boot an iOS Simulator on a batch CI runner, run app/Expo Go + Maestro, and download screenshots/reports. */
 export async function iosRun(config: IosConfig, ctx: Ctx, options: IosRunOptions = {}): Promise<IosBatchResult> {
+  const effectiveMachine = options.machine ?? config.machine;
+  if (effectiveMachine && isLinuxRunnerMachine(effectiveMachine)) {
+    throw new Error(
+      `iOS Simulator requires a macOS runner, not "${effectiveMachine}". Use "macos-latest" (GitHub Actions) or "mac_mini_m2" (Codemagic), or pass --machine <macos-label>.`,
+    );
+  }
   const runner = pickRunner(config, options.runner);
   const workflow = options.workflow ?? config.workflow ?? runner.defaultWorkflow ?? "agenthaul-ios";
   const env = collectForwardedEnv(config, ctx);
@@ -235,11 +248,12 @@ export async function iosRun(config: IosConfig, ctx: Ctx, options: IosRunOptions
 
   return runBatchWorkflow(runner, workflow, env, ctx, {
     ...(options.ref !== undefined ? { ref: options.ref } : {}),
-    ...(options.machine ?? config.machine ? { machine: options.machine ?? config.machine } : {}),
+    ...(effectiveMachine ? { machine: effectiveMachine } : {}),
     out: options.out ?? "agenthaul-ios-artifacts",
     ...(options.onTriggered && { onTriggered: options.onTriggered }),
     timeoutMinutes: options.timeoutMinutes ?? config.timeoutMinutes ?? 45,
     ...(options.pollMs !== undefined ? { pollMs: options.pollMs } : {}),
+    ...(options.signal !== undefined ? { signal: options.signal } : {}),
     ...(options.sync !== undefined ? { sync: options.sync } : {}),
   });
 }
@@ -277,6 +291,7 @@ export async function iosExec(config: IosConfig, ctx: Ctx, options: IosExecOptio
     out: options.out ?? "agenthaul-ios-artifacts",
     timeoutMinutes: options.timeoutMinutes ?? config.timeoutMinutes ?? 45,
     ...(options.pollMs !== undefined ? { pollMs: options.pollMs } : {}),
+    ...(options.signal !== undefined ? { signal: options.signal } : {}),
     ...(options.sync !== undefined ? { sync: options.sync } : {}),
   });
 }

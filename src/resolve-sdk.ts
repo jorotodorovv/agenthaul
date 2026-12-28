@@ -86,7 +86,12 @@ function runner(spec: SDK.Runner, root?: string) {
   const env = (name: string) => (root ? localEnv(name, root) : undefined);
   switch (spec.kind) {
     case "github-actions": {
-      const token = spec.options.token ?? env("GITHUB_TOKEN") ?? env("GH_TOKEN");
+      const token =
+        spec.options.token ??
+        (process.env.GITHUB_TOKEN || undefined) ??
+        (process.env.GH_TOKEN || undefined) ??
+        env("GITHUB_TOKEN") ??
+        env("GH_TOKEN");
       return githubActions({ ...spec.options, ...(token !== undefined ? { token } : {}) });
     }
     case "codemagic": {

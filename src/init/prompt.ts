@@ -8,6 +8,7 @@ class InitCancelledError extends Error {
 export interface PromptIO {
   input: NodeJS.ReadableStream;
   output: NodeJS.WritableStream;
+  signal?: AbortSignal;
 }
 
 interface SelectChoice<T extends string> {
@@ -46,7 +47,7 @@ interface TtyReadable extends NodeJS.ReadableStream {
 
 /** Zero-dependency interactive prompter writing to stderr by default (keeping stdout clean for results). */
 export function createPrompter(io: PromptIO = { input: process.stdin, output: process.stderr }): Prompter {
-  const { input, output } = io;
+  const { input, output, signal } = io;
   let buffer = "";
   let ended = false;
   let closed = false;
@@ -56,6 +57,10 @@ export function createPrompter(io: PromptIO = { input: process.stdin, output: pr
     const fn = waiter;
     waiter = undefined;
     fn?.();
+  };
+
+  const onAbort = () => {
+    wake();
   };
 
   const onData = (chunk: Buffer | string) => {
@@ -68,6 +73,7 @@ export function createPrompter(io: PromptIO = { input: process.stdin, output: pr
     wake();
   };
 
+  signal?.addEventListener("abort", onAbort, { once: true });
   input.on("data", onData);
   input.on("end", onEnd);
   input.on("close", onEnd);
@@ -76,7 +82,7 @@ export function createPrompter(io: PromptIO = { input: process.stdin, output: pr
   }
 
   const waitForData = async (): Promise<void> => {
-    if (ended || closed) return;
+    if (ended || closed || signal?.aborted) return;
     await new Promise<void>((resolve) => {
       waiter = resolve;
     });
@@ -84,6 +90,7 @@ export function createPrompter(io: PromptIO = { input: process.stdin, output: pr
 
   const readLine = async (): Promise<string> => {
     for (;;) {
+      if (signal?.aborted) throw new InitCancelledError();
       const nl = buffer.search(/\r?\n/);
       if (nl >= 0) {
         const line = buffer.slice(0, nl);
@@ -104,6 +111,7 @@ export function createPrompter(io: PromptIO = { input: process.stdin, output: pr
   };
 
   const readMaskedLine = async (): Promise<string> => {
+    if (signal?.aborted) throw new InitCancelledError();
     const tty = input as TtyReadable;
     if (!tty.isTTY || typeof tty.setRawMode !== "function") {
       const line = await readLine();
@@ -111,15 +119,60 @@ export function createPrompter(io: PromptIO = { input: process.stdin, output: pr
       return line;
     }
 
+    let value = "";
+    const consumeChunk = (text: string): { done: true; result: string } | { done: true; cancelled: true } | { done: false } => {
+      for (let i = 0; i < text.length; i++) {
+        const ch = text[i];
+        if (ch === undefined) continue;
+        const code = ch.charCodeAt(0);
+        if (ch === "\x03") {
+          output.write("^C\n");
+          return { done: true, cancelled: true };
+        }
+        if (ch === "\r" || ch === "\n") {
+          if (ch === "\r" && text[i + 1] === "\n") i++;
+          const remainder = text.slice(i + 1);
+          if (remainder) buffer = remainder + buffer;
+          output.write("\n");
+          return { done: true, result: value };
+        }
+        if (ch === "\x7f" || ch === "\b") {
+          if (value.length > 0) {
+            value = value.slice(0, -1);
+            output.write("\b \b");
+          }
+          continue;
+        }
+        if (code < 32) continue;
+        value += ch;
+        output.write("*");
+      }
+      return { done: false };
+    };
+
+    if (buffer.length > 0) {
+      const pending = buffer;
+      buffer = "";
+      const outcome = consumeChunk(pending);
+      if (outcome.done) {
+        if ("cancelled" in outcome) throw new InitCancelledError();
+        return outcome.result;
+      }
+    }
+
     input.off("data", onData);
     tty.setRawMode(true);
-    let value = "";
     try {
       return await new Promise<string>((resolve, reject) => {
         const cleanup = () => {
           input.off("data", onRaw);
           input.off("end", onRawEnd);
           input.off("close", onRawEnd);
+          signal?.removeEventListener("abort", onRawAbort);
+        };
+        const onRawAbort = () => {
+          cleanup();
+          reject(new InitCancelledError());
         };
         const onRawEnd = () => {
           cleanup();
@@ -127,37 +180,14 @@ export function createPrompter(io: PromptIO = { input: process.stdin, output: pr
         };
         const onRaw = (chunk: Buffer | string) => {
           const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
-          for (let i = 0; i < text.length; i++) {
-            const ch = text[i];
-            if (ch === undefined) continue;
-            const code = ch.charCodeAt(0);
-            if (ch === "\x03") {
-              cleanup();
-              output.write("^C\n");
-              reject(new InitCancelledError());
-              return;
-            }
-            if (ch === "\r" || ch === "\n") {
-              if (ch === "\r" && text[i + 1] === "\n") i++;
-              const remainder = text.slice(i + 1);
-              if (remainder) buffer = remainder + buffer;
-              cleanup();
-              output.write("\n");
-              resolve(value);
-              return;
-            }
-            if (ch === "\x7f" || ch === "\b") {
-              if (value.length > 0) {
-                value = value.slice(0, -1);
-                output.write("\b \b");
-              }
-              continue;
-            }
-            if (code < 32) continue;
-            value += ch;
-            output.write("*");
+          const outcome = consumeChunk(text);
+          if (outcome.done) {
+            cleanup();
+            if ("cancelled" in outcome) reject(new InitCancelledError());
+            else resolve(outcome.result);
           }
         };
+        signal?.addEventListener("abort", onRawAbort, { once: true });
         input.on("data", onRaw);
         input.on("end", onRawEnd);
         input.on("close", onRawEnd);
@@ -254,6 +284,7 @@ export function createPrompter(io: PromptIO = { input: process.stdin, output: pr
 
     close(): void {
       closed = true;
+      signal?.removeEventListener("abort", onAbort);
       input.off("data", onData);
       input.off("end", onEnd);
       input.off("close", onEnd);

@@ -27,12 +27,22 @@ description: "Configure a check machine and a phone, then run your first remote 
     INSTABOX_API_KEY=... npx agenthaul init --non-interactive --provider instabox --preset t3os --write-env
     ```
   </Step>
-  <Step title="Run a check">
-    ```sh
-    bunx agenthaul check typecheck test
+  <Step title="Run the next command printed by init">
+    `init` prints the command that matches the provider and preset you chose (for example `phone up`, `ios check`, or `check`). For a `check` config:
+
+    <CodeGroup>
+
+    ```sh npx
+    npx agenthaul check
     ```
 
-    This uploads the tree (tracked and untracked files, nothing gitignored, never `.env*` or keys), runs `setup`, then each step. It prints one line per step and the failing log's tail, and exits non-zero when any step fails.
+    ```sh bunx
+    bunx agenthaul check
+    ```
+
+    </CodeGroup>
+
+    This uploads the tree (tracked and untracked files, nothing gitignored, never `.env*` or keys), runs `setup`, then each configured step. It prints one line per step and the failing log's tail, and exits non-zero when any step fails.
   </Step>
 </Steps>
 

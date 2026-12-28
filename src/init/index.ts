@@ -1,8 +1,9 @@
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { PROVIDER_CAPABILITIES, validateConfigCapabilities, validateGpuOption } from "../capabilities.js";
-import { discoverConfig, loadConfigFile, makeCtx, type AgenthaulConfig, type Ctx } from "../config.js";
+import { discoverConfig, loadConfigFile, makeCtx, validateConfigSource, type AgenthaulConfig, type Ctx } from "../config.js";
+import { raceAbort, raceResource } from "../core/abort.js";
 import { localEnv } from "../core/env.js";
 import { errorMessage } from "../core/json.js";
 import { log as defaultLog } from "../core/log.js";
@@ -66,6 +67,8 @@ export interface InitOptions {
   run?: boolean;
   /** Disable automatic `.gitignore` entry addition. */
   noGitignore?: boolean;
+  /** Abort signal forwarded to prompts and first-run smoke checks for clean Ctrl-C cleanup. */
+  signal?: AbortSignal;
   log?: (message: string) => void;
   /** Injectable `gh auth status` checker for tests. */
   checkGhAuth?: () => boolean;
@@ -199,7 +202,10 @@ async function performFirstRun(
   section: ConfigSection,
   meta: { isGitRepo: boolean; scaffoldedWorkflows: string[] },
   writeLog: (message: string) => void = defaultLog,
+  signal?: AbortSignal,
 ): Promise<InitFirstRunResult> {
+  signal?.throwIfAborted();
+
   if (section === "ios") {
     if (meta.scaffoldedWorkflows.length > 0) {
       return {
@@ -209,7 +215,10 @@ async function performFirstRun(
     }
     if (!config.ios) return { status: "skipped", summary: "No iOS section configured." };
     const firstStep = Object.keys(config.ios.checks ?? {})[0];
-    const r = await iosCheck(config.ios, ctx, firstStep ? [firstStep] : []);
+    const r = await iosCheck(config.ios, ctx, firstStep ? [firstStep] : [], {
+      ...(config.sync !== undefined ? { sync: config.sync } : {}),
+      ...(signal !== undefined ? { signal } : {}),
+    });
     return r.ok
       ? { status: "ok", summary: "iOS runner check completed successfully." }
       : { status: "failed", summary: "iOS runner check failed.", error: "iOS runner check exited non-zero." };
@@ -217,9 +226,13 @@ async function performFirstRun(
 
   if (section === "phone") {
     if (!config.phone) return { status: "skipped", summary: "No phone section configured." };
-    const machine = await acquire(config.phone.machine, "init-probe");
+    const machine = await raceResource(
+      acquire(config.phone.machine, "init-probe"),
+      signal,
+      (m) => (m.owned ? m.destroy().catch(() => undefined) : m.close()),
+    );
     try {
-      const caps = await probe(machine);
+      const caps = await raceAbort(probe(machine), signal);
       if (caps.kvm === "absent") {
         return {
           status: "failed",
@@ -232,13 +245,13 @@ async function performFirstRun(
         summary: `Probed ${machine.provider.name} (${machine.id}): kvm=${caps.kvm}, ${caps.cpus} vCPU, ${caps.memMiB} MiB RAM, ${caps.diskFreeGiB} GiB free.`,
       };
     } finally {
-      await (machine.owned ? machine.destroy() : machine.close());
+      await (machine.owned ? machine.destroy().catch(() => undefined) : machine.close());
     }
   }
 
   if (section === "workspace") {
     if (!config.workspace) return { status: "skipped", summary: "No workspace section configured." };
-    const info = await workspace(config.workspace, "status");
+    const info = await workspace(config.workspace, "status", signal);
     return { status: "ok", summary: `Workspace ${info.id} is ${info.state}.` };
   }
 
@@ -249,6 +262,8 @@ async function performFirstRun(
     const code = await runRemote(spec, ctx, {
       command: "echo 'agenthaul ready' && uname -srm",
       timeoutMinutes: 5,
+      ...(config.sync !== undefined ? { sync: config.sync } : {}),
+      ...(signal !== undefined ? { signal } : {}),
       onLine: (line) => writeLog(line),
     });
     return code === 0
@@ -256,12 +271,16 @@ async function performFirstRun(
       : { status: "failed", summary: `First remote run failed on ${spec.provider.name} (exit ${code}).`, error: `Remote command exited ${code}.` };
   }
 
-  const machine = await acquire(spec, "init-smoke");
+  const machine = await raceResource(
+    acquire(spec, "init-smoke"),
+    signal,
+    (m) => (m.owned ? m.destroy().catch(() => undefined) : m.close()),
+  );
   try {
-    const out = (await machine.must("echo 'agenthaul ready' && uname -srm")).trim();
+    const out = (await raceAbort(machine.must("echo 'agenthaul ready' && uname -srm"), signal)).trim();
     return { status: "ok", summary: `First remote run succeeded on ${machine.provider.name}: ${out}` };
   } finally {
-    await (machine.owned ? machine.destroy() : machine.close());
+    await (machine.owned ? machine.destroy().catch(() => undefined) : machine.close());
   }
 }
 
@@ -358,6 +377,11 @@ export async function runInit(options: InitOptions = {}): Promise<InitResult> {
   const detectedRoot = git(cwd, ["rev-parse", "--show-toplevel"], { allowFail: true }).trim();
   const isGitRepo = Boolean(detectedRoot);
   const root = detectedRoot || cwd;
+  if (resolve(root, envFileRel) !== resolve(root, ".env.local")) {
+    throw new Error(
+      `Custom --env-file "${envFileRel}" is not supported because agenthaul reads credentials from environment variables and .env.local. Omit --env-file or pass ".env.local".`,
+    );
+  }
   if (!isGitRepo) {
     const msg = `${cwd} is not inside a git repository. \`agenthaul check\` and \`run\` require git (\`git init\`).`;
     warnings.push(msg);
@@ -371,12 +395,16 @@ export async function runInit(options: InitOptions = {}): Promise<InitResult> {
     options.interactive ??
     (!options.nonInteractive && !options.yes && Boolean((input as { isTTY?: boolean }).isTTY));
 
-  const prompter = interactive ? createPrompter({ input, output }) : undefined;
+  const prompter = interactive
+    ? createPrompter({ input, output, ...(options.signal !== undefined ? { signal: options.signal } : {}) })
+    : undefined;
   const existingConfigPath = options.configPath ? resolve(cwd, options.configPath) : discoverConfig(root);
   const hasExisting = Boolean(existingConfigPath && existsSync(existingConfigPath));
   const checkGhAuth = options.checkGhAuth ?? defaultCheckGhAuth;
   const hasModalProfile = options.hasModalProfile ?? defaultHasModalProfile;
-  const execFirstRun = options.firstRun ?? ((cfg, ctx, section, meta) => performFirstRun(cfg, ctx, section, meta, writeLog));
+  const execFirstRun =
+    options.firstRun ??
+    ((cfg, ctx, section, meta) => performFirstRun(cfg, ctx, section, meta, writeLog, options.signal));
 
   const warn = (message: string) => {
     warnings.push(message);
@@ -516,16 +544,7 @@ export async function runInit(options: InitOptions = {}): Promise<InitResult> {
       ...(explicitSection !== undefined ? { section: explicitSection } : {}),
     });
 
-    const { section, extraSections } = resolveTargetSection(
-      entry,
-      preset,
-      mode,
-      existingSections,
-      explicitSection,
-      Boolean(options.machine),
-    );
-
-    // 3. Gather provider-specific non-secret settings.
+    // 3. Gather provider-specific non-secret settings before finalizing target sections.
     let sshConfig: InitSelection["ssh"];
     if (entry.id === "ssh") {
       const rawHost = options.host ?? env.AGENTHAUL_INIT_SSH_HOST;
@@ -593,6 +612,21 @@ export async function runInit(options: InitOptions = {}): Promise<InitResult> {
       gpu = await prompter.text("Modal GPU type", { defaultValue: "T4" });
     }
 
+    precheckCapabilities(entry, preset, {
+      ...(gpu !== undefined ? { gpu } : {}),
+      ...(machineName !== undefined ? { machine: machineName } : {}),
+      ...(explicitSection !== undefined ? { section: explicitSection } : {}),
+    });
+
+    const { section, extraSections } = resolveTargetSection(
+      entry,
+      preset,
+      mode,
+      existingSections,
+      explicitSection,
+      Boolean(machineName),
+    );
+
     // 4. Prompt / validate required credentials for this provider ONLY.
     const envToWrite: Record<string, string> = {};
     const modalHasProfile = entry.id === "modal" && hasModalProfile();
@@ -654,16 +688,17 @@ export async function runInit(options: InitOptions = {}): Promise<InitResult> {
       warn("No GITHUB_TOKEN/GH_TOKEN found and `gh auth status` failed. Run `gh auth login` or set GITHUB_TOKEN before running workflows.");
     }
 
-    // Persist newly entered / --write-env keys with 0600 permissions and protect .gitignore.
+    // Check and establish .gitignore protection BEFORE persisting any credentials.
     let envFileWritten: string | undefined;
     let envKeysWritten: string[] = [];
     let gitignore: GitignoreResult | undefined;
     if (Object.keys(envToWrite).length > 0) {
-      const written = writeEnvVars(root, envToWrite, envFileRel);
-      envFileWritten = written.path;
-      envKeysWritten = written.keysWritten;
-      writeLog(`Saved ${envKeysWritten.join(", ")} to ${envFileWritten} (mode 0600; values never printed).`);
       gitignore = checkAndProtectGitignore(root, envFileRel, { autoAdd: !options.noGitignore, isGitRepo });
+      if (gitignore.tracked) {
+        throw new Error(
+          `SECURITY ERROR: ${envFileRel} is tracked by git! Remove it first with \`git rm --cached ${envFileRel}\` before storing secrets.`,
+        );
+      }
       if (gitignore.added) writeLog(`Added ${envFileRel} to ${gitignore.path}.`);
       if (gitignore.warning) warn(gitignore.warning);
     } else if (existsSync(resolve(root, envFileRel))) {
@@ -671,7 +706,7 @@ export async function runInit(options: InitOptions = {}): Promise<InitResult> {
       if (gitignore.warning) warn(gitignore.warning);
     }
 
-    // 5. Generate or extend the config file atomically (backup + rollback on validation failure).
+    // 5. Generate or extend config source from fresh disk contents and validate BEFORE writing.
     const selection: InitSelection = {
       provider: entry.id,
       preset,
@@ -697,48 +732,73 @@ export async function runInit(options: InitOptions = {}): Promise<InitResult> {
     let targetConfigPath: string;
     let nextContent: string;
     let finalImportMode: ConfigImportMode;
-    let backupContent: string | undefined;
+    let latestExistingSource: string | undefined;
 
     if (mode === "extend" && existingConfigPath) {
       targetConfigPath = existingConfigPath;
-      backupContent = existingSource;
-      const extended = extendConfigSource(existingSource, selection);
-      nextContent = extended.content;
-      finalImportMode = detectExistingImportMode(existingSource);
-    } else if (mode === "overwrite" && existingConfigPath) {
-      backupContent = readFileSync(existingConfigPath, "utf8");
-      const generated = generateConfigSource(selection);
-      targetConfigPath = options.configPath || options.format ? resolve(root, generated.filename) : existingConfigPath;
-      if (resolve(targetConfigPath) !== resolve(existingConfigPath)) {
-        backupContent = existsSync(targetConfigPath) ? readFileSync(targetConfigPath, "utf8") : undefined;
+      latestExistingSource = readFileSync(existingConfigPath, "utf8");
+      if (latestExistingSource !== existingSource) {
+        const refreshed = await loadConfigFile(existingConfigPath, root, { fresh: true, silent: true });
+        const refreshedSections = configuredSections(refreshed);
+        if (refreshedSections.includes(section)) {
+          throw new Error(
+            `Section "${section}" was added concurrently to ${existingConfigPath}. Re-run \`agenthaul init\` to review the updated config.`,
+          );
+        }
       }
+      const extended = extendConfigSource(latestExistingSource, selection);
+      nextContent = extended.content;
+      finalImportMode = detectExistingImportMode(latestExistingSource);
+    } else if (mode === "overwrite" && existingConfigPath) {
+      const generated = generateConfigSource(selection);
+      targetConfigPath = options.configPath
+        ? resolve(cwd, options.configPath)
+        : options.format
+          ? resolve(dirname(existingConfigPath), generated.filename)
+          : existingConfigPath;
       nextContent = generated.content;
       finalImportMode = generated.importMode;
     } else {
       const generated = generateConfigSource(selection);
       targetConfigPath = options.configPath ? resolve(cwd, options.configPath) : resolve(root, generated.filename);
-      backupContent = existsSync(targetConfigPath) ? readFileSync(targetConfigPath, "utf8") : undefined;
       nextContent = generated.content;
       finalImportMode = generated.importMode;
     }
 
+    // 6. Validate proposed config BEFORE modifying targetConfigPath or persisting credentials.
+    await validateConfigSource(nextContent, targetConfigPath, root, { silent: true });
+
+    if (mode === "extend" && existingConfigPath && latestExistingSource !== undefined) {
+      if (readFileSync(existingConfigPath, "utf8") !== latestExistingSource) {
+        throw new Error(
+          `Config file ${existingConfigPath} changed while setup was running. Re-run \`agenthaul init\` to avoid overwriting concurrent edits.`,
+        );
+      }
+    }
+
+    if (Object.keys(envToWrite).length > 0) {
+      const written = writeEnvVars(root, envToWrite, envFileRel);
+      envFileWritten = written.path;
+      envKeysWritten = written.keysWritten;
+      writeLog(`Saved ${envKeysWritten.join(", ")} to ${envFileWritten} (mode 0600; values never printed).`);
+    }
+
     writeFileSync(targetConfigPath, nextContent);
 
-    // 6. Validate immediately using Zod + capability metadata; roll back if invalid.
-    let loadedConfig: AgenthaulConfig;
-    try {
-      loadedConfig = await loadConfigFile(targetConfigPath, root, { fresh: true, silent: true });
-      const { warnings: capWarnings } = validateConfigCapabilities(loadedConfig);
-      for (const w of capWarnings) {
-        warn(`${w.path}: ${w.message}${w.suggestion ? ` ${w.suggestion}` : ""}`);
-      }
-    } catch (error) {
-      if (backupContent !== undefined) {
-        writeFileSync(targetConfigPath, backupContent);
-      } else {
-        rmSync(targetConfigPath, { force: true });
-      }
-      throw error;
+    if (
+      mode === "overwrite" &&
+      existingConfigPath &&
+      !options.configPath &&
+      resolve(targetConfigPath) !== resolve(existingConfigPath)
+    ) {
+      rmSync(existingConfigPath, { force: true });
+      writeLog(`Removed superseded config ${existingConfigPath}.`);
+    }
+
+    const loadedConfig = await loadConfigFile(targetConfigPath, root, { fresh: true, silent: true });
+    const { warnings: capWarnings } = validateConfigCapabilities(loadedConfig);
+    for (const w of capWarnings) {
+      warn(`${w.path}: ${w.message}${w.suggestion ? ` ${w.suggestion}` : ""}`);
     }
 
     const ctx = makeCtx(root);

@@ -3,11 +3,16 @@ import { basename, dirname, join, resolve } from "node:path";
 import { runLocal } from "../core/proc.js";
 
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const STATIC_ASSIGN_RE = /^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=/;
 
 /** Format a dotenv value safely so it round-trips through `parseEnvFile` without evaluation. */
 function formatEnvValue(value: string): string {
-  if (value === "" || /[\s#"'\r\n=]/.test(value)) {
-    const escaped = value.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\n/g, "\\n");
+  if (value === "" || /[\s#"'\r\n=\\]/.test(value)) {
+    const escaped = value
+      .replace(/\\/g, "\\\\")
+      .replace(/"/g, '\\"')
+      .replace(/\n/g, "\\n")
+      .replace(/\r/g, "\\r");
     return `"${escaped}"`;
   }
   return value;
@@ -15,6 +20,7 @@ function formatEnvValue(value: string): string {
 
 /**
  * Write or update keys in `<root>/<envFileRel>` with `0o600` permissions, preserving unrelated lines.
+ * Removes earlier duplicate assignments for updated keys so the written value is authoritative.
  * Never logs or returns secret values.
  */
 export function writeEnvVars(
@@ -32,20 +38,35 @@ export function writeEnvVars(
     }
   }
 
-  let content = existsSync(filePath) ? readFileSync(filePath, "utf8") : "";
+  const existing = existsSync(filePath) ? readFileSync(filePath, "utf8") : "";
+  const lines = existing.length === 0 ? [] : existing.split(/\r?\n/);
+  if (lines.length > 0 && existing.endsWith("\n")) {
+    lines.pop();
+  }
   const keysWritten: string[] = [];
 
   for (const [key, rawValue] of entries) {
-    const line = `${key}=${formatEnvValue(rawValue)}`;
-    const re = new RegExp(`^(?:export\\s+)?${key}\\s*=.*$`, "m");
-    if (re.test(content)) {
-      content = content.replace(re, () => line);
+    const formatted = `${key}=${formatEnvValue(rawValue)}`;
+    const matchIndices: number[] = [];
+    for (let i = 0; i < lines.length; i++) {
+      const trimmed = (lines[i] ?? "").trim();
+      const match = STATIC_ASSIGN_RE.exec(trimmed);
+      if (match?.[1] === key) matchIndices.push(i);
+    }
+    if (matchIndices.length > 0) {
+      const lastIndex = matchIndices[matchIndices.length - 1];
+      if (lastIndex !== undefined) lines[lastIndex] = formatted;
+      for (let i = matchIndices.length - 2; i >= 0; i--) {
+        const dropIndex = matchIndices[i];
+        if (dropIndex !== undefined) lines.splice(dropIndex, 1);
+      }
     } else {
-      const sep = content.length > 0 && !content.endsWith("\n") ? "\n" : "";
-      content = `${content}${sep}${line}\n`;
+      lines.push(formatted);
     }
     keysWritten.push(key);
   }
+
+  const content = lines.length > 0 ? `${lines.join("\n")}\n` : "";
 
   mkdirSync(dirname(filePath), { recursive: true });
   writeFileSync(filePath, content, { mode: 0o600 });

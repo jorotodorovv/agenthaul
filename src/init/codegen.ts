@@ -497,6 +497,55 @@ function findKeyword(source: string, pattern: RegExp, startIndex = 0): { start: 
   return undefined;
 }
 
+function matchPropertyKey(
+  source: string,
+  index: number,
+  propName: string,
+): number | undefined {
+  const ch = source[index];
+  if (ch === '"' || ch === "'") {
+    const end = skipStringOrComment(source, index);
+    if (end <= index + 2) return undefined;
+    const inner = source.slice(index + 1, end - 1);
+    if (inner !== propName) return undefined;
+    const afterKey = skipWsAndComments(source, end);
+    return source[afterKey] === ":" ? afterKey + 1 : undefined;
+  }
+  if (!isIdentChar(source[index - 1])) {
+    const slice = source.slice(index);
+    const match = new RegExp(`^${propName}(?![A-Za-z0-9_$])`).exec(slice);
+    if (match) {
+      const afterKey = skipWsAndComments(source, index + match[0].length);
+      return source[afterKey] === ":" ? afterKey + 1 : undefined;
+    }
+  }
+  return undefined;
+}
+
+function hasTopLevelProperty(
+  source: string,
+  openIndex: number,
+  closeIndex: number,
+  propName: string,
+): boolean {
+  let depth = 0;
+  for (let i = openIndex + 1; i < closeIndex; ) {
+    if (depth === 0 && matchPropertyKey(source, i, propName) !== undefined) {
+      return true;
+    }
+    const skipped = skipStringOrComment(source, i);
+    if (skipped > i) {
+      i = skipped;
+      continue;
+    }
+    const ch = source[i];
+    if (ch === "{") depth++;
+    else if (ch === "}") depth--;
+    i++;
+  }
+  return false;
+}
+
 function findTopLevelPropertyObject(
   source: string,
   openIndex: number,
@@ -505,65 +554,58 @@ function findTopLevelPropertyObject(
 ): { open: number; close: number } | undefined {
   let depth = 0;
   for (let i = openIndex + 1; i < closeIndex; ) {
+    if (depth === 0) {
+      const afterColon = matchPropertyKey(source, i, propName);
+      if (afterColon !== undefined) {
+        const valueStart = skipWsAndComments(source, afterColon);
+        if (source[valueStart] === "{") {
+          const propClose = findMatchingBrace(source, valueStart);
+          if (propClose >= 0 && propClose < closeIndex) {
+            return { open: valueStart, close: propClose };
+          }
+        }
+        return undefined;
+      }
+    }
     const skipped = skipStringOrComment(source, i);
     if (skipped > i) {
       i = skipped;
       continue;
     }
     const ch = source[i];
-    if (ch === "{") {
-      depth++;
-      i++;
-      continue;
-    }
-    if (ch === "}") {
-      depth--;
-      i++;
-      continue;
-    }
-    if (depth === 0 && !isIdentChar(source[i - 1])) {
-      const slice = source.slice(i);
-      const re = new RegExp(`^${propName}\\s*:`);
-      const match = re.exec(slice);
-      if (match) {
-        const afterColon = skipWsAndComments(source, i + match[0].length);
-        if (source[afterColon] === "{") {
-          const propClose = findMatchingBrace(source, afterColon);
-          if (propClose >= 0 && propClose < closeIndex) {
-            return { open: afterColon, close: propClose };
-          }
-        }
-      }
-    }
+    if (ch === "{") depth++;
+    else if (ch === "}") depth--;
     i++;
   }
   return undefined;
 }
 
-/** Locate the `{ ... }` span of the main config object inside an existing config file. */
+/** Locate the `{ ... }` span of the exported config object inside an existing config file. */
 function findConfigObjectSpan(source: string): { open: number; close: number } | undefined {
-  const dc = findKeyword(source, /defineConfig\s*\(/y);
-  if (dc) {
-    const open = skipWsAndComments(source, dc.end);
+  const ed = findKeyword(source, /export\s+default\b/y);
+  if (!ed) return undefined;
+
+  const afterExport = skipWsAndComments(source, ed.end);
+  const dcPattern = /defineConfig\s*\(/y;
+  dcPattern.lastIndex = afterExport;
+  const dcMatch = dcPattern.exec(source);
+  if (dcMatch && dcMatch.index === afterExport) {
+    const open = skipWsAndComments(source, dcMatch.index + dcMatch[0].length);
     if (source[open] === "{") {
       const close = findMatchingBrace(source, open);
       if (close >= 0) return { open, close };
     }
+    return undefined;
   }
 
-  const ed = findKeyword(source, /export\s+default\b/y);
-  if (ed) {
-    const open = skipWsAndComments(source, ed.end);
-    if (source[open] === "{") {
-      const close = findMatchingBrace(source, open);
-      if (close >= 0) {
-        if (/\bagenthaulSdk\b/.test(source.slice(open + 1, close))) {
-          const inner = findTopLevelPropertyObject(source, open, close, "config");
-          if (inner) return inner;
-        }
-        return { open, close };
-      }
+  if (source[afterExport] === "{") {
+    const close = findMatchingBrace(source, afterExport);
+    if (close < 0) return undefined;
+    if (hasTopLevelProperty(source, afterExport, close, "agenthaulSdk")) {
+      // Never fall back to the outer SDK wrapper object.
+      return findTopLevelPropertyObject(source, afterExport, close, "config");
     }
+    return { open: afterExport, close };
   }
 
   return undefined;
@@ -604,8 +646,14 @@ function mergeNamedImport(source: string, pkg: string, needed: readonly string[]
     .split(",")
     .map((s) => s.trim())
     .filter(Boolean);
-  const existingNames = new Set(existing.map((s) => s.replace(/^type\s+/, "").split(/\s+as\s+/)[0]?.trim() ?? s));
-  const missing = needed.filter((name) => !existingNames.has(name));
+  const existingLocalBindings = new Set<string>();
+  for (const spec of existing) {
+    if (/^type\s+/.test(spec)) continue;
+    const parts = spec.split(/\s+as\s+/);
+    const local = (parts[1] ?? parts[0] ?? "").trim();
+    if (local) existingLocalBindings.add(local);
+  }
+  const missing = needed.filter((name) => !existingLocalBindings.has(name));
   if (missing.length === 0) return { content: source, changed: true };
 
   const updated = `import { ${[...existing, ...missing].join(", ")} } from ${match[2]}${pkg}${match[2]};`;

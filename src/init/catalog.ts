@@ -378,12 +378,14 @@ export function detectRepoDefaults(root: string): RepoDefaults {
         ? "yarn install --frozen-lockfile"
         : hasNpmLock
           ? "npm ci"
-          : undefined;
+          : pkg
+            ? "npm install"
+            : undefined;
 
   const steps: Record<string, string> = {};
   for (const name of ["typecheck", "lint", "test"] as const) {
     if (typeof scripts[name] === "string" && scripts[name].trim().length > 0) {
-      steps[name] = name === "test" && hasBunLock ? "bun test" : `${runner} ${name}`;
+      steps[name] = `${runner} ${name}`;
     }
   }
   if (Object.keys(steps).length === 0) {
