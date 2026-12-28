@@ -16,6 +16,8 @@ export interface SuiteOptions {
   from?: string;
   /** Whether a destroyed machine is gone (false for static SSH hosts, which are only released). */
   destroyRemoves?: boolean;
+  /** Explicit GPU expectation for this fixture (since GPU-capable providers like Modal may run CPU-only fixtures). */
+  expectGpu?: boolean;
 }
 
 /** The same provider, but claiming a short exec cap, so Machine.sh must fall back to a detached job. */
@@ -157,8 +159,8 @@ export function providerSuite(label: string, make: () => Provider, options: Suit
       const probed = await probe(machine);
       if (declared.kvm === true) expect(probed.kvm).toBe("rw");
       if (declared.kvm === false) expect(probed.kvm).toBe("absent");
-      if (declared.gpu === true) expect(probed.gpu).toBe(true);
-      if (declared.gpu === false) expect(probed.gpu).toBe(false);
+      if (options.expectGpu !== undefined) expect(probed.gpu).toBe(options.expectGpu);
+      else if (declared.gpu === false) expect(probed.gpu).toBe(false);
       if (declared.snapshots === true) expect(provider.images).toBeDefined();
       if (declared.snapshots === false) expect(provider.images).toBeUndefined();
       if (declared.pause === "suspend") expect(typeof provider.suspend).toBe("function");

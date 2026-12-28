@@ -9,7 +9,7 @@ export interface RunnerCapabilities {
 
 export const PROVIDER_CAPABILITIES: Readonly<Record<string, ProviderCapabilities>> = {
   freestyle: { kvm: true, gpu: false, macos: false, persistent: "unknown", snapshots: true, regions: false, pause: "auto", os: "linux" },
-  instabox: { kvm: false, gpu: false, macos: "unknown", persistent: true, snapshots: true, regions: false, pause: "suspend", os: "linux" },
+  instabox: { kvm: false, gpu: false, macos: "unknown", persistent: true, snapshots: false, regions: false, pause: "suspend", os: "linux" },
   codespaces: { kvm: false, gpu: false, macos: false, persistent: true, snapshots: false, regions: true, pause: "stop", os: "linux" },
   modal: { kvm: false, gpu: true, macos: false, persistent: false, snapshots: false, regions: false, pause: "none", os: "linux" },
   ssh: { kvm: "unknown", gpu: "unknown", macos: false, persistent: true, snapshots: false, regions: false, pause: "none", os: "linux" },

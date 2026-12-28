@@ -59,7 +59,7 @@ describe("provider capability metadata", () => {
       gpu: false,
       macos: "unknown",
       persistent: true,
-      snapshots: true,
+      snapshots: false,
       regions: false,
       pause: "suspend",
       os: "linux",
@@ -331,6 +331,16 @@ describe("probe --require", () => {
     const missing = checkProbeRequirements(caps, ["systemd,docker", "tool:docker", "bogus"]);
     expect(missing.ok).toBe(false);
     expect(missing.missing.map((m) => m.requirement)).toEqual(["systemd", "docker", "tool:docker", "bogus"]);
+
+    // Trailing comma is allowed; blank/comma-only entries are rejected.
+    expect(checkProbeRequirements(caps, ["kvm,"]).ok).toBe(true);
+    expect(checkProbeRequirements(caps, [""]).ok).toBe(false);
+    expect(checkProbeRequirements(caps, [" , , "]).ok).toBe(false);
+
+    // Inherited Object.prototype properties must not match as installed tools.
+    const protoFail = checkProbeRequirements(caps, ["constructor", "__proto__", "tool:constructor"]);
+    expect(protoFail.ok).toBe(false);
+    expect(protoFail.missing.map((m) => m.requirement)).toEqual(["constructor", "__proto__", "tool:constructor"]);
 
     const presentOnlyKvm = parseProbe("kvm=present\ngpu=false\n");
     const kvmFail = checkProbeRequirements(presentOnlyKvm, ["kvm", "gpu"]);

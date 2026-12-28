@@ -149,7 +149,7 @@ Work that outlasts a provider's per-command limit (Freestyle allows 5 minutes, I
 | Provider | OS | KVM | GPU | macOS | Persistent | Snapshots | Regions | Pause |
 |---|---|---|---|---|---|---|---|---|
 | freestyle | linux | yes | no | no | host / plan | yes | no | auto |
-| instabox | linux | no | no | host / plan | yes | yes | no | suspend |
+| instabox | linux | no | no | host / plan | yes | no | no | suspend |
 | codespaces | linux | no | no | no | yes | no | yes | stop |
 | modal | linux | no | yes | no | no | no | no | none |
 | ssh | linux | host / plan | host / plan | no | yes | no | no | none |

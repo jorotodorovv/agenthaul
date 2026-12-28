@@ -68,11 +68,23 @@ export function parseProbe(text: string): Capabilities {
  * Supported tokens: `kvm`, `gpu`, `sudo`, `systemd`, or any probed tool name (e.g. `docker`, `bun`, `tool:git`).
  */
 export function checkProbeRequirements(caps: Capabilities, requirements: readonly string[]): ProbeRequirementResult {
-  const required = requirements
-    .flatMap((r) => r.split(","))
-    .map((r) => r.trim().toLowerCase())
-    .filter(Boolean);
+  const required: string[] = [];
   const missing: ProbeRequirementFailure[] = [];
+
+  for (const raw of requirements) {
+    const tokens = raw
+      .split(",")
+      .map((r) => r.trim().toLowerCase())
+      .filter(Boolean);
+    if (tokens.length === 0) {
+      missing.push({
+        requirement: raw,
+        reason: `empty capability requirement (supported: kvm, gpu, sudo, systemd, ${PROBE_TOOLS.join(", ")})`,
+      });
+      continue;
+    }
+    required.push(...tokens);
+  }
 
   for (const req of required) {
     if (req === "kvm") {
@@ -97,7 +109,7 @@ export function checkProbeRequirements(caps: Capabilities, requirements: readonl
       continue;
     }
     const toolName = req.startsWith("tool:") ? req.slice(5) : req;
-    if (toolName in caps.tools) {
+    if (Object.hasOwn(caps.tools, toolName)) {
       if (!caps.tools[toolName]) missing.push({ requirement: req, reason: `tool "${toolName}" is not installed` });
       continue;
     }
