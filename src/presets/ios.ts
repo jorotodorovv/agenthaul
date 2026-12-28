@@ -188,18 +188,16 @@ async function runBatchWorkflow(
       ...(options.machine !== undefined ? { machine: options.machine } : {}),
     });
     const sessionId = randomUUID();
-    if (run) {
-      registerActiveSession({
-        sessionId,
-        provider: runner.name,
-        machineId: triggered.id,
-        purpose: "ios",
-        mode: "ephemeral",
-        startedAt: triggeredAt.toISOString(),
-        lifetimeMinutes: options.timeoutMinutes,
-        expiresAt: new Date(triggeredAt.getTime() + options.timeoutMinutes * 60_000).toISOString(),
-      });
-    }
+    registerActiveSession({
+      sessionId,
+      provider: runner.name,
+      machineId: triggered.id,
+      purpose: "ios",
+      mode: "ephemeral",
+      startedAt: triggeredAt.toISOString(),
+      lifetimeMinutes: options.timeoutMinutes,
+      expiresAt: new Date(triggeredAt.getTime() + options.timeoutMinutes * 60_000).toISOString(),
+    });
     log(
       `Triggered ${runner.name} run ${triggered.id} on ${ref}${triggered.url ? ` (${triggered.url})` : ""}`,
     );
@@ -211,18 +209,16 @@ async function runBatchWorkflow(
       ...(options.pollMs !== undefined ? { pollMs: options.pollMs } : {}),
     });
 
-    if (run) {
-      consumeActiveSession(runner.name, triggered.id, undefined, sessionId);
-      recordUsageSession({
-        sessionId,
-        provider: runner.name,
-        machineId: triggered.id,
-        mode: "ephemeral",
-        purpose: "ios",
-        outcome: "destroyed",
-        startedAt: triggeredAt,
-      });
-    }
+    consumeActiveSession(runner.name, triggered.id, undefined, sessionId);
+    recordUsageSession({
+      sessionId,
+      provider: runner.name,
+      machineId: triggered.id,
+      mode: "ephemeral",
+      purpose: "ios",
+      outcome: "destroyed",
+      startedAt: triggeredAt,
+    });
     const files: string[] = [];
     const usedNames = new Set<string>();
     const artifacts = await runner.artifacts(triggered.id).catch((err: unknown) => {

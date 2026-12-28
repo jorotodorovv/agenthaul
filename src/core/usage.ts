@@ -167,6 +167,13 @@ export const DEFAULT_PROVIDER_BUDGETS: Readonly<Record<string, ProviderBudget>> 
     warnAt: DEFAULT_WARN_AT,
     note: "$30/mo recurring credits (~$0.063/h est. for 1 vCPU / 2 GiB)",
   },
+  codemagic: {
+    label: "Free tier",
+    limit: 500,
+    unit: "machineMinutes",
+    warnAt: DEFAULT_WARN_AT,
+    note: "500 macOS M2 build min/mo",
+  },
   instabox: {
     label: "Free tier",
     vcpus: 4,

@@ -13,6 +13,7 @@ import {
   type RunnerArtifact,
   type TriggerInput,
 } from "../src/core/runner.js";
+import { readUsageLedger, withUsageLedger } from "../src/core/usage.js";
 import { iosCheck, iosExec, iosInit, iosRun, pickRunner } from "../src/presets/ios.js";
 import { gitRepo, tempDir } from "./helpers.js";
 
@@ -317,6 +318,26 @@ describe("ios preset", () => {
     // Secret scanner blocks inline flows containing credentials.
     writeFileSync(join(repo, ".maestro/leak.yaml"), 'inputText: "ghp_123456789012345678901234567890123456"\n');
     await expect(iosRun(config, makeCtx(repo), { out: tempDir(), pollMs: 5 })).rejects.toThrow(/secret scan/i);
+  });
+
+  test("iosRun records usage outside MCP observer context", async () => {
+    const repo = gitRepo({ "package.json": "{}" });
+    const ledgerPath = join(tempDir(), "usage.db");
+    const runner = fakeRunner({ name: "codemagic" });
+
+    await withUsageLedger(ledgerPath, async () => {
+      const res = await iosRun({ runner }, makeCtx(repo), { ref: "main", out: tempDir(), pollMs: 5 });
+      expect(res.ok).toBe(true);
+    });
+
+    const { records } = readUsageLedger(ledgerPath);
+    expect(records).toHaveLength(1);
+    expect(records[0]).toMatchObject({
+      provider: "codemagic",
+      purpose: "ios",
+      outcome: "destroyed",
+      mode: "ephemeral",
+    });
   });
 });
 
