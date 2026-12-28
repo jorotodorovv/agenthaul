@@ -7,6 +7,19 @@ description: Run repo checks, any heavy command, or a cloud Android phone on a r
 
 Use the connected MCP tools or the project's CLI installation. For a global install run `agenthaul` directly. Configs live in the checkout root, `.agenthaul/`, or `tools/agenthaul/`. Global MCP mode requires the user's trust grant for each checkout. Never grant trust automatically.
 
+## Setup (`init`)
+
+When a repository has no `agenthaul.config.*` yet (or when adding another provider), run `init` non-interactively to compose a validated config from existing provider and preset primitives:
+
+```sh
+agenthaul init --non-interactive --provider <instabox|freestyle|github-actions|codespaces|modal|ssh|codemagic> [--preset <checks|t3os|phone|ios|gpu>] [--mode keep|extend|overwrite] [--no-run] [--json]
+```
+
+- Supply provider keys only via environment variables or `.env.local` (never on CLI argv, and never print or echo their values). Add `--write-env` to persist env-provided keys to `.env.local` (`0600`) with `.gitignore` protection.
+- Existing configs are never overwritten silently: pass `--mode keep`, `--mode extend`, or `--mode overwrite` on re-runs.
+- Common flags: `--machine <name>` (persistent machine), `--host <user@host[:port]>` (required for `ssh`), `--gpu <type>` (for `modal`), `--section <check|run|phone|ios|workspace>`, `--setup <cmd>`, `--step name=cmd` (repeatable).
+- After setup, compose `check`, `run`, `phone`, `ios`, `probe`, and `workspace` primitives directly as needed.
+
 ## Checks
 
 - `agenthaul check` runs every configured step; `agenthaul check typecheck test` runs those. One line per step; a failing step prints its log's tail and the command exits non-zero. Logs land in the directory printed at the end.

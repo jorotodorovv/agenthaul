@@ -4,6 +4,53 @@ description: "Configure a check machine and a phone, then run your first remote 
 ---
 
 <Steps>
+  <Step title="Run the setup command">
+    Start from zero with nothing preinstalled:
+
+    <CodeGroup>
+
+    ```sh npx
+    npx agenthaul init
+    ```
+
+    ```sh bunx
+    bunx agenthaul init
+    ```
+
+    </CodeGroup>
+
+    `init` lets you pick a provider (Instabox, Freestyle, GitHub Actions, GitHub Codespaces, Modal, or SSH) with free-tier notes, prompts only for the keys that provider needs (masked, saved to `.env.local` with `0600` permissions, and added to `.gitignore`), writes `agenthaul.config.mjs` (or `.ts` when installed locally), validates capability requirements before boot, and runs a quick first smoke test. Re-running `init` safely lets you keep, extend, or overwrite your existing config.
+
+    For unattended or agent setup, pass flags and supply keys through environment variables or `.env.local`:
+
+    ```sh
+    INSTABOX_API_KEY=... npx agenthaul init --non-interactive --provider instabox --preset t3os --write-env
+    ```
+  </Step>
+  <Step title="Run the next command printed by init">
+    `init` prints the command that matches the provider and preset you chose (for example `phone up`, `ios check`, or `check`). For a `check` config:
+
+    <CodeGroup>
+
+    ```sh npx
+    npx agenthaul check
+    ```
+
+    ```sh bunx
+    bunx agenthaul check
+    ```
+
+    </CodeGroup>
+
+    This uploads the tree (tracked and untracked files, nothing gitignored, never `.env*` or keys), runs `setup`, then each configured step. It prints one line per step and the failing log's tail, and exits non-zero when any step fails.
+  </Step>
+</Steps>
+
+## Manual setup
+
+If you prefer writing the config yourself:
+
+<Steps>
   <Step title="Install agenthaul">
     For a local install, add agenthaul to your repository. Freestyle and Modal install as optional dependencies.
 
@@ -65,8 +112,6 @@ description: "Configure a check machine and a phone, then run your first remote 
     ```sh
     bunx agenthaul check typecheck test
     ```
-
-    This uploads the tree (tracked and untracked files, nothing gitignored, never `.env*` or keys), runs `setup`, then each step. It prints one line per step and the failing log's tail, and exits non-zero when any step fails.
   </Step>
 </Steps>
 

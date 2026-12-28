@@ -74,8 +74,22 @@ export interface ImageStore {
   remove(id: string): Promise<void>;
 }
 
+export type CapabilitySupport = boolean | "unknown";
+
+/** Static or declared capabilities of a machine provider. */
+export interface ProviderCapabilities {
+  kvm: CapabilitySupport;
+  gpu: CapabilitySupport;
+  macos: CapabilitySupport;
+  persistent: CapabilitySupport;
+  snapshots: CapabilitySupport;
+  os: "linux" | "macos" | "unknown";
+}
+
 export interface Provider {
   readonly name: string;
+  /** Optional static capability declaration used to validate configs before booting a machine. */
+  readonly capabilities?: ProviderCapabilities;
   /**
    * Longest script one `exec` may run. Longer work runs as a detached job on the machine that
    * agenthaul polls, so provider caps (Freestyle's 5 minutes, Instabox's 10) never cut it off.

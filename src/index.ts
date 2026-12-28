@@ -1,5 +1,45 @@
 export { defineConfig, defineTool, loadConfig, makeCtx, runCustomTool, validateConfig } from "./config.js";
 export type { AgenthaulConfig, CheckConfig, CustomToolConfig, IosConfig, PhoneConfig, RunConfig, Ctx } from "./config.js";
+export {
+  PROVIDER_CAPABILITIES,
+  RUNNER_CAPABILITIES,
+  getProviderCapabilities,
+  validateConfigCapabilities,
+  validateGpuOption,
+} from "./capabilities.js";
+export type { CapabilityDiagnostic, RunnerCapabilities } from "./capabilities.js";
+export {
+  runInit,
+  INIT_PROVIDERS,
+  resolveProviderOption,
+  parseSshHostSpec,
+  detectRepoDefaults,
+  generateConfigSource,
+  extendConfigSource,
+  detectExistingImportMode,
+  writeEnvVars,
+  checkAndProtectGitignore,
+} from "./init/index.js";
+export type {
+  ConfigFormat,
+  ConfigImportMode,
+  ConfigSection,
+  CredentialSpec,
+  GeneratedConfig,
+  GitignoreResult,
+  InitFirstRunResult,
+  InitOptions,
+  InitPresetId,
+  InitProviderId,
+  InitRerunMode,
+  InitResult,
+  InitSelection,
+  PresetSpec,
+  PromptIO,
+  ProviderCatalogEntry,
+  RepoDefaults,
+  SshHostSelection,
+} from "./init/index.js";
 
 export { workspace, type WorkspaceConfig, type WorkspaceOptions } from "./presets/workspace.js";
 export { acquire, attach, ephemeralLabels, AGENTHAUL_LABEL, CREATED_AT_LABEL, EXPIRES_AT_LABEL, LIFETIME_MINUTES_LABEL, Machine } from "./core/machine.js";
@@ -16,7 +56,18 @@ export type {
   JobResult,
 } from "./core/machine.js";
 export { ProviderError, isNotFound } from "./core/provider.js";
-export type { Provider, ProviderErrorCode, CreateInput, ListedMachine, MachineInfo, MachineState, ExecResult, ImageStore } from "./core/provider.js";
+export type {
+  CapabilitySupport,
+  Provider,
+  ProviderCapabilities,
+  ProviderErrorCode,
+  CreateInput,
+  ListedMachine,
+  MachineInfo,
+  MachineState,
+  ExecResult,
+  ImageStore,
+} from "./core/provider.js";
 export { RunnerError, isTerminalStatus, waitForRun, withTempBranch, extractArtifact } from "./core/runner.js";
 export type {
   BatchRunner,

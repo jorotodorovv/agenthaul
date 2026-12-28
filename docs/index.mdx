@@ -6,6 +6,7 @@ description: "Haul heavy dev work off your laptop: remote checks, a cloud Androi
 agenthaul uploads your working tree to a cloud machine, runs your checks there, boots a cloud Android phone for UI checks, and posts screenshots to your pull request. It is built for coding agents running in parallel, and works the same for people and CI.
 
 ```sh
+npx agenthaul init                         # zero to validated config + first run
 bunx agenthaul check typecheck test        # your repo's checks, on a remote machine
 bunx agenthaul run -- ./gradlew assembleDebug --artifact 'app/build/outputs/**/*.apk'
 vm=$(bunx agenthaul phone up)              # a cloud Android phone, in about 30 seconds
