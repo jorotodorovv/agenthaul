@@ -11,6 +11,7 @@ import {
   routeSpecs,
   type FallbackEvent,
 } from "../src/core/routing.js";
+import { observer } from "../src/core/telemetry.js";
 import { resolveSdk } from "../src/resolve-sdk.js";
 import * as sdk from "../src/sdk.js";
 
@@ -154,8 +155,11 @@ describe("provider fallback acquisition", () => {
         "secondary->tertiary:unavailable",
       ]);
       const stderr = stderrChunks.join("");
-      expect(stderr).toContain("Fallback from primary (quota:");
-      expect(stderr).toContain("Fallback from secondary (unavailable:");
+      expect(stderr).toContain("Fallback from primary (quota); trying secondary");
+      expect(stderr).toContain("Fallback from secondary (unavailable); trying tertiary");
+      // Raw provider response text must not be copied into default stderr diagnostics.
+      expect(stderr).not.toContain("Monthly free quota exhausted");
+      expect(stderr).not.toContain("Control plane 503");
     } finally {
       process.stderr.write = origWrite;
     }
@@ -255,6 +259,148 @@ describe("provider fallback acquisition", () => {
     expect(script).toContain("$HOME/.agenthaul/lease/");
     expect(script).toContain("flock 9");
     expect(script).toContain("echo $((held + waiting))");
+  });
+
+  test("falls back when queueDepth throws an eligible ProviderError and fails fast on non-eligible errors", async () => {
+    const events: FallbackEvent[] = [];
+    const primary: MachineSpec = {
+      provider: makeProvider("instabox", {
+        exec: async () => {
+          throw new ProviderError("503 upstream", "unavailable", "instabox");
+        },
+      }),
+      persistent: { name: "shared-box" },
+      maxQueueDepth: 1,
+    };
+    const fallback: MachineSpec = {
+      provider: makeProvider("modal", {
+        create: async () => "modal-fb-1",
+      }),
+      lifetimeMinutes: 20,
+    };
+
+    const machine = await acquire([primary, fallback], "check", {
+      queueName: "machine",
+      onFallback: (e) => events.push(e),
+    });
+    expect(machine.provider.name).toBe("modal");
+    expect(machine.id).toBe("modal-fb-1");
+    expect(events).toHaveLength(1);
+    expect(events[0]?.reason).toBe("unavailable");
+
+    // Non-eligible error from queueDepth fails fast without touching fallback.
+    let fallbackCalled = false;
+    const badPrimary: MachineSpec = {
+      provider: makeProvider("instabox", {
+        exec: async () => ({ code: 1, stdout: "", stderr: "permission denied", timedOut: false }),
+      }),
+      persistent: { name: "shared-box" },
+      maxQueueDepth: 1,
+    };
+    const untouchedFallback: MachineSpec = {
+      provider: makeProvider("modal", {
+        create: async () => {
+          fallbackCalled = true;
+          return "should-not-run";
+        },
+      }),
+    };
+    await expect(acquire([badPrimary, untouchedFallback], "check", { queueName: "machine" })).rejects.toThrow(
+      "Could not inspect queue depth",
+    );
+    expect(fallbackCalled).toBe(false);
+  });
+
+  test("does not publish discarded primary machine to observer before secondary is acquired", async () => {
+    const observed: Array<{ event: string; provider: string; id?: string }> = [];
+    const ac = new AbortController();
+
+    const primary: MachineSpec = {
+      provider: makeProvider("instabox", {
+        lookup: async () => ({ id: "ib-primary-1", state: "running" }),
+        exec: async () => ({ code: 0, stdout: "4\n", stderr: "", timedOut: false }),
+      }),
+      persistent: { name: "shared-box" },
+      maxQueueDepth: 1,
+    };
+    const failingSecondary: MachineSpec = {
+      provider: makeProvider("modal", {
+        create: async () => {
+          throw new ProviderError("bad config", "invalid", "modal");
+        },
+      }),
+    };
+
+    await expect(
+      observer.run(
+        {
+          signal: ac.signal,
+          admit: (provider) => observed.push({ event: "admit", provider }),
+          machine: (provider, id) => observed.push({ event: "machine", provider, id }),
+          lease: () => {},
+          sync: () => {},
+        },
+        () => acquire([primary, failingSecondary], "check", { queueName: "machine" }),
+      ),
+    ).rejects.toThrow("bad config");
+
+    // Primary's machine ID must never have been published to observer when discarded on maxQueueDepth.
+    expect(observed.filter((o) => o.event === "machine")).toEqual([]);
+  });
+
+  test("checks cancellation before starting a fallback candidate", async () => {
+    const ac = new AbortController();
+    let secondaryCalled = false;
+    const primary: MachineSpec = {
+      provider: makeProvider("primary", {
+        create: async () => {
+          ac.abort(new Error("cancelled"));
+          throw new ProviderError("quota hit", "quota", "primary");
+        },
+      }),
+    };
+    const secondary: MachineSpec = {
+      provider: makeProvider("secondary", {
+        create: async () => {
+          secondaryCalled = true;
+          return "sec-1";
+        },
+      }),
+    };
+
+    await expect(acquire([primary, secondary], "check", { signal: ac.signal })).rejects.toThrow("cancelled");
+    expect(secondaryCalled).toBe(false);
+  });
+
+  test("does not spill over from a persistent machine that was just woken from sleep", async () => {
+    let execCalled = false;
+    let fallbackCalled = false;
+    const primary: MachineSpec = {
+      provider: makeProvider("instabox", {
+        lookup: async () => ({ id: "ib-sleeping", state: "paused" }),
+        wake: async () => {},
+        exec: async () => {
+          execCalled = true;
+          return { code: 0, stdout: "5\n", stderr: "", timedOut: false };
+        },
+      }),
+      persistent: { name: "shared-box" },
+      maxQueueDepth: 0,
+    };
+    const fallback: MachineSpec = {
+      provider: makeProvider("modal", {
+        create: async () => {
+          fallbackCalled = true;
+          return "modal-1";
+        },
+      }),
+    };
+
+    const machine = await acquire([primary, fallback], "check", { queueName: "machine" });
+    expect(machine.provider.name).toBe("instabox");
+    expect(machine.woke).toBe(true);
+    expect(execCalled).toBe(false);
+    expect(fallbackCalled).toBe(false);
   });
 });
 
@@ -391,5 +537,66 @@ describe("config validation, SDK resolution, and reap compatibility", () => {
     expect(destroyed).toEqual(["instabox:ib-expired-1", "codespaces:fb-expired-2"]);
     expect(result.machines.find((m) => m.id === "ib-persistent-1")?.persistent).toBe(true);
     expect(result.machines.find((m) => m.id === "fb-persistent-2")?.persistent).toBe(true);
+  });
+
+  test("reap scopes persistent alias resolution to the owning provider instance across same-name pools", async () => {
+    const now = new Date("2026-12-28T12:00:00.000Z");
+    const destroyed: string[] = [];
+
+    const persistentPool = makeProvider("ssh", {
+      lookup: async ({ name }) => ({ id: `ubuntu@${name}:22`, state: "running" }),
+      list: async () => [
+        {
+          id: "ubuntu@build-box:22",
+          name: "ubuntu@build-box",
+          state: "running",
+          labels: {
+            [AGENTHAUL_LABEL]: "check",
+            [CREATED_AT_LABEL]: "2026-12-28T10:00:00.000Z",
+            [EXPIRES_AT_LABEL]: "2026-12-28T11:00:00.000Z",
+          },
+        },
+      ],
+      destroy: async (id) => {
+        destroyed.push(`persistentPool:${id}`);
+      },
+    });
+
+    const fallbackPool = makeProvider("ssh", {
+      list: async () => [
+        {
+          id: "build-box",
+          name: "build-box",
+          state: "running",
+          labels: {
+            [AGENTHAUL_LABEL]: "check",
+            [CREATED_AT_LABEL]: "2026-12-28T10:00:00.000Z",
+            [EXPIRES_AT_LABEL]: "2026-12-28T11:00:00.000Z",
+          },
+        },
+      ],
+      destroy: async (id) => {
+        destroyed.push(`fallbackPool:${id}`);
+      },
+    });
+
+    const result = await reap(
+      {
+        check: {
+          machine: [
+            { provider: persistentPool, persistent: { name: "build-box" } },
+            { provider: fallbackPool, lifetimeMinutes: 30 },
+          ],
+          steps: { test: "bun test" },
+        },
+      },
+      { now },
+    );
+
+    // fallbackPool's bare "build-box" listing must NOT suppress persistentPool.lookup({ name: "build-box" }),
+    // so persistentPool's canonical "ubuntu@build-box:22" stays protected while fallbackPool's expired claim is reaped.
+    expect(destroyed).toEqual(["fallbackPool:build-box"]);
+    expect(result.machines.find((m) => m.id === "ubuntu@build-box:22")?.persistent).toBe(true);
+    expect(result.machines.find((m) => m.id === "build-box")?.persistent).toBe(false);
   });
 });

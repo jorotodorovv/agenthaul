@@ -1,8 +1,10 @@
 import { getProviderCapabilities } from "../capabilities.js";
+import { throwIfAborted } from "./abort.js";
 import { queueDepth } from "./lease.js";
 import { log } from "./log.js";
 import { isPersistent, type AcquireOptions, type Machine, type MachineSpec } from "./machine.js";
 import { ProviderError, type CapabilitySupport, type PauseSemantics, type Provider, type ProviderErrorCode } from "./provider.js";
+import { observer } from "./telemetry.js";
 
 /** A single machine spec or an ordered list of fallback machine specs (primary first). */
 export type MachineSpecInput = MachineSpec | readonly MachineSpec[];
@@ -71,6 +73,8 @@ export interface FallbackAcquireOptions extends AcquireOptions {
   fallbackErrorCodes?: readonly ProviderErrorCode[];
   /** Queue name used to inspect `maxQueueDepth` on persistent specs. */
   queueName?: string;
+  /** Optional abort signal checked before starting each candidate or falling back. */
+  signal?: AbortSignal;
   /** Optional callback invoked whenever acquisition falls back to the next spec. */
   onFallback?: (event: FallbackEvent) => void;
 }
@@ -162,8 +166,9 @@ export function isFallbackError(
 
 /**
  * Acquire a machine from an ordered list of candidate specs, falling back to the next spec when:
- * - `acquireSingle()` throws a `ProviderError` with an eligible fallback code (`quota` or `unavailable` by default), or
- * - a persistent candidate's FIFO queue depth exceeds its configured `maxQueueDepth`.
+ * - `acquireSingle()` (or `queueDepth()` inspection) throws a `ProviderError` with an eligible
+ *   fallback code (`quota` or `unavailable` by default), or
+ * - a running persistent candidate's FIFO queue depth exceeds its configured `maxQueueDepth`.
  *
  * Non-fallback errors (e.g. `invalid`, `unsupported`, `not_found`) fail fast without trying later specs.
  */
@@ -175,43 +180,85 @@ export async function acquireWithFallback(
 ): Promise<Machine> {
   const candidates = normalizeMachineSpecs(specs);
   const codes = options.fallbackErrorCodes ?? DEFAULT_FALLBACK_ERROR_CODES;
+  const runSignal = observer.getStore()?.signal;
+  const signals = [options.signal, runSignal].filter((s): s is AbortSignal => s !== undefined);
+  const effectiveSignal = signals.length === 0 ? undefined : signals.length === 1 ? signals[0] : AbortSignal.any(signals);
+
+  const emitProviderFallback = (i: number, candidate: MachineSpec, next: MachineSpec, error: ProviderError) => {
+    const detail = error.message.split("\n")[0] ?? error.code;
+    log(
+      `Fallback from ${candidate.provider.name} (${error.code}); trying ${next.provider.name} (${i + 2}/${candidates.length}).`,
+    );
+    options.onFallback?.({
+      index: i,
+      total: candidates.length,
+      from: candidate,
+      to: next,
+      reason: error.code,
+      detail,
+      error,
+    });
+  };
 
   for (let i = 0; i < candidates.length; i++) {
+    throwIfAborted(effectiveSignal);
     const candidate = candidates[i];
     if (!candidate) continue;
     const next = candidates[i + 1];
+    const mayInspectQueue = Boolean(
+      next &&
+        options.queueName &&
+        isPersistent(candidate) &&
+        candidate.queue !== false &&
+        candidate.maxQueueDepth !== undefined,
+    );
 
     let machine: Machine;
     try {
-      machine = await acquireSingle(candidate, purpose, options);
+      machine = await acquireSingle(candidate, purpose, {
+        ...options,
+        ...(mayInspectQueue ? { deferObserve: true } : {}),
+      });
     } catch (error) {
+      throwIfAborted(effectiveSignal);
       if (next && isFallbackError(error, codes)) {
-        const detail = error.message.split("\n")[0] ?? error.code;
-        log(
-          `Fallback from ${candidate.provider.name} (${error.code}: ${detail}); trying ${next.provider.name} (${i + 2}/${candidates.length}).`,
-        );
-        options.onFallback?.({
-          index: i,
-          total: candidates.length,
-          from: candidate,
-          to: next,
-          reason: error.code,
-          detail,
-          error,
-        });
+        emitProviderFallback(i, candidate, next, error);
         continue;
       }
       throw error;
     }
 
+    if (effectiveSignal?.aborted) {
+      await (machine.owned ? machine.destroy() : machine.close()).catch(() => undefined);
+      throwIfAborted(effectiveSignal);
+    }
+
     if (
+      mayInspectQueue &&
       next &&
       options.queueName &&
       isPersistent(candidate) &&
-      candidate.queue !== false &&
-      candidate.maxQueueDepth !== undefined
+      candidate.maxQueueDepth !== undefined &&
+      !machine.woke
     ) {
-      const depth = await queueDepth(machine, options.queueName);
+      let depth: number;
+      try {
+        depth = await queueDepth(machine, options.queueName);
+      } catch (error) {
+        await machine.close().catch(() => undefined);
+        throwIfAborted(effectiveSignal);
+        if (isFallbackError(error, codes)) {
+          emitProviderFallback(i, candidate, next, error);
+          continue;
+        }
+        throw error;
+      }
+
+      if (effectiveSignal?.aborted) {
+        await machine.close().catch(() => undefined);
+        throwIfAborted(effectiveSignal);
+      }
+
       if (depth > candidate.maxQueueDepth) {
         await machine.close().catch(() => undefined);
         const detail = `queue depth ${depth} exceeds maxQueueDepth ${candidate.maxQueueDepth}`;
@@ -231,6 +278,9 @@ export async function acquireWithFallback(
       }
     }
 
+    if (mayInspectQueue) {
+      observer.getStore()?.machine(machine.provider.name, machine.id, machine.owned);
+    }
     return machine;
   }
 

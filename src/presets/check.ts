@@ -116,7 +116,7 @@ export async function runCheck(
   };
   try {
     machine = await raceResource(
-      acquire(config.machine, "check", { queueName: MACHINE_QUEUE }),
+      acquire(config.machine, "check", { queueName: MACHINE_QUEUE, ...(signal !== undefined ? { signal } : {}) }),
       signal,
       (m) => (m.owned ? m.destroy() : m.close()),
     );

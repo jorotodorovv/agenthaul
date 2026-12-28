@@ -100,6 +100,8 @@ export interface MachineSessionOptions {
   woke?: boolean;
   /** The resolved `MachineSpec` that produced this machine, when created via `acquire()`. */
   spec?: MachineSpec;
+  /** Defer publishing `observer.machine(...)` until the caller commits to this candidate. */
+  deferObserve?: boolean;
   /** Optional usage ledger file override. */
   ledgerPath?: string;
   /** Optional clock for deterministic tests. */
@@ -107,6 +109,8 @@ export interface MachineSessionOptions {
 }
 
 export interface AcquireOptions {
+  /** Defer publishing `observer.machine(...)` until the caller commits to this candidate. */
+  deferObserve?: boolean;
   /** Optional usage ledger file override. */
   ledgerPath?: string;
   /** Optional clock for deterministic tests. */
@@ -140,7 +144,7 @@ export class Machine {
     readonly owned: boolean,
     session: MachineSessionOptions = {},
   ) {
-    observer.getStore()?.machine(provider.name, id, owned);
+    if (!session.deferObserve) observer.getStore()?.machine(provider.name, id, owned);
     this.#now = session.now ?? (() => new Date());
     this.#sessionId = session.sessionId ?? randomUUID();
     this.#purpose = session.purpose ?? "session";
@@ -446,6 +450,7 @@ async function acquireSingle(spec: MachineSpec, purpose: string, options: Acquir
       mode: "ephemeral",
       startedAt,
       spec,
+      ...(options.deferObserve !== undefined ? { deferObserve: options.deferObserve } : {}),
       ...(options.ledgerPath !== undefined ? { ledgerPath: options.ledgerPath } : {}),
       ...(options.now !== undefined ? { now: options.now } : {}),
     });
@@ -468,6 +473,7 @@ async function acquireSingle(spec: MachineSpec, purpose: string, options: Acquir
     startedAt,
     woke,
     spec,
+    ...(options.deferObserve !== undefined ? { deferObserve: options.deferObserve } : {}),
     ...(options.ledgerPath !== undefined ? { ledgerPath: options.ledgerPath } : {}),
     ...(options.now !== undefined ? { now: options.now } : {}),
   });
