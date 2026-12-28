@@ -3,6 +3,7 @@
 // emulator, and named snapshots, so the phone image boots in seconds.
 import { Freestyle } from "freestyle";
 import { z } from "zod";
+import { getProviderCapabilities } from "../capabilities.js";
 import { errorMessage } from "../core/json.js";
 import { log, sleep } from "../core/log.js";
 import { ProviderError, type ExecResult, type ImageStore, type ListedMachine, type MachineInfo, type MachineState, type Provider } from "../core/provider.js";
@@ -256,6 +257,7 @@ export function freestyle(options: FreestyleOptions = {}): Provider & { images: 
 
   const provider: Provider & { images: ImageStore } = {
     name: NAME,
+    capabilities: getProviderCapabilities({ name: NAME }),
     // Without Freestyle's native guest agent one exec may last at most 5 minutes.
     maxExecMs: 280_000,
     images,

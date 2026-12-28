@@ -7,6 +7,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, posix } from "node:path";
+import { getProviderCapabilities } from "../capabilities.js";
 import {
   ProviderError,
   type CreateInput,
@@ -505,6 +506,7 @@ export function codespaces(options: CodespacesOptions = {}): Provider {
 
   return {
     name: NAME,
+    capabilities: getProviderCapabilities({ name: NAME }),
     // Keep individual exec calls under the default 15-minute idle timeout; longer work automatically
     // uses Machine.job (detached polling), which keeps the codespace active and survives relay blips.
     maxExecMs: 10 * 60_000,

@@ -8,11 +8,11 @@ export interface RunnerCapabilities {
 }
 
 export const PROVIDER_CAPABILITIES: Readonly<Record<string, ProviderCapabilities>> = {
-  freestyle: { kvm: true, gpu: false, macos: false, persistent: "unknown", snapshots: true, os: "linux" },
-  instabox: { kvm: false, gpu: false, macos: "unknown", persistent: true, snapshots: true, os: "linux" },
-  codespaces: { kvm: false, gpu: false, macos: false, persistent: true, snapshots: false, os: "linux" },
-  modal: { kvm: false, gpu: true, macos: false, persistent: false, snapshots: false, os: "linux" },
-  ssh: { kvm: "unknown", gpu: "unknown", macos: false, persistent: true, snapshots: false, os: "linux" },
+  freestyle: { kvm: true, gpu: false, macos: false, persistent: "unknown", snapshots: true, regions: false, pause: "auto", os: "linux" },
+  instabox: { kvm: false, gpu: false, macos: "unknown", persistent: true, snapshots: false, regions: false, pause: "suspend", os: "linux" },
+  codespaces: { kvm: false, gpu: false, macos: false, persistent: true, snapshots: false, regions: true, pause: "stop", os: "linux" },
+  modal: { kvm: false, gpu: true, macos: false, persistent: false, snapshots: false, regions: false, pause: "none", os: "linux" },
+  ssh: { kvm: "unknown", gpu: "unknown", macos: false, persistent: true, snapshots: false, regions: false, pause: "none", os: "linux" },
 };
 
 export const RUNNER_CAPABILITIES: Readonly<Record<string, RunnerCapabilities>> = {
@@ -40,8 +40,29 @@ export function getProviderCapabilities(
     macos: "unknown",
     persistent: "unknown",
     snapshots: provider.images ? true : "unknown",
+    regions: "unknown",
+    pause: "unknown",
     os: "unknown",
   };
+}
+
+function fmtCap(value: CapabilitySupport | undefined): string {
+  if (value === true) return "yes";
+  if (value === false) return "no";
+  return "host / plan";
+}
+
+/** Render the Markdown capability matrix table from `PROVIDER_CAPABILITIES` (single source for README). */
+export function formatCapabilityMatrix(
+  entries: Readonly<Record<string, ProviderCapabilities>> = PROVIDER_CAPABILITIES,
+): string {
+  const header = "| Provider | OS | KVM | GPU | macOS | Persistent | Snapshots | Regions | Pause |";
+  const sep = "|---|---|---|---|---|---|---|---|---|";
+  const rows = Object.entries(entries).map(
+    ([name, c]) =>
+      `| ${name} | ${c.os} | ${fmtCap(c.kvm)} | ${fmtCap(c.gpu)} | ${fmtCap(c.macos)} | ${fmtCap(c.persistent)} | ${fmtCap(c.snapshots)} | ${fmtCap(c.regions)} | ${c.pause ?? "unknown"} |`,
+  );
+  return [header, sep, ...rows].join("\n");
 }
 
 /** Validate a `gpu` option passed to a provider against its known or explicit capabilities. */
