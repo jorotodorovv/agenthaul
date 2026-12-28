@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.4.7](https://github.com/jorotodorovv/agenthaul/compare/v0.4.6...v0.4.7) (2026-12-28)
+
+
+### Features
+
+* **cli:** add guided project setup with agenthaul init ([a5d3379](https://github.com/jorotodorovv/agenthaul/commit/a5d3379115e8aa1fc98c7a81285359fd9cde1605))
+
+
+### Bug Fixes
+
+* **init:** address PR [#79](https://github.com/jorotodorovv/agenthaul/issues/79) review feedback and Bun 1.4.5 fresh config reloads ([1d095f7](https://github.com/jorotodorovv/agenthaul/commit/1d095f7d28f23902ad68bdc521a1d9e8faca1341))
+
 ## [0.4.6](https://github.com/jorotodorovv/agenthaul/compare/v0.4.5...v0.4.6) (2026-12-27)
 
 
