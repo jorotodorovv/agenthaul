@@ -469,10 +469,17 @@ export class McpServer extends SdkServer {
     this.#phones.register(this.#register.bind(this), config, ctx, fields);
 
     const ios = config.ios;
-    if (ios && process.env.AGENTHAUL_RUN_SCOPE) {
+    if (ios) {
       this.#register("agenthaul_ios_run", "Run iOS Simulator checks on a configured CI runner.", z.object({
-        runner: text.exactOptional(), ref: text.exactOptional(), device: text.exactOptional(),
-        flow: z.string().exactOptional(), ...asyncFields,
+        runner: text.exactOptional(),
+        ref: text.exactOptional(),
+        device: text.exactOptional(),
+        machine: text.exactOptional(),
+        url: text.exactOptional(),
+        flow: z.string().exactOptional(),
+        out: text.exactOptional(),
+        timeoutMinutes: z.number().positive().exactOptional(),
+        ...asyncFields,
       }), async (args, job) => {
         let remote: RemoteRun | undefined;
         try {
@@ -493,7 +500,7 @@ export class McpServer extends SdkServer {
       }, true);
     }
     const hasManagedMachines = Boolean(runMachine || config.phone);
-    if (hasManagedMachines || ws || (ios && process.env.AGENTHAUL_RUN_SCOPE)) {
+    if (hasManagedMachines || ws || ios) {
       const jobSchema = z.object({
         action: z.enum(["wait", "cancel", "list"]),
         id: text.exactOptional(),

@@ -92,9 +92,13 @@ echo ":: Booting iOS Simulator $UDID ($DEVICE_NAME) ::" >&2
 xcrun simctl boot "$UDID" || true
 xcrun simctl bootstatus "$UDID" -b
 
+FLOWS_DIR=""
 capture_final() {
   xcrun simctl io "$UDID" screenshot "$OUT/final.png" >/dev/null 2>&1 || true
   xcrun simctl spawn "$UDID" log show --last 2m --style compact >"$OUT/simulator.log" 2>/dev/null || true
+  if [ -n "${FLOWS_DIR:-}" ]; then
+    rm -rf "$FLOWS_DIR"
+  fi
 }
 trap capture_final EXIT
 
@@ -155,16 +159,57 @@ fi
 
 if [ -n "${AGENTHAUL_IOS_OPEN_URL:-}" ]; then
   echo ":: Opening URL on simulator ::" >&2
-  xcrun simctl openurl "$UDID" "$AGENTHAUL_IOS_OPEN_URL"
-  sleep "${AGENTHAUL_IOS_WAIT_SECONDS:-5}"
+  OPEN_OK=0
+  for attempt in 1 2 3; do
+    if xcrun simctl openurl "$UDID" "$AGENTHAUL_IOS_OPEN_URL"; then
+      OPEN_OK=1
+      break
+    fi
+    if [ "$attempt" -lt 3 ]; then
+      echo ":: openurl attempt ${attempt} failed; retrying in 2s ::" >&2
+      sleep 2
+    fi
+  done
+  if [ "$OPEN_OK" -ne 1 ]; then
+    echo "Failed to open URL on simulator after 3 attempts." >&2
+    exit 1
+  fi
+  sleep "${AGENTHAUL_IOS_WAIT_SECONDS:-8}"
   xcrun simctl io "$UDID" screenshot "$OUT/opened.png"
 fi
 
 if [ -n "${AGENTHAUL_MAESTRO_TARGET:-}" ]; then
-  if [ ! -e "$AGENTHAUL_MAESTRO_TARGET" ]; then
-    echo "Maestro target not found: $AGENTHAUL_MAESTRO_TARGET" >&2
+  MAESTRO_TARGET="$AGENTHAUL_MAESTRO_TARGET"
+  if [ -n "${AGENTHAUL_MAESTRO_FLOWS_B64:-}" ]; then
+    FLOWS_DIR="$(mktemp -d)"
+    MAESTRO_TARGET="$(
+      python3 -c '
+import base64, io, os, sys, tarfile
+flows_dir = os.path.realpath(sys.argv[1])
+target = sys.argv[2]
+raw = base64.b64decode(os.environ["AGENTHAUL_MAESTRO_FLOWS_B64"])
+with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as tf:
+    for m in tf.getmembers():
+        if m.issym() or m.islnk() or m.isdev():
+            raise SystemExit(f"unsafe tar entry type: {m.name}")
+        dest = os.path.realpath(os.path.join(flows_dir, m.name))
+        if dest != flows_dir and not dest.startswith(flows_dir + os.sep):
+            raise SystemExit(f"unsafe tar entry path: {m.name}")
+    tf.extractall(flows_dir)
+resolved = os.path.realpath(os.path.join(flows_dir, target))
+if resolved != flows_dir and not resolved.startswith(flows_dir + os.sep):
+    raise SystemExit(f"Maestro target escapes flows dir: {target}")
+print(resolved)
+' "$FLOWS_DIR" "$MAESTRO_TARGET"
+    )"
+  fi
+  if [ ! -e "$MAESTRO_TARGET" ]; then
+    echo "Maestro target not found: $MAESTRO_TARGET" >&2
     exit 1
   fi
+  MAESTRO_TARGET_ABS="$(
+    python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$MAESTRO_TARGET"
+  )"
   export MAESTRO_CLI_NO_ANALYTICS=1
   export MAESTRO_CLI_ANALYSIS_NOTIFICATION_DISABLED=true
   export PATH="$HOME/.maestro/bin:$PATH"
@@ -191,5 +236,5 @@ for k, v in obj.items():
   fi
   mkdir -p "$OUT/maestro"
   echo ":: Running Maestro flows: $AGENTHAUL_MAESTRO_TARGET ::" >&2
-  maestro "${MAESTRO_ARGS[@]}" "$AGENTHAUL_MAESTRO_TARGET"
+  (cd "$OUT/maestro" && maestro "${MAESTRO_ARGS[@]}" "$MAESTRO_TARGET_ABS")
 fi
