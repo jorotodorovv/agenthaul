@@ -7,10 +7,12 @@ import { RunStore } from "./store.js";
 
 export { track } from "./history.js";
 
+const MONTH_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
+
 export const start: Dashboard["start"] = ({
-  host, db, scope, ledger, policy, maxPhones, days, records, totals, phones, projects, connect,
+  host, db, scope, ledger, policy, maxPhones, days, records, phones, projects, connect,
 }) => {
-  const { collapseSessions, DEFAULT_PROVIDER_BUDGETS } = host;
+  const { collapseSessions, currentUtcMonth, DEFAULT_PROVIDER_BUDGETS, listActiveSessions } = host;
   const html = readFileSync(new URL("../dashboard.html", import.meta.url), "utf8");
   const store = new RunStore(db, scope, host);
   store.migrate(join(homedir(), ".agenthaul", "runs", scope));
@@ -18,27 +20,65 @@ export const start: Dashboard["start"] = ({
   const prune = setInterval(() => store.prune(days), 3600000);
   prune.unref();
 
-  function status(filters: URLSearchParams) {
-    const data = collapseSessions(records(ledger, undefined, Date.now() - 31 * 86400000));
+  function mergedPlans() {
     const plans = { ...DEFAULT_PROVIDER_BUDGETS };
     for (const [name, budget] of Object.entries(policy.budgets ?? {})) {
       plans[name] = { ...plans[name], ...budget };
     }
+    return plans;
+  }
+
+  function usageSnapshot(monthParam: string) {
+    const month = monthParam === "all" || MONTH_RE.test(monthParam) ? monthParam : currentUtcMonth();
+    const raw = month === currentUtcMonth()
+      ? records(ledger, undefined, Date.now() - 32 * 86400000)
+      : records(ledger);
+    const collapsed = collapseSessions(raw);
+    const activeList = listActiveSessions(ledger);
+    const report = store.usageReport(month, policy, collapsed, activeList);
+    return {
+      month,
+      usage: report.usage,
+      usageBreakdown: report.usageBreakdown,
+      activeSessions: report.activeSessions,
+      availableMonths: store.availableMonths(),
+      plans: mergedPlans(),
+      policyBudgets: Object.keys(policy.budgets ?? {}),
+    };
+  }
+
+  function status(filters: URLSearchParams) {
+    const data = collapseSessions(records(ledger, undefined, Date.now() - 32 * 86400000));
+    const activeList = listActiveSessions(ledger);
+    const month = currentUtcMonth();
+    const report = store.usageReport(month, policy, data, activeList);
+    const plans = mergedPlans();
     return {
       runs: store.list(filters),
       phones: phones(),
-      maxPhones: maxPhones,
+      maxPhones,
       projects: projects(),
-      usage: totals(policy, data),
+      retentionDays: days,
+      usage: report.usage,
+      usageBreakdown: report.usageBreakdown,
+      activeSessions: report.activeSessions,
+      availableMonths: store.availableMonths(),
       plans,
-      daily: store.daily(data),
-      sessions: data.map(({ provider, startedAt, units }) => ({ provider, startedAt, units })),
+      policyBudgets: Object.keys(policy.budgets ?? {}),
+      daily: store.daily(data, policy, 30),
+      resources: store.resourcesSummary(),
     };
   }
+
   const handle: ReturnType<Dashboard["start"]>["handle"] = async (req, res, url, header) => {
     const path = url.pathname;
     const json = (value: unknown) => res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(value));
     if (path === "/api/status" && req.method === "GET") return json(status(url.searchParams));
+    if (path === "/api/usage" && req.method === "GET") {
+      const requested = url.searchParams.get("month") ?? currentUtcMonth();
+      if (requested !== "all" && !MONTH_RE.test(requested)) return res.writeHead(400).end();
+      return json(usageSnapshot(requested));
+    }
     if (path === "/api/events" && req.method === "GET") {
       res.writeHead(200, { "Content-Type": "text/event-stream", "X-Accel-Buffering": "no" });
       let previous = "";
@@ -61,6 +101,7 @@ export const start: Dashboard["start"] = ({
     if (path === "/api/search" && req.method === "GET") {
       const query = url.searchParams.get("q")?.trim().toLowerCase();
       if (!query || query.length > 512) return res.writeHead(400).end();
+      if (url.searchParams.get("detailed") === "1") return json(store.searchDetailed(query));
       return json(store.search(query));
     }
     const logId = path.match(/^\/api\/logs\/(job-[a-f0-9-]+)$/)?.[1];

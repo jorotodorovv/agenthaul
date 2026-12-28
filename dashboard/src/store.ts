@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import type { Database } from "../../src/core/database.js";
-import type { UsageRecord } from "../../src/core/usage.js";
+import type { ActiveSession, ProviderBudget, UsageConfig, UsageRecord } from "../../src/core/usage.js";
 import type { DashboardHost } from "../../src/mcp/dashboard.js";
 
 const schema = `
@@ -56,6 +56,81 @@ export interface Run {
   details?: Record<string, unknown>;
 }
 
+export interface SearchHit {
+  id: string;
+  matchCount: number;
+  stream: string;
+  step: string;
+  snippet: string;
+}
+
+export interface DailyAggregate {
+  day: string;
+  provider: string;
+  purpose: string;
+  count: number;
+  machineMinutes: number;
+  phoneHours: number;
+  vcpuHours: number | null;
+  estimatedUsd: number | null;
+  reapedCount: number;
+  reapedMinutes: number;
+}
+
+interface ActiveSessionView {
+  sessionId: string;
+  provider: string;
+  machineId: string;
+  purpose: string;
+  mode: string;
+  startedAt: string;
+  expiresAt?: string;
+  elapsedMs: number;
+  expired: boolean;
+}
+
+interface ProviderTierBreakdown {
+  completedSessions: number;
+  reapedSessions: number;
+  activeSessions: number;
+  completedMinutes: number;
+  reapedMinutes: number;
+  activeMinutes: number;
+  completedUnits: number;
+  reapedUnits: number;
+  activeUnits: number;
+  vcpus?: number;
+  usdPerHour?: number;
+}
+
+export interface ResourcesSummary {
+  snapshotHealth: {
+    provider: string;
+    snapshot: string;
+    snapshotId: string;
+    consecutiveFailures: number;
+    rebuildAttempts: number;
+    lastSuccessAt?: string;
+    lastFailureAt?: string;
+    lastError?: string;
+  }[];
+  reusablePhones: {
+    machineId: string;
+    provider: string;
+    scope: string;
+    status: string;
+    reuseCount: number;
+    maxReuses: number;
+    expiresAt?: string;
+  }[];
+  activeLeases: {
+    run: string;
+    state: string;
+    ahead: number | null;
+    updated: number;
+  }[];
+}
+
 type Row = { metadata: string; ended: number | null; status: string; stages: string };
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -105,6 +180,29 @@ function isValidRun(value: unknown, file: string): value is Run {
   );
 }
 
+function roundTo(value: number, decimals: number): number {
+  const factor = 10 ** decimals;
+  return Math.round(value * factor) / factor;
+}
+
+const ANSI_STRIP_RE = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*[A-Za-z]`, "g");
+
+function extractSnippet(text: string, needle: string): string {
+  const cleaned = text
+    .replace(ANSI_STRIP_RE, "")
+    .replace(/^\d{4}-\d{2}-\d{2}T[\d:.]+Z \[[^\]]+\] \S* /, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  const lower = cleaned.toLowerCase();
+  const idx = lower.indexOf(needle);
+  if (idx < 0) return cleaned.slice(0, 160);
+  const start = Math.max(0, idx - 48);
+  const end = Math.min(cleaned.length, idx + needle.length + 96);
+  const prefix = start > 0 ? "…" : "";
+  const suffix = end < cleaned.length ? "…" : "";
+  return `${prefix}${cleaned.slice(start, end)}${suffix}`;
+}
+
 export function insertRun(db: Database, scope: string, run: Run) {
   if (run.root) {
     db.run("INSERT OR IGNORE INTO projects VALUES(?)", run.project);
@@ -148,6 +246,10 @@ export class RunStore {
       // Databases created before the package split already have these tables.
       if (!db.get("SELECT 1 FROM sqlite_schema WHERE name='runs'")) db.exec(schema);
     });
+  }
+
+  private hasTable(name: string): boolean {
+    return Boolean(this.db.get("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", name));
   }
 
   migrate(dir: string) {
@@ -238,26 +340,306 @@ export class RunStore {
     }));
   }
 
-  // Aggregate the same deduplicated sessions (including live estimates) used by the budget report.
-  daily(data: UsageRecord[]) {
-    const cutoff = new Date(Date.now() - 29 * 86400000).toISOString().slice(0, 10);
-    const rows = data
-      .filter((r) => r.startedAt >= cutoff)
-      .map((r) => [r.startedAt, r.provider, r.purpose, r.units.machineMinutes, r.units.phoneHours, r.units.vcpuHours]);
-    return this.db.all<{
-      day: string;
-      provider: string;
-      purpose: string;
-      count: number;
-      machineMinutes: number;
-      phoneHours: number;
-      vcpuHours: number | null;
-    }>(
-      `SELECT date(value->>0) day,value->>1 provider,value->>2 purpose,count(*) count,
-       sum(value->>3) machineMinutes,sum(value->>4) phoneHours,sum(value->>5) vcpuHours
-       FROM json_each(?) GROUP BY day,provider,purpose ORDER BY day`,
-      JSON.stringify(rows),
+  availableMonths(): string[] {
+    const set = new Set<string>([this.host.currentUtcMonth()]);
+    if (this.hasTable("usage")) {
+      for (const row of this.db.all<{ month: string | null }>(
+        "SELECT DISTINCT substr(json_extract(record,'$.startedAt'),1,7) AS month FROM usage",
+      )) {
+        if (row.month && /^\d{4}-(0[1-9]|1[0-2])$/.test(row.month)) set.add(row.month);
+      }
+    }
+    if (this.hasTable("active_sessions")) {
+      for (const row of this.db.all<{ month: string | null }>(
+        "SELECT DISTINCT substr(json_extract(record,'$.startedAt'),1,7) AS month FROM active_sessions",
+      )) {
+        if (row.month && /^\d{4}-(0[1-9]|1[0-2])$/.test(row.month)) set.add(row.month);
+      }
+    }
+    return [...set].sort((a, b) => b.localeCompare(a));
+  }
+
+  // Aggregate deduplicated sessions (including live estimates) respecting budget overrides.
+  daily(data: UsageRecord[], policy?: UsageConfig, windowDays = 30): DailyAggregate[] {
+    const cutoff = new Date(Date.now() - Math.max(0, windowDays - 1) * 86400000).toISOString().slice(0, 10);
+    const buckets = new Map<
+      string,
+      {
+        day: string;
+        provider: string;
+        purpose: string;
+        count: number;
+        machineMinutes: number;
+        phoneHours: number;
+        vcpuHours: number;
+        hasVcpu: boolean;
+        estimatedUsd: number;
+        hasUsd: boolean;
+        reapedCount: number;
+        reapedMinutes: number;
+      }
+    >();
+
+    for (const r of data) {
+      const day = r.startedAt.slice(0, 10);
+      if (day < cutoff) continue;
+      const defaults = this.host.DEFAULT_PROVIDER_BUDGETS[r.provider];
+      const override = policy?.budgets?.[r.provider];
+      const budget: ProviderBudget | undefined = defaults || override ? { ...defaults, ...override } : undefined;
+      const hours = r.durationMs / 3_600_000;
+      const vcpuValue =
+        override?.vcpus !== undefined
+          ? hours * override.vcpus
+          : r.units.vcpuHours !== undefined
+            ? r.units.vcpuHours
+            : budget?.vcpus !== undefined
+              ? hours * budget.vcpus
+              : undefined;
+      const usdValue =
+        override?.usdPerHour !== undefined
+          ? hours * override.usdPerHour
+          : r.units.estimatedUsd !== undefined
+            ? r.units.estimatedUsd
+            : budget?.usdPerHour !== undefined
+              ? hours * budget.usdPerHour
+              : undefined;
+
+      const key = `${day}\0${r.provider}\0${r.purpose}`;
+      let entry = buckets.get(key);
+      if (!entry) {
+        entry = {
+          day,
+          provider: r.provider,
+          purpose: r.purpose,
+          count: 0,
+          machineMinutes: 0,
+          phoneHours: 0,
+          vcpuHours: 0,
+          hasVcpu: false,
+          estimatedUsd: 0,
+          hasUsd: false,
+          reapedCount: 0,
+          reapedMinutes: 0,
+        };
+        buckets.set(key, entry);
+      }
+      entry.count += 1;
+      entry.machineMinutes += r.units.machineMinutes;
+      entry.phoneHours += r.units.phoneHours;
+      if (vcpuValue !== undefined) {
+        entry.vcpuHours += vcpuValue;
+        entry.hasVcpu = true;
+      }
+      if (usdValue !== undefined) {
+        entry.estimatedUsd += usdValue;
+        entry.hasUsd = true;
+      }
+      if (r.outcome === "reaped") {
+        entry.reapedCount += 1;
+        entry.reapedMinutes += r.units.machineMinutes;
+      }
+    }
+
+    return [...buckets.values()]
+      .sort((a, b) => a.day.localeCompare(b.day) || a.provider.localeCompare(b.provider) || a.purpose.localeCompare(b.purpose))
+      .map((entry) => ({
+        day: entry.day,
+        provider: entry.provider,
+        purpose: entry.purpose,
+        count: entry.count,
+        machineMinutes: roundTo(entry.machineMinutes, 4),
+        phoneHours: roundTo(entry.phoneHours, 6),
+        vcpuHours: entry.hasVcpu ? roundTo(entry.vcpuHours, 6) : null,
+        estimatedUsd: entry.hasUsd ? roundTo(entry.estimatedUsd, 6) : null,
+        reapedCount: entry.reapedCount,
+        reapedMinutes: roundTo(entry.reapedMinutes, 4),
+      }));
+  }
+
+  usageReport(month: string, policy: UsageConfig, collapsed: UsageRecord[], activeList: ActiveSession[]) {
+    const all = month === "all";
+    const summary = this.host.summarizeUsage({
+      config: policy,
+      records: collapsed,
+      ...(all ? { all: true } : { month }),
+    });
+    const window = all ? undefined : this.host.parseMonth(month);
+    const nowMs = Date.now();
+
+    const activeIds = new Set<string>();
+    const activeSessions: ActiveSessionView[] = [];
+    for (const active of activeList) {
+      const terminal = collapsed.some(
+        (r) => r.sessionId === active.sessionId && (r.outcome === "destroyed" || r.outcome === "reaped"),
+      );
+      if (terminal) continue;
+      activeIds.add(active.sessionId);
+      const startedMs = Date.parse(active.startedAt);
+      const expiresMs = active.expiresAt ? Date.parse(active.expiresAt) : Number.NaN;
+      const expired = Number.isFinite(expiresMs) && expiresMs < nowMs;
+      const cappedMs = Number.isFinite(expiresMs) ? Math.min(nowMs, expiresMs) : nowMs;
+      const elapsedMs = Number.isFinite(startedMs) ? Math.max(0, cappedMs - startedMs) : 0;
+      activeSessions.push({
+        sessionId: active.sessionId,
+        provider: active.provider,
+        machineId: active.machineId,
+        purpose: active.purpose,
+        mode: active.mode,
+        startedAt: active.startedAt,
+        ...(active.expiresAt ? { expiresAt: active.expiresAt } : {}),
+        elapsedMs,
+        expired,
+      });
+    }
+
+    const breakdown: Record<string, ProviderTierBreakdown> = {};
+    for (const record of collapsed) {
+      let effectiveDurationMs: number;
+      let ratio = 1;
+      if (window) {
+        const startMs = Date.parse(record.startedAt);
+        const endMs = Date.parse(record.endedAt);
+        if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) continue;
+        const effectiveEnd = Math.max(startMs, endMs);
+        if (effectiveEnd === startMs) {
+          if (startMs < window.startMs || startMs >= window.endMs) continue;
+          effectiveDurationMs = 0;
+        } else {
+          const clippedStart = Math.max(startMs, window.startMs);
+          const clippedEnd = Math.min(effectiveEnd, window.endMs);
+          if (clippedEnd <= clippedStart) continue;
+          effectiveDurationMs = clippedEnd - clippedStart;
+        }
+        const fullSpan = Math.max(0, endMs - startMs);
+        ratio = fullSpan > 0 ? effectiveDurationMs / fullSpan : 1;
+      } else {
+        effectiveDurationMs = record.durationMs;
+      }
+
+      const defaults = this.host.DEFAULT_PROVIDER_BUDGETS[record.provider];
+      const override = policy.budgets?.[record.provider];
+      const budget: ProviderBudget | undefined = defaults || override ? { ...defaults, ...override } : undefined;
+      const minutes = effectiveDurationMs / 60_000;
+      const hours = effectiveDurationMs / 3_600_000;
+      const unit = budget?.unit;
+      let unitAmount = minutes;
+      if (unit === "vcpuHours") {
+        unitAmount =
+          override?.vcpus !== undefined
+            ? hours * override.vcpus
+            : record.units.vcpuHours !== undefined
+              ? record.units.vcpuHours * ratio
+              : hours * (budget?.vcpus ?? 1);
+      } else if (unit === "usd") {
+        unitAmount =
+          override?.usdPerHour !== undefined
+            ? hours * override.usdPerHour
+            : record.units.estimatedUsd !== undefined
+              ? record.units.estimatedUsd * ratio
+              : hours * (budget?.usdPerHour ?? 0);
+      } else if (unit === "phoneHours") {
+        unitAmount = record.purpose === "phone" ? hours : 0;
+      }
+
+      let entry = breakdown[record.provider];
+      if (!entry) {
+        entry = {
+          completedSessions: 0,
+          reapedSessions: 0,
+          activeSessions: 0,
+          completedMinutes: 0,
+          reapedMinutes: 0,
+          activeMinutes: 0,
+          completedUnits: 0,
+          reapedUnits: 0,
+          activeUnits: 0,
+          ...(budget?.vcpus !== undefined ? { vcpus: budget.vcpus } : {}),
+          ...(budget?.usdPerHour !== undefined ? { usdPerHour: budget.usdPerHour } : {}),
+        };
+        breakdown[record.provider] = entry;
+      }
+
+      if (activeIds.has(record.sessionId)) {
+        entry.activeSessions += 1;
+        entry.activeMinutes += minutes;
+        entry.activeUnits += unitAmount;
+      } else if (record.outcome === "reaped") {
+        entry.reapedSessions += 1;
+        entry.reapedMinutes += minutes;
+        entry.reapedUnits += unitAmount;
+      } else {
+        entry.completedSessions += 1;
+        entry.completedMinutes += minutes;
+        entry.completedUnits += unitAmount;
+      }
+    }
+
+    for (const entry of Object.values(breakdown)) {
+      entry.completedMinutes = roundTo(entry.completedMinutes, 2);
+      entry.reapedMinutes = roundTo(entry.reapedMinutes, 2);
+      entry.activeMinutes = roundTo(entry.activeMinutes, 2);
+      entry.completedUnits = roundTo(entry.completedUnits, 4);
+      entry.reapedUnits = roundTo(entry.reapedUnits, 4);
+      entry.activeUnits = roundTo(entry.activeUnits, 4);
+    }
+
+    return { usage: summary, usageBreakdown: breakdown, activeSessions };
+  }
+
+  resourcesSummary(): ResourcesSummary {
+    const snapshotHealth: ResourcesSummary["snapshotHealth"] = [];
+    if (this.hasTable("phone_snapshot_health")) {
+      for (const row of this.db.all<{ record: string }>("SELECT record FROM phone_snapshot_health")) {
+        try {
+          const parsed = JSON.parse(row.record) as Record<string, unknown>;
+          if (typeof parsed.provider === "string" && typeof parsed.snapshot === "string") {
+            snapshotHealth.push({
+              provider: parsed.provider,
+              snapshot: parsed.snapshot,
+              snapshotId: typeof parsed.snapshotId === "string" ? parsed.snapshotId : "",
+              consecutiveFailures: typeof parsed.consecutiveFailures === "number" ? parsed.consecutiveFailures : 0,
+              rebuildAttempts: typeof parsed.rebuildAttempts === "number" ? parsed.rebuildAttempts : 0,
+              ...(typeof parsed.lastSuccessAt === "string" ? { lastSuccessAt: parsed.lastSuccessAt } : {}),
+              ...(typeof parsed.lastFailureAt === "string" ? { lastFailureAt: parsed.lastFailureAt } : {}),
+              ...(typeof parsed.lastError === "string" ? { lastError: parsed.lastError } : {}),
+            });
+          }
+        } catch {
+          // Skip malformed optional rows.
+        }
+      }
+    }
+
+    const reusablePhones: ResourcesSummary["reusablePhones"] = [];
+    if (this.hasTable("reusable_phones")) {
+      for (const row of this.db.all<{ record: string }>("SELECT record FROM reusable_phones")) {
+        try {
+          const parsed = JSON.parse(row.record) as Record<string, unknown>;
+          if (typeof parsed.machineId === "string" && typeof parsed.provider === "string") {
+            reusablePhones.push({
+              machineId: parsed.machineId,
+              provider: parsed.provider,
+              scope: typeof parsed.scope === "string" ? parsed.scope : "",
+              status: typeof parsed.status === "string" ? parsed.status : "unknown",
+              reuseCount: typeof parsed.reuseCount === "number" ? parsed.reuseCount : 0,
+              maxReuses: typeof parsed.maxReuses === "number" ? parsed.maxReuses : 0,
+              ...(typeof parsed.expiresAt === "string" ? { expiresAt: parsed.expiresAt } : {}),
+            });
+          }
+        } catch {
+          // Skip malformed optional rows.
+        }
+      }
+    }
+
+    const activeLeases = this.db.all<{ run: string; state: string; ahead: number | null; updated: number }>(
+      `SELECT leases.run, leases.state, leases.ahead, leases.updated
+       FROM leases JOIN runs ON runs.id=leases.run
+       WHERE runs.scope=? AND runs.ended IS NULL AND leases.state != 'released'`,
+      this.scope,
     );
+
+    return { snapshotHealth, reusablePhones, activeLeases };
   }
 
   search(q: string) {
@@ -302,6 +684,85 @@ export class RunStore {
       }
     }
     return runs.filter((r) => matched.has(r.id)).map((r) => r.id);
+  }
+
+  searchDetailed(q: string): SearchHit[] {
+    const needle = q.toLowerCase();
+    const runs = this.db.all<{ id: string; details: string | null }>(
+      "SELECT id, json_extract(metadata,'$.details') AS details FROM runs WHERE scope=? ORDER BY started DESC",
+      this.scope,
+    );
+    const hits = new Map<string, SearchHit>();
+
+    for (const run of runs) {
+      if (typeof run.details === "string" && run.details.toLowerCase().includes(needle)) {
+        hits.set(run.id, {
+          id: run.id,
+          matchCount: 1,
+          stream: "details",
+          step: "",
+          snippet: extractSnippet(run.details, needle),
+        });
+      }
+    }
+
+    if (Array.from(needle).length < 3) {
+      let cursor = 0;
+      for (;;) {
+        const rows = this.db.all<{ id: number; run: string; stream: string | null; step: string | null; text: string }>(
+          `SELECT logs.id, logs.run, logs.stream, logs.step, logs.text FROM logs JOIN runs ON runs.id=logs.run
+           WHERE runs.scope=? AND logs.id>? ORDER BY logs.id LIMIT 512`,
+          this.scope,
+          cursor,
+        );
+        if (!rows.length) break;
+        for (const row of rows) {
+          cursor = row.id;
+          if (!row.text.toLowerCase().includes(needle)) continue;
+          const existing = hits.get(row.run);
+          if (!existing || existing.stream === "details") {
+            hits.set(row.run, {
+              id: row.run,
+              matchCount: (existing?.matchCount ?? 0) + 1,
+              stream: row.stream ?? "stdout",
+              step: row.step ?? "",
+              snippet: extractSnippet(row.text, needle),
+            });
+          } else {
+            existing.matchCount += 1;
+          }
+        }
+        if (rows.length < 512) break;
+      }
+    } else {
+      const query = '"' + needle.replaceAll('"', '""') + '"';
+      for (const row of this.db.all<{ run: string; stream: string | null; step: string | null; text: string }>(
+        `SELECT logs.run, logs.stream, logs.step, logs.text FROM log_search JOIN logs ON logs.id=log_search.rowid
+         JOIN runs ON runs.id=logs.run WHERE runs.scope=? AND log_search MATCH ? ORDER BY logs.id DESC LIMIT 20000`,
+        this.scope,
+        query,
+      )) {
+        const existing = hits.get(row.run);
+        if (!existing || existing.stream === "details") {
+          hits.set(row.run, {
+            id: row.run,
+            matchCount: (existing?.matchCount ?? 0) + 1,
+            stream: row.stream ?? "stdout",
+            step: row.step ?? "",
+            snippet: extractSnippet(row.text, needle),
+          });
+        } else {
+          existing.matchCount += 1;
+        }
+      }
+    }
+
+    const ordered: SearchHit[] = [];
+    for (const run of runs) {
+      const hit = hits.get(run.id);
+      if (hit) ordered.push(hit);
+    }
+    return ordered;
   }
 
   *logs(id: string, start: number) {

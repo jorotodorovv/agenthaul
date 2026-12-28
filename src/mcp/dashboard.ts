@@ -7,13 +7,33 @@ import { envFiles, parseEnvFile } from "../core/env.js";
 import { git } from "../core/proc.js";
 import { scanContent } from "../core/secrets.js";
 import { observer } from "../core/telemetry.js";
-import { collapseSessions, DEFAULT_PROVIDER_BUDGETS, type UsageConfig } from "../core/usage.js";
+import {
+  collapseSessions,
+  currentUtcMonth,
+  DEFAULT_PROVIDER_BUDGETS,
+  listActiveSessions,
+  parseMonth,
+  summarizeUsage,
+  type UsageConfig,
+} from "../core/usage.js";
 import type { records, totals } from "./history.js";
 import type { McpToolResult } from "./server.js";
 import { alive, type phones } from "./slots.js";
 
 // Pass the host's implementations so workers and the recorder share one async context.
-const helpers = { envFiles, parseEnvFile, git, scanContent, collapseSessions, DEFAULT_PROVIDER_BUDGETS, alive };
+const helpers = {
+  envFiles,
+  parseEnvFile,
+  git,
+  scanContent,
+  collapseSessions,
+  currentUtcMonth,
+  DEFAULT_PROVIDER_BUDGETS,
+  listActiveSessions,
+  parseMonth,
+  summarizeUsage,
+  alive,
+};
 export type DashboardHost = typeof helpers & { observer: typeof observer };
 export const dashboardHost: DashboardHost = { ...helpers, observer };
 
