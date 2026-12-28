@@ -29,14 +29,18 @@ describe("boat provider", () => {
   });
 
   test("declares capability metadata", () => {
-    expect(PROVIDER_CAPABILITIES.boat).toEqual({
+    const expected = {
       kvm: true,
       gpu: false,
       macos: false,
       persistent: true,
       snapshots: true,
-      os: "linux",
-    });
+      regions: false,
+      pause: "stop" as const,
+      os: "linux" as const,
+    };
+    expect(PROVIDER_CAPABILITIES.boat).toEqual(expected);
+    expect(boat({ apiKey: "boat_test" }).capabilities).toEqual(expected);
   });
 
   test("throws invalid when API key is missing", async () => {

@@ -3,6 +3,7 @@
 // machine is a good persistent check machine: its caches survive between runs and suspensions.
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
+import { getProviderCapabilities } from "../capabilities.js";
 import { ProviderError, type ExecResult, type ListedMachine, type MachineInfo, type MachineState, type Provider } from "../core/provider.js";
 import { errorMessage, parseJson, tryParseJson } from "../core/json.js";
 import { sleep } from "../core/log.js";
@@ -245,6 +246,7 @@ export function instabox(options: InstaboxOptions = {}): Provider {
 
   return {
     name: NAME,
+    capabilities: getProviderCapabilities({ name: NAME }),
     maxExecMs: (EXEC_CAP_SECONDS - 10) * 1000,
 
     async create(input) {

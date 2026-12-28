@@ -3,6 +3,7 @@
 // Docker, systemd, SSH, and saved snapshots, billed per second while running ($0 while stopped, disk kept 14+ days).
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
+import { getProviderCapabilities } from "../capabilities.js";
 import {
   ProviderError,
   type ExecResult,
@@ -334,6 +335,7 @@ export function boat(options: BoatOptions = {}): Provider {
 
   return {
     name: NAME,
+    capabilities: getProviderCapabilities({ name: NAME }),
     maxExecMs: (EXEC_CAP_SECONDS - 10) * 1000,
     images,
 

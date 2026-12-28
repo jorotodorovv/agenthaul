@@ -2,6 +2,7 @@
 // package (install it next to agenthaul). Sandboxes boot in seconds, bill only while running,
 // and can mount persistent Modal Volumes so ephemeral check runs keep warm package/build caches
 // with zero idle cost.
+import { getProviderCapabilities } from "../capabilities.js";
 import {
   AlreadyExistsError,
   ClientClosedError,
@@ -354,6 +355,7 @@ export function modal(options: ModalOptions = {}): Provider {
 
   const provider: Provider = {
     name: NAME,
+    capabilities: getProviderCapabilities({ name: NAME }),
     maxExecMs: MAX_EXEC_MS,
 
     async create(input) {

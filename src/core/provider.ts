@@ -76,6 +76,9 @@ export interface ImageStore {
 
 export type CapabilitySupport = boolean | "unknown";
 
+/** How a provider pauses or stops an idle/suspended machine. */
+export type PauseSemantics = "suspend" | "auto" | "stop" | "none" | "unknown";
+
 /** Static or declared capabilities of a machine provider. */
 export interface ProviderCapabilities {
   kvm: CapabilitySupport;
@@ -83,6 +86,8 @@ export interface ProviderCapabilities {
   macos: CapabilitySupport;
   persistent: CapabilitySupport;
   snapshots: CapabilitySupport;
+  regions?: CapabilitySupport;
+  pause?: PauseSemantics;
   os: "linux" | "macos" | "unknown";
 }
 

@@ -9,21 +9,34 @@ export interface Capabilities {
   memMiB: number;
   diskFreeGiB: number;
   kvm: "rw" | "present" | "absent";
+  gpu: boolean;
   sudo: boolean;
   systemd: boolean;
   tools: Record<string, boolean>;
+}
+
+export interface ProbeRequirementFailure {
+  requirement: string;
+  reason: string;
+}
+
+export interface ProbeRequirementResult {
+  ok: boolean;
+  required: string[];
+  missing: ProbeRequirementFailure[];
 }
 
 const PROBE_TOOLS = ["bash", "tar", "git", "curl", "python3", "flock", "setsid", "bun", "node", "docker"] as const;
 
 export const PROBE_SCRIPT = `
 kvm=absent; [ -e /dev/kvm ] && kvm=present; [ -r /dev/kvm ] && [ -w /dev/kvm ] && kvm=rw
+gpu=false; (command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1) || [ -e /dev/nvidia0 ] && gpu=true
 sudo=false; sudo -n true 2>/dev/null && sudo=true
 systemd=false; [ -d /run/systemd/system ] && systemd=true
-printf 'user=%s\\nhome=%s\\narch=%s\\ncpus=%s\\nmem=%s\\ndisk=%s\\nkvm=%s\\nsudo=%s\\nsystemd=%s\\n' \\
+printf 'user=%s\\nhome=%s\\narch=%s\\ncpus=%s\\nmem=%s\\ndisk=%s\\nkvm=%s\\ngpu=%s\\nsudo=%s\\nsystemd=%s\\n' \\
   "$(id -un)" "$HOME" "$(uname -m)" "$(nproc)" \\
   "$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo)" \\
-  "$(df -Pk "$HOME" | awk 'NR==2 {print int($4/1048576)}')" "$kvm" "$sudo" "$systemd"
+  "$(df -Pk "$HOME" | awk 'NR==2 {print int($4/1048576)}')" "$kvm" "$gpu" "$sudo" "$systemd"
 for t in ${PROBE_TOOLS.join(" ")}; do if command -v "$t" >/dev/null 2>&1; then echo "tool:$t=1"; else echo "tool:$t=0"; fi; done
 `;
 
@@ -43,10 +56,70 @@ export function parseProbe(text: string): Capabilities {
     memMiB: Number(kv.get("mem") ?? 0),
     diskFreeGiB: Number(kv.get("disk") ?? 0),
     kvm: kvm === "rw" || kvm === "present" ? kvm : "absent",
+    gpu: kv.get("gpu") === "true",
     sudo: kv.get("sudo") === "true",
     systemd: kv.get("systemd") === "true",
     tools,
   };
+}
+
+/**
+ * Verify that probed machine capabilities satisfy all requested `--require` tokens.
+ * Supported tokens: `kvm`, `gpu`, `sudo`, `systemd`, or any probed tool name (e.g. `docker`, `bun`, `tool:git`).
+ */
+export function checkProbeRequirements(caps: Capabilities, requirements: readonly string[]): ProbeRequirementResult {
+  const required: string[] = [];
+  const missing: ProbeRequirementFailure[] = [];
+
+  for (const raw of requirements) {
+    const tokens = raw
+      .split(",")
+      .map((r) => r.trim().toLowerCase())
+      .filter(Boolean);
+    if (tokens.length === 0) {
+      missing.push({
+        requirement: raw,
+        reason: `empty capability requirement (supported: kvm, gpu, sudo, systemd, ${PROBE_TOOLS.join(", ")})`,
+      });
+      continue;
+    }
+    required.push(...tokens);
+  }
+
+  for (const req of required) {
+    if (req === "kvm") {
+      if (caps.kvm !== "rw") {
+        missing.push({
+          requirement: req,
+          reason: caps.kvm === "present" ? "/dev/kvm exists but is not read-write" : "/dev/kvm is absent",
+        });
+      }
+      continue;
+    }
+    if (req === "gpu") {
+      if (!caps.gpu) missing.push({ requirement: req, reason: "no GPU detected" });
+      continue;
+    }
+    if (req === "sudo") {
+      if (!caps.sudo) missing.push({ requirement: req, reason: "passwordless sudo is not available" });
+      continue;
+    }
+    if (req === "systemd") {
+      if (!caps.systemd) missing.push({ requirement: req, reason: "systemd is not running" });
+      continue;
+    }
+    const toolName = req.startsWith("tool:") ? req.slice(5) : req;
+    if (Object.hasOwn(caps.tools, toolName)) {
+      if (!caps.tools[toolName]) missing.push({ requirement: req, reason: `tool "${toolName}" is not installed` });
+      continue;
+    }
+    missing.push({
+      requirement: req,
+      reason: `unknown capability "${req}" (supported: kvm, gpu, sudo, systemd, ${PROBE_TOOLS.join(", ")})`,
+    });
+  }
+
+  return { ok: missing.length === 0, required, missing };
 }
 
 export async function probe(machine: Machine): Promise<Capabilities> {

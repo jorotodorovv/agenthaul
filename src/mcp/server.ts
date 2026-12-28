@@ -16,7 +16,7 @@ import type { GitHubOptions } from "../core/github.js";
 import { errorMessage, parseJson } from "../core/json.js";
 import { log } from "../core/log.js";
 import { acquire, type Machine } from "../core/machine.js";
-import { probe } from "../core/probe.js";
+import { checkProbeRequirements, probe } from "../core/probe.js";
 import { isNotFound } from "../core/provider.js";
 import { reap } from "../core/reaper.js";
 import { summarizeUsage } from "../core/usage.js";
@@ -709,15 +709,29 @@ export class McpServer extends SdkServer {
       const probeJobs = (["check", "run", "phone"] as const).filter(job => machines[job]);
       this.#register(
         "agenthaul_probe",
-        `Inspect capabilities (KVM, CPUs, memory, disk, tools) of a configured machine (${probeJobs.join(", ")}).`,
-        z.object({ job: z.enum(probeJobs) }),
-        async ({ job }, { progress }) => {
+        `Inspect capabilities (KVM, GPU, CPUs, memory, disk, tools) of a configured machine (${probeJobs.join(", ")}), optionally asserting required capabilities.`,
+        z.object({
+          job: z.enum(probeJobs),
+          require: z.array(z.string()).optional(),
+        }),
+        async ({ job, require: requirements }, { progress }) => {
           const spec = machines[job];
           if (!spec) throw new Error(`No ${job} machine configured.`);
           progress.emit(`Probing ${job} machine...`);
           const machine = await acquire(spec, "probe");
           try {
-            return jsonText({ provider: machine.provider.name, id: machine.id, ...await probe(machine) });
+            const caps = await probe(machine);
+            const check = requirements?.length ? checkProbeRequirements(caps, requirements) : undefined;
+            const payload = {
+              provider: machine.provider.name,
+              id: machine.id,
+              ...caps,
+              ...(check ? { requirements: check } : {}),
+            };
+            if (check && !check.ok) {
+              return { content: [{ type: "text" as const, text: JSON.stringify(payload, null, 2) }], isError: true };
+            }
+            return jsonText(payload);
           } finally {
             await (machine.owned ? machine.destroy().catch(() => undefined) : machine.close());
           }
