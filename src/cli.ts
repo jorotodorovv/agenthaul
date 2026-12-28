@@ -828,6 +828,7 @@ export async function main(argv: readonly string[]): Promise<number> {
     "reuse-phone",
     "keep-phone",
     "skip-secret-scan",
+    "update",
     "upload-only",
     "non-interactive",
     "yes",

@@ -14,7 +14,7 @@ import { phoneConfigSchema, type PhoneConfig } from "./phone/index.js";
 export type { PhoneConfig } from "./phone/index.js";
 import type { EvidenceConfig } from "./evidence/index.js";
 export type { EvidenceCapture, EvidenceConfig } from "./evidence/index.js";
-import type { Sink } from "./sinks/types.js";
+import { safePath, type Sink } from "./sinks/types.js";
 import { normalizeCacheUrl, type TurboCacheConfig } from "./core/cache.js";
 import { localEnv } from "./core/env.js";
 import { repoRoot } from "./core/proc.js";
@@ -353,6 +353,10 @@ const AgenthaulConfigSchema = z.object({
         .refine(
           (captures) => new Set(captures.map((c) => c.name)).size === captures.length,
           "evidence capture names must be unique",
+        )
+        .refine(
+          (captures) => new Set(captures.map((c) => safePath(c.name))).size === captures.length,
+          "evidence capture names must remain unique after sink path normalization",
         ),
       outDir: z.string().min(1).optional(),
       baseRef: z.string().min(1).optional(),

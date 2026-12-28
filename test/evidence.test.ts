@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -183,12 +183,86 @@ describe("evidence primitives", () => {
         },
       }),
     ).toThrow(/unique/);
+
+    expect(() =>
+      validateConfig({
+        evidence: {
+          captures: [
+            { name: "a b", run: "echo 1" },
+            { name: "a_b", run: "echo 2" },
+          ],
+        },
+      }),
+    ).toThrow(/unique after sink path normalization/);
   });
 
-  test("MCP server registers agenthaul_evidence when evidence config is present", async () => {
+  test("pairedMarkdownTable escapes backticks in code spans and brackets in video link labels", () => {
+    const md = pairedMarkdownTable([
+      {
+        name: "edge",
+        pairs: [
+          { name: "a`b.png", baseUrl: "https://example.test/b.png", headUrl: "https://example.test/h.png" },
+          { name: "clip[1].mp4", headUrl: "https://example.test/clip.mp4" },
+        ],
+      },
+    ]);
+    expect(md).toContain("| ``a`b.png`` |");
+    expect(md).toContain("[clip\\[1\\].mp4](https://example.test/clip.mp4)");
+  });
+
+  test("runEvidence preserves base output on shared/absolute outDir and isolates multiple captures", async () => {
+    await withTempDir(async (dir) => {
+      const sharedOut = join(dir, "shared-out");
+      const sinkDir = join(dir, "published");
+      const config = defineConfig({
+        sinks: { default: localSink({ dir: sinkDir }) },
+        evidence: {
+          baseRef: "main",
+          outDir: sharedOut,
+          captures: [
+            { name: "cap-a", run: "true" },
+            { name: "cap-b", run: "true" },
+          ],
+        },
+      });
+      const result = await runEvidence(config, makeCtx(dir), {
+        commandRunner: ({ captureName, refRole, outDir }) => {
+          writeFileSync(join(outDir, `${captureName}.png`), `${captureName}:${refRole}`);
+        },
+        onProgress: () => {},
+      });
+      expect(result.captures.map((c) => c.pairs.map((p) => p.name))).toEqual([["cap-a.png"], ["cap-b.png"]]);
+      const baseBytes = readFileSync(result.captures[0]!.pairs[0]!.baseUrl!, "utf8");
+      const headBytes = readFileSync(result.captures[0]!.pairs[0]!.headUrl!, "utf8");
+      expect(baseBytes).toBe("cap-a:base");
+      expect(headBytes).toBe("cap-a:head");
+    });
+  });
+
+  test("runEvidence stops before side effects when AbortSignal is aborted", async () => {
+    await withTempDir(async (dir) => {
+      const controller = new AbortController();
+      controller.abort(new Error("cancelled"));
+      const config = defineConfig({
+        evidence: { captures: [{ name: "smoke", run: "true" }] },
+      });
+      let ran = false;
+      await expect(
+        runEvidence(config, makeCtx(dir), {
+          signal: controller.signal,
+          commandRunner: () => {
+            ran = true;
+          },
+          onProgress: () => {},
+        }),
+      ).rejects.toThrow(/cancelled/);
+      expect(ran).toBe(false);
+    });
+  });
+
+  test("MCP server registers agenthaul_evidence and agenthaul_publish for evidence-only configs", async () => {
     await withTempDir(async (dir) => {
       const config = defineConfig({
-        sinks: { default: localSink({ dir: join(dir, "out") }) },
         evidence: {
           captures: [{ name: "smoke", run: "true" }],
         },
@@ -196,6 +270,7 @@ describe("evidence primitives", () => {
       const server = createMcpServer(config, makeCtx(dir));
       const tools = (await listTools(server)).map((t) => t.name);
       expect(tools).toContain("agenthaul_evidence");
+      expect(tools).toContain("agenthaul_publish");
     });
   });
 });
