@@ -257,6 +257,8 @@ print(resolved)
   )"
   export MAESTRO_CLI_NO_ANALYTICS=1
   export MAESTRO_CLI_ANALYSIS_NOTIFICATION_DISABLED=true
+  export MAESTRO_DISABLE_UPDATE_CHECK=true
+  export MAESTRO_DRIVER_STARTUP_TIMEOUT="${MAESTRO_DRIVER_STARTUP_TIMEOUT:-300000}"
   export PATH="$HOME/.maestro/bin:$PATH"
   if ! command -v maestro >/dev/null 2>&1; then
     echo ":: Installing Maestro CLI (${AGENTHAUL_MAESTRO_VERSION:-2.13.0}) ::" >&2

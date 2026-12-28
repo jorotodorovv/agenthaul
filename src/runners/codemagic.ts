@@ -36,6 +36,7 @@ const API_TIMEOUT_MS = 60_000;
 const DOWNLOAD_TIMEOUT_MS = 5 * 60_000;
 const TRIGGER_NOT_FOUND_GRACE_MS = 60_000;
 const MAX_LOG_ACTIONS = 5;
+const GET_RETRY_DELAYS_MS = [250, 750] as const;
 
 const fail = (message: string, code: RunnerErrorCode, cause?: unknown) =>
   new RunnerError(message, code, NAME, cause !== undefined ? { cause } : undefined);
@@ -299,23 +300,32 @@ export function codemagic(options: CodemagicOptions = {}): BatchRunner {
       headers.set("Content-Type", "application/json");
       body = JSON.stringify(req.json);
     }
-    const timeout = AbortSignal.timeout(req.timeoutMs ?? API_TIMEOUT_MS);
-    let res: Response;
-    try {
-      res = await doFetch(url, {
-        method: req.method,
-        headers,
-        ...(body !== undefined ? { body } : {}),
-        signal: timeout,
-      });
-    } catch (error) {
-      const rawMsg = errorMessage(error);
-      const safeCause = rawMsg.includes(token) ? undefined : error;
-      throw fail(
-        `Codemagic ${req.method} ${req.path} failed: ${redact(rawMsg, token)}`,
-        timeout.aborted ? "timeout" : "provider",
-        safeCause,
-      );
+    const maxAttempts = req.method === "GET" ? GET_RETRY_DELAYS_MS.length + 1 : 1;
+    let res!: Response;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      const timeout = AbortSignal.timeout(req.timeoutMs ?? API_TIMEOUT_MS);
+      try {
+        res = await doFetch(url, {
+          method: req.method,
+          headers,
+          ...(body !== undefined ? { body } : {}),
+          signal: timeout,
+        });
+        break;
+      } catch (error) {
+        const isAbort = timeout.aborted || (error instanceof Error && error.name === "AbortError");
+        if (!isAbort && attempt < maxAttempts - 1) {
+          await new Promise((r) => setTimeout(r, GET_RETRY_DELAYS_MS[attempt]));
+          continue;
+        }
+        const rawMsg = errorMessage(error);
+        const safeCause = rawMsg.includes(token) ? undefined : error;
+        throw fail(
+          `Codemagic ${req.method} ${req.path} failed: ${redact(rawMsg, token)}`,
+          timeout.aborted ? "timeout" : "provider",
+          safeCause,
+        );
+      }
     }
     if (res.ok || req.allowStatuses?.includes(res.status)) return res;
     const text = await res.text().catch(() => "");

@@ -407,6 +407,39 @@ describe("codemagic runner", () => {
     expect((err3 as RunnerError).message).toContain("Invalid Codemagic");
   });
 
+  test("retries transient network errors on GET only and not on POST", async () => {
+    let getAttempts = 0;
+    const getRunner = codemagic({
+      appId: "app-123",
+      apiToken: "cm-test-token",
+      apiUrl: "https://api.codemagic.test",
+      fetch: (async () => {
+        getAttempts++;
+        if (getAttempts === 1) throw new TypeError("fetch failed");
+        return json({ data: { id: "b-retry", status: "building" } });
+      }) as unknown as typeof fetch,
+    });
+    expect(await getRunner.status("b-retry")).toEqual({
+      id: "b-retry",
+      status: "running",
+      url: "https://codemagic.io/app/app-123/build/b-retry",
+    });
+    expect(getAttempts).toBe(2);
+
+    let postAttempts = 0;
+    const postRunner = codemagic({
+      appId: "app-123",
+      apiToken: "cm-test-token",
+      apiUrl: "https://api.codemagic.test",
+      fetch: (async () => {
+        postAttempts++;
+        throw new TypeError("fetch failed");
+      }) as unknown as typeof fetch,
+    });
+    await expect(postRunner.trigger({ ref: "main", workflow: "wf", env: {} })).rejects.toThrow(/fetch failed/);
+    expect(postAttempts).toBe(1);
+  });
+
   test("canary API token never leaks into thrown error messages or causes", async () => {
     const canary = "CODEMAGIC_CANARY_TOKEN_SECRET_42";
 
