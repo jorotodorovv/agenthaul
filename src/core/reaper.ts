@@ -9,6 +9,7 @@ import {
   type MachineSpec,
   type PersistentSpec,
 } from "./machine.js";
+import { normalizeMachineSpecs } from "./routing.js";
 import type { ListedMachine, MachineState, Provider } from "./provider.js";
 import {
   consumeActiveSession,
@@ -71,9 +72,13 @@ export interface ReapResult {
   dryRun: boolean;
 }
 
-/** Collect configured check, run, and phone machine specs for provider sweeps. */
+/** Collect configured check, run, and phone machine specs (including fallbacks) for provider sweeps. */
 export function specsFromConfig(config: AgenthaulConfig): MachineSpec[] {
-  return [config.check?.machine, config.run?.machine, config.phone?.machine].filter((s): s is MachineSpec => s !== undefined);
+  const specs: MachineSpec[] = [];
+  if (config.check?.machine) specs.push(...normalizeMachineSpecs(config.check.machine));
+  if (config.run?.machine) specs.push(...normalizeMachineSpecs(config.run.machine));
+  if (config.phone?.machine) specs.push(...normalizeMachineSpecs(config.phone.machine));
+  return specs;
 }
 
 function parseIso(value: string | undefined): number | undefined {

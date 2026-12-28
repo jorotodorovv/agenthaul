@@ -11,6 +11,7 @@ import {
   registerActiveSession,
   type UsageSessionMode,
 } from "./usage.js";
+import { acquireWithFallback, type FallbackAcquireOptions, type MachineSpecInput } from "./routing.js";
 
 /** Where a job's machine comes from. */
 export type MachineSpec = EphemeralSpec | PersistentSpec;
@@ -36,6 +37,11 @@ export interface PersistentSpec {
   };
   /** Queue parallel runs so only one uses the machine at a time. Default true. */
   queue?: boolean;
+  /**
+   * Maximum FIFO queue depth (active holder + waiting tickets) tolerated before spilling over
+   * to the next fallback spec. Only applies when fallback specs are configured.
+   */
+  maxQueueDepth?: number;
 }
 
 export const isPersistent = (spec: MachineSpec): spec is PersistentSpec => "persistent" in spec;
@@ -92,6 +98,8 @@ export interface MachineSessionOptions {
   attached?: boolean;
   /** True when `acquire()` woke this persistent machine from a paused/stopped state. */
   woke?: boolean;
+  /** The resolved `MachineSpec` that produced this machine, when created via `acquire()`. */
+  spec?: MachineSpec;
   /** Optional usage ledger file override. */
   ledgerPath?: string;
   /** Optional clock for deterministic tests. */
@@ -121,6 +129,8 @@ export class Machine {
   readonly #ledgerPath: string | undefined;
   readonly #now: () => Date;
   readonly woke: boolean;
+  /** The resolved `MachineSpec` that produced this machine, when created via `acquire()`. */
+  readonly spec: MachineSpec | undefined;
   #ended = false;
 
   constructor(
@@ -139,6 +149,7 @@ export class Machine {
     this.#attached = session.attached === true;
     this.#ledgerPath = session.ledgerPath;
     this.woke = session.woke === true;
+    this.spec = session.spec;
   }
 
   /** Timestamp when this machine acquisition started. */
@@ -397,8 +408,7 @@ export function ephemeralLabels(
   return labels;
 }
 
-/** Get the machine a spec describes: boot a fresh one, or wake and attach to the persistent one. */
-export async function acquire(spec: MachineSpec, purpose: string, options: AcquireOptions = {}): Promise<Machine> {
+async function acquireSingle(spec: MachineSpec, purpose: string, options: AcquireOptions = {}): Promise<Machine> {
   const { provider } = spec;
   observer.getStore()?.admit(provider.name);
   const now = options.now ?? (() => new Date());
@@ -435,6 +445,7 @@ export async function acquire(spec: MachineSpec, purpose: string, options: Acqui
       purpose,
       mode: "ephemeral",
       startedAt,
+      spec,
       ...(options.ledgerPath !== undefined ? { ledgerPath: options.ledgerPath } : {}),
       ...(options.now !== undefined ? { now: options.now } : {}),
     });
@@ -456,9 +467,23 @@ export async function acquire(spec: MachineSpec, purpose: string, options: Acqui
     mode: "persistent",
     startedAt,
     woke,
+    spec,
     ...(options.ledgerPath !== undefined ? { ledgerPath: options.ledgerPath } : {}),
     ...(options.now !== undefined ? { now: options.now } : {}),
   });
+}
+
+/**
+ * Get the machine a spec (or ordered fallback list) describes: boot a fresh one, or wake and
+ * attach to the persistent one. When given multiple specs, automatically falls back on
+ * `quota`/`unavailable` errors or when a persistent spec's queue depth exceeds `maxQueueDepth`.
+ */
+export async function acquire(
+  spec: MachineSpecInput,
+  purpose: string,
+  options: FallbackAcquireOptions = {},
+): Promise<Machine> {
+  return acquireWithFallback(spec, purpose, acquireSingle, options);
 }
 
 /** Attach to a machine by id (e.g. a phone booted by an earlier `phone up`). */

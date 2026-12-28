@@ -7,7 +7,7 @@ import { validateConfigCapabilities } from "./capabilities.js";
 import { resolveSdk } from "./resolve-sdk.js";
 import { log } from "./core/log.js";
 import type { WorkspaceConfig } from "./presets/workspace.js";
-import type { MachineSpec } from "./core/machine.js";
+import type { MachineSpecInput } from "./core/routing.js";
 import type { BatchRunner } from "./core/runner.js";
 import type { SyncOptions } from "./core/sync.js";
 import { phoneConfigSchema, type PhoneConfig } from "./phone/index.js";
@@ -27,7 +27,7 @@ export interface Ctx {
 }
 
 export interface CheckConfig {
-  machine: MachineSpec;
+  machine: MachineSpecInput;
   /** Runs before the steps, in the uploaded tree (e.g. `bun install --frozen-lockfile`). A failure stops the run. */
   setup?: string;
   /** Named steps, run in order; every step runs even if an earlier one fails. */
@@ -47,7 +47,7 @@ export interface CheckConfig {
 }
 
 export interface RunConfig {
-  machine: MachineSpec;
+  machine: MachineSpecInput;
   timeoutMinutes?: number;
   /** Variable names forwarded from this machine to the command. */
   forwardEnv?: string[];
@@ -194,6 +194,7 @@ const ProviderShapeSchema = z.looseObject({
 
 const EphemeralSpecSchema = z.object({
   provider: ProviderShapeSchema,
+  persistent: z.never().optional(),
   from: z.string().optional(),
   lifetimeMinutes: z.number().positive().optional(),
   labels: z.record(z.string(), z.string()).optional(),
@@ -208,9 +209,11 @@ const PersistentSpecSchema = z.object({
     })
     .refine((p) => Boolean(p.id || p.name), "persistent machine needs id or name"),
   queue: z.boolean().optional(),
+  maxQueueDepth: z.number().int().nonnegative().optional(),
 });
 
 const MachineSpecSchema = z.union([PersistentSpecSchema, EphemeralSpecSchema]);
+const MachineSpecInputSchema = z.union([MachineSpecSchema, z.array(MachineSpecSchema).min(1)]);
 
 const SinkShapeSchema = z.looseObject({
   name: z.string().min(1),
@@ -284,7 +287,7 @@ const AgenthaulConfigSchema = z.object({
   }).optional(),
   check: z
     .object({
-      machine: MachineSpecSchema,
+      machine: MachineSpecInputSchema,
       setup: z.string().optional(),
       steps: z.record(z.string(), z.string()),
       defaultSteps: z.array(z.string()).optional(),
@@ -297,7 +300,7 @@ const AgenthaulConfigSchema = z.object({
     .optional(),
   run: z
     .object({
-      machine: MachineSpecSchema,
+      machine: MachineSpecInputSchema,
       timeoutMinutes: z.number().positive().optional(),
       forwardEnv: z.array(z.string()).optional(),
     })

@@ -82,7 +82,22 @@ export type {
   WaitOptions,
   RefSyncOptions,
 } from "./core/runner.js";
-export { takeLease } from "./core/lease.js";
+export {
+  DEFAULT_FALLBACK_ERROR_CODES,
+  normalizeMachineSpecs,
+  matchesCapabilities,
+  routeSpecs,
+  isFallbackError,
+  acquireWithFallback,
+} from "./core/routing.js";
+export type {
+  MachineSpecInput,
+  CapabilityRequirements,
+  RouteOptions,
+  FallbackEvent,
+  FallbackAcquireOptions,
+} from "./core/routing.js";
+export { takeLease, queueDepth, queueDepthScript } from "./core/lease.js";
 export { checkProbeRequirements, probe, type Capabilities, type ProbeRequirementFailure, type ProbeRequirementResult } from "./core/probe.js";
 export { reap, reapSpecs, specsFromConfig, resolveExpiry, formatReapTable, formatDuration } from "./core/reaper.js";
 export type { ReapOptions, ReapMachine, ReapError, ReapResult } from "./core/reaper.js";

@@ -115,8 +115,15 @@ function resolveIos({ runner: single, runners, ...rest }: SDK.IosConfig, root?: 
   };
 }
 
-async function machine(spec: SDK.CheckConfig["machine"], root?: string) {
+async function machine(spec: SDK.PhoneConfig["machine"], root?: string) {
   return { ...spec, provider: await provider(spec.provider, root) };
+}
+
+async function machineInput(spec: SDK.CheckConfig["machine"], root?: string) {
+  if (Array.isArray(spec)) {
+    return Promise.all(spec.map((item) => machine(item, root)));
+  }
+  return machine(spec as SDK.PhoneConfig["machine"], root);
 }
 
 /** Resolve only the declared slots. Callbacks, schemas and user data remain opaque. */
@@ -130,8 +137,8 @@ export async function resolveSdk(raw: unknown, root?: string): Promise<unknown> 
     ...(workspace && { workspace: {
       ...workspace, machine: { ...workspace.machine, provider: await provider(workspace.machine.provider, root) },
     } }),
-    ...(check && { check: { ...check, machine: await machine(check.machine, root) } }),
-    ...(run && { run: { ...run, machine: await machine(run.machine, root) } }),
+    ...(check && { check: { ...check, machine: await machineInput(check.machine, root) } }),
+    ...(run && { run: { ...run, machine: await machineInput(run.machine, root) } }),
     ...(resolvedPhone && { phone: resolvedPhone }),
     ...(ios && { ios: resolveIos(ios, root) }),
     ...(sinks && { sinks: Object.fromEntries(Object.entries(sinks).map(([key, spec]) => [key, sink(spec)])) }),

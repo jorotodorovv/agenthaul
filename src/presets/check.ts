@@ -6,6 +6,7 @@ import type { CheckConfig, Ctx } from "../config.js";
 import { raceAbort, raceResource, throwIfAborted } from "../core/abort.js";
 import { resolveCacheEnv, type TurboCacheConfig } from "../core/cache.js";
 import { acquire, isPersistent, type Machine } from "../core/machine.js";
+import { normalizeMachineSpecs } from "../core/routing.js";
 import { takeLease, type Lease } from "../core/lease.js";
 import { repoName, uploadTree } from "../core/workspace.js";
 import type { SyncOptions } from "../core/sync.js";
@@ -115,12 +116,13 @@ export async function runCheck(
   };
   try {
     machine = await raceResource(
-      acquire(config.machine, "check"),
+      acquire(config.machine, "check", { queueName: MACHINE_QUEUE }),
       signal,
       (m) => (m.owned ? m.destroy() : m.close()),
     );
     onMachine?.(machine);
-    if (isPersistent(config.machine) && config.machine.queue !== false) {
+    const selectedSpec = machine.spec ?? normalizeMachineSpecs(config.machine)[0];
+    if (selectedSpec && isPersistent(selectedSpec) && selectedSpec.queue !== false) {
       lease = await takeLease(machine, MACHINE_QUEUE, {
         leaseMinutes: timeoutMinutes + 5,
         ...(signal !== undefined ? { signal } : {}),

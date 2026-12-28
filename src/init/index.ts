@@ -8,6 +8,7 @@ import { localEnv } from "../core/env.js";
 import { errorMessage } from "../core/json.js";
 import { log as defaultLog } from "../core/log.js";
 import { acquire } from "../core/machine.js";
+import { normalizeMachineSpecs } from "../core/routing.js";
 import { probe } from "../core/probe.js";
 import { git, runLocal } from "../core/proc.js";
 import { iosCheck, iosInit } from "../presets/ios.js";
@@ -259,16 +260,20 @@ async function performFirstRun(
   if (!spec) return { status: "skipped", summary: `No ${section} machine configured.` };
 
   if (meta.isGitRepo) {
+    let providerName = normalizeMachineSpecs(spec)[0]?.provider.name ?? "remote";
     const code = await runRemote(spec, ctx, {
       command: "echo 'agenthaul ready' && uname -srm",
       timeoutMinutes: 5,
       ...(config.sync !== undefined ? { sync: config.sync } : {}),
       ...(signal !== undefined ? { signal } : {}),
       onLine: (line) => writeLog(line),
+      onMachine: (m) => {
+        providerName = m.provider.name;
+      },
     });
     return code === 0
-      ? { status: "ok", summary: `First remote run succeeded on ${spec.provider.name}.` }
-      : { status: "failed", summary: `First remote run failed on ${spec.provider.name} (exit ${code}).`, error: `Remote command exited ${code}.` };
+      ? { status: "ok", summary: `First remote run succeeded on ${providerName}.` }
+      : { status: "failed", summary: `First remote run failed on ${providerName} (exit ${code}).`, error: `Remote command exited ${code}.` };
   }
 
   const machine = await raceResource(
