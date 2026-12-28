@@ -94,7 +94,7 @@ xcrun simctl bootstatus "$UDID" -b
 
 FLOWS_DIR=""
 capture_final() {
-  xcrun simctl io "$UDID" screenshot "$OUT/final.png" >/dev/null 2>&1 || true
+  xcrun simctl io "$UDID" screenshot "$OUT/final.png" >&2 || true
   xcrun simctl spawn "$UDID" log show --last 2m --style compact >"$OUT/simulator.log" 2>/dev/null || true
   if [ -n "${FLOWS_DIR:-}" ]; then
     rm -rf "$FLOWS_DIR"
@@ -112,13 +112,23 @@ install_app_from_archive() {
     *) tar -xzf "$archive" -C "$unpack_dir" 2>/dev/null || unzip -q "$archive" -d "$unpack_dir" ;;
   esac
   local app
-  app="$(find "$unpack_dir" -maxdepth 4 -name '*.app' -type d | head -n 1)"
+  app="$(find "$unpack_dir" -maxdepth 4 -name '*.app' -type d | head -n 1 || true)"
+  if [ -z "$app" ] && [ -f "$unpack_dir/Info.plist" ]; then
+    # Expo distributes iOS Simulator Expo Go tarballs as raw .app contents at the archive root.
+    local wrapped
+    wrapped="$(mktemp -d)"
+    mv "$unpack_dir" "$wrapped/App.app"
+    unpack_dir="$wrapped"
+    app="$wrapped/App.app"
+  fi
   if [ -z "$app" ]; then
+    rm -rf "$unpack_dir"
     echo "No .app bundle found inside $archive" >&2
     exit 1
   fi
   echo ":: Installing $app onto $UDID ::" >&2
   xcrun simctl install "$UDID" "$app"
+  rm -rf "$unpack_dir"
 }
 
 if [ -n "${AGENTHAUL_IOS_BUILD_CMD:-}" ]; then
