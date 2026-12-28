@@ -56,45 +56,80 @@ fi
 run_setup
 
 DEVICE_NAME="${AGENTHAUL_IOS_DEVICE:-iPhone 16}"
-UDID="$(
+SIM_SELECTION="$(
   xcrun simctl list devices available --json | python3 -c '
-import json, sys
+import json, re, sys
 want = sys.argv[1]
 data = json.load(sys.stdin).get("devices", {})
 # Prefer newest iOS runtime first.
-runtimes = sorted(data.keys(), reverse=True)
-fallback = None
+runtimes = sorted((rt for rt in data.keys() if "iOS" in rt), reverse=True)
+
+def score(name):
+    low = name.lower()
+    if name == want:
+        return 0
+    if any(k in low for k in ("duo", "fold", "flip")):
+        return 4
+    if re.fullmatch(r"iPhone \d+", name):
+        return 1
+    if re.search(r"iPhone \d+\s+Pro$", name):
+        return 2
+    return 3
+
+best = None
 for rt in runtimes:
-    if "iOS" not in rt:
-        continue
     for d in data[rt]:
         if not d.get("isAvailable", True):
             continue
-        if d.get("name") == want:
-            print(d["udid"])
+        name = d.get("name", "")
+        if "iPhone" not in name:
+            continue
+        cand = (score(name), name, rt, d["udid"])
+        if cand[0] == 0:
+            print(f"{cand[3]}\t{cand[1]}\t{cand[2]}")
             raise SystemExit(0)
-        if fallback is None and "iPhone" in d.get("name", ""):
-            fallback = d["udid"]
-if fallback:
-    print(fallback)
+        if best is None or cand[0] < best[0]:
+            best = cand
+if best:
+    print(f"{best[3]}\t{best[1]}\t{best[2]}")
     raise SystemExit(0)
 raise SystemExit(1)
 ' "$DEVICE_NAME"
 )"
 
-if [ -z "$UDID" ]; then
+IFS=$'\t' read -r UDID SELECTED_NAME SELECTED_RUNTIME <<< "$SIM_SELECTION"
+if [ -z "${UDID:-}" ]; then
   echo "No available iOS Simulator found (requested: $DEVICE_NAME)." >&2
   xcrun simctl list devices available >&2
   exit 1
 fi
 
-echo ":: Booting iOS Simulator $UDID ($DEVICE_NAME) ::" >&2
+echo ":: Booting iOS Simulator $UDID (${SELECTED_NAME:-$DEVICE_NAME}, ${SELECTED_RUNTIME:-unknown}) ::" >&2
 xcrun simctl boot "$UDID" || true
 xcrun simctl bootstatus "$UDID" -b
 
+sim_screenshot() {
+  local dest="$1"
+  local err
+  if err="$(xcrun simctl io "$UDID" screenshot "$dest" 2>&1)"; then
+    return 0
+  fi
+  if printf '%s' "$err" | grep -q -- '--display='; then
+    local display
+    display="$(printf '%s\n' "$err" | sed -n 's/.*--display=\([0-9A-Za-z_-]*\).* (primary).*/\1/p' | head -n 1 || true)"
+    [ -n "$display" ] || display="$(printf '%s\n' "$err" | sed -n 's/.*--display=\([0-9A-Za-z_-]*\).*/\1/p' | head -n 1 || true)"
+    if [ -n "$display" ]; then
+      xcrun simctl io "$UDID" screenshot --display="$display" "$dest"
+      return $?
+    fi
+  fi
+  printf '%s\n' "$err" >&2
+  return 1
+}
+
 FLOWS_DIR=""
 capture_final() {
-  xcrun simctl io "$UDID" screenshot "$OUT/final.png" >&2 || true
+  sim_screenshot "$OUT/final.png" >&2 || true
   xcrun simctl spawn "$UDID" log show --last 2m --style compact >"$OUT/simulator.log" 2>/dev/null || true
   if [ -n "${FLOWS_DIR:-}" ]; then
     rm -rf "$FLOWS_DIR"
@@ -185,7 +220,7 @@ if [ -n "${AGENTHAUL_IOS_OPEN_URL:-}" ]; then
     exit 1
   fi
   sleep "${AGENTHAUL_IOS_WAIT_SECONDS:-8}"
-  xcrun simctl io "$UDID" screenshot "$OUT/opened.png"
+  sim_screenshot "$OUT/opened.png"
 fi
 
 if [ -n "${AGENTHAUL_MAESTRO_TARGET:-}" ]; then
