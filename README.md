@@ -59,6 +59,16 @@ bun add -d @jorotodorovv/agenthaul
 
 [Release Please](CONTRIBUTING.md#ci--releases) versions the runtime (`v<version>`) and project SDK (`sdk-v<version>`) independently. Each release publishes to npm with provenance. The runtime also ships to GitHub Packages as `@jorotodorovv/agenthaul`.
 
+### Agent skill
+
+From your project root, install the [agenthaul skill](skills/agenthaul/SKILL.md) with [skills.sh](https://skills.sh/docs).
+
+```sh
+npx skills add jorotodorovv/agenthaul
+```
+
+The skill teaches your agent to run remote checks, test mobile apps and publish screenshots. It uses your existing CLI or [MCP server](#mcp-server--custom-tools). Once you've [configured your project](#configure), try asking your agent to “run the configured checks with agenthaul and summarize any failures.”
+
 ## Configure
 
 The CLI prefers an explicit `--config <file>`, then searches the Git root, `.agenthaul/` and `tools/agenthaul/` for `agenthaul.config.*`.
