@@ -550,3 +550,47 @@ test("iOS run preserves active usage when status polling fails without falsely c
     await daemon.close();
   }
 }, 15000);
+
+test("cross-project HTTP clients cannot act, maestro, down, verify, or snapshot another project's phone", async () => {
+  const helpers = new URL("./helpers.ts", import.meta.url).href;
+  const config = `
+    import { fakePhoneProvider } from "${helpers}";
+    import { writeFileSync } from "node:fs";
+    const { provider } = fakePhoneProvider();
+    provider.destroy = async id => writeFileSync(id + ".destroyed", "");
+    export default { phone: { machine: { provider, from: "snap" } } };`;
+  const a = gitRepo({ "agenthaul.config.mjs": config });
+  const b = gitRepo({ "agenthaul.config.mjs": config });
+  const daemon = await launch(a, b);
+  try {
+    const owner = await daemon.connect(0);
+    const other = await daemon.connect(1);
+    const up = await tool(owner, "agenthaul_phone_session", { action: "up" });
+    const phoneId = String(up.id);
+
+    const attempts: Array<{ name: string; arguments: Record<string, unknown> }> = [
+      { name: "agenthaul_phone_act", arguments: { id: phoneId, steps: [{ action: "ui" }] } },
+      { name: "agenthaul_phone_maestro", arguments: { id: phoneId } },
+      { name: "agenthaul_phone_session", arguments: { action: "down", id: phoneId } },
+      { name: "agenthaul_phone_snapshot", arguments: { action: "create", phoneId, name: "stolen", validate: false } },
+      { name: "agenthaul_phone_verify", arguments: { phoneId, steps: [{ action: "ui" }] } },
+    ];
+    for (const attempt of attempts) {
+      const res = await other.callTool(attempt);
+      expect(res.isError).toBe(true);
+      const block = res.content[0];
+      if (block?.type !== "text") throw new Error("Missing tool result");
+      const body = JSON.parse(block.text) as { ok: boolean; error: string };
+      expect(body.ok).toBe(false);
+      expect(body.error).toContain("belongs to a different project");
+    }
+
+    expect(existsSync(join(a, `${phoneId}.destroyed`))).toBe(false);
+    expect(await tool(owner, "agenthaul_phone_session", { action: "list" })).toMatchObject({ ids: [phoneId] });
+    expect(await tool(owner, "agenthaul_phone_act", { id: phoneId, steps: [{ action: "ui" }] })).toMatchObject({ ok: true });
+    expect(await tool(owner, "agenthaul_phone_session", { action: "down", id: phoneId })).toMatchObject({ ok: true });
+    expect(existsSync(join(a, `${phoneId}.destroyed`))).toBe(true);
+  } finally {
+    await daemon.close();
+  }
+}, 15000);

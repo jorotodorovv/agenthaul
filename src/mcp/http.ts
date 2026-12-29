@@ -34,6 +34,14 @@ export interface ServeOptions {
   maxPhones: number;
 }
 
+const PHONE_TOOLS = new Set([
+  "agenthaul_phone_act",
+  "agenthaul_phone_maestro",
+  "agenthaul_phone_session",
+  "agenthaul_phone_verify",
+  "agenthaul_phone_snapshot",
+]);
+
 type Project = NonNullable<ReturnType<typeof trustedConfig>>;
 export function validateToken(token: string) {
   if (!/^[A-Za-z0-9._~+/-]{32,}={0,2}$/.test(token)) {
@@ -107,7 +115,7 @@ export async function listen(options: ServeOptions) {
           false,
           async (name, args) => {
             const job = name === "agenthaul_job";
-            if (!job && !["agenthaul_phone_act", "agenthaul_phone_maestro", "agenthaul_phone_session", "agenthaul_phone_verify"].includes(name))
+            if (!job && !PHONE_TOOLS.has(name))
               return;
             if (args.action === "list" && name === "agenthaul_phone_session") {
               const owned = phones(db, slots).filter((p) => trustedConfig(p.root)?.key === project.key);
@@ -139,16 +147,19 @@ export async function listen(options: ServeOptions) {
               const summary = { jobs: results.flatMap((r) => r.jobs ?? []) };
               return { content: [{ type: "text", text: JSON.stringify({ ok: true, ...summary }) }] };
             }
-            const targetId = name === "agenthaul_phone_verify"
-              ? (typeof args.phoneId === "string" ? args.phoneId : undefined)
-              : (typeof args.id === "string" ? args.id : undefined);
+            const targetId =
+              typeof args.id === "string"
+                ? args.id
+                : !job && typeof args.phoneId === "string"
+                  ? args.phoneId
+                  : undefined;
             if (!targetId) return;
             const root = job
               ? db.get<{ root: string }>("SELECT root FROM job_owners WHERE daemon=? AND id=?", slots, targetId)?.root
               : phones(db, slots).find((p) => p.id === targetId)?.root;
             const target = root && workers.has(root) ? trustedConfig(root) : undefined;
             if (target?.key === project.key) return connect(target);
-            if (name === "agenthaul_phone_verify" && root && trustedConfig(root)?.key !== project.key) {
+            if (!job && root && trustedConfig(root)?.key !== project.key) {
               return {
                 isError: true,
                 content: [
@@ -156,7 +167,10 @@ export async function listen(options: ServeOptions) {
                     type: "text",
                     text: JSON.stringify({
                       ok: false,
-                      error: `Phone ${targetId} belongs to a different project and cannot be reused here.`,
+                      error:
+                        name === "agenthaul_phone_verify"
+                          ? `Phone ${targetId} belongs to a different project and cannot be reused here.`
+                          : `Phone ${targetId} belongs to a different project and cannot be accessed here.`,
                     }),
                   },
                 ],

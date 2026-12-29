@@ -7,6 +7,8 @@ import { pathToFileURL } from "node:url";
 import { z } from "zod";
 import { main } from "../src/cli.js";
 import { defineConfig, defineTool, makeCtx, runCustomTool, validateConfig, type AgenthaulConfig } from "../src/config.js";
+import { AGENTHAUL_LABEL } from "../src/core/machine.js";
+import type { Provider } from "../src/core/provider.js";
 import { recordUsageSession } from "../src/core/usage.js";
 import { buildMcpEntry, initMcpConfig } from "../src/mcp/init.js";
 import {
@@ -16,6 +18,7 @@ import {
   type McpServerOptions,
   type McpToolResult,
 } from "../src/mcp/server.js";
+import { PROJECT_LABEL, projectIsolationKey } from "../src/phone/index.js";
 import { githubPrArtifactSink, localSink } from "../src/sinks/index.js";
 import { connectMcp, listTools, FAKE_PNG, fakePhoneProvider, gitRepo, localProvider, tempDir } from "./helpers.js";
 
@@ -1178,8 +1181,12 @@ describe("MCP new tools: agenthaul_phone_maestro, agenthaul_publish, agenthaul_u
     writeFileSync(join(root, ".maestro/smoke.yaml"), "appId: ${APP_ID}\n");
 
     const fake = fakePhoneProvider({ maestroExitCode: 0, maestroShots: ["attached.png"] });
-    // Pre-create a phone outside this MCP server session.
-    const externalId = await fake.provider.create({ from: "snap", lifetimeMinutes: 15, labels: { "agenthaul.purpose": "phone" } });
+    // Pre-create a phone outside this MCP server session owned by this project.
+    const externalId = await fake.provider.create({
+      from: "snap",
+      lifetimeMinutes: 15,
+      labels: { [AGENTHAUL_LABEL]: "phone", [PROJECT_LABEL]: projectIsolationKey(root) },
+    });
     const config: AgenthaulConfig = {
       phone: { machine: { provider: fake.provider, from: "snap", lifetimeMinutes: 15 } },
     };
@@ -1198,6 +1205,127 @@ describe("MCP new tools: agenthaul_phone_maestro, agenthaul_publish, agenthaul_u
     expect(res.content).toHaveLength(2);
     // Untracked phone must NOT be destroyed when the MCP session closes!
     expect(fake.destroyed).toEqual([]);
+  });
+
+  test("phone_act, phone_maestro, and phone_session(down) reject unowned phones without calling lookup or destroy", async () => {
+    const root = tempDir("agenthaul-mcp-ownership-owner-");
+    const otherRoot = tempDir("agenthaul-mcp-ownership-other-");
+    mkdirSync(join(root, ".maestro"), { recursive: true });
+    writeFileSync(join(root, ".maestro/smoke.yaml"), "appId: ${APP_ID}\n");
+
+    const fake = fakePhoneProvider({ maestroExitCode: 0 });
+    const lookupCalls: string[] = [];
+    const origLookup = fake.provider.lookup.bind(fake.provider);
+    fake.provider.lookup = async (ref) => {
+      lookupCalls.push(ref.id ?? ref.name ?? "");
+      return origLookup(ref);
+    };
+
+    const otherProjectPhoneId = await fake.provider.create({
+      from: "snap",
+      lifetimeMinutes: 15,
+      labels: { [AGENTHAUL_LABEL]: "phone", [PROJECT_LABEL]: projectIsolationKey(otherRoot) },
+    });
+    const checkVmId = await fake.provider.create({
+      from: "snap",
+      lifetimeMinutes: 15,
+      labels: { [AGENTHAUL_LABEL]: "check", [PROJECT_LABEL]: projectIsolationKey(root) },
+    });
+    const unlabelledVmId = await fake.provider.create({
+      from: "snap",
+      lifetimeMinutes: 15,
+      labels: {},
+    });
+
+    // Override list() so the unlabelled VM truly carries no labels at all (not even fakePhoneProvider's default).
+    const origList = fake.provider.list!;
+    fake.provider.list = async () =>
+      (await origList()).map((m) => (m.id === unlabelledVmId ? { id: m.id, state: m.state, labels: {} } : m));
+
+    const config: AgenthaulConfig = {
+      phone: { machine: { provider: fake.provider, from: "snap", lifetimeMinutes: 15 } },
+    };
+
+    const client = startStdioClient(config, root);
+    try {
+      let reqId = 1;
+      const callsFor = (id: string) => [
+        { name: "agenthaul_phone_act", arguments: { id, steps: [{ action: "ui" }] } },
+        { name: "agenthaul_phone_maestro", arguments: { id, flow: ".maestro/smoke.yaml" } },
+        { name: "agenthaul_phone_session", arguments: { action: "down", id } },
+      ];
+
+      for (const targetId of [otherProjectPhoneId, checkVmId, unlabelledVmId]) {
+        for (const params of callsFor(targetId)) {
+          const id = reqId++;
+          client.send({ jsonrpc: "2.0", id, method: "tools/call", params });
+          const res = (await client.waitResponse(id)).result as McpToolResult;
+          expect(res.isError).toBe(true);
+        }
+      }
+      expect(lookupCalls).toEqual([]);
+      expect(fake.destroyed).toEqual([]);
+    } finally {
+      await client.close();
+    }
+  });
+
+  test("phone_act, phone_maestro, and phone_session(down) reject untracked ids when provider lacks list() while allowing tracked sessions", async () => {
+    const root = tempDir("agenthaul-mcp-ownership-nolist-");
+    mkdirSync(join(root, ".maestro"), { recursive: true });
+    writeFileSync(join(root, ".maestro/smoke.yaml"), "appId: ${APP_ID}\n");
+
+    const fake = fakePhoneProvider({ maestroExitCode: 0 });
+    const lookupCalls: string[] = [];
+    const origLookup = fake.provider.lookup.bind(fake.provider);
+    fake.provider.lookup = async (ref) => {
+      lookupCalls.push(ref.id ?? ref.name ?? "");
+      return origLookup(ref);
+    };
+
+    const untrackedId = await fake.provider.create({
+      from: "snap",
+      lifetimeMinutes: 15,
+      labels: { [AGENTHAUL_LABEL]: "phone", [PROJECT_LABEL]: projectIsolationKey(root) },
+    });
+
+    const providerWithoutList: Provider = { ...fake.provider };
+    delete providerWithoutList.list;
+
+    const config: AgenthaulConfig = {
+      phone: { machine: { provider: providerWithoutList, from: "snap", lifetimeMinutes: 15 } },
+    };
+
+    const client = startStdioClient(config, root);
+    try {
+      const calls = [
+        { name: "agenthaul_phone_act", arguments: { id: untrackedId, steps: [{ action: "ui" }] } },
+        { name: "agenthaul_phone_maestro", arguments: { id: untrackedId, flow: ".maestro/smoke.yaml" } },
+        { name: "agenthaul_phone_session", arguments: { action: "down", id: untrackedId } },
+      ];
+      let reqId = 1;
+      for (const params of calls) {
+        const id = reqId++;
+        client.send({ jsonrpc: "2.0", id, method: "tools/call", params });
+        const res = (await client.waitResponse(id)).result as McpToolResult;
+        expect(res.isError).toBe(true);
+        const text = (res.content[0] as { text: string }).text;
+        expect(text).toContain("not an active session");
+      }
+      expect(lookupCalls).toEqual([]);
+      expect(fake.destroyed).toEqual([]);
+
+      // Tracked session booted by this worker still works for act and down without provider.list().
+      client.send({ jsonrpc: "2.0", id: 10, method: "tools/call", params: { name: "agenthaul_phone_session", arguments: { action: "up" } } });
+      const up = JSON.parse(((await client.waitResponse(10)).result as McpToolResult & { content: [{ text: string }] }).content[0].text) as { id: string };
+      client.send({ jsonrpc: "2.0", id: 11, method: "tools/call", params: { name: "agenthaul_phone_act", arguments: { id: up.id, steps: [{ action: "ui" }] } } });
+      expect(((await client.waitResponse(11)).result as McpToolResult).isError).toBeUndefined();
+      client.send({ jsonrpc: "2.0", id: 12, method: "tools/call", params: { name: "agenthaul_phone_session", arguments: { action: "down", id: up.id } } });
+      expect(((await client.waitResponse(12)).result as McpToolResult).isError).toBeUndefined();
+      expect(fake.destroyed).toEqual([up.id]);
+    } finally {
+      await client.close();
+    }
   });
 
   test("agenthaul_publish uploads files and directories and posts or updates PR comments", async () => {

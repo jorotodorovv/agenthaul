@@ -1,5 +1,6 @@
 export { Phone } from "./android/device.js";
 export { phoneUp, phoneAt, phoneVerify, phoneShard } from "./api.js";
+export { assertPhoneOwnership } from "./lifecycle/session.js";
 export {
   DEFAULT_SHARD_CONCURRENCY,
   MAX_SHARD_CONCURRENCY,
