@@ -1,5 +1,39 @@
 # Changelog
 
+## [0.4.8](https://github.com/jorotodorovv/agenthaul/compare/v0.4.7...v0.4.8) (2026-12-29)
+
+
+### Features
+
+* **capabilities:** add provider capability matrix, probe --require, and conformance checks ([28f002e](https://github.com/jorotodorovv/agenthaul/commit/28f002e49ff2e7e57efaaa3776a6499cf8caa792))
+* **capabilities:** provider capability matrix, probe --require, and conformance checks ([e58dcf5](https://github.com/jorotodorovv/agenthaul/commit/e58dcf53131e6e6fc3c805b47bef26216c07aa9b))
+* **dashboard:** add searchable run logs and dedicated views ([4f2365f](https://github.com/jorotodorovv/agenthaul/commit/4f2365f63abdf3c47c12d8b5fa3f5c822e832dc4))
+* **dashboard:** add searchable run logs and dedicated views ([fb2d3d8](https://github.com/jorotodorovv/agenthaul/commit/fb2d3d88d0e20a172cdcfcce884c9cbebd669ebd))
+* **job-store:** add durable SQLite job store, FIFO lease queue, and shard crash-resume ([43ac04c](https://github.com/jorotodorovv/agenthaul/commit/43ac04c787d09605c29aae1e3651a020aca8468b))
+* **job-store:** durable SQLite job store, FIFO lease queue, and shard crash-resume ([56bb31f](https://github.com/jorotodorovv/agenthaul/commit/56bb31fb6a6799be6c8d8cf2eda84dd173faf632))
+* **routing:** capability routing and free-tier provider fallback ([#95](https://github.com/jorotodorovv/agenthaul/issues/95)) ([b25afd6](https://github.com/jorotodorovv/agenthaul/commit/b25afd6eea5296b2f60669e0e96a9914c3aa582e))
+* **usage,ios:** register codemagic default budget and record CLI iOS usage ([305579e](https://github.com/jorotodorovv/agenthaul/commit/305579e04ce74c6fcd7a6e8073d57ab1d31b5d28))
+
+
+### Bug Fixes
+
+* **capabilities:** address CodeRabbit review feedback ([4919f94](https://github.com/jorotodorovv/agenthaul/commit/4919f946712befb55d51abfae850af1a6da49b0e))
+* **cli,config:** reject unknown command flags and configuration keys ([#112](https://github.com/jorotodorovv/agenthaul/issues/112)) ([af1b1c7](https://github.com/jorotodorovv/agenthaul/commit/af1b1c7253eeef528186d5072c605a892de10d1d))
+* **codemagic:** align runner with Codemagic v3 API and add inline-flow harness mode ([b9cff04](https://github.com/jorotodorovv/agenthaul/commit/b9cff04aec7a66842cd495962eb0b5594616f2f2))
+* **codemagic:** align runner with v3 API and add inline-flow harness mode ([0b059a4](https://github.com/jorotodorovv/agenthaul/commit/0b059a474c245ee5003e85845b1b6399bd46a072))
+* **codemagic:** retry transient GET errors and raise iOS Maestro driver startup timeout ([0d6a07b](https://github.com/jorotodorovv/agenthaul/commit/0d6a07b2c9e1d0c8512a2f17ec3dea13be22dcda))
+* **ios:** avoid multi-display simulator fallback and handle --display on screenshot ([e6e6050](https://github.com/jorotodorovv/agenthaul/commit/e6e6050edb137b808e5d2cd627aefce924bc2ff2))
+* **ios:** refuse unmasked workflow_dispatch secrets and add GitHub Secrets channel ([#103](https://github.com/jorotodorovv/agenthaul/issues/103)) ([2dbe68e](https://github.com/jorotodorovv/agenthaul/commit/2dbe68ef8f21873e2727461a18b1bce008d13c05))
+* **ios:** wrap root-level .app archives from Expo Go tarballs ([4bc2bbd](https://github.com/jorotodorovv/agenthaul/commit/4bc2bbd0c5d525ff1a0e17aebcbe9933b47d5468))
+* **job-store:** address CodeRabbit review findings ([5326ccb](https://github.com/jorotodorovv/agenthaul/commit/5326ccb709ff0fb965cde74dd438bb7ef079df49))
+* **lifecycle,reaper:** enforce default ephemeral lifetimes, surface destroy failures, and add automatic all-provider reaping ([#107](https://github.com/jorotodorovv/agenthaul/issues/107)) ([6d02d7e](https://github.com/jorotodorovv/agenthaul/commit/6d02d7ee2e9f5b0b10655de810da692d16c4bbdb))
+* **mcp:** bind workspace trust to config content hash ([#106](https://github.com/jorotodorovv/agenthaul/issues/106)) ([eddca15](https://github.com/jorotodorovv/agenthaul/commit/eddca15ab3367349b2262d2c773d4001818b03ee))
+* **phone:** enforce project and phone ownership before attaching or destroying ([#105](https://github.com/jorotodorovv/agenthaul/issues/105)) ([7484cdd](https://github.com/jorotodorovv/agenthaul/commit/7484cddc170208324acd23d887fe80d93ef2f640))
+* **providers:** add create idempotency keys and partial-create orphan reconciliation ([#108](https://github.com/jorotodorovv/agenthaul/issues/108)) ([a650e46](https://github.com/jorotodorovv/agenthaul/commit/a650e4697f59e20fb240acc00164c967d1f28e12))
+* **publish:** contain MCP publish to workspace and secret-scan uploads ([#104](https://github.com/jorotodorovv/agenthaul/issues/104)) ([b0c57fe](https://github.com/jorotodorovv/agenthaul/commit/b0c57fe2f3bf33bbe6783dbef79d6824ab4ad5ec))
+* **usage,ios:** meter GitHub Actions with macOS 10x multiplier and include active/thrown sessions ([#109](https://github.com/jorotodorovv/agenthaul/issues/109)) ([fcfe130](https://github.com/jorotodorovv/agenthaul/commit/fcfe130fa51a63886289ac09488833eaadaaa470))
+* **usage,machine:** reserve budget and bound concurrent checks and runs ([#113](https://github.com/jorotodorovv/agenthaul/issues/113)) ([557fac4](https://github.com/jorotodorovv/agenthaul/commit/557fac424755f7a856baabb42736fafeab3d4508))
+
 ## [0.4.7](https://github.com/jorotodorovv/agenthaul/compare/v0.4.6...v0.4.7) (2026-12-28)
 
 
