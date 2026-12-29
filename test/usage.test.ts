@@ -1142,3 +1142,29 @@ describe("markActiveSessionNeedsReap and listReapableSessions", () => {
     expect(() => markActiveSessionNeedsReap("freestyle", "vm-x", "boom", join(blocker, "agenthaul.db"))).not.toThrow();
   });
 });
+
+test("CLI applies hard admission by default and emits warnings on explicit opt-out", async () => {
+  for (const warn of [false, true]) {
+    const dir = gitRepo({
+      "agenthaul.config.mjs": `
+        import { localProvider } from "${new URL("./helpers.ts", import.meta.url).href}";
+        export default {
+          run: { machine: { provider: localProvider(${JSON.stringify(tempDir())}) } },
+          usage: {
+            ledgerPath: "local.db", ${warn ? 'enforce: "warn",' : ""}
+            budgets: { local: { unit: "machineMinutes", limit: 1 } },
+          },
+        };`,
+    });
+    const args = ["run", "--", "echo allowed"];
+    if (warn) {
+      const result = await captureCli(args, dir);
+      expect(result.code).toBe(0);
+      expect(result.stderr).toContain("Warning: Monthly budget exhausted for local.");
+      expect(result.stdout).toContain("allowed");
+    } else {
+      await expect(captureCli(args, dir)).rejects.toThrow("Monthly budget exhausted for local.");
+    }
+    expect(readUsageLedger(join(dir, "local.db")).records).toHaveLength(warn ? 1 : 0);
+  }
+});

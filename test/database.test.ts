@@ -173,7 +173,7 @@ test("FTS handles punctuation, short terms and UTF-8 byte offsets without crossi
 test("workers competing for one SQLite reservation cannot both boot", async () => {
   const path = join(tempDir(), "pool.db"),
     db = openLedger(path);
-  const pool = startPool(db, "test", {});
+  const pool = startPool(db, "test");
   expect(db.all("SELECT name FROM sqlite_schema WHERE name IN ('runs','logs','log_search')")).toEqual([]);
   const script = `import {reserve} from "./src/mcp/slots.ts";
     const slot=reserve("${pool}",1);

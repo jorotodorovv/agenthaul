@@ -269,7 +269,7 @@ test("daemon policy checks the shared ledger before provisioning", async () => {
   const repo = gitRepo({
     "agenthaul.config.mjs": `
     import { fakePhoneProvider } from "${new URL("./helpers.ts", import.meta.url).href}";
-    export default { usage:{ ledgerPath:"ignore.jsonl" },phone:{ machine:{ provider:fakePhoneProvider().provider,from:"snap" } } };`,
+    export default { usage:{ ledgerPath:"ignore.jsonl", enforce:"warn" },phone:{ machine:{ provider:fakePhoneProvider().provider,from:"snap" } } };`,
   });
   const daemon = await start([repo], home, ["--budgets", file]);
   try {
@@ -563,10 +563,10 @@ test("iOS run preserves active usage when status polling fails without falsely c
   const budgets = join(home, "budgets.json");
   writeFileSync(budgets, JSON.stringify({ "flaky-ci": { limit: 0.01, unit: "machineMinutes" } }));
   const repo = gitRepo({
-    "agenthaul.config.mjs": `export default { ios: { runner: {
+    "agenthaul.config.mjs": `export default { ios: { timeoutMinutes: 0.01, runner: {
       name: "flaky-ci",
-      trigger: async () => ({ id: "ci-77" }),
-      status: async () => { await new Promise((r) => setTimeout(r, 650)); throw new Error("poll transport failed"); },
+      trigger: async () => { await new Promise((r) => setTimeout(r, 650)); return { id: "ci-77" }; },
+      status: async () => { throw new Error("poll transport failed"); },
       cancel: async () => {},
       artifacts: async () => [],
       downloadArtifact: async () => new Uint8Array(),
@@ -714,14 +714,14 @@ test("listen periodic reaper runs when enabled, protects persistent machines, an
 test("HTTP daemon enforces billingMultiplier on active/thrown github-actions sessions in agenthaul_usage and admission", async () => {
   const home = tempDir();
   const budgets = join(home, "budgets.json");
-  // 700ms wall-clock is ~0.01m (1x, under 0.1m limit) but ~0.12m (10x, over 0.1m limit).
+  // The 0.01m timeout fits exactly once at 10×. Delay dispatch so the active report reaches the limit.
   writeFileSync(budgets, JSON.stringify({ "github-actions": { limit: 0.1, unit: "machineMinutes" } }));
   const repo = gitRepo({
-    "agenthaul.config.mjs": `export default { ios: { runner: {
+    "agenthaul.config.mjs": `export default { ios: { timeoutMinutes: 0.01, runner: {
       name: "github-actions",
       billingMultiplier: () => 10,
-      trigger: async () => ({ id: "gha-77" }),
-      status: async () => { await new Promise((r) => setTimeout(r, 700)); throw new Error("poll transport failed"); },
+      trigger: async () => { await new Promise((r) => setTimeout(r, 700)); return { id: "gha-77" }; },
+      status: async () => { throw new Error("poll transport failed"); },
       cancel: async () => {},
       artifacts: async () => [],
       downloadArtifact: async () => new Uint8Array(),
@@ -749,6 +749,31 @@ test("HTTP daemon enforces billingMultiplier on active/thrown github-actions ses
     const second = await client.callTool({ name: "agenthaul_ios_run", arguments: { ref: "main" } });
     expect(second.isError).toBe(true);
     expect(JSON.stringify(second.content)).toContain("budget exhausted");
+  } finally {
+    await daemon.close();
+  }
+}, 15000);
+
+test("HTTP warn mode still enforces a shared check/run cap across project workers", async () => {
+  const home = tempDir();
+  const file = join(home, "budgets.json");
+  writeFileSync(file, JSON.stringify({ local: { limit: 1, unit: "machineMinutes" } }));
+  const config = `
+    import { localProvider } from "${new URL("./helpers.ts", import.meta.url).href}";
+    const provider = localProvider(${JSON.stringify(home)});
+    provider.create = () => new Promise(() => {});
+    export default { check: { machine: { provider }, steps: { ok: "true" } } };`;
+  const repos = [gitRepo({ "agenthaul.config.mjs": config }), gitRepo({ "agenthaul.config.mjs": config })];
+  const daemon = await start(repos, home, ["--budgets", file, "--budget-mode", "warn", "--max-runs", "1"]);
+  try {
+    const [a, b] = await Promise.all([daemon.connect(), daemon.connect(1)]);
+    const { jobId } = await tool(a, "agenthaul_check", { async: true });
+    const db = openLedger(join(home, "usage.jsonl.db"));
+    expect(db.all("SELECT purpose FROM budget_reservations")).toEqual([{ purpose: "check" }]);
+    const denied = await b.callTool({ name: "agenthaul_run", arguments: { command: "true", waitSeconds: 1 } });
+    expect(JSON.stringify(denied.content)).toContain("Concurrent check/run limit");
+    await tool(a, "agenthaul_job", { action: "cancel", id: jobId });
+    expect(db.all("SELECT * FROM budget_reservations")).toEqual([]);
   } finally {
     await daemon.close();
   }

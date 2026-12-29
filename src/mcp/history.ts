@@ -55,19 +55,9 @@ export async function track(
   const ledger = resolveLedgerPath();
   if (!ledger) throw new Error("Missing daemon database.");
   const db = openLedger(ledger);
-  const daemon = process.env.AGENTHAUL_DAEMON_ID ?? "";
-  function admit(provider: string) {
-    db.transaction(() => {
-      const row = db.get<{ policy: string }>(
-        "SELECT policy FROM budgets WHERE daemon=? AND provider=?",
-        daemon,
-        provider,
-      );
-      const policy: UsageConfig = row ? { budgets: { [provider]: JSON.parse(row.policy) } } : {};
-      const usage = totals(policy, records(ledger, provider)).providers.find((p) => p.provider === provider);
-      if (usage?.status === "exceeded") throw new Error(`Monthly budget exhausted for ${provider}.`);
-    });
-  }
+  // Keep the dashboard observer contract. Admission now happens at acquisition
+  // under the same reservation policy used by CLI and stdio tools.
+  function admit() {}
   if (process.env.AGENTHAUL_DASHBOARD === "1") {
     const dashboard = await loadDashboard();
     return dashboard.track(dashboardHost, db, scope, id, tool, signal, cancellable, admit, fn);

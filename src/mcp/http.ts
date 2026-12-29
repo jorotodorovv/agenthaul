@@ -105,7 +105,7 @@ export async function listen(options: ServeOptions) {
   const policy = options.policy ?? {};
   const ledger = isDatabase(source) ? source : source + ".db";
   const db = openLedger(ledger, isDatabase(source) ? undefined : source);
-  const slots = startPool(db, scope, policy.budgets ?? {});
+  const slots = startPool(db, scope);
   async function connect(project: Project) {
     let child = workers.get(project.root);
     if (child && (child.file !== project.file || child.hash !== project.hash)) {

@@ -50,8 +50,8 @@ describe("cli args", () => {
     }
     for (const args of [
       "mcp", "mcp --global", "mcp trust", "mcp untrust", "mcp serve --service", "mcp status", "mcp uninstall",
-      "mcp install --dashboard --port 80 --global --max-phones 1 --budgets b --retention-days 2",
-      "mcp serve --dashboard --port 0 --project a=. --project b=.. --max-phones 1 --budgets b --retention-days 2",
+      "mcp install --dashboard --port 80 --global --max-phones 1 --max-runs 2 --budgets b --budget-mode warn --retention-days 2",
+      "mcp serve --dashboard --port 0 --project a=. --project b=.. --max-phones 1 --max-runs 2 --budgets b --budget-mode warn --retention-days 2",
     ]) expect(() => parseArgs(args.split(" "))).not.toThrow();
     expect(parseArgs(["check", "--config=file.ts"]).flags.get("config")).toEqual(["file.ts"]);
     expect(parseArgs(["-h"]).flags.get("help")).toEqual(["true"]);

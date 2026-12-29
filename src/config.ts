@@ -957,6 +957,8 @@ const AgenthaulConfigSchema = z.strictObject({
   usage: z
     .strictObject({
       ledgerPath: z.string().min(1).optional(),
+      enforce: z.enum(["hard", "warn"]).optional(),
+      maxConcurrent: z.number().int().positive().optional(),
       warnAt: z.number().gt(0).lte(1).optional(),
       budgets: z
         .record(z.string().min(1), ProviderBudgetSchema)

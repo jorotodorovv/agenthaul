@@ -8,6 +8,7 @@ import { localEnv } from "../core/env.js";
 import { errorMessage } from "../core/json.js";
 import { log as defaultLog } from "../core/log.js";
 import { acquire } from "../core/machine.js";
+import { projectUsagePolicy, withUsagePolicy } from "../core/usage.js";
 import { probe } from "../core/probe.js";
 import { git, runLocal } from "../core/proc.js";
 import { iosCheck, iosInit } from "../presets/ios.js";
@@ -404,7 +405,8 @@ export async function runInit(options: InitOptions = {}): Promise<InitResult> {
   const hasModalProfile = options.hasModalProfile ?? defaultHasModalProfile;
   const execFirstRun =
     options.firstRun ??
-    ((cfg, ctx, section, meta) => performFirstRun(cfg, ctx, section, meta, writeLog, options.signal));
+    ((cfg, ctx, section, meta) => withUsagePolicy(projectUsagePolicy(cfg.usage, ctx.root),
+      () => performFirstRun(cfg, ctx, section, meta, writeLog, options.signal)));
 
   const warn = (message: string) => {
     warnings.push(message);
