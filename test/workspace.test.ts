@@ -64,7 +64,7 @@ test("global MCP skips untrusted configs, external symlinks, and missing project
   const root = gitRepo({ "agenthaul.config.mjs": source });
   const link = gitRepo({});
   symlinkSync(join(root, "agenthaul.config.mjs"), join(link, "agenthaul.config.mjs"));
-  trust(link);
+  expect(spawnSync(process.execPath, [cli, "mcp", "trust"], { cwd: link, env }).status).not.toBe(0);
   trust(root);
   trust(root, "untrust");
   expect(existsSync(marker)).toBe(false);

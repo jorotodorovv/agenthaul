@@ -1037,7 +1037,12 @@ export async function main(argv: readonly string[]): Promise<number> {
     }
     return result.firstRun.status === "failed" ? 1 : 0;
   }
-  const { config, root } = await loadConfig(one(args, "config"));
+  const expectedHash = command === "mcp" ? process.env.AGENTHAUL_TRUSTED_CONFIG_HASH : undefined;
+  const { config, root } = await loadConfig(
+    one(args, "config"),
+    process.cwd(),
+    expectedHash !== undefined ? { expectedHash } : undefined,
+  );
   const ctx = makeCtx(root);
   const sub: Parsed = { ...args, positional };
   const configuredLedger = process.env.AGENTHAUL_RUN_SCOPE ? process.env.AGENTHAUL_USAGE_LEDGER : config.usage?.ledgerPath

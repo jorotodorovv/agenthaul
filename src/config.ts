@@ -1,6 +1,6 @@
-import { randomUUID } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, extname, join, resolve } from "node:path";
+import { createHash, randomUUID } from "node:crypto";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { z } from "zod";
 import { validateConfigCapabilities } from "./capabilities.js";
@@ -174,6 +174,572 @@ export function defineConfig(config: AgenthaulConfig): AgenthaulConfig {
 }
 
 const CONFIG_FILES = ["agenthaul.config.ts", "agenthaul.config.mts", "agenthaul.config.js", "agenthaul.config.mjs"];
+const SCANNABLE_EXTENSIONS = new Set([".ts", ".mts", ".cts", ".tsx", ".js", ".mjs", ".cjs", ".jsx"]);
+const RESOLVE_EXTENSIONS = [".ts", ".mts", ".cts", ".tsx", ".js", ".mjs", ".cjs", ".jsx", ".json", ".d.ts"];
+const ESM_TS_REMAPS: Record<string, readonly string[]> = {
+  ".js": [".ts", ".mts", ".tsx", ".d.ts"],
+  ".mjs": [".mts", ".d.mts"],
+  ".cjs": [".cts", ".d.cts"],
+  ".jsx": [".tsx"],
+};
+const REGEX_PRECEDING_KEYWORDS = new Set([
+  "return",
+  "throw",
+  "case",
+  "in",
+  "of",
+  "typeof",
+  "void",
+  "delete",
+  "new",
+  "yield",
+  "await",
+  "else",
+  "do",
+  "export",
+  "default",
+]);
+const NON_REGEX_PUNCT = new Set([")", "]", "}", "++", "--"]);
+const PUNCT_CHARS = new Set([".", "(", ")", "{", "}", "[", "]", ",", ";", "*", "=", ":", "?", "!", "&", "|", "^", "~", "+", "-", "/", "%", "<", ">"]);
+
+type Token =
+  | { kind: "ident"; value: string }
+  | { kind: "string"; value: string }
+  | { kind: "template"; value: string }
+  | { kind: "punct"; value: string }
+  | { kind: "other" };
+
+function isIdentStart(ch: string): boolean {
+  return (ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z") || ch === "_" || ch === "$";
+}
+
+function isIdentPart(ch: string): boolean {
+  return isIdentStart(ch) || (ch >= "0" && ch <= "9");
+}
+
+function isHexDigit(ch: string): boolean {
+  return (ch >= "0" && ch <= "9") || (ch >= "a" && ch <= "f") || (ch >= "A" && ch <= "F");
+}
+
+function isRelativeSpecifier(spec: string): boolean {
+  return spec === "." || spec === ".." || spec.startsWith("./") || spec.startsWith("../");
+}
+
+function decodeEscape(source: string, index: number): { value: string; next: number } {
+  const ch = source[index];
+  if (ch === undefined) return { value: "", next: index };
+  switch (ch) {
+    case "n": return { value: "\n", next: index + 1 };
+    case "r": return { value: "\r", next: index + 1 };
+    case "t": return { value: "\t", next: index + 1 };
+    case "b": return { value: "\b", next: index + 1 };
+    case "f": return { value: "\f", next: index + 1 };
+    case "v": return { value: "\v", next: index + 1 };
+    case "0": return { value: "\0", next: index + 1 };
+    case "\n":
+    case "\u2028":
+    case "\u2029":
+      return { value: "", next: index + 1 };
+    case "\r":
+      return { value: "", next: source[index + 1] === "\n" ? index + 2 : index + 1 };
+    case "x": {
+      const hex = source.slice(index + 1, index + 3);
+      if (hex.length === 2 && isHexDigit(hex[0] ?? "") && isHexDigit(hex[1] ?? "")) {
+        return { value: String.fromCharCode(parseInt(hex, 16)), next: index + 3 };
+      }
+      return { value: ch, next: index + 1 };
+    }
+    case "u": {
+      if (source[index + 1] === "{") {
+        const close = source.indexOf("}", index + 2);
+        if (close > index + 2) {
+          const hex = source.slice(index + 2, close);
+          if (/^[0-9a-fA-F]+$/.test(hex)) {
+            const code = parseInt(hex, 16);
+            if (code >= 0 && code <= 0x10ffff) {
+              return { value: String.fromCodePoint(code), next: close + 1 };
+            }
+          }
+        }
+      } else {
+        const hex = source.slice(index + 1, index + 5);
+        if (hex.length === 4 && /^[0-9a-fA-F]{4}$/.test(hex)) {
+          return { value: String.fromCharCode(parseInt(hex, 16)), next: index + 5 };
+        }
+      }
+      return { value: ch, next: index + 1 };
+    }
+    default:
+      return { value: ch, next: index + 1 };
+  }
+}
+
+function readStringLiteral(source: string, start: number, quote: string): { value: string; next: number } {
+  let value = "";
+  let i = start + 1;
+  while (i < source.length) {
+    const ch = source[i];
+    if (ch === undefined) break;
+    if (ch === quote) return { value, next: i + 1 };
+    if (ch === "\\") {
+      const decoded = decodeEscape(source, i + 1);
+      value += decoded.value;
+      i = decoded.next;
+      continue;
+    }
+    value += ch;
+    i += 1;
+  }
+  return { value, next: i };
+}
+
+function readTemplateSegment(
+  source: string,
+  start: number,
+): { value: string; next: number; hasExpression: boolean } {
+  let value = "";
+  let i = start;
+  while (i < source.length) {
+    const ch = source[i];
+    if (ch === undefined) break;
+    if (ch === "`") return { value, next: i + 1, hasExpression: false };
+    if (ch === "$" && source[i + 1] === "{") return { value, next: i + 2, hasExpression: true };
+    if (ch === "\\") {
+      const decoded = decodeEscape(source, i + 1);
+      value += decoded.value;
+      i = decoded.next;
+      continue;
+    }
+    value += ch;
+    i += 1;
+  }
+  return { value, next: i, hasExpression: false };
+}
+
+function skipRegexLiteral(source: string, start: number): number {
+  let i = start + 1;
+  let inClass = false;
+  while (i < source.length) {
+    const ch = source[i];
+    if (ch === undefined || ch === "\n" || ch === "\r") return i;
+    if (ch === "\\") {
+      i += 2;
+      continue;
+    }
+    if (ch === "[") {
+      inClass = true;
+    } else if (ch === "]") {
+      inClass = false;
+    } else if (ch === "/" && !inClass) {
+      i += 1;
+      while (i < source.length) {
+        const flag = source[i];
+        if (!flag || !((flag >= "a" && flag <= "z") || (flag >= "A" && flag <= "Z"))) break;
+        i += 1;
+      }
+      return i;
+    }
+    i += 1;
+  }
+  return i;
+}
+
+function canStartRegex(prev: Token | undefined): boolean {
+  if (!prev) return true;
+  if (prev.kind === "punct") return !NON_REGEX_PUNCT.has(prev.value);
+  if (prev.kind === "ident") return REGEX_PRECEDING_KEYWORDS.has(prev.value);
+  return false;
+}
+
+function tokenize(source: string): Token[] {
+  const tokens: Token[] = [];
+  const templateBraceDepths: number[] = [];
+  let i = 0;
+
+  if (source.startsWith("#!")) {
+    const nl = source.indexOf("\n");
+    i = nl === -1 ? source.length : nl + 1;
+  }
+
+  while (i < source.length) {
+    const ch = source[i];
+    if (ch === undefined) break;
+
+    if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f" || ch === "\v") {
+      i += 1;
+      continue;
+    }
+
+    if (ch === "/" && source[i + 1] === "/") {
+      const nl = source.indexOf("\n", i + 2);
+      i = nl === -1 ? source.length : nl + 1;
+      continue;
+    }
+
+    if (ch === "/" && source[i + 1] === "*") {
+      const end = source.indexOf("*/", i + 2);
+      i = end === -1 ? source.length : end + 2;
+      continue;
+    }
+
+    if (ch === "'" || ch === "\"") {
+      const str = readStringLiteral(source, i, ch);
+      tokens.push({ kind: "string", value: str.value });
+      i = str.next;
+      continue;
+    }
+
+    if (ch === "`") {
+      const seg = readTemplateSegment(source, i + 1);
+      i = seg.next;
+      if (seg.hasExpression) {
+        templateBraceDepths.push(0);
+        tokens.push({ kind: "punct", value: "${" });
+      } else {
+        tokens.push({ kind: "template", value: seg.value });
+      }
+      continue;
+    }
+
+    if (ch === "{") {
+      if (templateBraceDepths.length > 0) {
+        const top = templateBraceDepths.length - 1;
+        templateBraceDepths[top] = (templateBraceDepths[top] ?? 0) + 1;
+      }
+      tokens.push({ kind: "punct", value: "{" });
+      i += 1;
+      continue;
+    }
+
+    if (ch === "}") {
+      if (templateBraceDepths.length > 0) {
+        const top = templateBraceDepths.length - 1;
+        const depth = templateBraceDepths[top] ?? 0;
+        if (depth === 0) {
+          templateBraceDepths.pop();
+          const seg = readTemplateSegment(source, i + 1);
+          i = seg.next;
+          if (seg.hasExpression) {
+            templateBraceDepths.push(0);
+            tokens.push({ kind: "punct", value: "${" });
+          } else {
+            tokens.push({ kind: "other" });
+          }
+          continue;
+        }
+        templateBraceDepths[top] = depth - 1;
+      }
+      tokens.push({ kind: "punct", value: "}" });
+      i += 1;
+      continue;
+    }
+
+    if (ch === "/" && canStartRegex(tokens[tokens.length - 1])) {
+      i = skipRegexLiteral(source, i);
+      tokens.push({ kind: "other" });
+      continue;
+    }
+
+    if (isIdentStart(ch)) {
+      let end = i + 1;
+      while (end < source.length && isIdentPart(source[end] ?? "")) end += 1;
+      tokens.push({ kind: "ident", value: source.slice(i, end) });
+      i = end;
+      continue;
+    }
+
+    if (ch >= "0" && ch <= "9") {
+      let end = i + 1;
+      while (end < source.length && isIdentPart(source[end] ?? "")) end += 1;
+      tokens.push({ kind: "other" });
+      i = end;
+      continue;
+    }
+
+    const next = source[i + 1];
+    if (ch === "?" && next === ".") {
+      const after = source[i + 2];
+      if (!after || after < "0" || after > "9") {
+        tokens.push({ kind: "punct", value: "?." });
+        i += 2;
+        continue;
+      }
+    }
+    if ((ch === "+" && next === "+") || (ch === "-" && next === "-")) {
+      tokens.push({ kind: "punct", value: `${ch}${next}` });
+      i += 2;
+      continue;
+    }
+    if (PUNCT_CHARS.has(ch)) {
+      tokens.push({ kind: "punct", value: ch });
+      i += 1;
+      continue;
+    }
+
+    tokens.push({ kind: "other" });
+    i += 1;
+  }
+
+  return tokens;
+}
+
+function extractRelativeSpecifiers(source: string): string[] {
+  const tokens = tokenize(source);
+  const found: string[] = [];
+
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i];
+    if (!token || token.kind !== "ident") continue;
+
+    const prev = tokens[i - 1];
+    if (prev?.kind === "punct" && (prev.value === "." || prev.value === "?.")) continue;
+
+    if (token.value === "require" || token.value === "import") {
+      const open = tokens[i + 1];
+      const arg = tokens[i + 2];
+      const after = tokens[i + 3];
+      if (
+        open?.kind === "punct" &&
+        open.value === "(" &&
+        (arg?.kind === "string" || arg?.kind === "template") &&
+        after?.kind === "punct" &&
+        (after.value === "," || after.value === ")")
+      ) {
+        if (isRelativeSpecifier(arg.value)) found.push(arg.value);
+        continue;
+      }
+    }
+
+    if (token.value === "import") {
+      let j = i + 1;
+      const first = tokens[j];
+      if (first?.kind === "string") {
+        if (isRelativeSpecifier(first.value)) found.push(first.value);
+        continue;
+      }
+
+      if (first?.kind === "ident" && first.value === "type") {
+        const next = tokens[j + 1];
+        const afterNext = tokens[j + 2];
+        const isDefaultNamedType =
+          next?.kind === "ident" && next.value === "from" && afterNext?.kind === "string";
+        if (!isDefaultNamedType && next && (next.kind === "ident" || (next.kind === "punct" && (next.value === "{" || next.value === "*")))) {
+          j += 1;
+        }
+      }
+
+      let braceDepth = 0;
+      let sawCloseBraceAtZero = false;
+      while (j < tokens.length) {
+        const t = tokens[j];
+        if (!t) break;
+
+        if (braceDepth > 0) {
+          if (t.kind === "punct" && t.value === "{") {
+            braceDepth += 1;
+          } else if (t.kind === "punct" && t.value === "}") {
+            braceDepth -= 1;
+            if (braceDepth === 0) sawCloseBraceAtZero = true;
+          }
+          j += 1;
+          continue;
+        }
+
+        if (sawCloseBraceAtZero) {
+          const spec = tokens[j + 1];
+          if (t.kind === "ident" && t.value === "from" && spec?.kind === "string") {
+            if (isRelativeSpecifier(spec.value)) found.push(spec.value);
+          }
+          break;
+        }
+
+        const next = tokens[j + 1];
+        if (t.kind === "ident" && t.value === "from" && next?.kind === "string") {
+          if (isRelativeSpecifier(next.value)) found.push(next.value);
+          break;
+        }
+
+        if (t.kind === "punct" && t.value === "{") {
+          braceDepth = 1;
+          j += 1;
+          continue;
+        }
+
+        if (
+          (t.kind === "ident" && t.value !== "export" && t.value !== "import") ||
+          (t.kind === "punct" && (t.value === "*" || t.value === ","))
+        ) {
+          j += 1;
+          continue;
+        }
+
+        break;
+      }
+      continue;
+    }
+
+    if (token.value === "export") {
+      let j = i + 1;
+      const maybeType = tokens[j];
+      if (maybeType?.kind === "ident" && maybeType.value === "type") j += 1;
+
+      const marker = tokens[j];
+      if (marker?.kind === "punct" && marker.value === "*") {
+        j += 1;
+        const maybeAs = tokens[j];
+        if (maybeAs?.kind === "ident" && maybeAs.value === "as") {
+          j += 1;
+          const alias = tokens[j];
+          if (alias?.kind === "ident" || alias?.kind === "string") j += 1;
+          else continue;
+        }
+        const from = tokens[j];
+        const spec = tokens[j + 1];
+        if (from?.kind === "ident" && from.value === "from" && spec?.kind === "string") {
+          if (isRelativeSpecifier(spec.value)) found.push(spec.value);
+        }
+        continue;
+      }
+
+      if (marker?.kind === "punct" && marker.value === "{") {
+        let braceDepth = 1;
+        j += 1;
+        while (j < tokens.length && braceDepth > 0) {
+          const t = tokens[j];
+          if (t?.kind === "punct" && t.value === "{") braceDepth += 1;
+          else if (t?.kind === "punct" && t.value === "}") braceDepth -= 1;
+          j += 1;
+        }
+        const from = tokens[j];
+        const spec = tokens[j + 1];
+        if (braceDepth === 0 && from?.kind === "ident" && from.value === "from" && spec?.kind === "string") {
+          if (isRelativeSpecifier(spec.value)) found.push(spec.value);
+        }
+      }
+    }
+  }
+
+  return found;
+}
+
+function relativeInsideRoot(canonicalRoot: string, canonicalTarget: string): string | undefined {
+  const rel = relative(canonicalRoot, canonicalTarget);
+  if (!rel || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return undefined;
+  return rel.split(sep).join("/");
+}
+
+function isFilePath(path: string): boolean {
+  try {
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function resolveRelativeModule(
+  canonicalRoot: string,
+  fromCanonicalFile: string,
+  fromRelPath: string,
+  spec: string,
+): string {
+  const cleanSpec = spec.replace(/[?#].*$/, "");
+  const rawTarget = resolve(dirname(fromCanonicalFile), cleanSpec);
+  const lexRel = relative(canonicalRoot, rawTarget);
+  if (lexRel === ".." || lexRel.startsWith(`..${sep}`) || isAbsolute(lexRel)) {
+    throw new Error(`Relative import "${spec}" from "${fromRelPath}" resolves outside repository root.`);
+  }
+
+  const candidates: string[] = [rawTarget];
+  const ext = extname(rawTarget).toLowerCase();
+  const remaps = ESM_TS_REMAPS[ext];
+  if (remaps) {
+    const stem = rawTarget.slice(0, -ext.length);
+    for (const mapped of remaps) candidates.push(`${stem}${mapped}`);
+  }
+  for (const suffix of RESOLVE_EXTENSIONS) candidates.push(`${rawTarget}${suffix}`);
+  for (const suffix of RESOLVE_EXTENSIONS) candidates.push(join(rawTarget, `index${suffix}`));
+
+  const matched = candidates.find((candidate) => isFilePath(candidate));
+  if (!matched) {
+    throw new Error(`Cannot resolve relative import "${spec}" from "${fromRelPath}".`);
+  }
+
+  const canonicalTarget = realpathSync(matched);
+  if (!relativeInsideRoot(canonicalRoot, canonicalTarget)) {
+    throw new Error(`Relative import "${spec}" from "${fromRelPath}" resolves outside repository root.`);
+  }
+  return canonicalTarget;
+}
+
+function computeConfigDigestWithBytes(
+  root: string,
+  file: string,
+): { canonicalFile: string; configPath: string; hash: string; files: string[]; entryBytes: Buffer } {
+  const canonicalRoot = realpathSync(root);
+  const canonicalEntry = realpathSync(file);
+  const configPath = relativeInsideRoot(canonicalRoot, canonicalEntry);
+  if (!configPath || !isFilePath(canonicalEntry)) {
+    throw new Error(`Config file ${file} resolves outside repository root ${canonicalRoot}.`);
+  }
+
+  const visited = new Map<string, { path: string; sha256: string }>();
+  const queued = new Set<string>([canonicalEntry]);
+  const queue: string[] = [canonicalEntry];
+  let entryBytes: Buffer | undefined;
+
+  while (queue.length > 0) {
+    const current = queue.shift();
+    if (!current || visited.has(current)) continue;
+    const currentRel = relativeInsideRoot(canonicalRoot, current);
+    if (!currentRel) {
+      throw new Error(`Config dependency ${current} resolves outside repository root ${canonicalRoot}.`);
+    }
+    const bytes = readFileSync(current);
+    if (current === canonicalEntry) entryBytes = bytes;
+    const sha256 = createHash("sha256").update(bytes).digest("hex");
+    visited.set(current, { path: currentRel, sha256 });
+
+    if (SCANNABLE_EXTENSIONS.has(extname(current).toLowerCase())) {
+      const specs = extractRelativeSpecifiers(bytes.toString("utf8"));
+      for (const spec of specs) {
+        const target = resolveRelativeModule(canonicalRoot, current, currentRel, spec);
+        if (!visited.has(target) && !queued.has(target)) {
+          queued.add(target);
+          queue.push(target);
+        }
+      }
+    }
+  }
+
+  if (!entryBytes) {
+    throw new Error(`Unable to read config file ${file}.`);
+  }
+
+  const entries = [...visited.values()].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  const hash = createHash("sha256")
+    .update(JSON.stringify({ configPath, files: entries }))
+    .digest("hex");
+  return {
+    canonicalFile: canonicalEntry,
+    configPath,
+    hash,
+    files: entries.map((entry) => entry.path),
+    entryBytes,
+  };
+}
+
+/**
+ * Compute a deterministic SHA-256 digest of a config file and all transitively imported
+ * static local relative modules inside `root`. Fails if the config or any relative import
+ * escapes `root` (including via symlinks) or cannot be resolved.
+ */
+export function computeConfigDigest(
+  root: string,
+  file: string,
+): { configPath: string; hash: string; files: string[] } {
+  const { configPath, hash, files } = computeConfigDigestWithBytes(root, file);
+  return { configPath, hash, files };
+}
 
 /** Root configs win, then the hidden directory, then a tools-only installation. */
 export function discoverConfig(root: string): string | undefined {
@@ -436,14 +1002,33 @@ export function validateConfig(
 export async function loadConfigFile(
   file: string,
   root: string,
-  options?: { fresh?: boolean; silent?: boolean; sourceName?: string },
+  options?: { fresh?: boolean; silent?: boolean; sourceName?: string; expectedHash?: string },
 ): Promise<AgenthaulConfig> {
   const sourceName = options?.sourceName ?? file;
   let importTarget = file;
   let tempFile: string | undefined;
   let queryFallback = false;
 
-  if (options?.fresh) {
+  if (options?.expectedHash !== undefined) {
+    const digest = computeConfigDigestWithBytes(root, file);
+    if (digest.hash !== options.expectedHash) {
+      throw new Error(`Config digest mismatch for ${sourceName}. Review changes and re-run \`agenthaul mcp trust\`.`);
+    }
+    const candidate = join(dirname(digest.canonicalFile), `.agenthaul-verified-${randomUUID()}${extname(digest.canonicalFile) || ".mjs"}`);
+    try {
+      writeFileSync(candidate, digest.entryBytes, { mode: 0o600, flag: "wx" });
+      importTarget = candidate;
+      tempFile = candidate;
+    } catch (error) {
+      const code = (error as { code?: unknown } | null)?.code;
+      if (code === "EACCES" || code === "EROFS") {
+        importTarget = digest.canonicalFile;
+        queryFallback = Boolean(options?.fresh);
+      } else {
+        throw error;
+      }
+    }
+  } else if (options?.fresh) {
     const candidate = join(dirname(file), `.agenthaul-fresh-${randomUUID()}${extname(file) || ".mjs"}`);
     try {
       copyFileSync(file, candidate);
@@ -502,7 +1087,7 @@ export async function validateConfigSource(
 export async function loadConfig(
   explicit?: string,
   cwd: string = process.cwd(),
-  options?: { fresh?: boolean },
+  options?: { fresh?: boolean; expectedHash?: string },
 ): Promise<{ config: AgenthaulConfig; root: string; file: string }> {
   const root = repoRoot(cwd);
   const file = explicit ? resolve(cwd, explicit) : discoverConfig(root);

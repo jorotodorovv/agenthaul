@@ -19,17 +19,32 @@ export function worker(project: Project, maxPhones?: number, extra: Record<strin
   let client: Client | undefined;
   let ready: Promise<Client> | undefined;
   function start() {
-    if (trustedConfig(project.root)?.file !== project.file) throw new ProtocolError(-32602, "Project trust or config changed.");
+    const current = trustedConfig(project.root);
+    if (!current || current.file !== project.file || current.hash !== project.hash) {
+      throw new ProtocolError(-32602, "Project trust or config changed.");
+    }
     const next = new Client(info);
     client = next;
     next.onclose = () => { ready = undefined; };
-    const transport = new StdioClientTransport({ command: process.execPath, args, env: { ...env, ...extra }, cwd: project.root, maxBufferSize: 128 * 1024 * 1024 });
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args,
+      env: { ...env, ...extra, AGENTHAUL_TRUSTED_CONFIG_HASH: project.hash },
+      cwd: project.root,
+      maxBufferSize: 128 * 1024 * 1024,
+    });
     return next.connect(transport).then(() => next);
   }
   return {
     file: project.file,
+    hash: project.hash,
     connect: () => ready ??= start(),
-    close: () => client?.close(),
+    close: () => {
+      const current = client;
+      client = undefined;
+      ready = undefined;
+      return current?.close();
+    },
   };
 }
 
@@ -83,7 +98,7 @@ export async function serveWorkspace() {
     const change = (async () => {
       await changing;
       const selected = await select().catch(() => undefined);
-      if (selected?.file === active?.file) return;
+      if (selected?.file === active?.file && selected?.hash === active?.hash) return;
       await active?.close();
       active = selected && worker(selected);
       if (notify) await server.sendToolListChanged();
