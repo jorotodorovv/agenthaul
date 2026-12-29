@@ -710,3 +710,46 @@ test("listen periodic reaper runs when enabled, protects persistent machines, an
   expect(parsed.afterClose.destroyed).toEqual(["vm-exp"]);
   expect(parsed.afterWait.listCalls).toBe(parsed.afterClose.listCalls);
 }, 15000);
+
+test("HTTP daemon enforces billingMultiplier on active/thrown github-actions sessions in agenthaul_usage and admission", async () => {
+  const home = tempDir();
+  const budgets = join(home, "budgets.json");
+  // 700ms wall-clock is ~0.01m (1x, under 0.1m limit) but ~0.12m (10x, over 0.1m limit).
+  writeFileSync(budgets, JSON.stringify({ "github-actions": { limit: 0.1, unit: "machineMinutes" } }));
+  const repo = gitRepo({
+    "agenthaul.config.mjs": `export default { ios: { runner: {
+      name: "github-actions",
+      billingMultiplier: () => 10,
+      trigger: async () => ({ id: "gha-77" }),
+      status: async () => { await new Promise((r) => setTimeout(r, 700)); throw new Error("poll transport failed"); },
+      cancel: async () => {},
+      artifacts: async () => [],
+      downloadArtifact: async () => new Uint8Array(),
+    } } };`,
+  });
+  const daemon = await start([repo], home, ["--budgets", budgets]);
+  try {
+    const client = await daemon.connect();
+    const first = await tool(client, "agenthaul_ios_run", { ref: "main" });
+    expect(first).toMatchObject({ ok: false, status: "unknown", runner: "github-actions", id: "gha-77" });
+
+    const usage = (await tool(client, "agenthaul_usage", {})) as {
+      totalSessions: number;
+      totalMachineMinutes: number;
+      providers: Array<{ provider: string; status: string; budget?: { used: number; limit: number } }>;
+    };
+    expect(usage.totalSessions).toBe(1);
+    expect(usage.totalMachineMinutes).toBeGreaterThanOrEqual(0.1);
+    expect(usage.providers[0]).toMatchObject({
+      provider: "github-actions",
+      status: "exceeded",
+      budget: { limit: 0.1 },
+    });
+
+    const second = await client.callTool({ name: "agenthaul_ios_run", arguments: { ref: "main" } });
+    expect(second.isError).toBe(true);
+    expect(JSON.stringify(second.content)).toContain("budget exhausted");
+  } finally {
+    await daemon.close();
+  }
+}, 15000);

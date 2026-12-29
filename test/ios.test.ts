@@ -6,6 +6,7 @@ import { git, runLocal } from "../src/core/proc.js";
 import {
   extractArtifact,
   isTerminalStatus,
+  RunnerError,
   waitForRun,
   withTempBranch,
   type BatchRunner,
@@ -13,7 +14,7 @@ import {
   type RunnerArtifact,
   type TriggerInput,
 } from "../src/core/runner.js";
-import { readUsageLedger, withUsageLedger } from "../src/core/usage.js";
+import { listActiveSessions, readUsageLedger, summarizeUsage, withUsageLedger } from "../src/core/usage.js";
 import { iosCheck, iosExec, iosInit, iosRun, pickRunner } from "../src/presets/ios.js";
 import { gitRepo, tempDir } from "./helpers.js";
 
@@ -420,6 +421,122 @@ describe("ios preset", () => {
       outcome: "destroyed",
       mode: "ephemeral",
     });
+  });
+
+  test("meters active iOS run immediately after trigger and settles cleanly on finish", async () => {
+    const repo = gitRepo({ "package.json": "{}" });
+    const ledgerPath = join(tempDir(), "usage.db");
+    let sawActiveDuringPoll = false;
+    const runner = fakeRunner({
+      name: "github-actions",
+      billingMultiplier(machine) {
+        return machine?.startsWith("windows") ? 2 : 10;
+      },
+      async status(id) {
+        if (!sawActiveDuringPoll) {
+          sawActiveDuringPoll = true;
+          expect(listActiveSessions(ledgerPath)).toMatchObject([
+            { provider: "github-actions", machineId: id, billingMultiplier: 10 },
+          ]);
+          const inFlight = summarizeUsage({ ledgerPath });
+          expect(inFlight.totalSessions).toBe(1);
+          expect(inFlight.providers[0]?.provider).toBe("github-actions");
+        }
+        return { id, status: "succeeded" };
+      },
+    });
+
+    await withUsageLedger(ledgerPath, async () => {
+      const res = await iosRun({ runner }, makeCtx(repo), { ref: "main", out: tempDir(), pollMs: 1 });
+      expect(res.ok).toBe(true);
+    });
+
+    expect(sawActiveDuringPoll).toBe(true);
+    expect(listActiveSessions(ledgerPath)).toHaveLength(0);
+    const { records } = readUsageLedger(ledgerPath);
+    expect(records).toHaveLength(1);
+    expect(records[0]).toMatchObject({
+      provider: "github-actions",
+      purpose: "ios",
+      outcome: "destroyed",
+      billingMultiplier: 10,
+    });
+    expect(summarizeUsage({ ledgerPath }).totalSessions).toBe(1);
+  });
+
+  test("settles active session on RunnerError('not_found') and keeps active session alive on transport errors", async () => {
+    const repo = gitRepo({ "package.json": "{}" });
+    const notFoundLedger = join(tempDir(), "not-found.db");
+    const notFoundRunner = fakeRunner({
+      name: "github-actions",
+      billingMultiplier: () => 10,
+      async status() {
+        throw new RunnerError("Run disappeared", "not_found", "github-actions");
+      },
+    });
+
+    await withUsageLedger(notFoundLedger, async () => {
+      await expect(
+        iosRun({ runner: notFoundRunner }, makeCtx(repo), { ref: "main", out: tempDir(), pollMs: 1 }),
+      ).rejects.toThrow("Run disappeared");
+    });
+    expect(listActiveSessions(notFoundLedger)).toHaveLength(0);
+    expect(readUsageLedger(notFoundLedger).records).toMatchObject([
+      { provider: "github-actions", outcome: "destroyed", billingMultiplier: 10 },
+    ]);
+
+    const transportLedger = join(tempDir(), "transport.db");
+    const transportRunner = fakeRunner({
+      name: "github-actions",
+      billingMultiplier: () => 10,
+      async status() {
+        await new Promise((r) => setTimeout(r, 25));
+        throw new Error("socket hang up");
+      },
+    });
+
+    await withUsageLedger(transportLedger, async () => {
+      await expect(
+        iosRun({ runner: transportRunner }, makeCtx(repo), { ref: "main", out: tempDir(), pollMs: 1 }),
+      ).rejects.toThrow("socket hang up");
+    });
+    expect(readUsageLedger(transportLedger).records).toHaveLength(0);
+    expect(listActiveSessions(transportLedger)).toMatchObject([
+      { provider: "github-actions", machineId: "run-1", billingMultiplier: 10 },
+    ]);
+    const activeSummary = summarizeUsage({ ledgerPath: transportLedger });
+    expect(activeSummary.totalSessions).toBe(1);
+    expect(activeSummary.providers[0]?.provider).toBe("github-actions");
+    expect(activeSummary.providers[0]?.durationMs).toBeGreaterThanOrEqual(20);
+  });
+
+  test("iosExec passes machine override to runner.billingMultiplier", async () => {
+    const repo = gitRepo({ "package.json": "{}" });
+    const ledgerPath = join(tempDir(), "exec.db");
+    const seenMachines: Array<string | undefined> = [];
+    const runner = fakeRunner({
+      name: "github-actions",
+      billingMultiplier(machine) {
+        seenMachines.push(machine);
+        return machine === "windows-latest" ? 2 : 1;
+      },
+    });
+
+    await withUsageLedger(ledgerPath, async () => {
+      const res = await iosExec({ runner }, makeCtx(repo), {
+        ref: "main",
+        machine: "windows-latest",
+        command: "echo hi",
+        out: tempDir(),
+        pollMs: 1,
+      });
+      expect(res.ok).toBe(true);
+    });
+
+    expect(seenMachines).toEqual(["windows-latest"]);
+    expect(readUsageLedger(ledgerPath).records).toMatchObject([
+      { provider: "github-actions", billingMultiplier: 2 },
+    ]);
   });
 });
 
