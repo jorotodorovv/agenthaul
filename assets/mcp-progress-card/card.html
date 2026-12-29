@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Agenthaul Progress</title>
+<style>
+/*__STYLE__*/
+</style>
+</head>
+<body>
+<div class="card" id="card">
+  <div class="header">
+    <div class="title-row">
+      <span class="dot running" id="dot"></span>
+      <span class="title" id="title">Agenthaul</span>
+    </div>
+    <div class="badges" id="badges"></div>
+  </div>
+  <div class="stage-bar" id="stageBar">
+    <span class="stage-text" id="stageText">Waiting for run...</span>
+    <span class="phase-tag" id="phaseTag">starting</span>
+  </div>
+  <div class="progress-wrap hidden" id="progressWrap">
+    <div class="progress-meta">
+      <span id="progressLabel"></span>
+      <span id="progressPct"></span>
+    </div>
+    <div class="progress-track"><div class="progress-fill" id="progressFill" style="width:0%"></div></div>
+  </div>
+  <div class="error-box hidden" id="errorBox">
+    <div class="error-title" id="errorTitle"></div>
+    <div class="error-msg" id="errorMsg"></div>
+  </div>
+  <div class="hidden" id="stepsSection">
+    <div class="section-head">
+      <span id="stepsHeading">Steps</span>
+      <button type="button" class="toggle-btn hidden" id="stepsToggle">Show steps</button>
+    </div>
+    <div class="steps" id="stepsList"></div>
+  </div>
+  <div class="hidden" id="capturesSection">
+    <div class="section-head">
+      <span id="capturesHeading">Evidence</span>
+    </div>
+    <div class="gallery" id="gallery"></div>
+  </div>
+  <div class="links hidden" id="links"></div>
+</div>
+<div class="lightbox" id="lightbox" role="dialog" aria-modal="true">
+  <div class="lightbox-inner">
+    <img id="lightboxImg" alt="" />
+    <div class="lightbox-cap" id="lightboxCap"></div>
+  </div>
+</div>
+<script>
+/*__SCRIPT__*/
+</script>
+</body>
+</html>

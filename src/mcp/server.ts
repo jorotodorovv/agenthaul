@@ -182,6 +182,7 @@ export class McpServer extends SdkServer {
   readonly #syncWaitMs: number;
   readonly #phones: PhoneTools;
   readonly #progressCards = new ProgressCardTracker();
+  #hasUiTools = false;
   // Foreground calls also own machines, but only detached jobs belong in the client-visible history.
   readonly #running = new Set<BackgroundJob>();
   readonly #jobs = new Map<string, BackgroundJob>();
@@ -328,8 +329,9 @@ export class McpServer extends SdkServer {
     schema: z.ZodType<T>,
     handler: (args: T, callCtx: ToolCallContext) => Promise<McpToolResult>,
     supportsAsync = false,
-    ui = false,
+    ui = true,
   ): void {
+    if (ui) this.#hasUiTools = true;
     const defaultWaitLabel =
       this.#syncWaitMs >= 1000 ? `${Math.round(this.#syncWaitMs / 1000)}s` : `${this.#syncWaitMs}ms`;
     this.registerTool(name, {
@@ -527,9 +529,11 @@ export class McpServer extends SdkServer {
         try {
           const result = await iosRun(ios, ctx, {
             ...args, ...syncOptions(), signal: job.signal,
+            onProgress: job.progress.emit,
             onTriggered(runner, id) {
               remote = { runner, id };
               job.onRemote?.(remote);
+              job.progress.event?.({ type: "machine", machineId: id, provider: runner, stage: `Triggered ${runner} run ${id}` });
             },
           });
           if (remote && result.status === "cancelled") remote.status = result.status;
@@ -543,30 +547,6 @@ export class McpServer extends SdkServer {
     }
     const hasManagedMachines = Boolean(runMachine || config.phone);
     if (hasManagedMachines || ws || ios) {
-      this.registerTool(
-        PROGRESS_STATE_TOOL_NAME,
-        {
-          description: "Return live structured progress card state for an active or recent Agenthaul MCP run (used by the MCP Apps progress card).",
-          inputSchema: z.object({
-            runId: text.exactOptional(),
-            jobId: text.exactOptional(),
-            tool: text.exactOptional(),
-          }),
-          _meta: PROGRESS_STATE_TOOL_META,
-        },
-        async (args) => {
-          const state = this.#progressCards.getState({
-            ...(args.runId ? { runId: args.runId } : {}),
-            ...(args.jobId ? { jobId: args.jobId } : {}),
-            ...(args.tool ? { tool: args.tool } : {}),
-          });
-          const result = jsonText({ ok: Boolean(state), ...(state ? { state } : { error: "No matching run found." }) });
-          if (state) {
-            result["_meta"] = { progressCard: state };
-          }
-          return result;
-        },
-      );
       const jobSchema = z.object({
         action: z.enum(["wait", "cancel", "list"]),
         id: text.exactOptional(),
@@ -807,6 +787,7 @@ export class McpServer extends SdkServer {
           );
           progress.emit(`Probing ${job} machine...`);
           const machine = await acquire(probeSpec, "probe", { signal });
+          progress.event?.({ type: "machine", machineId: machine.id, provider: machine.provider.name, stage: `Probing ${machine.id}...` });
           let probeResult: McpToolResult = jsonText({ ok: false }, true);
           let destroyError: Error | undefined;
           try {
@@ -891,6 +872,33 @@ export class McpServer extends SdkServer {
         const result = await tool.run(args, ctx);
         return jsonText(result === undefined ? "ok" : result);
       });
+    }
+
+    if (this.#hasUiTools) {
+      this.registerTool(
+        PROGRESS_STATE_TOOL_NAME,
+        {
+          description: "Return live structured progress card state for an active or recent Agenthaul MCP run (used by the MCP Apps progress card).",
+          inputSchema: z.object({
+            runId: text.exactOptional(),
+            jobId: text.exactOptional(),
+            tool: text.exactOptional(),
+          }),
+          _meta: PROGRESS_STATE_TOOL_META,
+        },
+        async (args) => {
+          const state = this.#progressCards.getState({
+            ...(args.runId ? { runId: args.runId } : {}),
+            ...(args.jobId ? { jobId: args.jobId } : {}),
+            ...(args.tool ? { tool: args.tool } : {}),
+          });
+          const result = jsonText({ ok: Boolean(state), ...(state ? { state } : { error: "No matching run found." }) });
+          if (state) {
+            result["_meta"] = { progressCard: state };
+          }
+          return result;
+        },
+      );
     }
   }
 

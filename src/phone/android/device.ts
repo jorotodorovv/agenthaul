@@ -17,13 +17,34 @@ import {
   type ExpoGoStatus,
   type NormalizedExpoSdk,
 } from "./expo.js";
-import { timed } from "../timing/stages.js";
+import { phoneProgress, timed } from "../timing/stages.js";
 import { phoneDefaults } from "../defaults.js";
-import type { PhoneBootOptions, PhoneHealthResult, PhoneActResult, PhoneActOptions, PhoneActStep, PhoneShot } from "../types.js";
+import type { PhoneBootOptions, PhoneHealthResult, PhoneActResult, PhoneActOptions, PhoneActStep, PhoneMaestroOptions, PhoneShot } from "../types.js";
 import { bootEmulator } from "./emulator.js";
 import { healthCheck } from "./health.js";
 import { resetState } from "./reset.js";
 import { runMaestro } from "../maestro/runner.js";
+
+function describeActStep(step: PhoneActStep): string {
+  switch (step.action) {
+    case "open":
+      return `open ${step.url.split("?")[0]}`;
+    case "tap":
+      return `tap "${step.label}"${step.nth && step.nth > 1 ? ` (#${step.nth})` : ""}`;
+    case "type":
+      return "type (text)";
+    case "typeEnv":
+      return `typeEnv (${step.name})`;
+    case "wait":
+      return `wait ${step.ms}ms`;
+    case "adb":
+      return `adb ${step.args[0] ?? ""}`.trim();
+    case "ui":
+      return "ui dump";
+    case "shot":
+      return step.caption ? `shot (${step.caption})` : "shot";
+  }
+}
 
 const EXPO_GO = EXPO_GO_PACKAGE;
 
@@ -320,9 +341,15 @@ sudo -n rm -f "$avd_dir"/*.lock >/dev/null 2>&1 || rm -f "$avd_dir"/*.lock >/dev
     let shotCount = 0;
     let tempShotDir: string | undefined;
 
-    for (let i = 0; i < steps.length; i++) {
+    const total = steps.length;
+    for (let i = 0; i < total; i++) {
       const step = steps[i];
       if (!step) continue;
+      const stepIndex = i + 1;
+      const label = describeActStep(step);
+      const stepStart = performance.now();
+      phoneProgress(`Step ${stepIndex} of ${total}: ${label}`);
+      options.onStep?.({ index: stepIndex, total, step, label, status: "running" });
       try {
         switch (step.action) {
           case "open":
@@ -365,22 +392,42 @@ sudo -n rm -f "$avd_dir"/*.lock >/dev/null 2>&1 || rm -f "$avd_dir"/*.lock >/dev
               : join(options.outDir ? resolve(options.outDir) : (tempShotDir ??= mkdtempSync(join(tmpdir(), "agenthaul-phone-act-"))), fileName);
             const saved = await this.shot(target);
             const bytes = new Uint8Array(readFileSync(saved));
-            shots.push({
+            const captured: PhoneShot = {
               path: saved,
               bytes,
               ...(step.caption !== undefined ? { caption: step.caption } : {}),
-            });
+            };
+            shots.push(captured);
+            options.onShot?.(captured, stepIndex, total);
             break;
           }
         }
         completed += 1;
+        options.onStep?.({
+          index: stepIndex,
+          total,
+          step,
+          label,
+          status: "done",
+          durationMs: Math.round(performance.now() - stepStart),
+        });
       } catch (error) {
+        const msg = `Step ${stepIndex} (${step.action}) failed: ${errorMessage(error)}`;
+        options.onStep?.({
+          index: stepIndex,
+          total,
+          step,
+          label,
+          status: "failed",
+          durationMs: Math.round(performance.now() - stepStart),
+          error: msg,
+        });
         return {
           ok: false,
           completed,
           ...(ui !== undefined ? { ui } : {}),
           shots,
-          error: `Step ${i + 1} (${step.action}) failed: ${errorMessage(error)}`,
+          error: msg,
         };
       }
     }
@@ -394,7 +441,7 @@ sudo -n rm -f "$avd_dir"/*.lock >/dev/null 2>&1 || rm -f "$avd_dir"/*.lock >/dev
   }
 
   /** Run Maestro flows (a file or directory) and copy reports and screenshots back. */
-  async maestro(target: string | undefined, artifacts?: string): Promise<{ code: number | null; files: string[] }> {
+  async maestro(target: string | undefined, artifacts?: string, options?: PhoneMaestroOptions): Promise<{ code: number | null; files: string[] }> {
     const sdk = quote(this.d.sdk);
     return runMaestro({
       machine: this.machine,
@@ -405,6 +452,6 @@ sudo -n rm -f "$avd_dir"/*.lock >/dev/null 2>&1 || rm -f "$avd_dir"/*.lock >/dev
       environment: `export ANDROID_HOME=${sdk} ANDROID_SDK_ROOT=${sdk}
 export PATH="$ANDROID_HOME/platform-tools:$PATH"`,
       beforeRun: () => this.dismissAnr(),
-    }, target, artifacts);
+    }, target, artifacts, options);
   }
 }

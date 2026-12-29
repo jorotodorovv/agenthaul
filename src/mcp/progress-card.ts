@@ -90,6 +90,7 @@ const MAX_CAPTURES_PER_RUN = 24;
 const MAX_STEPS_PER_RUN = 60;
 
 const TOOL_TITLES: Record<string, string> = {
+  agenthaul_workspace: "Persistent Workspace",
   agenthaul_phone_verify: "Cloud Phone Verify",
   agenthaul_phone_session: "Cloud Phone Session",
   agenthaul_phone_maestro: "Phone Maestro Run",
@@ -100,11 +101,19 @@ const TOOL_TITLES: Record<string, string> = {
   agenthaul_run: "Remote Command",
   agenthaul_ios_run: "iOS Simulator Run",
   agenthaul_publish: "Publish Evidence",
+  agenthaul_reap: "Reap Cloud Machines",
+  agenthaul_probe: "Probe Machine",
+  agenthaul_usage: "Usage Summary",
+  agenthaul_cache_status: "Remote Cache Status",
   agenthaul_job: "Background Job",
 };
 
 function toolDisplayTitle(tool: string): string {
-  return TOOL_TITLES[tool] ?? tool.replace(/^agenthaul_/, "").replace(/_/g, " ");
+  if (TOOL_TITLES[tool]) return TOOL_TITLES[tool];
+  if (tool.startsWith("agenthaul_tool_")) {
+    return `Tool: ${tool.slice("agenthaul_tool_".length).replace(/_/g, " ")}`;
+  }
+  return tool.replace(/^agenthaul_/, "").replace(/_/g, " ");
 }
 
 function inferPhase(message: string): string | undefined {
@@ -412,6 +421,9 @@ export class ProgressCardTracker {
       if (typeof parsed.prArtifactUrl === "string" && isSafeHttpUrl(parsed.prArtifactUrl)) {
         this.recordEvent(state.runId, { type: "link", label: "PR Artifact", url: parsed.prArtifactUrl });
       }
+      if (typeof parsed.url === "string" && isSafeHttpUrl(parsed.url)) {
+        this.recordEvent(state.runId, { type: "link", label: "Run URL", url: parsed.url });
+      }
 
       // Extract structured steps from agenthaul_check results
       if (Array.isArray(parsed.steps)) {
@@ -529,12 +541,24 @@ export class ProgressCardTracker {
     const elapsedMs = state.finishedAt !== undefined
       ? Math.max(0, state.finishedAt - state.startedAt)
       : Math.max(0, Date.now() - state.startedAt);
+    let cost = state.cost ? { ...state.cost } : undefined;
+    if (state.machineId && elapsedMs > 0 && (!cost || (cost.phoneHours === undefined && cost.machineMinutes === undefined))) {
+      const minutes = elapsedMs / 60_000;
+      const isPhone = state.tool.startsWith("agenthaul_phone_");
+      cost = {
+        ...(cost ?? {}),
+        ...(state.provider ? { provider: state.provider } : {}),
+        ...(isPhone
+          ? { phoneHours: Number((minutes / 60).toFixed(4)) }
+          : { machineMinutes: Number(minutes.toFixed(2)) }),
+      };
+    }
     return {
       ...state,
       elapsedMs,
       steps: state.steps.map((s) => ({ ...s })),
       captures: state.captures.map((c) => ({ ...c })),
-      ...(state.cost ? { cost: { ...state.cost } } : {}),
+      ...(cost ? { cost } : {}),
       links: state.links.map((l) => ({ ...l })),
     };
   }

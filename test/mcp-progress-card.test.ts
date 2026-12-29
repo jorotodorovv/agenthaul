@@ -4,6 +4,7 @@ import { createInterface } from "node:readline";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { z } from "zod";
 import { McpServer } from "../src/mcp/server.js";
 import {
   MCP_APP_MIME_TYPE,
@@ -12,13 +13,17 @@ import {
   ProgressCardTracker,
 } from "../src/mcp/progress-card.js";
 import { renderProgressCardHtml } from "../src/mcp/progress-card-html.js";
-import type { Ctx } from "../src/config.js";
+import { Phone, withPhoneProgress, type PhoneActStepEvent, type PhoneShot } from "../src/phone/index.js";
+import { startStage } from "../src/phone/timing/stages.js";
+import { defineTool, type AgenthaulConfig, type Ctx } from "../src/config.js";
 import type { Provider } from "../src/core/provider.js";
+import { Machine } from "../src/core/machine.js";
+import { localSink } from "../src/sinks/index.js";
 
-function makeCtx(root: string): Ctx {
+function makeCtx(root: string, envs: Record<string, string> = {}): Ctx {
   return {
     root,
-    env: () => undefined,
+    env: (name) => envs[name],
   };
 }
 
@@ -26,7 +31,7 @@ function fakeProvider(): Provider {
   let seq = 0;
   return {
     name: "fake",
-    maxExecMs: 60_000,
+    maxExecMs: 300_000,
     async create() {
       return `vm-${++seq}`;
     },
@@ -39,7 +44,7 @@ function fakeProvider(): Provider {
     },
     async write() {},
     async read() {
-      return new Uint8Array();
+      return new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
     },
     async destroy() {},
     async list() {
@@ -48,14 +53,10 @@ function fakeProvider(): Provider {
   };
 }
 
-async function rpcSession(root: string) {
+async function rpcSession(root: string, config: AgenthaulConfig) {
   const input = new PassThrough();
   const output = new PassThrough();
-  const server = new McpServer(
-    { check: { machine: { provider: fakeProvider(), persistent: { name: "local" }, queue: false }, steps: { lint: "echo ok" } } },
-    makeCtx(root),
-    { input, output, handleSignals: false },
-  );
+  const server = new McpServer(config, makeCtx(root), { input, output, handleSignals: false });
   const rl = createInterface({ input: output });
   const pending = new Map<number, (msg: Record<string, unknown>) => void>();
   rl.on("line", (line) => {
@@ -180,13 +181,110 @@ describe("ProgressCardTracker", () => {
     expect(state?.links).toHaveLength(0);
     expect(state?.captures[0]?.url).toBeUndefined();
   });
+
+  test("derives live running phoneHours / machineMinutes when a machine is attached", async () => {
+    const tracker = new ProgressCardTracker();
+    tracker.startRun({ runId: "run-phone", tool: "agenthaul_phone_verify" });
+    tracker.recordEvent("run-phone", { type: "machine", machineId: "phone-1", provider: "instabox" });
+    await new Promise((r) => setTimeout(r, 15));
+    const phoneState = tracker.getState({ runId: "run-phone" });
+    expect(phoneState?.cost?.provider).toBe("instabox");
+    expect(phoneState?.cost?.phoneHours).toBeGreaterThanOrEqual(0);
+
+    tracker.startRun({ runId: "run-check", tool: "agenthaul_check" });
+    tracker.recordEvent("run-check", { type: "machine", machineId: "vm-9", provider: "freestyle" });
+    await new Promise((r) => setTimeout(r, 15));
+    const checkState = tracker.getState({ runId: "run-check" });
+    expect(checkState?.cost?.provider).toBe("freestyle");
+    expect(checkState?.cost?.machineMinutes).toBeGreaterThanOrEqual(0);
+  });
+});
+
+describe("Phone live progress & per-step streaming", () => {
+  test("Phone.act streams per-step events, live shots, and redacts sensitive inputs", async () => {
+    const root = mkdtempSync(join(tmpdir(), "agenthaul-act-progress-"));
+    try {
+      const provider = fakeProvider();
+      const machine = new Machine(provider, "phone-live-1", true);
+      const phone = new Phone(
+        machine,
+        { machine: { provider, from: "snap", lifetimeMinutes: 10 }, typeEnvAllowlist: ["TEST_PASS"] },
+        makeCtx(root, { TEST_PASS: "super-secret-pass-value" }),
+      );
+
+      const stepEvents: PhoneActStepEvent[] = [];
+      const liveShots: PhoneShot[] = [];
+      const progressLines: string[] = [];
+
+      const res = await withPhoneProgress(
+        (msg) => progressLines.push(msg),
+        () =>
+          phone.act(
+            [
+              { action: "open", url: "https://example.test/auth?token=secret-token" },
+              { action: "type", text: "my-private-input" },
+              { action: "typeEnv", name: "TEST_PASS" },
+              { action: "shot", caption: "After auth" },
+            ],
+            {
+              outDir: root,
+              onStep: (ev) => stepEvents.push(ev),
+              onShot: (shot) => liveShots.push(shot),
+            },
+          ),
+      );
+
+      expect(res.ok).toBe(true);
+      expect(stepEvents).toHaveLength(8); // 4 running + 4 done
+      expect(liveShots).toHaveLength(1);
+      expect(liveShots[0]?.caption).toBe("After auth");
+
+      // Sensitive values and URL query params must never appear in progress labels
+      const allLabels = [...stepEvents.map((e) => e.label), ...progressLines].join("\n");
+      expect(allLabels).toContain("open https://example.test/auth");
+      expect(allLabels).not.toContain("secret-token");
+      expect(allLabels).not.toContain("my-private-input");
+      expect(allLabels).not.toContain("super-secret-pass-value");
+      expect(allLabels).toContain("type (text)");
+      expect(allLabels).toContain("typeEnv (TEST_PASS)");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("withPhoneProgress streams startStage events outside timeVerification", async () => {
+    const messages: string[] = [];
+    await withPhoneProgress(
+      (msg) => messages.push(msg),
+      async () => {
+        const end = startStage("VM create");
+        end();
+      },
+    );
+    expect(messages.some((m) => m.startsWith("VM create..."))).toBe(true);
+    expect(messages.some((m) => m.startsWith("VM create ok"))).toBe(true);
+  });
 });
 
 describe("MCP Apps progress card integration", () => {
-  test("registers ui:// resource with MCP Apps MIME type and attaches _meta.ui.resourceUri to tools", async () => {
+  test("registers ui:// resource and attaches _meta.ui.resourceUri to every Agenthaul MCP tool", async () => {
     const root = mkdtempSync(join(tmpdir(), "agenthaul-ui-test-"));
     try {
-      const session = await rpcSession(root);
+      const provider = fakeProvider();
+      const session = await rpcSession(root, {
+        workspace: { machine: { provider, persistent: { name: "ws-1" }, queue: false } },
+        check: { machine: { provider, persistent: { name: "local" }, queue: false }, steps: { lint: "echo ok" } },
+        phone: { machine: { provider, from: "snap", lifetimeMinutes: 10 } },
+        sinks: { default: localSink({ dir: join(root, "out") }) },
+        cache: { url: "https://cache.example.test", allowAnonymous: true },
+        tools: {
+          demo: defineTool({
+            description: "Demo custom tool",
+            input: z.object({}),
+            run: () => ({ ok: true }),
+          }),
+        },
+      });
       try {
         const resourcesRes = await session.call("resources/list");
         const resources = (resourcesRes.result as { resources: Array<{ uri: string; mimeType?: string }> }).resources;
@@ -203,11 +301,15 @@ describe("MCP Apps progress card integration", () => {
 
         const toolsRes = await session.call("tools/list");
         const tools = (toolsRes.result as { tools: Array<{ name: string; _meta?: Record<string, unknown> }> }).tools;
-        const checkTool = tools.find((t) => t.name === "agenthaul_check");
-        expect(checkTool?.["_meta"]).toEqual({ ui: { resourceUri: PROGRESS_CARD_URI } });
 
         const stateTool = tools.find((t) => t.name === PROGRESS_STATE_TOOL_NAME);
         expect(stateTool?.["_meta"]).toEqual({ ui: { visibility: ["app"] } });
+
+        const userTools = tools.filter((t) => t.name !== PROGRESS_STATE_TOOL_NAME);
+        expect(userTools.length).toBeGreaterThanOrEqual(15);
+        for (const tool of userTools) {
+          expect(tool["_meta"]).toEqual({ ui: { resourceUri: PROGRESS_CARD_URI } });
+        }
       } finally {
         await session.close();
       }
@@ -216,9 +318,11 @@ describe("MCP Apps progress card integration", () => {
     }
   });
 
-  test("renders self-contained HTML without external script/stylesheet dependencies", () => {
+  test("assembles self-contained HTML from separate assets without placeholders or external deps", () => {
     const html = renderProgressCardHtml();
     expect(html).toContain("<!doctype html>");
+    expect(html).not.toContain("/*__STYLE__*/");
+    expect(html).not.toContain("/*__SCRIPT__*/");
     expect(html).not.toMatch(/<script[^>]+src=/i);
     expect(html).not.toMatch(/<link[^>]+rel=["']stylesheet["']/i);
   });
