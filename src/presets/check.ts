@@ -7,14 +7,13 @@ import { raceAbort, raceResource, throwIfAborted } from "../core/abort.js";
 import { resolveCacheEnv, type TurboCacheConfig } from "../core/cache.js";
 import { acquire, destroyEphemeral, isPersistent, type Machine } from "../core/machine.js";
 import { normalizeMachineSpecs } from "../core/routing.js";
-import { takeLease, type Lease } from "../core/lease.js";
+import { MACHINE_QUEUE, takeLease, type Lease } from "../core/lease.js";
 import { repoName, uploadTree } from "../core/workspace.js";
 import type { SyncOptions } from "../core/sync.js";
 import { exportsFor, quote } from "../core/shell.js";
 import { log, seconds } from "../core/log.js";
 
-/** Runs on one shared machine wait in this queue, whatever command they are. */
-export const MACHINE_QUEUE = "machine";
+export { MACHINE_QUEUE };
 
 const LOCKFILES = ["package.json", "bun.lock", "bun.lockb", "package-lock.json", "pnpm-lock.yaml", "yarn.lock"] as const;
 

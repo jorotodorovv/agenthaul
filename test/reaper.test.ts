@@ -559,6 +559,100 @@ describe("reaper", () => {
     ]);
     expect(p1.calls.destroy).toEqual([]);
     expect(p2.calls.destroy).toEqual(["ubuntu@10.0.0.2:2222"]);
+
+    // Reversed ordering (ephemeral provider before persistent provider) must still protect 10.0.0.1.
+    const rp1 = mockProvider({
+      name: "ssh",
+      machines: [
+        {
+          id: "ubuntu@10.0.0.1:2222",
+          name: "ubuntu@10.0.0.1",
+          state: "running",
+          labels: { agenthaul: "run" },
+          expiresAt: "2026-12-07T10:00:00.000Z",
+        },
+      ],
+      lookupMap: { "10.0.0.1": "ubuntu@10.0.0.1:2222" },
+    });
+    const rp2 = mockProvider({
+      name: "ssh",
+      machines: [
+        {
+          id: "ubuntu@10.0.0.1:2222",
+          name: "ubuntu@10.0.0.1",
+          state: "running",
+          labels: { agenthaul: "run" },
+          expiresAt: "2026-12-07T10:00:00.000Z",
+        },
+        {
+          id: "ubuntu@10.0.0.2:2222",
+          name: "ubuntu@10.0.0.2",
+          state: "running",
+          labels: { agenthaul: "run" },
+          expiresAt: "2026-12-07T10:00:00.000Z",
+        },
+      ],
+    });
+    const reversed = await reapSpecs(
+      [
+        { provider: rp2.provider },
+        { provider: rp1.provider, persistent: { name: "10.0.0.1" } },
+      ],
+      { all: true, now },
+    );
+
+    expect(rp1.calls.lookup).toEqual([{ name: "10.0.0.1" }]);
+    expect(reversed.machines.map((m) => [m.id, m.persistent, m.eligible])).toEqual([
+      ["ubuntu@10.0.0.1:2222", true, false],
+      ["ubuntu@10.0.0.2:2222", false, true],
+    ]);
+    expect(rp1.calls.destroy).toEqual([]);
+    expect(rp2.calls.destroy).toEqual(["ubuntu@10.0.0.2:2222"]);
+
+    // Overlapping cloud inventories (e.g. two Instabox provider objects sharing credentials) must protect
+    // persistent machines referenced by id or name even when the ephemeral spec appears first.
+    const sharedInventory = [
+      {
+        id: "ib-persist-id",
+        name: "dev-by-id",
+        state: "running" as const,
+        labels: { agenthaul: "check" },
+        expiresAt: "2026-12-07T10:00:00.000Z",
+      },
+      {
+        id: "ib-persist-name",
+        name: "dev-by-name",
+        state: "running" as const,
+        labels: { agenthaul: "check" },
+        expiresAt: "2026-12-07T10:00:00.000Z",
+      },
+      {
+        id: "ib-ephemeral",
+        name: "temp-box",
+        state: "running" as const,
+        labels: { agenthaul: "check" },
+        expiresAt: "2026-12-07T10:00:00.000Z",
+      },
+    ];
+    const ibEphemeral = mockProvider({ name: "instabox", machines: sharedInventory });
+    const ibPersistById = mockProvider({ name: "instabox", machines: sharedInventory });
+    const ibPersistByName = mockProvider({ name: "instabox", machines: sharedInventory });
+    const overlapping = await reapSpecs(
+      [
+        { provider: ibEphemeral.provider, lifetimeMinutes: 30 },
+        { provider: ibPersistById.provider, persistent: { id: "ib-persist-id" } },
+        { provider: ibPersistByName.provider, persistent: { name: "dev-by-name" } },
+      ],
+      { all: true, now },
+    );
+    expect(overlapping.machines.map((m) => [m.id, m.persistent, m.eligible])).toEqual([
+      ["ib-persist-id", true, false],
+      ["ib-persist-name", true, false],
+      ["ib-ephemeral", false, true],
+    ]);
+    expect(ibEphemeral.calls.destroy).toEqual(["ib-ephemeral"]);
+    expect(ibPersistById.calls.destroy).toEqual([]);
+    expect(ibPersistByName.calls.destroy).toEqual([]);
   });
 
   test("records unsupported providers and continues past list/destroy errors", async () => {

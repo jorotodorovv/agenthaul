@@ -12,6 +12,9 @@ import type { Machine } from "./machine.js";
  * `<expiry> <token>` to the lease file and renews it via a short heartbeat TTL so a dead or
  * killed holder stops blocking the queue within ~90s instead of holding it for the full job timeout.
  */
+/** Runs on one shared machine wait in this queue, whatever command they are. */
+export const MACHINE_QUEUE = "machine";
+
 export const STALE_TICKET_SECONDS = 90;
 export const STALE_LEASE_SECONDS = 90;
 /** Heartbeat TTL for suspension reservations, renewed while suspension is in flight. */

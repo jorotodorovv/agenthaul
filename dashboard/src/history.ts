@@ -208,8 +208,6 @@ export const track: Dashboard["track"] = async (host, db, scope, id, tool, signa
         },
         admit(provider) {
           run.provider = provider;
-          delete run.machine;
-          delete run.owned;
           admit(provider);
           db.run("UPDATE runs SET provider=?,metadata=? WHERE id=?", provider, JSON.stringify(run), id);
         },

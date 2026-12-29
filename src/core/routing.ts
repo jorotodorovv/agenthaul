@@ -1,6 +1,6 @@
 import { getProviderCapabilities } from "../capabilities.js";
 import { throwIfAborted } from "./abort.js";
-import { queueDepth } from "./lease.js";
+import { MACHINE_QUEUE, queueDepth } from "./lease.js";
 import { log } from "./log.js";
 import { destroyEphemeral, isPersistent, type AcquireOptions, type Machine, type MachineSpec } from "./machine.js";
 import { ProviderError, type CapabilitySupport, type PauseSemantics, type Provider, type ProviderErrorCode } from "./provider.js";
@@ -71,7 +71,7 @@ export interface FallbackEvent {
 export interface FallbackAcquireOptions extends AcquireOptions {
   /** Provider error codes that trigger fallback. Default: `["quota", "unavailable"]`. */
   fallbackErrorCodes?: readonly ProviderErrorCode[];
-  /** Queue name used to inspect `maxQueueDepth` on persistent specs. */
+  /** Queue name used to inspect `maxQueueDepth` on persistent specs. Default: `MACHINE_QUEUE` (`"machine"`). */
   queueName?: string;
   /** Optional abort signal checked before starting each candidate or falling back. */
   signal?: AbortSignal;
@@ -180,6 +180,7 @@ export async function acquireWithFallback(
 ): Promise<Machine> {
   const candidates = normalizeMachineSpecs(specs);
   const codes = options.fallbackErrorCodes ?? DEFAULT_FALLBACK_ERROR_CODES;
+  const queueName = options.queueName ?? MACHINE_QUEUE;
   const runSignal = observer.getStore()?.signal;
   const signals = [options.signal, runSignal].filter((s): s is AbortSignal => s !== undefined);
   const effectiveSignal = signals.length === 0 ? undefined : signals.length === 1 ? signals[0] : AbortSignal.any(signals);
@@ -207,7 +208,7 @@ export async function acquireWithFallback(
     const next = candidates[i + 1];
     const mayInspectQueue = Boolean(
       next &&
-        options.queueName &&
+        queueName &&
         isPersistent(candidate) &&
         candidate.queue !== false &&
         candidate.maxQueueDepth !== undefined,
@@ -239,14 +240,14 @@ export async function acquireWithFallback(
     if (
       mayInspectQueue &&
       next &&
-      options.queueName &&
+      queueName &&
       isPersistent(candidate) &&
       candidate.maxQueueDepth !== undefined &&
       !machine.woke
     ) {
       let depth: number;
       try {
-        depth = await queueDepth(machine, options.queueName);
+        depth = await queueDepth(machine, queueName);
       } catch (error) {
         await machine.close().catch(() => undefined);
         throwIfAborted(effectiveSignal);
@@ -281,7 +282,7 @@ export async function acquireWithFallback(
       }
     }
 
-    if (mayInspectQueue) {
+    if (mayInspectQueue && !options.deferObserve) {
       observer.getStore()?.machine(machine.provider.name, machine.id, machine.owned);
     }
     return machine;

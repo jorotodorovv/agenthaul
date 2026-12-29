@@ -235,6 +235,33 @@ describe("provider fallback acquisition", () => {
     } finally {
       await machine.destroy();
     }
+
+    // Direct acquire() callers omitting queueName default to MACHINE_QUEUE ("machine") when maxQueueDepth is set.
+    const defaultQueueEvents: FallbackEvent[] = [];
+    let inspectedScript = "";
+    const defaultPrimary: MachineSpec = {
+      provider: makeProvider("instabox", {
+        exec: async (_id, script) => {
+          inspectedScript = script;
+          return { code: 0, stdout: "4\n", stderr: "", timedOut: false };
+        },
+      }),
+      persistent: { name: "shared-box" },
+      maxQueueDepth: 1,
+    };
+    const defaultMachine = await acquire([defaultPrimary, fallback], "check", {
+      ledgerPath: testLedger(),
+      onFallback: (event) => defaultQueueEvents.push(event),
+    });
+    try {
+      expect(defaultMachine.provider.name).toBe("modal");
+      expect(inspectedScript).toContain(queueDepthScript("machine"));
+      expect(defaultQueueEvents).toHaveLength(1);
+      expect(defaultQueueEvents[0]?.reason).toBe("queue_depth");
+      expect(defaultQueueEvents[0]?.queueDepth).toBe(4);
+    } finally {
+      await defaultMachine.destroy();
+    }
   });
 
   test("keeps persistent machine when queue depth is within maxQueueDepth or no fallback exists", async () => {
@@ -374,6 +401,46 @@ describe("provider fallback acquisition", () => {
 
     // Primary's machine ID must never have been published to observer when discarded on maxQueueDepth.
     expect(observed.filter((o) => o.event === "machine")).toEqual([]);
+  });
+
+  test("honors explicit deferObserve: true when accepting a persistent candidate with queue inspection", async () => {
+    const observed: Array<{ event: string; provider: string; id?: string }> = [];
+    const ac = new AbortController();
+
+    const primary: MachineSpec = {
+      provider: makeProvider("instabox", {
+        lookup: async () => ({ id: "ib-primary-1", state: "running" }),
+        exec: async () => ({ code: 0, stdout: "0\n", stderr: "", timedOut: false }),
+      }),
+      persistent: { name: "shared-box" },
+      maxQueueDepth: 2,
+    };
+    const fallback: MachineSpec = {
+      provider: makeProvider("modal"),
+      lifetimeMinutes: 20,
+    };
+
+    const machine = await observer.run(
+      {
+        signal: ac.signal,
+        admit: (provider) => observed.push({ event: "admit", provider }),
+        machine: (provider, id) => observed.push({ event: "machine", provider, id }),
+        lease: () => {},
+        sync: () => {},
+      },
+      () =>
+        acquire([primary, fallback], "check", {
+          ledgerPath: testLedger(),
+          deferObserve: true,
+        }),
+    );
+    try {
+      expect(machine.provider.name).toBe("instabox");
+      expect(machine.id).toBe("ib-primary-1");
+      expect(observed.filter((o) => o.event === "machine")).toEqual([]);
+    } finally {
+      await machine.close();
+    }
   });
 
   test("checks cancellation before starting a fallback candidate", async () => {
@@ -630,5 +697,23 @@ describe("config validation, SDK resolution, and reap compatibility", () => {
     expect(destroyed).toEqual(["fallbackPool:build-box"]);
     expect(result.machines.find((m) => m.id === "ubuntu@build-box:22")?.persistent).toBe(true);
     expect(result.machines.find((m) => m.id === "build-box")?.persistent).toBe(false);
+
+    // Reversed ordering (fallbackPool first) must produce the same result.
+    destroyed.length = 0;
+    const reversed = await reap(
+      {
+        check: {
+          machine: [
+            { provider: fallbackPool, lifetimeMinutes: 30 },
+            { provider: persistentPool, persistent: { name: "build-box" } },
+          ],
+          steps: { test: "bun test" },
+        },
+      },
+      { now, ledgerPath: testLedger() },
+    );
+    expect(destroyed).toEqual(["fallbackPool:build-box"]);
+    expect(reversed.machines.find((m) => m.id === "ubuntu@build-box:22")?.persistent).toBe(true);
+    expect(reversed.machines.find((m) => m.id === "build-box")?.persistent).toBe(false);
   });
 });

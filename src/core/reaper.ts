@@ -148,13 +148,12 @@ export async function reapSpecs(specs: readonly MachineSpec[], options: ReapOpti
       .map((session) => `${session.provider}:${session.machineId}`),
   );
 
-  // Track configured persistent machines per provider instance (and by provider name for protect-only specs).
+  // Track configured persistent machines by provider name (matching seenMachines deduplication),
+  // while keeping alias lookup scoped to each spec's own provider instance.
   const persistentSpecs: PersistentSpec[] = [];
-  const protectedIdsByInstance = new Map<Provider, Set<string>>();
-  const protectedNamesByInstance = new Map<Provider, Set<string>>();
-  const protectedIdsByName = new Map<string, Set<string>>();
-  const protectedNamesByName = new Map<string, Set<string>>();
-  const addTo = <K>(map: Map<K, Set<string>>, key: K, value: string | undefined) => {
+  const protectedIds = new Map<string, Set<string>>();
+  const protectedNames = new Map<string, Set<string>>();
+  const addTo = (map: Map<string, Set<string>>, key: string, value: string | undefined) => {
     if (!value) return;
     let set = map.get(key);
     if (!set) {
@@ -166,12 +165,9 @@ export async function reapSpecs(specs: readonly MachineSpec[], options: ReapOpti
   for (const spec of [...specs, ...(options.protect ?? [])]) {
     if (!isPersistent(spec)) continue;
     persistentSpecs.push(spec);
-    if (seenProviders.has(spec.provider)) {
-      addTo(protectedIdsByInstance, spec.provider, spec.persistent.id);
-      addTo(protectedNamesByInstance, spec.provider, spec.persistent.name);
-    } else {
-      addTo(protectedIdsByName, spec.provider.name, spec.persistent.id);
-      addTo(protectedNamesByName, spec.provider.name, spec.persistent.name);
+    addTo(protectedIds, spec.provider.name, spec.persistent.id);
+    if (spec.persistent.id) {
+      addTo(protectedNames, spec.provider.name, spec.persistent.name);
     }
   }
 
@@ -203,22 +199,28 @@ export async function reapSpecs(specs: readonly MachineSpec[], options: ReapOpti
 
   // Best-effort resolve persistent name aliases (e.g. an SSH host without user/port) to canonical ids,
   // scoped to each spec's own provider instance so another pool with the same provider name cannot suppress lookup.
+  // Resolved canonical ids are stored under provider.name to match seenMachines deduplication across overlapping inventories.
   for (const spec of persistentSpecs) {
     const { id, name } = spec.persistent;
     if (id || !name) continue;
     const isSweptInstance = seenProviders.has(spec.provider);
-    const listed = isSweptInstance ? listedByInstance.get(spec.provider) : listedByProviderName.get(spec.provider.name);
-    if (!listed?.length) continue;
-    if (listed.some((m) => m.id === name || m.name === name)) continue;
+    const ownListed = isSweptInstance ? listedByInstance.get(spec.provider) : listedByProviderName.get(spec.provider.name);
+    const directMatches = ownListed?.filter((m) => m.id === name || m.name === name) ?? [];
+    if (directMatches.length > 0) {
+      for (const match of directMatches) addTo(protectedIds, spec.provider.name, match.id);
+      continue;
+    }
+    const anyListed = listedByProviderName.get(spec.provider.name);
+    if (!anyListed?.length) {
+      addTo(protectedNames, spec.provider.name, name);
+      continue;
+    }
     try {
       const info = await spec.provider.lookup({ name });
-      if (isSweptInstance) {
-        addTo(protectedIdsByInstance, spec.provider, info.id);
-      } else {
-        addTo(protectedIdsByName, spec.provider.name, info.id);
-      }
+      addTo(protectedIds, spec.provider.name, info.id);
     } catch {
-      // Unreachable or missing persistent machine; name protection still applies.
+      // Unreachable or missing persistent machine; fall back to name protection across the provider scope.
+      addTo(protectedNames, spec.provider.name, name);
     }
   }
 
@@ -227,10 +229,8 @@ export async function reapSpecs(specs: readonly MachineSpec[], options: ReapOpti
   const seenMachines = new Set<string>();
 
   for (const { provider, listed } of providerListings) {
-    const instanceIds = protectedIdsByInstance.get(provider);
-    const instanceNames = protectedNamesByInstance.get(provider);
-    const sharedIds = protectedIdsByName.get(provider.name);
-    const sharedNames = protectedNamesByName.get(provider.name);
+    const ids = protectedIds.get(provider.name);
+    const names = protectedNames.get(provider.name);
     for (const m of listed) {
       const key = `${provider.name}:${m.id}`;
       if (seenMachines.has(key)) continue;
@@ -239,12 +239,7 @@ export async function reapSpecs(specs: readonly MachineSpec[], options: ReapOpti
       seenMachines.add(key);
 
       const persistent = Boolean(
-        instanceIds?.has(m.id) ||
-          instanceNames?.has(m.id) ||
-          (m.name !== undefined && instanceNames?.has(m.name)) ||
-          sharedIds?.has(m.id) ||
-          sharedNames?.has(m.id) ||
-          (m.name !== undefined && sharedNames?.has(m.name)),
+        ids?.has(m.id) || names?.has(m.id) || (m.name !== undefined && names?.has(m.name)),
       );
       const timing = resolveExpiry(m, nowMs);
       const needsReap = needsReapKeys.has(key);
