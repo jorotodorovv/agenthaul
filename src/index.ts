@@ -116,6 +116,8 @@ export {
   defaultLedgerPath,
   resolveLedgerPath,
   withUsageLedger,
+  withUsageConfig,
+  scopedUsageConfig,
   estimateUnits,
   registerActiveSession,
   listActiveSessions,
@@ -150,6 +152,13 @@ export type {
   RecordUsageInput,
   SummarizeUsageOptions,
 } from "./core/usage.js";
+export {
+  DEFAULT_MAX_CONCURRENT_EPHEMERAL,
+  reserveCapacity,
+  releaseReservationByMachine,
+  releaseReservationBySession,
+} from "./core/reservation.js";
+export type { ReserveCapacityInput, ReservationHandle } from "./core/reservation.js";
 export { listFiles, tarball, DEFAULT_SECRET_PATTERNS, DEFAULT_ALLOWED, isExcludedSecretPath, type SyncOptions } from "./core/sync.js";
 export {
   scanContent,

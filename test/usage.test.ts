@@ -1142,3 +1142,101 @@ describe("markActiveSessionNeedsReap and listReapableSessions", () => {
     expect(() => markActiveSessionNeedsReap("freestyle", "vm-x", "boom", join(blocker, "agenthaul.db"))).not.toThrow();
   });
 });
+
+describe("budget enforcement and concurrency config in CLI", () => {
+  test("validates usage.enforce and usage.maxConcurrent schema fields", () => {
+    expect(() => validateConfig({ usage: { enforce: false, maxConcurrent: 2 } }, "ok.ts")).not.toThrow();
+    expect(() => validateConfig({ usage: { enforce: true, maxConcurrent: { freestyle: 3, modal: 1 } } }, "ok.ts")).not.toThrow();
+    expect(() => validateConfig({ usage: { maxConcurrent: 0 } }, "bad.ts")).toThrow(/Invalid bad\.ts/);
+    expect(() => validateConfig({ usage: { maxConcurrent: { freestyle: -1 } } }, "bad.ts")).toThrow(/Invalid bad\.ts/);
+    expect(() => validateConfig({ usage: { enforce: "no" } }, "bad.ts")).toThrow(/Invalid bad\.ts/);
+  });
+
+  test("CLI enforces configured monthly budgets and honors usage.enforce: false", async () => {
+    const dir = gitRepo({ "README.md": "x" });
+    const ledgerPath = join(dir, ".agenthaul/enforce.db");
+    const now = new Date();
+    recordUsageSession({
+      provider: "clienforce",
+      machineId: "vm-prev",
+      purpose: "check",
+      mode: "ephemeral",
+      outcome: "destroyed",
+      startedAt: new Date(now.getTime() - 120_000).toISOString(),
+      endedAt: now.toISOString(),
+      ledgerPath,
+    });
+
+    const writeCfg = (filename: string, enforce?: boolean) => {
+      const cfgPath = join(dir, filename);
+      writeFileSync(
+        cfgPath,
+        `
+const provider = {
+  name: "clienforce",
+  maxExecMs: 300000,
+  async create() { return "box-1"; },
+  async lookup() { return { id: "box-1", state: "running" }; },
+  async wake() {},
+  async exec() { return { code: 0, stdout: "user=u\\nhome=/tmp\\narch=x86_64\\ncpus=2\\nmem=1024\\ndisk=10\\nkvm=absent\\nsudo=false\\nsystemd=false\\n", stderr: "", timedOut: false }; },
+  async write() {},
+  async read() { return new Uint8Array(); },
+  async destroy() {},
+};
+export default {
+  check: { machine: { provider }, steps: { ok: "true" } },
+  usage: {
+    ledgerPath: ".agenthaul/enforce.db",
+    ${enforce !== undefined ? `enforce: ${enforce},` : ""}
+    budgets: { clienforce: { limit: 1, unit: "machineMinutes" } },
+  },
+};
+`,
+      );
+      return cfgPath;
+    };
+
+    const enforcedCfg = writeCfg("enforce.config.mjs");
+    await expect(captureCli(["--config", enforcedCfg, "probe", "check"], dir)).rejects.toThrow(
+      /Monthly budget exhausted for clienforce/,
+    );
+
+    const optOutCfg = writeCfg("optout.config.mjs", false);
+    const res = await captureCli(["--config", optOutCfg, "probe", "check"], dir);
+    expect(res.code).toBe(0);
+  });
+
+  test("CLI accepts --max-machines on check and run and rejects invalid values", async () => {
+    const dir = gitRepo({ "README.md": "x" });
+    const cfgPath = join(dir, "agenthaul.config.mjs");
+    writeFileSync(
+      cfgPath,
+      `
+const provider = {
+  name: "climachines",
+  maxExecMs: 60000,
+  async create() { return "m-1"; },
+  async lookup() { return { id: "m-1", state: "running" }; },
+  async wake() {},
+  async exec(_id, script) {
+    if (script.includes("AGENTHAUL-JOB")) return { code: 0, stdout: "AGENTHAUL-JOB 0 0 0 0\\n\\n", stderr: "", timedOut: false };
+    if (script.includes('printf %s "$HOME"')) return { code: 0, stdout: ${JSON.stringify(dir)}, stderr: "", timedOut: false };
+    return { code: 0, stdout: "0\\n", stderr: "", timedOut: false };
+  },
+  async write() {},
+  async read() { return new Uint8Array(); },
+  async destroy() {},
+};
+export default {
+  check: { machine: { provider }, steps: { ok: "true" } },
+  run: { machine: { provider } },
+  usage: { ledgerPath: ".agenthaul/machines.db" },
+};
+`,
+    );
+    await expect(captureCli(["--config", cfgPath, "check", "--max-machines", "0"], dir)).rejects.toThrow(/positive integer/);
+    await expect(captureCli(["--config", cfgPath, "run", "--max-machines", "0", "--", "true"], dir)).rejects.toThrow(/positive integer/);
+    expect((await captureCli(["--config", cfgPath, "check", "--max-machines", "1"], dir)).code).toBe(0);
+    expect((await captureCli(["--config", cfgPath, "run", "--max-machines", "1", "--", "true"], dir)).code).toBe(0);
+  });
+});

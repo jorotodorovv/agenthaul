@@ -40,6 +40,10 @@ export interface UsageConfig {
   warnAt?: number;
   /** Per-provider free-tier budget overrides or budgets for custom providers. */
   budgets?: Record<string, ProviderBudget>;
+  /** Enforce monthly provider budgets before provisioning ephemeral machines/runs. Default `true`. */
+  enforce?: boolean;
+  /** Max concurrent ephemeral machines: per `(provider, purpose)` as a number, or per `provider` as a map. */
+  maxConcurrent?: number | Record<string, number>;
 }
 
 export const UsageUnitsSchema = z.object({
@@ -199,6 +203,7 @@ export const DEFAULT_PROVIDER_BUDGETS: Readonly<Record<string, ProviderBudget>> 
 
 const DISABLED_LEDGER_VALUES = new Set(["", "0", "false", "off", "none"]);
 const ledgerScope = new AsyncLocalStorage<string>();
+const usageConfigScope = new AsyncLocalStorage<UsageConfig>();
 const MONTH_RE = /^(\d{4})-(0[1-9]|1[0-2])$/;
 
 /** Run an async callback with a scoped ledger path override (used when `config.usage.ledgerPath` is set). */
@@ -210,6 +215,38 @@ export function withUsageLedger<T>(ledgerPath: string | undefined, fn: () => T):
 /** Return the currently active scoped ledger path from `withUsageLedger`, if any. */
 export function scopedLedgerPath(): string | undefined {
   return ledgerScope.getStore();
+}
+
+/** Run an async callback with a scoped usage config override (budget enforcement and concurrency caps). */
+export function withUsageConfig<T>(config: UsageConfig | undefined, fn: () => T): T {
+  if (!config) return fn();
+  return usageConfigScope.run(config, fn);
+}
+
+/** Return the currently active scoped usage config from `withUsageConfig`, if any. */
+export function scopedUsageConfig(): UsageConfig | undefined {
+  return usageConfigScope.getStore();
+}
+
+/**
+ * Resolve the active usage config in priority order:
+ * explicit argument -> scoped `withUsageConfig` -> daemon `AGENTHAUL_POLICY` (when `AGENTHAUL_RUN_SCOPE` is set).
+ */
+export function resolveActiveUsageConfig(explicit?: UsageConfig): UsageConfig | undefined {
+  if (explicit !== undefined) return explicit;
+  const scoped = usageConfigScope.getStore();
+  if (scoped !== undefined) return scoped;
+  if (process.env.AGENTHAUL_RUN_SCOPE && process.env.AGENTHAUL_POLICY) {
+    try {
+      const parsed: unknown = JSON.parse(process.env.AGENTHAUL_POLICY);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as UsageConfig;
+      }
+    } catch {
+      // Ignore malformed daemon policy payloads.
+    }
+  }
+  return undefined;
 }
 
 /** Default path for the local usage ledger (`~/.agenthaul/agenthaul.db`). */
@@ -247,7 +284,7 @@ function roundTo(value: number, decimals: number): number {
  * Sanitize an identifier written to the ledger so newlines, control characters,
  * or embedded URL credentials can never enter the JSONL file.
  */
-function sanitizeIdentifier(value: string, fallback: string): string {
+export function sanitizeIdentifier(value: string, fallback: string): string {
   const withoutCreds = value.replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/\s:@]+):[^/\s@]+@/g, "$1@");
   let cleaned = "";
   for (const ch of withoutCreds) {
@@ -810,7 +847,7 @@ export function parseMonth(month: string): { year: number; month: number; startM
   return { year, month: monthNum, startMs, endMs };
 }
 
-function resolveProviderBudget(provider: string, config?: UsageConfig): { budget: ProviderBudget | undefined; override: ProviderBudget | undefined } {
+export function resolveProviderBudget(provider: string, config?: UsageConfig): { budget: ProviderBudget | undefined; override: ProviderBudget | undefined } {
   const defaults = DEFAULT_PROVIDER_BUDGETS[provider];
   const override = config?.budgets?.[provider];
   if (!defaults && !override) return { budget: undefined, override: undefined };

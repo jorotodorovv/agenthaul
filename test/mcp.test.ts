@@ -2542,4 +2542,143 @@ describe("MCP cancellation cleanup and async agenthaul_job", () => {
       }
     });
   });
+
+  test("stdio MCP enforces config.usage budgets and honors enforce: false", async () => {
+    const root = gitRepo({ "README.md": "x" });
+    const ledgerPath = join(root, "usage.db");
+    const now = new Date();
+    recordUsageSession({
+      provider: "stdio-budget",
+      machineId: "vm-old",
+      purpose: "check",
+      mode: "ephemeral",
+      outcome: "destroyed",
+      startedAt: new Date(now.getTime() - 120_000).toISOString(),
+      endedAt: now.toISOString(),
+      ledgerPath,
+    });
+
+    const provider: Provider = {
+      name: "stdio-budget",
+      maxExecMs: 300_000,
+      async create() {
+        return "vm-new";
+      },
+      async lookup() {
+        return { id: "vm-new", state: "running" };
+      },
+      async wake() {},
+      async exec() {
+        return { code: 0, stdout: "user=u\nhome=/tmp\narch=x86_64\ncpus=2\nmem=1024\ndisk=10\nkvm=absent\nsudo=false\nsystemd=false\n", stderr: "", timedOut: false };
+      },
+      async write() {},
+      async read() {
+        return new Uint8Array();
+      },
+      async destroy() {},
+    };
+
+    const blocked = createMcpServer(
+      {
+        check: { machine: { provider }, steps: { ok: "true" } },
+        usage: { ledgerPath: "usage.db", budgets: { "stdio-budget": { limit: 1, unit: "machineMinutes" } } },
+      },
+      makeCtx(root),
+      { handleSignals: false },
+    );
+    const c1 = await connectMcp(blocked);
+    try {
+      const res = await c1.callTool({ name: "agenthaul_probe", arguments: { job: "check" } });
+      expect(res.isError).toBe(true);
+      expect(JSON.stringify(res.content)).toContain("Monthly budget exhausted for stdio-budget");
+    } finally {
+      await c1.close();
+    }
+
+    const optOut = createMcpServer(
+      {
+        check: { machine: { provider }, steps: { ok: "true" } },
+        usage: {
+          ledgerPath: "usage.db",
+          enforce: false,
+          budgets: { "stdio-budget": { limit: 1, unit: "machineMinutes" } },
+        },
+      },
+      makeCtx(root),
+      { handleSignals: false },
+    );
+    const c2 = await connectMcp(optOut);
+    try {
+      const res = await c2.callTool({ name: "agenthaul_probe", arguments: { job: "check" } });
+      expect(res.isError).toBeUndefined();
+    } finally {
+      await c2.close();
+    }
+  });
+
+  test("stdio MCP maxMachines caps concurrent ephemeral check/run executions", async () => {
+    const root = gitRepo({ "README.md": "x" });
+    const home = tempDir();
+    const firstRunning = deferred<void>();
+    const releaseFirst = deferred<void>();
+    let runSeq = 0;
+
+    const provider: Provider = {
+      name: "stdio-cap",
+      maxExecMs: 60_000,
+      async create() {
+        runSeq += 1;
+        return `vm-${runSeq}`;
+      },
+      async lookup({ id }) {
+        return { id: id ?? "vm-1", state: "running" };
+      },
+      async wake() {},
+      async exec(_id, script) {
+        if (script.includes('printf %s "$HOME"')) return { code: 0, stdout: home, stderr: "", timedOut: false };
+        if (script.includes("AGENTHAUL-JOB")) {
+          if (runSeq === 1) {
+            firstRunning.resolve();
+            await releaseFirst.promise;
+          }
+          return { code: 0, stdout: "AGENTHAUL-JOB 0 0 0 0\n\n", stderr: "", timedOut: false };
+        }
+        return { code: 0, stdout: "0\n", stderr: "", timedOut: false };
+      },
+      async write() {},
+      async read() {
+        return new Uint8Array();
+      },
+      async destroy() {},
+    };
+
+    const server = createMcpServer(
+      {
+        run: { machine: { provider } },
+        usage: { ledgerPath: "cap.db" },
+      },
+      makeCtx(root),
+      { handleSignals: false, maxMachines: 1 },
+    );
+    const client = await connectMcp(server);
+    try {
+      const started = await client.callTool({ name: "agenthaul_run", arguments: { command: "true", async: true } });
+      const jobId = (JSON.parse((started.content[0] as { text: string }).text) as { jobId: string }).jobId;
+      await firstRunning.promise;
+
+      const blocked = await client.callTool({ name: "agenthaul_run", arguments: { command: "true" } });
+      expect(blocked.isError).toBe(true);
+      expect(JSON.stringify(blocked.content)).toContain("Concurrency limit reached for stdio-cap");
+
+      releaseFirst.resolve();
+      const finished = await client.callTool({ name: "agenthaul_job", arguments: { action: "wait", id: jobId, waitSeconds: 5 } });
+      expect(finished.isError).toBeUndefined();
+
+      const next = await client.callTool({ name: "agenthaul_run", arguments: { command: "true" } });
+      expect(next.isError).toBeUndefined();
+    } finally {
+      releaseFirst.resolve();
+      await client.close();
+    }
+  });
 });

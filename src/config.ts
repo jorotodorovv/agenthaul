@@ -948,6 +948,10 @@ const AgenthaulConfigSchema = z.object({
     .object({
       ledgerPath: z.string().min(1).optional(),
       warnAt: z.number().gt(0).lte(1).optional(),
+      enforce: z.boolean().optional(),
+      maxConcurrent: z
+        .union([z.number().int().positive(), z.record(z.string().min(1), z.number().int().positive())])
+        .optional(),
       budgets: z
         .record(z.string().min(1), ProviderBudgetSchema)
         .refine(

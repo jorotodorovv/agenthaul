@@ -9,10 +9,16 @@ const info = { name: "agenthaul", version: packageVersion() };
 type Project = NonNullable<ReturnType<typeof trustedConfig>>;
 
 /** One child per checkout owns its cwd, module cache, job history and open phones. */
-export function worker(project: Project, maxPhones?: number, extra: Record<string,string> = {}) {
+export function worker(
+  project: Project,
+  maxPhones?: number,
+  extra: Record<string, string> = {},
+  maxMachines?: number,
+) {
   const cli = fileURLToPath(new URL(import.meta.url.endsWith(".ts") ? "../cli.ts" : "../cli.js", import.meta.url));
   const args = [cli, "--config", project.file, "mcp"];
   if (maxPhones !== undefined) args.push("--max-phones", String(maxPhones));
+  if (maxMachines !== undefined) args.push("--max-machines", String(maxMachines));
   const env = Object.fromEntries(Object.entries(process.env).filter(
     (entry): entry is [string, string] => entry[1] !== undefined && entry[0] !== "AGENTHAUL_MCP_TOKEN",
   ));

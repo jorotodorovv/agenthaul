@@ -31,6 +31,8 @@ export interface RunOptions {
   signal?: AbortSignal;
   /** Called once the machine is acquired so callers can track ephemeral machines for shutdown cleanup. */
   onMachine?: (machine: Machine) => void;
+  /** Optional per-(provider, purpose) concurrency cap override for ephemeral machines. */
+  maxConcurrent?: number;
 }
 
 /** `agenthaul run -- <cmd>`: upload the tree, run any command remotely, stream it, pull artifacts back. */
@@ -44,7 +46,11 @@ export async function runRemote(spec: MachineSpec, ctx: Ctx, options: RunOptions
     : { ...spec, lifetimeMinutes: spec.lifetimeMinutes ?? Math.max(timeoutMinutes + 15, 30) };
   const cacheEnv = resolveCacheEnv(options.cache, { env: ctx.env });
   const machine = await raceResource(
-    acquire(machineSpec, "run"),
+    acquire(
+      machineSpec,
+      "run",
+      options.maxConcurrent !== undefined ? { maxConcurrent: options.maxConcurrent } : undefined,
+    ),
     signal,
     (m) => (m.owned ? destroyEphemeral(m, "run abort") : m.close()),
   );

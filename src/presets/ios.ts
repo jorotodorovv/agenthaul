@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { consumeActiveSession, recordUsageSession, registerActiveSession } from "../core/usage.js";
+import { reserveCapacity } from "../core/reservation.js";
 import { observer } from "../core/telemetry.js";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -228,15 +229,28 @@ async function runBatchWorkflow(
   const execute = async (ref: string) => {
     effectiveSignal?.throwIfAborted();
     const triggeredAt = new Date();
-    const triggered = await runner.trigger({
-      ref,
-      workflow,
-      env,
-      ...(options.secretEnv && Object.keys(options.secretEnv).length ? { secretEnv: options.secretEnv } : {}),
-      ...(options.machine !== undefined ? { machine: options.machine } : {}),
-    });
-    const sessionId = randomUUID();
     const billingMultiplier = runner.billingMultiplier?.(options.machine);
+    const reservation = reserveCapacity({
+      provider: runner.name,
+      purpose: "ios",
+      estimatedMinutes: options.timeoutMinutes,
+      ...(billingMultiplier !== undefined ? { billingMultiplier } : {}),
+    });
+    let triggered: { id: string; url?: string };
+    try {
+      triggered = await runner.trigger({
+        ref,
+        workflow,
+        env,
+        ...(options.secretEnv && Object.keys(options.secretEnv).length ? { secretEnv: options.secretEnv } : {}),
+        ...(options.machine !== undefined ? { machine: options.machine } : {}),
+      });
+    } catch (error) {
+      reservation.release();
+      throw error;
+    }
+    const sessionId = randomUUID();
+    reservation.bind(triggered.id, sessionId);
     registerActiveSession({
       sessionId,
       provider: runner.name,
@@ -273,6 +287,7 @@ async function runBatchWorkflow(
           startedAt: triggeredAt,
           ...(billingMultiplier !== undefined ? { billingMultiplier } : {}),
         });
+        reservation.release();
       }
       throw error;
     }
@@ -288,6 +303,7 @@ async function runBatchWorkflow(
       startedAt: triggeredAt,
       ...(billingMultiplier !== undefined ? { billingMultiplier } : {}),
     });
+    reservation.release();
     const files: string[] = [];
     const usedNames = new Set<string>();
     const artifacts = await runner.artifacts(triggered.id).catch((err: unknown) => {

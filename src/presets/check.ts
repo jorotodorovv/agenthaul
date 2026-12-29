@@ -77,6 +77,8 @@ export async function runCheck(
     onProgress?: (message: string) => void;
     signal?: AbortSignal;
     onMachine?: (machine: Machine) => void;
+    /** Optional per-(provider, purpose) concurrency cap override for ephemeral machines. */
+    maxConcurrent?: number;
   } = {},
 ): Promise<CheckResult> {
   const { signal, onMachine, onProgress } = options;
@@ -120,7 +122,11 @@ export async function runCheck(
   };
   try {
     machine = await raceResource(
-      acquire(machineSpec, "check"),
+      acquire(
+        machineSpec,
+        "check",
+        options.maxConcurrent !== undefined ? { maxConcurrent: options.maxConcurrent } : undefined,
+      ),
       signal,
       (m) => (m.owned ? destroyEphemeral(m, "check abort") : m.close()),
     );

@@ -49,6 +49,7 @@ export interface ServeOptions {
   token: string;
   projects: string[];
   maxPhones: number;
+  maxMachines?: number;
 }
 
 const PHONE_TOOLS = new Set([
@@ -101,7 +102,12 @@ export async function listen(options: ServeOptions) {
     .update(JSON.stringify([...routes.values()].map((p) => p?.key).sort()))
     .digest("hex");
   const days = options.retentionDays ?? 30;
-  if (![days, options.maxPhones].every((n) => Number.isSafeInteger(n) && n > 0)) throw new Error("Invalid daemon limits.");
+  if (
+    ![days, options.maxPhones].every((n) => Number.isSafeInteger(n) && n > 0) ||
+    (options.maxMachines !== undefined && (!Number.isSafeInteger(options.maxMachines) || options.maxMachines <= 0))
+  ) {
+    throw new Error("Invalid daemon limits.");
+  }
   const policy = options.policy ?? {};
   const ledger = isDatabase(source) ? source : source + ".db";
   const db = openLedger(ledger, isDatabase(source) ? undefined : source);
@@ -113,15 +119,20 @@ export async function listen(options: ServeOptions) {
       throw new Error("Config changed. Re-trust and restart the server.");
     }
     if (!child) {
-      child = worker(project, options.maxPhones, {
-        AGENTHAUL_DASHBOARD: addon ? "1" : "0",
-        AGENTHAUL_RUN_SCOPE: scope,
-        AGENTHAUL_PROJECT: project.key,
-        AGENTHAUL_INVENTORY_ROOT: project.root,
-        AGENTHAUL_DAEMON_ID: slots,
-        AGENTHAUL_USAGE_LEDGER: ledger,
-        AGENTHAUL_POLICY: JSON.stringify(policy),
-      });
+      child = worker(
+        project,
+        options.maxPhones,
+        {
+          AGENTHAUL_DASHBOARD: addon ? "1" : "0",
+          AGENTHAUL_RUN_SCOPE: scope,
+          AGENTHAUL_PROJECT: project.key,
+          AGENTHAUL_INVENTORY_ROOT: project.root,
+          AGENTHAUL_DAEMON_ID: slots,
+          AGENTHAUL_USAGE_LEDGER: ledger,
+          AGENTHAUL_POLICY: JSON.stringify(policy),
+        },
+        options.maxMachines,
+      );
       workers.set(project.root, child);
     }
     return child.connect();

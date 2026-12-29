@@ -18,6 +18,7 @@ import {
   scopedLedgerPath,
   type ActiveSession,
 } from "./usage.js";
+import { releaseReservationByMachine, releaseReservationBySession } from "./reservation.js";
 
 export interface ReapOptions {
   /** List matching machines without deleting them. Default false. */
@@ -274,6 +275,8 @@ export async function reapSpecs(specs: readonly MachineSpec[], options: ReapOpti
           ...(marker?.billingMultiplier !== undefined ? { billingMultiplier: marker.billingMultiplier } : {}),
           ...(options.ledgerPath !== undefined ? { ledgerPath: options.ledgerPath } : {}),
         });
+        releaseReservationByMachine(machine.provider, machine.id, options.ledgerPath);
+        if (marker) releaseReservationBySession(marker.sessionId, options.ledgerPath);
       } catch (error) {
         errors.push({
           provider: machine.provider,
@@ -329,6 +332,8 @@ export async function reapSpecs(specs: readonly MachineSpec[], options: ReapOpti
         });
         terminalSessionIds.add(consumed.sessionId);
       }
+      releaseReservationBySession(consumed.sessionId, options.ledgerPath);
+      releaseReservationByMachine(consumed.provider, consumed.machineId, options.ledgerPath);
     }
   }
 

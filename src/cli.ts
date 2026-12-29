@@ -13,7 +13,15 @@ import { checkProbeRequirements, probe } from "./core/probe.js";
 import { formatReapTable, reapSpecs, specsFromConfig } from "./core/reaper.js";
 import { assertNoSecretsInText } from "./core/secrets.js";
 import { isExcludedSecretPath, type SyncOptions } from "./core/sync.js";
-import { formatUsageReport, listReapableSessions, summarizeUsage, withUsageLedger, type UsageConfig } from "./core/usage.js";
+import {
+  formatUsageReport,
+  listReapableSessions,
+  resolveActiveUsageConfig,
+  summarizeUsage,
+  withUsageConfig,
+  withUsageLedger,
+  type UsageConfig,
+} from "./core/usage.js";
 import { log } from "./core/log.js";
 import { discoverKnownProviders, isReapDiscoveryEnabled } from "./providers/discover.js";
 import { initMcpConfig } from "./mcp/init.js";
@@ -36,9 +44,9 @@ Usage: agenthaul [--config <file>] <command> [args]
 
   init [--provider <name>] [--preset <preset>] [--mode <keep|extend|overwrite>] [--non-interactive] [--no-run] [--json]
                                    interactive (or flag-driven) setup from zero to first successful run
-  check [--skip-secret-scan] [step...]
+  check [--skip-secret-scan] [--max-machines <n>] [step...]
                                    run the configured checks on the check machine
-  run [--skip-secret-scan] [--artifact <glob>]... [--out <dir>] [--timeout <min>] -- <command...>
+  run [--skip-secret-scan] [--max-machines <n>] [--artifact <glob>]... [--out <dir>] [--timeout <min>] -- <command...>
                                    run any command in your working tree on a remote machine
   workspace <status|up|suspend|watch>  manage a persistent workspace (watch requires idleCheck)
   probe <check|run|phone> [--require <cap>]...
@@ -101,9 +109,10 @@ Usage: agenthaul [--config <file>] <command> [args]
                                    eject/scaffold a customizable Cloudflare Workers + R2 cache project
 
   tool <name> [--json <json>]      run a custom tool defined in agenthaul.config.*
-  mcp                              start the built-in stdio MCP server backed by agenthaul.config.*
+  mcp [--max-phones <n>] [--max-machines <n>]
+                                   start the built-in stdio MCP server backed by agenthaul.config.*
   mcp install | status | uninstall  manage the user service
-  mcp serve [--dashboard] [--port <n>] [--global | --project <name=path>...] [--max-phones <n>] [--retention-days <n>] [--budgets <file>]
+  mcp serve [--dashboard] [--port <n>] [--global | --project <name=path>...] [--max-phones <n>] [--max-machines <n>] [--retention-days <n>] [--budgets <file>]
                                    share trusted project workers over authenticated loopback HTTP
   mcp --global                     discover one trusted checkout using MCP roots or cwd
   mcp trust | mcp untrust          allow or revoke global and HTTP access for this checkout
@@ -1017,13 +1026,14 @@ export async function main(argv: readonly string[]): Promise<number> {
       await serve(JSON.parse(readFileSync(settings, "utf8")));
       return 0;
     }
-    if ([...args.flags.keys()].some(key => !["dashboard","global","port","project","max-phones","budgets","retention-days"].includes(key))) {
+    if ([...args.flags.keys()].some(key => !["dashboard","global","port","project","max-phones","max-machines","budgets","retention-days"].includes(key))) {
       throw new Error("Unknown daemon option. Run agenthaul help.");
     }
     const port = one(args, "port") === "0" ? 0 : parsePositiveInt(one(args, "port") ?? "3100", "--port");
     if (port > 65535) throw new Error("Invalid --port. Expected 0 through 65535.");
     const file = one(args,"budgets");
     const policy = file ? validateConfig({ usage: { budgets: JSON.parse(readFileSync(file,"utf8")) } }).usage : {};
+    const maxMachinesRaw = one(args, "max-machines");
     const options = {
       dashboard: Boolean(one(args,"dashboard")),
       port, global: Boolean(one(args,"global")), policy: policy ?? {},
@@ -1031,6 +1041,7 @@ export async function main(argv: readonly string[]): Promise<number> {
       token: process.env.AGENTHAUL_MCP_TOKEN ?? "",
       projects: args.flags.get("project") ?? [],
       maxPhones: parsePositiveInt(one(args, "max-phones") ?? "1", "--max-phones"),
+      ...(maxMachinesRaw !== undefined ? { maxMachines: parsePositiveInt(maxMachinesRaw, "--max-machines") } : {}),
     };
     validateToken(options.token);
     if (action === "install") {
@@ -1170,18 +1181,29 @@ export async function main(argv: readonly string[]): Promise<number> {
   const ctx = makeCtx(root);
   const sub: Parsed = { ...args, positional };
   const configuredLedger = resolveConfiguredLedger(config, root);
+  const configuredUsage: UsageConfig | undefined = process.env.AGENTHAUL_RUN_SCOPE
+    ? (() => {
+        const daemonPolicy = resolveActiveUsageConfig() ?? {};
+        return daemonPolicy.maxConcurrent === undefined && config.usage?.maxConcurrent !== undefined
+          ? { ...daemonPolicy, maxConcurrent: config.usage.maxConcurrent }
+          : daemonPolicy;
+      })()
+    : config.usage;
 
-  return withUsageLedger(configuredLedger, async () => {
+  return withUsageConfig(configuredUsage, () => withUsageLedger(configuredLedger, async () => {
   switch (command) {
     case "cache":
       return cacheStatus(config, ctx, sub);
     case "check": {
       await autoReapIfNeeded(config, root, configuredLedger);
       const sync = effectiveSync(config, sub);
+      const maxMachinesRaw = one(args, "max-machines");
+      const maxConcurrent = maxMachinesRaw !== undefined ? parsePositiveInt(maxMachinesRaw, "--max-machines") : undefined;
       const r = await withCliSignal((signal) =>
         runCheck(need(config.check, "check config"), ctx, positional, {
           ...(sync !== undefined ? { sync } : {}),
           ...(config.cache !== undefined ? { cache: config.cache } : {}),
+          ...(maxConcurrent !== undefined ? { maxConcurrent } : {}),
           signal,
         }),
       );
@@ -1199,6 +1221,8 @@ export async function main(argv: readonly string[]): Promise<number> {
       const out = one(args, "out");
       const artifacts = args.flags.get("artifact");
       const sync = effectiveSync(config, sub);
+      const maxMachinesRaw = one(args, "max-machines");
+      const maxConcurrent = maxMachinesRaw !== undefined ? parsePositiveInt(maxMachinesRaw, "--max-machines") : undefined;
       return withCliSignal((signal) =>
         runRemote(spec, ctx, {
           command: need(args.rest.length ? args.rest.join(" ") : undefined, "command after --"),
@@ -1208,6 +1232,7 @@ export async function main(argv: readonly string[]): Promise<number> {
           env,
           ...(sync !== undefined ? { sync } : {}),
           ...(config.cache !== undefined ? { cache: config.cache } : {}),
+          ...(maxConcurrent !== undefined ? { maxConcurrent } : {}),
           signal,
         }),
       );
@@ -1286,7 +1311,11 @@ export async function main(argv: readonly string[]): Promise<number> {
       }
       const { createMcpServer } = await import("./mcp/server.js");
       const limit = one(args, "max-phones");
-      const server = createMcpServer(config, ctx, limit === undefined ? {} : { maxPhones: parsePositiveInt(limit, "--max-phones") });
+      const maxMachinesRaw = one(args, "max-machines");
+      const server = createMcpServer(config, ctx, {
+        ...(limit !== undefined ? { maxPhones: parsePositiveInt(limit, "--max-phones") } : {}),
+        ...(maxMachinesRaw !== undefined ? { maxMachines: parsePositiveInt(maxMachinesRaw, "--max-machines") } : {}),
+      });
       await server.start();
       return 0;
     }
@@ -1379,7 +1408,7 @@ export async function main(argv: readonly string[]): Promise<number> {
     default:
       throw new Error(`Unknown command: ${command}. Run \`agenthaul help\`.`);
   }
-  });
+  }));
 }
 
 // Run when executed directly (bin or `bun src/cli.ts`), not when imported by tests.

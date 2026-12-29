@@ -21,7 +21,13 @@ import { isNotFound } from "../core/provider.js";
 import { reap } from "../core/reaper.js";
 import { assertNoSecretsInText } from "../core/secrets.js";
 import type { SyncOptions } from "../core/sync.js";
-import { summarizeUsage } from "../core/usage.js";
+import {
+  resolveActiveUsageConfig,
+  summarizeUsage,
+  withUsageConfig,
+  withUsageLedger,
+  type UsageConfig,
+} from "../core/usage.js";
 import { workspace, workspaceActions } from "../presets/workspace.js";
 import { runCheck } from "../presets/check.js";
 import { claimIdleForRetirement, releaseRetirementClaim, removePooledPhone } from "../phone/index.js";
@@ -124,6 +130,8 @@ function resolveConfiguredPath(value: string, base: string): string {
 export interface McpServerOptions {
   /** Concurrent phone boots, verifications and open interactive phones in this worker. */
   maxPhones?: number;
+  /** Concurrent ephemeral `check`/`run` machines per provider in this worker. */
+  maxMachines?: number;
   /** Input stream for newline-delimited JSON-RPC requests. Defaults to `process.stdin`. */
   input?: Readable;
   /** Output stream for newline-delimited JSON-RPC responses. Defaults to `process.stdout`. */
@@ -171,6 +179,8 @@ export class McpServer extends SdkServer {
   readonly #options: McpServerOptions;
   readonly #syncWaitMs: number;
   readonly #phones: PhoneTools;
+  readonly #ledgerPath: string | undefined;
+  readonly #usageConfig: UsageConfig | undefined;
   // Foreground calls also own machines, but only detached jobs belong in the client-visible history.
   readonly #running = new Set<BackgroundJob>();
   readonly #jobs = new Map<string, BackgroundJob>();
@@ -181,6 +191,26 @@ export class McpServer extends SdkServer {
     this.#options = options;
     this.#phones = new PhoneTools(options.maxPhones);
     this.#syncWaitMs = options.syncWaitMs ?? DEFAULT_SYNC_WAIT_SECONDS * 1000;
+    if (process.env.AGENTHAUL_RUN_SCOPE) {
+      this.#ledgerPath = process.env.AGENTHAUL_USAGE_LEDGER;
+      const daemonPolicy = resolveActiveUsageConfig();
+      if (daemonPolicy) {
+        this.#usageConfig =
+          daemonPolicy.maxConcurrent === undefined && config.usage?.maxConcurrent !== undefined
+            ? { ...daemonPolicy, maxConcurrent: config.usage.maxConcurrent }
+            : daemonPolicy;
+      } else {
+        this.#usageConfig =
+          config.usage?.maxConcurrent !== undefined
+            ? { maxConcurrent: config.usage.maxConcurrent }
+            : undefined;
+      }
+    } else {
+      this.#ledgerPath = config.usage?.ledgerPath
+        ? resolveConfiguredPath(config.usage.ledgerPath, ctx.root)
+        : undefined;
+      this.#usageConfig = config.usage;
+    }
     registerSkills(this);
     this.#registerTools(config, ctx);
   }
@@ -255,11 +285,15 @@ export class McpServer extends SdkServer {
       detail: (line: string) => this.#recordJobStage(job, line, true),
     };
     this.#running.add(job);
-    job.completion = track(id, name, controller.signal, true, () => run({
-      progress, signal: controller.signal,
-      onRemote: remote => { job.remote = remote; },
-      onMachine: machine => { if (machine.owned) job.machines.add(machine); },
-    }))
+    job.completion = withUsageConfig(this.#usageConfig, () =>
+      withUsageLedger(this.#ledgerPath, () =>
+        track(id, name, controller.signal, true, () => run({
+          progress, signal: controller.signal,
+          onRemote: remote => { job.remote = remote; },
+          onMachine: machine => { if (machine.owned) job.machines.add(machine); },
+        })),
+      ),
+    )
       .catch(error => jsonText(errorMessage(error), true))
       .then(result => {
         job.status = job.remote?.status ?? (controller.signal.aborted && !job.remote ? "cancelled" : "done");
@@ -304,7 +338,13 @@ export class McpServer extends SdkServer {
       signal.throwIfAborted();
       const progress = reportProgress(mcpReq, name, this.#options);
       try {
-        if (!supportsAsync) return await track(`job-${randomUUID()}`, name, signal, false, () => handler(args, { progress, signal }));
+        if (!supportsAsync) {
+          return await withUsageConfig(this.#usageConfig, () =>
+            withUsageLedger(this.#ledgerPath, () =>
+              track(`job-${randomUUID()}`, name, signal, false, () => handler(args, { progress, signal })),
+            ),
+          );
+        }
         const { async, waitSeconds } = args as { async?: boolean; waitSeconds?: number };
         const waitMs = async ? 0 : waitSeconds === undefined ? this.#syncWaitMs : Math.round(waitSeconds * 1000);
         const job = this.#createBackgroundJob(name, ctx => handler(args, ctx), progress);
@@ -385,6 +425,7 @@ export class McpServer extends SdkServer {
           const r = await runCheck(checkConfig, ctx, args.steps ?? [], {
             ...syncOptions(args.skipSecretScan),
             ...job,
+            ...(this.#options.maxMachines !== undefined ? { maxConcurrent: this.#options.maxMachines } : {}),
             onProgress: progress.emit,
             onOutput: (output) => {
               if (!observer.getStore()?.line) process.stderr.write(output);
@@ -429,6 +470,7 @@ export class McpServer extends SdkServer {
             timeoutMinutes: args.timeoutMinutes ?? config.run?.timeoutMinutes ?? 30,
             env,
             ...job,
+            ...(this.#options.maxMachines !== undefined ? { maxConcurrent: this.#options.maxMachines } : {}),
             onProgress: progress.emit,
             onLine: (line) => {
               lines.push(line);

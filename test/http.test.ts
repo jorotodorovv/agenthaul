@@ -753,3 +753,52 @@ test("HTTP daemon enforces billingMultiplier on active/thrown github-actions ses
     await daemon.close();
   }
 }, 15000);
+
+test("concurrent HTTP MCP runs racing against a 1-run budget admit only 1 before provisioning", async () => {
+  const home = tempDir();
+  const budgets = join(home, "budgets.json");
+  const createsFile = join(home, "creates.log");
+  writeFileSync(createsFile, "");
+  writeFileSync(budgets, JSON.stringify({ "race-http": { limit: 50, unit: "machineMinutes" } }));
+  const repo = gitRepo({
+    "agenthaul.config.mjs": `
+    import { appendFileSync } from "node:fs";
+    const provider = {
+      name: "race-http",
+      maxExecMs: 60000,
+      async create() {
+        appendFileSync(${JSON.stringify(createsFile)}, "create\\n");
+        await new Promise((r) => setTimeout(r, 200));
+        return "vm-race-1";
+      },
+      async lookup({ id }) { return { id: id ?? "vm-race-1", state: "running" }; },
+      async wake() {},
+      async exec(_id, script) {
+        if (script.includes('printf %s "$HOME"')) return { code: 0, stdout: ${JSON.stringify(home)}, stderr: "", timedOut: false };
+        if (script.includes("AGENTHAUL-JOB")) return { code: 0, stdout: "AGENTHAUL-JOB 0 0 0 0\\n\\n", stderr: "", timedOut: false };
+        return { code: 0, stdout: "0\\n", stderr: "", timedOut: false };
+      },
+      async write() {},
+      async read() { return new Uint8Array(); },
+      async destroy() {},
+    };
+    export default { run: { machine: { provider, lifetimeMinutes: 40 } } };`,
+  });
+  const daemon = await start([repo], home, ["--budgets", budgets]);
+  try {
+    const clients = await Promise.all([daemon.connect(), daemon.connect(), daemon.connect()]);
+    const results = await Promise.all(
+      clients.map((client) => client.callTool({ name: "agenthaul_run", arguments: { command: "true" } })),
+    );
+    const succeeded = results.filter((r) => !r.isError);
+    const failed = results.filter((r) => r.isError);
+    expect(succeeded).toHaveLength(1);
+    expect(failed).toHaveLength(2);
+    for (const r of failed) {
+      expect(JSON.stringify(r.content)).toContain("budget exhausted");
+    }
+    expect(readFileSync(createsFile, "utf8").trim().split("\n")).toHaveLength(1);
+  } finally {
+    await daemon.close();
+  }
+}, 15000);

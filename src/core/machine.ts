@@ -11,8 +11,10 @@ import {
   markActiveSessionNeedsReap,
   recordUsageSession,
   registerActiveSession,
+  type UsageConfig,
   type UsageSessionMode,
 } from "./usage.js";
+import { releaseReservationByMachine, reserveCapacity } from "./reservation.js";
 
 /** Default hard lifetime applied to ephemeral machines when no explicit `lifetimeMinutes` is given. */
 export const DEFAULT_EPHEMERAL_LIFETIME_MINUTES = 60;
@@ -109,6 +111,10 @@ export interface MachineSessionOptions {
 export interface AcquireOptions {
   /** Optional usage ledger file override. */
   ledgerPath?: string;
+  /** Optional usage policy override for budget enforcement and concurrency caps. */
+  usageConfig?: UsageConfig;
+  /** Optional per-(provider, purpose) concurrency cap override for ephemeral machines. */
+  maxConcurrent?: number;
   /** Optional clock for deterministic tests. */
   now?: () => Date;
   /** Optional abort signal; aborting during create triggers orphan reconciliation and late disposal. */
@@ -381,6 +387,7 @@ export class Machine {
       endedAt: this.#now(),
       ...(this.#ledgerPath !== undefined ? { ledgerPath: this.#ledgerPath } : {}),
     });
+    releaseReservationByMachine(this.provider.name, this.id, this.#ledgerPath);
   }
 }
 
@@ -486,7 +493,10 @@ export async function destroyEphemeral(
     await machine.destroy();
     return { ok: true };
   } catch (error) {
-    if (isNotFound(error)) return { ok: true };
+    if (isNotFound(error)) {
+      releaseReservationByMachine(machine.provider.name, machine.id, ledgerPath);
+      return { ok: true };
+    }
     const message = errorMessage(error);
     markActiveSessionNeedsReap(machine.provider.name, machine.id, message, ledgerPath);
     const scope = context ? ` (${context})` : "";
@@ -525,42 +535,57 @@ export async function acquire(spec: MachineSpec, purpose: string, options: Acqui
       [CREATE_ID_LABEL]: createId,
     };
     const reconcileOpts = options.ledgerPath !== undefined ? { ledgerPath: options.ledgerPath } : undefined;
-    const createPromise = provider.create({
-      ...(spec.from !== undefined ? { from: spec.from } : {}),
-      lifetimeMinutes,
-      labels,
-      idempotencyKey: createId,
+    const reservation = reserveCapacity({
+      provider: provider.name,
+      purpose,
+      estimatedMinutes: lifetimeMinutes,
+      ...(options.ledgerPath !== undefined ? { ledgerPath: options.ledgerPath } : {}),
+      ...(options.usageConfig !== undefined ? { config: options.usageConfig } : {}),
+      ...(options.maxConcurrent !== undefined ? { maxConcurrent: options.maxConcurrent } : {}),
+      ...(options.now !== undefined ? { now: options.now } : {}),
     });
     let id: string;
     try {
-      id = await raceAbort(createPromise, options.signal);
-    } catch (error) {
-      if (options.signal?.aborted) {
-        await reconcileOrphanCreate(provider, createId, reconcileOpts);
-        const lateCleanup = createPromise.then(
-          async (lateId) => {
-            try {
-              await provider.destroy(lateId);
-            } catch (destroyError) {
-              if (isNotFound(destroyError)) return;
-              const msg = errorMessage(destroyError);
-              markActiveSessionNeedsReap(provider.name, lateId, msg, options.ledgerPath);
-              log(
-                `WARNING: failed to destroy late-created ${provider.name} machine ${lateId} after aborted create ${createId}: ${msg}. ` +
-                  `Marked for reaping — run \`agenthaul reap\` to clean it up.`,
-              );
-            }
-          },
-          async () => {
-            await reconcileOrphanCreate(provider, createId, reconcileOpts);
-          },
-        );
-        trackDisposal(lateCleanup);
-      } else if (isAmbiguousCreateError(error)) {
-        await reconcileOrphanCreate(provider, createId, reconcileOpts);
+      const createPromise = provider.create({
+        ...(spec.from !== undefined ? { from: spec.from } : {}),
+        lifetimeMinutes,
+        labels,
+        idempotencyKey: createId,
+      });
+      try {
+        id = await raceAbort(createPromise, options.signal);
+      } catch (error) {
+        if (options.signal?.aborted) {
+          await reconcileOrphanCreate(provider, createId, reconcileOpts);
+          const lateCleanup = createPromise.then(
+            async (lateId) => {
+              try {
+                await provider.destroy(lateId);
+              } catch (destroyError) {
+                if (isNotFound(destroyError)) return;
+                const msg = errorMessage(destroyError);
+                markActiveSessionNeedsReap(provider.name, lateId, msg, options.ledgerPath);
+                log(
+                  `WARNING: failed to destroy late-created ${provider.name} machine ${lateId} after aborted create ${createId}: ${msg}. ` +
+                    `Marked for reaping — run \`agenthaul reap\` to clean it up.`,
+                );
+              }
+            },
+            async () => {
+              await reconcileOrphanCreate(provider, createId, reconcileOpts);
+            },
+          );
+          trackDisposal(lateCleanup);
+        } else if (isAmbiguousCreateError(error)) {
+          await reconcileOrphanCreate(provider, createId, reconcileOpts);
+        }
+        throw error;
       }
+    } catch (error) {
+      reservation.release();
       throw error;
     }
+    reservation.bind(id, sessionId);
     registerActiveSession({
       sessionId,
       provider: provider.name,
