@@ -259,12 +259,36 @@ test("short and full searches fold uppercase non-ASCII in logs and details", () 
   expect(store.search("δεζ")).toEqual(["job-1"]);
 });
 
-test("concurrent first-time database opens serialize validation and schema initialization", async () => {
-  const path = join(tempDir(), "race.db");
-  const script = `import { Database } from "./src/core/database.ts"; new Database(${JSON.stringify(path)});`;
-  const procs = Array.from({ length: 6 }, () => Bun.spawn([process.execPath, "-e", script], { stderr: "pipe" }));
-  const codes = await Promise.all(procs.map((p) => p.exited));
-  expect(codes).toEqual([0, 0, 0, 0, 0, 0]);
+test("concurrent first-time database opens serialize validation, schema initialization and WAL mode", async () => {
+  const dir = tempDir();
+  for (let trial = 0; trial < 10; trial++) {
+    const path = join(dir, `race-${trial}.db`);
+    const script = `import { Database } from "./src/core/database.ts";
+      const db = new Database(${JSON.stringify(path)});
+      const mode = db.get("PRAGMA journal_mode")?.journal_mode;
+      if (mode !== "wal") throw new Error("expected wal, got " + mode);`;
+    const procs = Array.from({ length: 6 }, () => Bun.spawn([process.execPath, "-e", script], { stderr: "pipe" }));
+    const results = await Promise.all(
+      procs.map(async (p) => ({ code: await p.exited, stderr: await new Response(p.stderr).text() })),
+    );
+    const failures = results.filter((r) => r.code !== 0);
+    if (failures.length > 0) {
+      throw new Error(
+        `Trial ${trial + 1} failed (${failures.length}/6 non-zero):\n` +
+          failures.map((f, idx) => `[${idx}] exit=${f.code}\n${f.stderr}`).join("\n"),
+      );
+    }
+    expect(results.map((r) => r.code)).toEqual([0, 0, 0, 0, 0, 0]);
+  }
+});
+
+test("invalid and foreign SQLite files fail fast without busy-retrying", () => {
+  const dir = tempDir();
+  const corrupt = join(dir, "corrupt.db");
+  writeFileSync(corrupt, "not a sqlite file");
+  const start = performance.now();
+  expect(() => openLedger(corrupt)).toThrow();
+  expect(performance.now() - start).toBeLessThan(1_000);
 });
 
 test("listActiveSessions returns empty array on unreadable or invalid SQLite database", () => {
