@@ -9,6 +9,7 @@ import {
   type MachineSpec,
   type PersistentSpec,
 } from "./machine.js";
+import { normalizeMachineSpecs } from "./routing.js";
 import type { ListedMachine, MachineState, Provider } from "./provider.js";
 import {
   consumeActiveSession,
@@ -75,9 +76,13 @@ export interface ReapResult {
   dryRun: boolean;
 }
 
-/** Collect configured check, run, and phone machine specs for provider sweeps. */
+/** Collect configured check, run, and phone machine specs (including fallbacks) for provider sweeps. */
 export function specsFromConfig(config: AgenthaulConfig): MachineSpec[] {
-  return [config.check?.machine, config.run?.machine, config.phone?.machine].filter((s): s is MachineSpec => s !== undefined);
+  const specs: MachineSpec[] = [];
+  if (config.check?.machine) specs.push(...normalizeMachineSpecs(config.check.machine));
+  if (config.run?.machine) specs.push(...normalizeMachineSpecs(config.run.machine));
+  if (config.phone?.machine) specs.push(...normalizeMachineSpecs(config.phone.machine));
+  return specs;
 }
 
 function parseIso(value: string | undefined): number | undefined {
@@ -143,8 +148,9 @@ export async function reapSpecs(specs: readonly MachineSpec[], options: ReapOpti
       .map((session) => `${session.provider}:${session.machineId}`),
   );
 
-  // Track configured persistent machines per provider name so they are never deleted.
-  const persistentByProvider = new Map<string, PersistentSpec[]>();
+  // Track configured persistent machines by provider name (matching seenMachines deduplication),
+  // while keeping alias lookup scoped to each spec's own provider instance.
+  const persistentSpecs: PersistentSpec[] = [];
   const protectedIds = new Map<string, Set<string>>();
   const protectedNames = new Map<string, Set<string>>();
   const addTo = (map: Map<string, Set<string>>, key: string, value: string | undefined) => {
@@ -158,17 +164,17 @@ export async function reapSpecs(specs: readonly MachineSpec[], options: ReapOpti
   };
   for (const spec of [...specs, ...(options.protect ?? [])]) {
     if (!isPersistent(spec)) continue;
-    const pName = spec.provider.name;
-    const list = persistentByProvider.get(pName) ?? [];
-    list.push(spec);
-    persistentByProvider.set(pName, list);
-    addTo(protectedIds, pName, spec.persistent.id);
-    addTo(protectedNames, pName, spec.persistent.name);
+    persistentSpecs.push(spec);
+    addTo(protectedIds, spec.provider.name, spec.persistent.id);
+    if (spec.persistent.id) {
+      addTo(protectedNames, spec.provider.name, spec.persistent.name);
+    }
   }
 
   const unsupported: string[] = [];
   const errors: ReapError[] = [];
   const providerListings: { provider: Provider; listed: ListedMachine[] }[] = [];
+  const listedByInstance = new Map<Provider, ListedMachine[]>();
   const listedByProviderName = new Map<string, ListedMachine[]>();
   const incompleteProviderNames = new Set<string>();
 
@@ -181,6 +187,7 @@ export async function reapSpecs(specs: readonly MachineSpec[], options: ReapOpti
     try {
       const listed = await provider.list();
       providerListings.push({ provider, listed });
+      listedByInstance.set(provider, listed);
       const existing = listedByProviderName.get(provider.name) ?? [];
       existing.push(...listed);
       listedByProviderName.set(provider.name, existing);
@@ -190,20 +197,30 @@ export async function reapSpecs(specs: readonly MachineSpec[], options: ReapOpti
     }
   }
 
-  // Best-effort resolve persistent name aliases (e.g. an SSH host without user/port) to canonical ids.
-  for (const [providerName, persistentSpecs] of persistentByProvider) {
-    const listed = listedByProviderName.get(providerName);
-    if (!listed?.length) continue;
-    for (const spec of persistentSpecs) {
-      const { id, name } = spec.persistent;
-      if (id || !name) continue;
-      if (listed.some((m) => m.id === name || m.name === name)) continue;
-      try {
-        const info = await spec.provider.lookup({ name });
-        addTo(protectedIds, providerName, info.id);
-      } catch {
-        // Unreachable or missing persistent machine; name protection still applies.
-      }
+  // Best-effort resolve persistent name aliases (e.g. an SSH host without user/port) to canonical ids,
+  // scoped to each spec's own provider instance so another pool with the same provider name cannot suppress lookup.
+  // Resolved canonical ids are stored under provider.name to match seenMachines deduplication across overlapping inventories.
+  for (const spec of persistentSpecs) {
+    const { id, name } = spec.persistent;
+    if (id || !name) continue;
+    const isSweptInstance = seenProviders.has(spec.provider);
+    const ownListed = isSweptInstance ? listedByInstance.get(spec.provider) : listedByProviderName.get(spec.provider.name);
+    const directMatches = ownListed?.filter((m) => m.id === name || m.name === name) ?? [];
+    if (directMatches.length > 0) {
+      for (const match of directMatches) addTo(protectedIds, spec.provider.name, match.id);
+      continue;
+    }
+    const anyListed = listedByProviderName.get(spec.provider.name);
+    if (!anyListed?.length) {
+      addTo(protectedNames, spec.provider.name, name);
+      continue;
+    }
+    try {
+      const info = await spec.provider.lookup({ name });
+      addTo(protectedIds, spec.provider.name, info.id);
+    } catch {
+      // Unreachable or missing persistent machine; fall back to name protection across the provider scope.
+      addTo(protectedNames, spec.provider.name, name);
     }
   }
 
@@ -221,7 +238,9 @@ export async function reapSpecs(specs: readonly MachineSpec[], options: ReapOpti
       if (!purpose) continue;
       seenMachines.add(key);
 
-      const persistent = Boolean(ids?.has(m.id) || names?.has(m.id) || (m.name !== undefined && names?.has(m.name)));
+      const persistent = Boolean(
+        ids?.has(m.id) || names?.has(m.id) || (m.name !== undefined && names?.has(m.name)),
+      );
       const timing = resolveExpiry(m, nowMs);
       const needsReap = needsReapKeys.has(key);
       const eligible = !persistent && (all || timing.expired || needsReap);

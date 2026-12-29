@@ -3,7 +3,8 @@ import { resolve } from "node:path";
 import type { Ctx } from "../config.js";
 import { raceAbort, raceResource, throwIfAborted } from "../core/abort.js";
 import { resolveCacheEnv, type TurboCacheConfig } from "../core/cache.js";
-import { acquire, destroyEphemeral, isPersistent, type Machine, type MachineSpec } from "../core/machine.js";
+import { acquire, destroyEphemeral, isPersistent, type Machine } from "../core/machine.js";
+import { normalizeMachineSpecs, type MachineSpecInput } from "../core/routing.js";
 import { takeLease } from "../core/lease.js";
 import { uploadTree } from "../core/workspace.js";
 import { runLocal } from "../core/proc.js";
@@ -34,17 +35,22 @@ export interface RunOptions {
 }
 
 /** `agenthaul run -- <cmd>`: upload the tree, run any command remotely, stream it, pull artifacts back. */
-export async function runRemote(spec: MachineSpec, ctx: Ctx, options: RunOptions): Promise<number> {
+export async function runRemote(spec: MachineSpecInput, ctx: Ctx, options: RunOptions): Promise<number> {
   const { signal, onMachine, onProgress } = options;
   throwIfAborted(signal);
   const started = Date.now();
   const timeoutMinutes = options.timeoutMinutes ?? 30;
-  const machineSpec: MachineSpec = isPersistent(spec)
-    ? spec
-    : { ...spec, lifetimeMinutes: spec.lifetimeMinutes ?? Math.max(timeoutMinutes + 15, 30) };
+  const defaultLifetime = Math.max(timeoutMinutes + 15, 30);
+  const machineSpecs = normalizeMachineSpecs(spec).map((s) =>
+    isPersistent(s) ? s : { ...s, lifetimeMinutes: s.lifetimeMinutes ?? defaultLifetime },
+  );
   const cacheEnv = resolveCacheEnv(options.cache, { env: ctx.env });
   const machine = await raceResource(
-    acquire(machineSpec, "run", { estimatedMinutes: timeoutMinutes, ...(signal ? { signal } : {}) }),
+    acquire(machineSpecs, "run", {
+      queueName: MACHINE_QUEUE,
+      estimatedMinutes: timeoutMinutes,
+      ...(signal !== undefined ? { signal } : {}),
+    }),
     signal,
     (m) => (m.owned ? destroyEphemeral(m, "run abort") : m.close()),
   );
@@ -69,7 +75,8 @@ export async function runRemote(spec: MachineSpec, ctx: Ctx, options: RunOptions
     }
   };
   try {
-    if (isPersistent(spec) && spec.queue !== false) {
+    const selectedSpec = machine.spec ?? normalizeMachineSpecs(spec)[0];
+    if (selectedSpec && isPersistent(selectedSpec) && selectedSpec.queue !== false) {
       lease = await takeLease(machine, MACHINE_QUEUE, {
         leaseMinutes: timeoutMinutes + 5,
         ...(signal !== undefined ? { signal } : {}),

@@ -4,6 +4,7 @@ import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
+import { track } from "../dashboard/src/history.js";
 import { appendLog, insertRun, RunStore } from "../dashboard/src/store.js";
 import {
   cleanStepName,
@@ -386,4 +387,34 @@ describe("dashboard RunStore analytics, usage breakdown, and detailed search", (
       expect(await closed).toBe(0);
     }
   }, 15000);
+
+  test("track preserves existing source-phone machine metadata when a later validator admission fails", async () => {
+    const dir = tempDir();
+    const db = openLedger(join(dir, "agenthaul.db"));
+    const store = new RunStore(db, "scope-snapshot", dashboardHost);
+    const ac = new AbortController();
+
+    const result = await track(
+      dashboardHost,
+      db,
+      "scope-snapshot",
+      "run-snap-1",
+      "agenthaul_phone_snapshot",
+      ac.signal,
+      true,
+      () => {},
+      async () => {
+        const obs = dashboardHost.observer.getStore();
+        obs?.machine("freestyle", "source-phone-1", false);
+        obs?.admit("freestyle");
+        return { isError: true, content: [{ type: "text", text: "validator failed" }] };
+      },
+    );
+
+    expect(result.isError).toBe(true);
+    const saved = store.list().find((r) => r.id === "run-snap-1");
+    expect(saved?.machine).toBe("source-phone-1");
+    expect(saved?.owned).toBe(false);
+    expect(saved?.provider).toBe("freestyle");
+  });
 });

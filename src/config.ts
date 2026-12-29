@@ -7,7 +7,7 @@ import { validateConfigCapabilities } from "./capabilities.js";
 import { resolveSdk } from "./resolve-sdk.js";
 import { log } from "./core/log.js";
 import type { WorkspaceConfig } from "./presets/workspace.js";
-import type { MachineSpec } from "./core/machine.js";
+import type { MachineSpecInput } from "./core/routing.js";
 import type { BatchRunner } from "./core/runner.js";
 import type { SecretScanConfig } from "./core/secrets.js";
 import type { SyncOptions } from "./core/sync.js";
@@ -28,7 +28,7 @@ export interface Ctx {
 }
 
 export interface CheckConfig {
-  machine: MachineSpec;
+  machine: MachineSpecInput;
   /** Runs before the steps, in the uploaded tree (e.g. `bun install --frozen-lockfile`). A failure stops the run. */
   setup?: string;
   /** Named steps, run in order; every step runs even if an earlier one fails. */
@@ -48,7 +48,7 @@ export interface CheckConfig {
 }
 
 export interface RunConfig {
-  machine: MachineSpec;
+  machine: MachineSpecInput;
   timeoutMinutes?: number;
   /** Variable names forwarded from this machine to the command. */
   forwardEnv?: string[];
@@ -784,6 +784,7 @@ const PersistentSpecSchema = z.strictObject({
     })
     .refine((p) => Boolean(p.id || p.name), "persistent machine needs id or name"),
   queue: z.boolean().optional(),
+  maxQueueDepth: z.number().int().nonnegative().optional(),
 });
 
 // A union can hide unknown keys behind a generic "Invalid input" or accept the wrong branch.
@@ -799,6 +800,9 @@ function validateBranch(select: (value: unknown) => z.ZodType) {
 // Match isPersistent() even when the persistent spec is malformed.
 const MachineSpecSchema = validateBranch(value =>
   value !== null && typeof value === "object" && "persistent" in value ? PersistentSpecSchema : EphemeralSpecSchema,
+);
+const MachineSpecInputSchema = validateBranch(value =>
+  Array.isArray(value) ? z.array(MachineSpecSchema).min(1) : MachineSpecSchema,
 );
 
 const SinkShapeSchema = z.looseObject({
@@ -871,7 +875,7 @@ const AgenthaulConfigSchema = z.strictObject({
   }).optional(),
   check: z
     .strictObject({
-      machine: MachineSpecSchema,
+      machine: MachineSpecInputSchema,
       setup: z.string().optional(),
       steps: z.record(z.string(), z.string()),
       defaultSteps: z.array(z.string()).optional(),
@@ -884,7 +888,7 @@ const AgenthaulConfigSchema = z.strictObject({
     .optional(),
   run: z
     .strictObject({
-      machine: MachineSpecSchema,
+      machine: MachineSpecInputSchema,
       timeoutMinutes: z.number().positive().optional(),
       forwardEnv: z.array(z.string()).optional(),
     })

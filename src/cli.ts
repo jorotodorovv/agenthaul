@@ -8,6 +8,7 @@ import { deployCloudflareCache, writeTokenToEnvLocal } from "./core/cache-deploy
 import { localEnv } from "./core/env.js";
 import { errorMessage, parseJson } from "./core/json.js";
 import { acquire, DEFAULT_PROBE_LIFETIME_MINUTES, destroyEphemeral, isPersistent } from "./core/machine.js";
+import { normalizeMachineSpecs } from "./core/routing.js";
 import { workspace, workspaceActions } from "./presets/workspace.js";
 import { checkProbeRequirements, probe } from "./core/probe.js";
 import { formatReapTable, reapSpecs, specsFromConfig } from "./core/reaper.js";
@@ -1282,9 +1283,9 @@ export async function main(argv: readonly string[]): Promise<number> {
         job === "phone" ? config.phone?.machine : job === "run" ? (config.run?.machine ?? config.check?.machine) : config.check?.machine,
         `${job} machine in the config`,
       );
-      const probeSpec = isPersistent(baseSpec)
-        ? baseSpec
-        : { ...baseSpec, lifetimeMinutes: baseSpec.lifetimeMinutes ?? DEFAULT_PROBE_LIFETIME_MINUTES };
+      const probeSpec = normalizeMachineSpecs(baseSpec).map((s) =>
+        isPersistent(s) ? s : { ...s, lifetimeMinutes: s.lifetimeMinutes ?? DEFAULT_PROBE_LIFETIME_MINUTES },
+      );
       const requirements = args.flags.get("require") ?? [];
       const machine = await acquire(probeSpec, "probe");
       let exitCode = 0;

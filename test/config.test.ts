@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { validateConfig } from "../src/config.js";
+import { normalizeMachineSpecs } from "../src/core/routing.js";
 import { localProvider, tempDir } from "./helpers.js";
 
 describe("strict config keys", () => {
@@ -16,6 +17,7 @@ describe("strict config keys", () => {
     ["check", { check: { machine, steps: {}, ...typo } }],
     ["run", { run: { machine, ...typo } }],
     ["check.machine", { check: { machine: { ...machine, ...typo }, steps: {} } }],
+    ["check.machine.1", { check: { machine: [persistent, { ...machine, ...typo }], steps: {} } }],
     ["run.machine", { run: { machine: { ...persistent, ...typo } } }],
     ["run.machine.persistent", { run: { machine: { provider, persistent: typo } } }],
     ["phone", { phone: { machine, ...typo } }],
@@ -74,7 +76,7 @@ describe("strict config keys", () => {
       usage: { budgets: { custom: { limit: 1, unit: "usd", warnAt: 0.8 } } },
       sync: { secretScan: { allowPatterns: [/example/] } },
     });
-    expect(config.check?.machine.provider).toBe(provider);
+    expect(normalizeMachineSpecs(config.check!.machine)[0]!.provider).toBe(provider);
     expect(config.sinks?.custom).toBe(sink);
     expect(config.ios?.runners?.custom).toBe(runner);
   });

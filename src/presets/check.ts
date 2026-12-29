@@ -5,15 +5,15 @@ import { join } from "node:path";
 import type { CheckConfig, Ctx } from "../config.js";
 import { raceAbort, raceResource, throwIfAborted } from "../core/abort.js";
 import { resolveCacheEnv, type TurboCacheConfig } from "../core/cache.js";
-import { acquire, destroyEphemeral, isPersistent, type Machine, type MachineSpec } from "../core/machine.js";
-import { takeLease, type Lease } from "../core/lease.js";
+import { acquire, destroyEphemeral, isPersistent, type Machine } from "../core/machine.js";
+import { normalizeMachineSpecs } from "../core/routing.js";
+import { MACHINE_QUEUE, takeLease, type Lease } from "../core/lease.js";
 import { repoName, uploadTree } from "../core/workspace.js";
 import type { SyncOptions } from "../core/sync.js";
 import { exportsFor, quote } from "../core/shell.js";
 import { log, seconds } from "../core/log.js";
 
-/** Runs on one shared machine wait in this queue, whatever command they are. */
-export const MACHINE_QUEUE = "machine";
+export { MACHINE_QUEUE };
 
 const LOCKFILES = ["package.json", "bun.lock", "bun.lockb", "package-lock.json", "pnpm-lock.yaml", "yarn.lock"] as const;
 
@@ -94,9 +94,10 @@ export async function runCheck(
     if (value !== undefined) forwarded[name] = value;
   }
 
-  const machineSpec: MachineSpec = isPersistent(config.machine)
-    ? config.machine
-    : { ...config.machine, lifetimeMinutes: config.machine.lifetimeMinutes ?? Math.max(timeoutMinutes + 15, 30) };
+  const defaultLifetime = Math.max(timeoutMinutes + 15, 30);
+  const machineSpecs = normalizeMachineSpecs(config.machine).map((s) =>
+    isPersistent(s) ? s : { ...s, lifetimeMinutes: s.lifetimeMinutes ?? defaultLifetime },
+  );
   let machine: Machine | undefined;
   let lease: Lease | undefined;
   let remoteWorkUnclean = false;
@@ -120,12 +121,17 @@ export async function runCheck(
   };
   try {
     machine = await raceResource(
-      acquire(machineSpec, "check", { estimatedMinutes: timeoutMinutes, ...(signal ? { signal } : {}) }),
+      acquire(machineSpecs, "check", {
+        queueName: MACHINE_QUEUE,
+        estimatedMinutes: timeoutMinutes,
+        ...(signal !== undefined ? { signal } : {}),
+      }),
       signal,
       (m) => (m.owned ? destroyEphemeral(m, "check abort") : m.close()),
     );
     onMachine?.(machine);
-    if (isPersistent(config.machine) && config.machine.queue !== false) {
+    const selectedSpec = machine.spec ?? normalizeMachineSpecs(config.machine)[0];
+    if (selectedSpec && isPersistent(selectedSpec) && selectedSpec.queue !== false) {
       lease = await takeLease(machine, MACHINE_QUEUE, {
         leaseMinutes: timeoutMinutes + 5,
         ...(signal !== undefined ? { signal } : {}),

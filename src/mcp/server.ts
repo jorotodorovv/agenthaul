@@ -16,6 +16,7 @@ import type { GitHubOptions } from "../core/github.js";
 import { errorMessage, parseJson } from "../core/json.js";
 import { log } from "../core/log.js";
 import { acquire, DEFAULT_PROBE_LIFETIME_MINUTES, destroyEphemeral, isPersistent, type Machine } from "../core/machine.js";
+import { normalizeMachineSpecs } from "../core/routing.js";
 import { checkProbeRequirements, probe } from "../core/probe.js";
 import { isNotFound } from "../core/provider.js";
 import { reap } from "../core/reaper.js";
@@ -719,9 +720,9 @@ export class McpServer extends SdkServer {
         async ({ job, require: requirements }, { progress, signal }) => {
           const spec = machines[job];
           if (!spec) throw new Error(`No ${job} machine configured.`);
-          const probeSpec = isPersistent(spec)
-            ? spec
-            : { ...spec, lifetimeMinutes: spec.lifetimeMinutes ?? DEFAULT_PROBE_LIFETIME_MINUTES };
+          const probeSpec = normalizeMachineSpecs(spec).map((s) =>
+            isPersistent(s) ? s : { ...s, lifetimeMinutes: s.lifetimeMinutes ?? DEFAULT_PROBE_LIFETIME_MINUTES },
+          );
           progress.emit(`Probing ${job} machine...`);
           const machine = await acquire(probeSpec, "probe", { signal });
           let probeResult: McpToolResult = jsonText({ ok: false }, true);
