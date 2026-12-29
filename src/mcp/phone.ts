@@ -292,6 +292,7 @@ export class PhoneTools {
         return this.#withPhoneSlot((keep) => runVerify(keep));
       },
       true,
+      true,
     );
 
     const usePhone = (id: string, signal: AbortSignal, run: (phone: Phone) => Promise<McpToolResult>) =>
@@ -367,6 +368,7 @@ export class PhoneTools {
           throw error;
         }
       },
+      true,
       true,
     );
 
@@ -513,6 +515,7 @@ export class PhoneTools {
         }, result.errors.length > 0);
       },
       true,
+      true,
     );
 
     const runInteractive = (
@@ -548,6 +551,8 @@ export class PhoneTools {
         }
         return res;
       }),
+      false,
+      true,
     );
     register(
       "agenthaul_phone_maestro",
@@ -566,6 +571,7 @@ export class PhoneTools {
           ...(!ok && { error: `Maestro exited with code ${maestro.code ?? "null"}.` }),
         };
       }),
+      true,
       true,
     );
 
@@ -653,6 +659,7 @@ export class PhoneTools {
           for (const lease of leases) lease.release();
         }
       },
+      true,
       true,
     );
   }

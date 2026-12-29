@@ -294,6 +294,7 @@ describe("MCP protocol & dynamic tool registration", () => {
     expect((await listTools(checkOnly)).map((t) => t.name)).toEqual([
       "agenthaul_check",
       "agenthaul_run",
+      "agenthaul_progress_state",
       "agenthaul_job",
       "agenthaul_reap",
       "agenthaul_probe",
@@ -313,6 +314,7 @@ describe("MCP protocol & dynamic tool registration", () => {
       "agenthaul_phone_act",
       "agenthaul_phone_maestro",
       "agenthaul_phone_shard",
+      "agenthaul_progress_state",
       "agenthaul_job",
       "agenthaul_publish",
       "agenthaul_reap",
