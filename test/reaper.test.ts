@@ -1,16 +1,22 @@
 import { describe, expect, test } from "bun:test";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { withDisposalDrain } from "../src/core/abort.js";
 import {
   acquire,
   AGENTHAUL_LABEL,
+  CREATE_ID_LABEL,
+  CREATE_SUFFIX_LABEL,
   CREATED_AT_LABEL,
+  createIdSuffix,
   DEFAULT_EPHEMERAL_LIFETIME_MINUTES,
   destroyEphemeral,
   ephemeralLabels,
   EXPIRES_AT_LABEL,
   LIFETIME_MINUTES_LABEL,
   Machine,
+  matchesCreateId,
+  reconcileOrphanCreate,
 } from "../src/core/machine.js";
 import { ProviderError, type CreateInput, type ListedMachine, type Provider } from "../src/core/provider.js";
 import {
@@ -112,6 +118,205 @@ describe("ephemeralLabels and acquire", () => {
     expect(calls.create[1]!.lifetimeMinutes).toBe(DEFAULT_EPHEMERAL_LIFETIME_MINUTES);
     expect(calls.create[1]!.labels[LIFETIME_MINUTES_LABEL]).toBe(String(DEFAULT_EPHEMERAL_LIFETIME_MINUTES));
     expect(Number.isFinite(Date.parse(calls.create[1]!.labels[EXPIRES_AT_LABEL]!))).toBe(true);
+  });
+
+  test("acquire stamps CREATE_ID_LABEL and matching idempotencyKey that spec.labels cannot overwrite", async () => {
+    const { provider, calls } = mockProvider({ name: "fake" });
+    await acquire({ provider, labels: { [CREATE_ID_LABEL]: "spoofed", team: "ci" } }, "run");
+    const input = calls.create[0]!;
+    expect(input.idempotencyKey).toBeTruthy();
+    expect(input.labels[CREATE_ID_LABEL]).toBe(input.idempotencyKey);
+    expect(input.labels[CREATE_ID_LABEL]).not.toBe("spoofed");
+    expect(input.labels.team).toBe("ci");
+  });
+
+  test("matchesCreateId matches full id, Codespaces suffix, rejects mismatches and empty ids", () => {
+    const id = "sess-abc-123";
+    const suffix = createIdSuffix(id);
+    expect(matchesCreateId({ [CREATE_ID_LABEL]: id }, id)).toBe(true);
+    expect(matchesCreateId({ [CREATE_ID_LABEL]: "other", [CREATE_SUFFIX_LABEL]: suffix }, id)).toBe(false);
+    expect(matchesCreateId({ [CREATE_SUFFIX_LABEL]: suffix }, id)).toBe(true);
+    expect(matchesCreateId({ [CREATE_SUFFIX_LABEL]: suffix.toUpperCase() }, id)).toBe(true);
+    expect(matchesCreateId({ [CREATE_SUFFIX_LABEL]: "deadbeef" }, id)).toBe(false);
+    expect(matchesCreateId({ [CREATE_ID_LABEL]: "" }, "")).toBe(false);
+  });
+
+  test("reconcileOrphanCreate destroys matches, handles not_found, marks needsReap on destroy failure, and handles missing/failing list", async () => {
+    const ledgerPath = join(tempDir(), "reconcile.db");
+    const createId = "reconcile-id-7";
+    const suffix = createIdSuffix(createId);
+    const stderr: string[] = [];
+    const origErr = process.stderr.write.bind(process.stderr);
+    process.stderr.write = ((chunk: string | Uint8Array) => {
+      stderr.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
+      return true;
+    }) as typeof process.stderr.write;
+    try {
+      const mixed = mockProvider({
+        name: "fake",
+        machines: [
+          { id: "vm-full", state: "running", labels: { [CREATE_ID_LABEL]: createId } },
+          { id: "vm-suffix", state: "running", labels: { [CREATE_SUFFIX_LABEL]: suffix } },
+          { id: "vm-gone", state: "running", labels: { [CREATE_ID_LABEL]: createId } },
+          { id: "vm-fail", state: "running", labels: { [CREATE_ID_LABEL]: createId } },
+          { id: "vm-unrelated", state: "running", labels: { [CREATE_ID_LABEL]: "other" } },
+        ],
+        destroyError: (id) => {
+          if (id === "vm-gone") return new ProviderError("gone", "not_found", "fake");
+          if (id === "vm-fail") return new Error("destroy boom token=secretval");
+          return undefined;
+        },
+      });
+      const reconciled = await reconcileOrphanCreate(mixed.provider, createId, { ledgerPath });
+      expect(reconciled).toEqual(["vm-full", "vm-suffix", "vm-gone"]);
+      expect(mixed.calls.destroy).toEqual(["vm-full", "vm-suffix"]);
+      const active = listActiveSessions(ledgerPath);
+      expect(active.find((s) => s.machineId === "vm-fail")?.needsReap).toBe(true);
+      expect(active.find((s) => s.machineId === "vm-fail")?.destroyError).not.toContain("secretval");
+      expect(stderr.join("")).toContain("WARNING");
+      expect(stderr.join("")).toContain("vm-fail");
+
+      // Missing list() returns [].
+      const noList = mockProvider({ name: "nolist", omitList: true });
+      expect(await reconcileOrphanCreate(noList.provider, createId, { ledgerPath })).toEqual([]);
+
+      // Failing list() logs WARNING and returns [].
+      const failList = mockProvider({ name: "faillist", listError: new Error("list down") });
+      expect(await reconcileOrphanCreate(failList.provider, createId, { ledgerPath })).toEqual([]);
+      expect(stderr.join("")).toContain("list down");
+    } finally {
+      process.stderr.write = origErr;
+    }
+  });
+
+  test("acquire reconciles orphans on ambiguous create failures and skips list on definitive errors", async () => {
+    const ledgerPath = join(tempDir(), "acq-reconcile.db");
+    const stderr: string[] = [];
+    const origErr = process.stderr.write.bind(process.stderr);
+    process.stderr.write = ((chunk: string | Uint8Array) => {
+      stderr.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
+      return true;
+    }) as typeof process.stderr.write;
+    try {
+      for (const err of [
+        new ProviderError("timed out", "timeout", "fake"),
+        new ProviderError("unavailable", "unavailable", "fake"),
+        new ProviderError("provider err", "provider", "fake"),
+        new Error("plain disconnect"),
+      ]) {
+        const listed: ListedMachine[] = [];
+        const destroyed: string[] = [];
+        const provider: Provider = {
+          name: "fake",
+          maxExecMs: 60_000,
+          async create(input) {
+            listed.push({ id: "orphan-1", state: "running", labels: { ...input.labels } });
+            throw err;
+          },
+          async lookup() { return { id: "x", state: "running" }; },
+          async wake() {},
+          async exec() { return { code: 0, stdout: "", stderr: "", timedOut: false }; },
+          async write() {},
+          async read() { return new Uint8Array(); },
+          async list() { return listed; },
+          async destroy(id) { destroyed.push(id); },
+        };
+        await expect(acquire({ provider }, "run", { ledgerPath })).rejects.toBe(err);
+        expect(destroyed).toEqual(["orphan-1"]);
+      }
+
+      // Orphan whose destroy fails is marked needsReap while original error is rethrown.
+      const stuckListed: ListedMachine[] = [];
+      const stuckErr = new ProviderError("lost response", "timeout", "stuckfake");
+      const stuckProvider: Provider = {
+        name: "stuckfake",
+        maxExecMs: 60_000,
+        async create(input) {
+          stuckListed.push({ id: "orphan-stuck", state: "running", labels: { ...input.labels } });
+          throw stuckErr;
+        },
+        async lookup() { return { id: "x", state: "running" }; },
+        async wake() {},
+        async exec() { return { code: 0, stdout: "", stderr: "", timedOut: false }; },
+        async write() {},
+        async read() { return new Uint8Array(); },
+        async list() { return stuckListed; },
+        async destroy() { throw new Error("delete denied"); },
+      };
+      await expect(acquire({ provider: stuckProvider }, "check", { ledgerPath })).rejects.toBe(stuckErr);
+      expect(listActiveSessions(ledgerPath).find((s) => s.machineId === "orphan-stuck")?.needsReap).toBe(true);
+      expect(stderr.join("")).toContain("orphan-stuck");
+
+      // Definitive errors (invalid, quota) do not call list().
+      for (const code of ["invalid", "quota"] as const) {
+        let listCalls = 0;
+        const definitiveErr = new ProviderError(`fail ${code}`, code, "fake");
+        const provider: Provider = {
+          name: "fake",
+          maxExecMs: 60_000,
+          async create() { throw definitiveErr; },
+          async lookup() { return { id: "x", state: "running" }; },
+          async wake() {},
+          async exec() { return { code: 0, stdout: "", stderr: "", timedOut: false }; },
+          async write() {},
+          async read() { return new Uint8Array(); },
+          async list() { listCalls += 1; return []; },
+          async destroy() {},
+        };
+        await expect(acquire({ provider }, "run", { ledgerPath })).rejects.toBe(definitiveErr);
+        expect(listCalls).toBe(0);
+      }
+    } finally {
+      process.stderr.write = origErr;
+    }
+  });
+
+  test("acquire signal aborts cleanly, reconciles already-listed orphans, and destroys late-created VMs", async () => {
+    const ledgerPath = join(tempDir(), "acq-abort.db");
+
+    // Pre-aborted signal never invokes provider.create().
+    const preAborted = new AbortController();
+    preAborted.abort(new Error("already stopped"));
+    const unused = mockProvider({ name: "fake" });
+    await expect(acquire({ provider: unused.provider }, "run", { ledgerPath, signal: preAborted.signal })).rejects.toThrow(/already stopped/);
+    expect(unused.calls.create).toHaveLength(0);
+
+    // Abort during pending create reconciles already-listed orphan immediately and destroys late-resolving VM inside withDisposalDrain.
+    const ac = new AbortController();
+    let resolveCreate!: (id: string) => void;
+    const listed: ListedMachine[] = [];
+    const destroyed: string[] = [];
+    const lateProvider: Provider = {
+      name: "abortfake",
+      maxExecMs: 60_000,
+      create(input) {
+        listed.push({ id: "orphan-early", state: "running", labels: { ...input.labels } });
+        return new Promise<string>((resolve) => {
+          resolveCreate = resolve;
+        });
+      },
+      async lookup() { return { id: "x", state: "running" }; },
+      async wake() {},
+      async exec() { return { code: 0, stdout: "", stderr: "", timedOut: false }; },
+      async write() {},
+      async read() { return new Uint8Array(); },
+      async list() { return listed; },
+      async destroy(id) {
+        destroyed.push(id);
+        if (id === "late-vm") throw new Error("late destroy failed");
+      },
+    };
+    await expect(
+      withDisposalDrain(async () => {
+        const pending = acquire({ provider: lateProvider }, "run", { ledgerPath, signal: ac.signal });
+        ac.abort(new Error("user cancelled"));
+        setTimeout(() => resolveCreate("late-vm"), 10);
+        return pending;
+      }),
+    ).rejects.toThrow(/user cancelled/);
+    expect(destroyed).toContain("orphan-early");
+    expect(destroyed).toContain("late-vm");
+    expect(listActiveSessions(ledgerPath).find((s) => s.machineId === "late-vm")?.needsReap).toBe(true);
   });
 });
 
