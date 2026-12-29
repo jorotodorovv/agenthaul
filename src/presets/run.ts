@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import type { Ctx } from "../config.js";
 import { raceAbort, raceResource, throwIfAborted } from "../core/abort.js";
 import { resolveCacheEnv, type TurboCacheConfig } from "../core/cache.js";
-import { acquire, isPersistent, type Machine, type MachineSpec } from "../core/machine.js";
+import { acquire, destroyEphemeral, isPersistent, type Machine, type MachineSpec } from "../core/machine.js";
 import { takeLease } from "../core/lease.js";
 import { uploadTree } from "../core/workspace.js";
 import { runLocal } from "../core/proc.js";
@@ -39,15 +39,20 @@ export async function runRemote(spec: MachineSpec, ctx: Ctx, options: RunOptions
   throwIfAborted(signal);
   const started = Date.now();
   const timeoutMinutes = options.timeoutMinutes ?? 30;
+  const machineSpec: MachineSpec = isPersistent(spec)
+    ? spec
+    : { ...spec, lifetimeMinutes: spec.lifetimeMinutes ?? Math.max(timeoutMinutes + 15, 30) };
   const cacheEnv = resolveCacheEnv(options.cache, { env: ctx.env });
   const machine = await raceResource(
-    acquire(spec, "run"),
+    acquire(machineSpec, "run"),
     signal,
-    (m) => (m.owned ? m.destroy() : m.close()),
+    (m) => (m.owned ? destroyEphemeral(m, "run abort") : m.close()),
   );
   onMachine?.(machine);
   let lease: Awaited<ReturnType<typeof takeLease>> | undefined;
   let remoteWorkUnclean = false;
+  let destroyError: Error | undefined;
+  let exitCode = 1;
   const runSettled = async <T>(promise: Promise<T>, activeSignal: AbortSignal | undefined): Promise<T> => {
     try {
       return await raceAbort(promise, activeSignal);
@@ -112,10 +117,19 @@ export async function runRemote(spec: MachineSpec, ctx: Ctx, options: RunOptions
       }
     }
     if (r.timedOut) log(`Timed out after ${timeoutMinutes} minutes.`);
-    return r.code ?? 124;
+    exitCode = r.code ?? 124;
   } finally {
     if (remoteWorkUnclean) lease?.abandon();
     else await lease?.release();
-    await (machine.owned ? machine.destroy().catch(() => undefined) : machine.close());
+    if (machine.owned) {
+      const cleanup = await destroyEphemeral(machine, "run");
+      if (!cleanup.ok) {
+        destroyError = cleanup.error instanceof Error ? cleanup.error : new Error(String(cleanup.error));
+      }
+    } else {
+      await machine.close();
+    }
   }
+  if (destroyError) throw destroyError;
+  return exitCode;
 }

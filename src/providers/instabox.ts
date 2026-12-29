@@ -4,6 +4,7 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { getProviderCapabilities } from "../capabilities.js";
+import { DEFAULT_EPHEMERAL_LIFETIME_MINUTES } from "../core/machine.js";
 import { ProviderError, type ExecResult, type ListedMachine, type MachineInfo, type MachineState, type Provider } from "../core/provider.js";
 import { errorMessage, parseJson, tryParseJson } from "../core/json.js";
 import { sleep } from "../core/log.js";
@@ -251,10 +252,17 @@ export function instabox(options: InstaboxOptions = {}): Provider {
 
     async create(input) {
       const from = input.from ?? options.template;
-      const body: Record<string, unknown> = { name: `agenthaul-${randomUUID().slice(0, 8)}`, metadata: input.labels };
+      const lifetimeMinutes =
+        input.lifetimeMinutes !== undefined && Number.isFinite(input.lifetimeMinutes) && input.lifetimeMinutes > 0
+          ? input.lifetimeMinutes
+          : DEFAULT_EPHEMERAL_LIFETIME_MINUTES;
+      const body: Record<string, unknown> = {
+        name: `agenthaul-${randomUUID().slice(0, 8)}`,
+        metadata: input.labels,
+        deleteAfterSeconds: Math.min(86_400, Math.max(60, Math.round(lifetimeMinutes * 60))),
+      };
       if (from?.startsWith("sn_")) body.snapshotId = from;
       else if (from) body.templateId = from;
-      if (input.lifetimeMinutes) body.deleteAfterSeconds = Math.min(86_400, Math.max(60, Math.round(input.lifetimeMinutes * 60)));
       const op = await json({ method: "POST", path: "/v1/machines", json: body, idempotent: true }, OperationSchema);
       try {
         await settle(op);

@@ -43,8 +43,21 @@ export type {
 } from "./init/index.js";
 
 export { workspace, type WorkspaceConfig, type WorkspaceOptions } from "./presets/workspace.js";
-export { acquire, attach, ephemeralLabels, AGENTHAUL_LABEL, CREATED_AT_LABEL, EXPIRES_AT_LABEL, LIFETIME_MINUTES_LABEL, Machine } from "./core/machine.js";
+export {
+  acquire,
+  attach,
+  destroyEphemeral,
+  ephemeralLabels,
+  AGENTHAUL_LABEL,
+  CREATED_AT_LABEL,
+  EXPIRES_AT_LABEL,
+  LIFETIME_MINUTES_LABEL,
+  DEFAULT_EPHEMERAL_LIFETIME_MINUTES,
+  DEFAULT_PROBE_LIFETIME_MINUTES,
+  Machine,
+} from "./core/machine.js";
 export type {
+  DestroyEphemeralResult,
   MachineSpec,
   EphemeralSpec,
   PersistentSpec,
@@ -84,8 +97,8 @@ export type {
 } from "./core/runner.js";
 export { takeLease } from "./core/lease.js";
 export { checkProbeRequirements, probe, type Capabilities, type ProbeRequirementFailure, type ProbeRequirementResult } from "./core/probe.js";
-export { reap, reapSpecs, specsFromConfig, resolveExpiry, formatReapTable, formatDuration } from "./core/reaper.js";
-export type { ReapOptions, ReapMachine, ReapError, ReapResult } from "./core/reaper.js";
+export { reap, reapSpecs, specsFromConfig, resolveExpiry, formatReapTable, formatDuration, startPeriodicReap } from "./core/reaper.js";
+export type { ReapOptions, ReapMachine, ReapError, ReapResult, PeriodicReapHandle } from "./core/reaper.js";
 export {
   USAGE_LEDGER_ENV,
   DEFAULT_WARN_AT,
@@ -100,6 +113,8 @@ export {
   estimateUnits,
   registerActiveSession,
   listActiveSessions,
+  listReapableSessions,
+  markActiveSessionNeedsReap,
   consumeActiveSession,
   recordUsageSession,
   readUsageLedger,

@@ -26,7 +26,13 @@ async function launch(...repos: string[]) {
 }
 
 async function start(repos: string[], home = tempDir(), extra: string[] = []) {
-  const env = { ...process.env, HOME: home, AGENTHAUL_USAGE_LEDGER: join(home, "usage.jsonl"), AGENTHAUL_MCP_TOKEN: token };
+  const env = {
+    ...process.env,
+    HOME: home,
+    AGENTHAUL_USAGE_LEDGER: join(home, "usage.jsonl"),
+    AGENTHAUL_MCP_TOKEN: token,
+    AGENTHAUL_REAP_INTERVAL_MS: "0",
+  };
   for (const cwd of repos) {
     expect(spawnSync(process.execPath, [cli, "mcp", "trust"], { cwd, env }).status).toBe(0);
   }
@@ -624,4 +630,83 @@ test("cross-project HTTP clients cannot act, maestro, down, verify, or snapshot 
   } finally {
     await daemon.close();
   }
+}, 15000);
+
+test("listen periodic reaper runs when enabled, protects persistent machines, and stops cleanly on close", async () => {
+  const home = tempDir();
+  const stateFile = join(home, "reap-state.json");
+  writeFileSync(stateFile, JSON.stringify({ listCalls: 0, destroyed: [] }));
+  const repo = gitRepo({
+    "agenthaul.config.mjs": `
+    import { readFileSync, writeFileSync } from "node:fs";
+    const stateFile = ${JSON.stringify(stateFile)};
+    const read = () => JSON.parse(readFileSync(stateFile, "utf8"));
+    const write = (s) => writeFileSync(stateFile, JSON.stringify(s));
+    const provider = {
+      name: "daemonfake",
+      maxExecMs: 60000,
+      async create() { return "vm-1"; },
+      async lookup({ id, name }) { return { id: id ?? name ?? "vm-persist", state: "running" }; },
+      async wake() {},
+      async exec() { return { code: 0, stdout: "", stderr: "", timedOut: false }; },
+      async write() {},
+      async read() { return new Uint8Array(); },
+      async list() {
+        const s = read();
+        s.listCalls += 1;
+        write(s);
+        return [
+          { id: "vm-exp", state: "running", labels: { agenthaul: "check" }, expiresAt: "2020-01-01T00:00:00.000Z" },
+          { id: "vm-persist", state: "running", labels: { agenthaul: "check" }, expiresAt: "2020-01-01T00:00:00.000Z" },
+        ];
+      },
+      async destroy(id) {
+        const s = read();
+        s.destroyed.push(id);
+        write(s);
+      },
+    };
+    export default {
+      check: { machine: { provider, persistent: { id: "vm-persist" } }, steps: { ok: "true" } },
+    };`,
+  });
+
+  const env = {
+    ...process.env,
+    HOME: home,
+    AGENTHAUL_USAGE_LEDGER: join(home, "agenthaul.db"),
+    AGENTHAUL_MCP_TOKEN: token,
+    AGENTHAUL_REAP_DISCOVER: "0",
+  };
+  expect(spawnSync(process.execPath, [cli, "mcp", "trust"], { cwd: repo, env }).status).toBe(0);
+  const httpModule = fileURLToPath(new URL("../src/mcp/http.ts", import.meta.url));
+  const script = `
+    import { readFileSync } from "node:fs";
+    import { listen } from ${JSON.stringify(httpModule)};
+    const stateFile = ${JSON.stringify(stateFile)};
+    const read = () => JSON.parse(readFileSync(stateFile, "utf8"));
+
+    const disabled = await listen({ port: 0, token: ${JSON.stringify(token)}, projects: [${JSON.stringify(`p=${repo}`)}], maxPhones: 1, reapIntervalMs: 0 });
+    await Bun.sleep(40);
+    await disabled.close();
+    const afterDisabled = read();
+
+    const enabled = await listen({ port: 0, token: ${JSON.stringify(token)}, projects: [${JSON.stringify(`p=${repo}`)}], maxPhones: 1, reapIntervalMs: 50 });
+    for (let i = 0; i < 40 && read().destroyed.length === 0; i++) await Bun.sleep(20);
+    await enabled.close();
+    const afterClose = read();
+    await Bun.sleep(80);
+    const afterWait = read();
+    console.log(JSON.stringify({ afterDisabled, afterClose, afterWait }));
+  `;
+  const run = spawnSync(process.execPath, ["-e", script], { env, encoding: "utf8" });
+  expect(run.status).toBe(0);
+  const parsed = JSON.parse(run.stdout.trim()) as {
+    afterDisabled: { listCalls: number; destroyed: string[] };
+    afterClose: { listCalls: number; destroyed: string[] };
+    afterWait: { listCalls: number; destroyed: string[] };
+  };
+  expect(parsed.afterDisabled.listCalls).toBe(0);
+  expect(parsed.afterClose.destroyed).toEqual(["vm-exp"]);
+  expect(parsed.afterWait.listCalls).toBe(parsed.afterClose.listCalls);
 }, 15000);

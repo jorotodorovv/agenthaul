@@ -13,6 +13,8 @@ import {
   formatUsageReport,
   formatUsageTable,
   listActiveSessions,
+  listReapableSessions,
+  markActiveSessionNeedsReap,
   parseMonth,
   readUsageLedger,
   recordUsageSession,
@@ -865,4 +867,88 @@ test("a shared ledger isolates checkouts even when provider and VM identifiers c
     if (original === undefined) delete process.env.AGENTHAUL_INVENTORY_ROOT;
     else process.env.AGENTHAUL_INVENTORY_ROOT = original;
   }
+});
+
+describe("markActiveSessionNeedsReap and listReapableSessions", () => {
+  test("updates existing marker, creates minimal marker when absent, redacts secrets, and works for JSONL and SQLite", () => {
+    for (const filename of ["usage.jsonl", "agenthaul.db"]) {
+      const ledgerPath = join(tempDir(), filename);
+      const nowMs = Date.parse("2026-12-10T12:00:00.000Z");
+
+      // Existing unexpired session -> updated with needsReap while preserving original metadata.
+      registerActiveSession({
+        sessionId: "existing-1",
+        provider: "freestyle",
+        machineId: "vm-existing",
+        purpose: "check",
+        mode: "ephemeral",
+        startedAt: "2026-12-10T11:50:00.000Z",
+        lifetimeMinutes: 60,
+        expiresAt: "2026-12-10T12:50:00.000Z",
+        ledgerPath,
+      });
+      markActiveSessionNeedsReap(
+        "freestyle",
+        "vm-existing",
+        "HTTP 500 Authorization: Bearer secret-tok-123 api_key=abc123 ghp_1234567890abcdef",
+        ledgerPath,
+      );
+
+      // Absent session -> creates minimal marker with needsReap: true.
+      markActiveSessionNeedsReap("modal", "sb-orphan", "https://u:p4ss@api.modal.com failed\nline2", ledgerPath);
+
+      // Healthy unexpired session -> must NOT appear in listReapableSessions.
+      registerActiveSession({
+        sessionId: "healthy-1",
+        provider: "instabox",
+        machineId: "m-healthy",
+        purpose: "run",
+        mode: "ephemeral",
+        startedAt: "2026-12-10T11:55:00.000Z",
+        expiresAt: "2026-12-10T12:55:00.000Z",
+        ledgerPath,
+      });
+
+      // Expired session -> MUST appear in listReapableSessions.
+      registerActiveSession({
+        sessionId: "expired-1",
+        provider: "codespaces",
+        machineId: "cs-old",
+        purpose: "check",
+        mode: "ephemeral",
+        startedAt: "2026-12-10T10:00:00.000Z",
+        expiresAt: "2026-12-10T11:00:00.000Z",
+        ledgerPath,
+      });
+
+      const all = listActiveSessions(ledgerPath);
+      const existing = all.find((s) => s.machineId === "vm-existing")!;
+      expect(existing).toMatchObject({
+        sessionId: "existing-1",
+        purpose: "check",
+        mode: "ephemeral",
+        startedAt: "2026-12-10T11:50:00.000Z",
+        lifetimeMinutes: 60,
+        expiresAt: "2026-12-10T12:50:00.000Z",
+        needsReap: true,
+      });
+      expect(existing.destroyFailedAt).toBeTruthy();
+      expect(existing.destroyError).not.toContain("secret-tok-123");
+      expect(existing.destroyError).not.toContain("abc123");
+      expect(existing.destroyError).not.toContain("ghp_1234567890abcdef");
+
+      const orphan = all.find((s) => s.machineId === "sb-orphan")!;
+      expect(orphan).toMatchObject({ provider: "modal", machineId: "sb-orphan", mode: "ephemeral", needsReap: true });
+      expect(orphan.destroyError).not.toContain("p4ss");
+      expect(orphan.destroyError).not.toContain("\n");
+
+      const reapableIds = listReapableSessions(ledgerPath, nowMs).map((s) => s.machineId).sort();
+      expect(reapableIds).toEqual(["cs-old", "sb-orphan", "vm-existing"]);
+    }
+
+    // Unwritable ledger path never throws.
+    const blocker = join(tempDir(), "not-a-dir");
+    writeFileSync(blocker, "x");
+    expect(() => markActiveSessionNeedsReap("freestyle", "vm-x", "boom", join(blocker, "agenthaul.db"))).not.toThrow();
+  });
 });

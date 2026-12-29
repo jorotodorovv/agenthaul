@@ -83,6 +83,9 @@ const ActiveSessionSchema = z.object({
   startedAt: z.string().min(1),
   lifetimeMinutes: z.number().positive().optional(),
   expiresAt: z.string().min(1).optional(),
+  needsReap: z.boolean().optional(),
+  destroyFailedAt: z.string().min(1).optional(),
+  destroyError: z.string().min(1).optional(),
 });
 
 export type ActiveSession = z.infer<typeof ActiveSessionSchema>;
@@ -244,6 +247,25 @@ function sanitizeIdentifier(value: string, fallback: string): string {
   }
   const stripped = cleaned.trim().slice(0, 128);
   return stripped || fallback;
+}
+
+/**
+ * Redact credentials, tokens, and control characters from an error string before persisting it
+ * in a local active session marker.
+ */
+function sanitizeErrorReason(value: string): string {
+  let text = value
+    .replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/\s:@]+):[^/\s@]+@/g, "$1@")
+    .replace(/\b(Bearer|Basic)\s+[^\s"']+/gi, "$1 [redacted]")
+    .replace(/\b((?:api[_-]?key|token|secret|password|passwd|auth(?:orization)?|credential)\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi, "$1[redacted]")
+    .replace(/\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|AKIA[0-9A-Z]{16}|(?:sk|ak|as)-[A-Za-z0-9_-]{8,})\b/g, "[redacted]");
+  let cleaned = "";
+  for (const ch of text) {
+    const code = ch.charCodeAt(0);
+    cleaned += code < 0x20 || code === 0x7f ? " " : ch;
+  }
+  const collapsed = cleaned.replace(/\s+/g, " ").trim().slice(0, 256);
+  return collapsed || "destroy failed";
 }
 
 const timingSchema = z.object({
@@ -415,20 +437,136 @@ export function listActiveSessions(ledgerPath?: string, localInventory = false):
   return sessions;
 }
 
+/**
+ * Mark an active ephemeral session as needing urgent reaping after a failed `destroy()`, or create
+ * a minimal marker when none exists locally. Redacts credentials from `reason`. Never throws.
+ */
+export function markActiveSessionNeedsReap(provider: string, machineId: string, reason: string, ledgerPath?: string): void {
+  const resolved = resolveLedgerPath(ledgerPath);
+  if (!resolved) return;
+  const cleanProvider = sanitizeIdentifier(provider, "unknown");
+  const cleanMachineId = sanitizeIdentifier(machineId, "unknown");
+  const destroyFailedAt = new Date().toISOString();
+  const destroyError = sanitizeErrorReason(reason);
+  const buildUpdated = (existing?: ActiveSession): ActiveSession =>
+    existing
+      ? {
+          ...existing,
+          needsReap: true,
+          destroyFailedAt,
+          destroyError,
+        }
+      : {
+          version: 1,
+          sessionId: randomUUID(),
+          provider: cleanProvider,
+          machineId: cleanMachineId,
+          purpose: "ephemeral",
+          mode: "ephemeral",
+          startedAt: destroyFailedAt,
+          needsReap: true,
+          destroyFailedAt,
+          destroyError,
+        };
+  try {
+    if (isDatabase(resolved)) {
+      const db = openLedger(resolved);
+      const authority = inventoryAuthority();
+      db.transaction(() => {
+        const row = db.get<{ record: string }>(
+          "SELECT record FROM active_sessions WHERE authority=? AND provider=? AND machine=?",
+          authority,
+          cleanProvider,
+          cleanMachineId,
+        );
+        let existing: ActiveSession | undefined;
+        if (row) {
+          try {
+            const parsed = ActiveSessionSchema.safeParse(JSON.parse(row.record));
+            if (parsed.success) existing = parsed.data;
+          } catch {
+            // Replace malformed row with a minimal marker.
+          }
+        }
+        const payload = buildUpdated(existing);
+        db.run(
+          "INSERT OR REPLACE INTO active_sessions VALUES(?,?,?,?)",
+          authority,
+          cleanProvider,
+          cleanMachineId,
+          JSON.stringify(payload),
+        );
+      });
+      return;
+    }
+    const file = activeSessionFile(resolved, cleanProvider, cleanMachineId);
+    let existing: ActiveSession | undefined;
+    if (existsSync(file)) {
+      try {
+        const parsed = ActiveSessionSchema.safeParse(JSON.parse(readFileSync(file, "utf8")));
+        if (parsed.success) existing = parsed.data;
+      } catch {
+        // Replace malformed marker file with a minimal marker.
+      }
+    }
+    const payload = buildUpdated(existing);
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+    writeFileSync(file, `${JSON.stringify(payload)}\n`, { encoding: "utf8", mode: 0o600 });
+  } catch {
+    // Best-effort only: never mask a destroy failure with a local ledger write error.
+  }
+}
+
+/**
+ * List active sessions that are eligible for reaping right now: either marked `needsReap: true`
+ * after a failed destroy or past their expiry timestamp.
+ */
+export function listReapableSessions(ledgerPath?: string, nowMs: number = Date.now()): ActiveSession[] {
+  return listActiveSessions(ledgerPath).filter((session) => {
+    if (session.needsReap === true) return true;
+    const expiresMs = session.expiresAt ? Date.parse(session.expiresAt) : Number.NaN;
+    if (Number.isFinite(expiresMs)) return expiresMs <= nowMs;
+    if (session.lifetimeMinutes !== undefined && Number.isFinite(session.lifetimeMinutes) && session.lifetimeMinutes > 0) {
+      const startedMs = Date.parse(session.startedAt);
+      if (Number.isFinite(startedMs)) {
+        return startedMs + Math.round(session.lifetimeMinutes * 60_000) <= nowMs;
+      }
+    }
+    return false;
+  });
+}
+
 /** Read and remove an active session marker if one exists for `(provider, machineId)`. Best-effort. */
-export function consumeActiveSession(provider: string, machineId: string, ledgerPath?: string, expectedSession?: string): ActiveSession | undefined {
+export function consumeActiveSession(
+  provider: string,
+  machineId: string,
+  ledgerPath?: string,
+  expectedSession?: string,
+  anyAuthority = false,
+): ActiveSession | undefined {
   const resolved = resolveLedgerPath(ledgerPath);
   if (!resolved) return undefined;
   const cleanProvider = sanitizeIdentifier(provider, "unknown");
   const cleanMachineId = sanitizeIdentifier(machineId, "unknown");
   if (isDatabase(resolved)) {
     try {
-      const row = openLedger(resolved).get<{ record: string }>(
+      const db = openLedger(resolved);
+      const row = db.get<{ record: string }>(
         `DELETE FROM active_sessions WHERE authority=? AND provider=? AND machine=?
           AND (? IS NULL OR json_extract(record,'$.sessionId')=?) RETURNING record`,
         inventoryAuthority(), cleanProvider, cleanMachineId, expectedSession ?? null, expectedSession ?? null,
       );
-      return row && ActiveSessionSchema.parse(JSON.parse(row.record));
+      if (row) return ActiveSessionSchema.parse(JSON.parse(row.record));
+      if (anyAuthority) {
+        const fallback = db.get<{ record: string }>(
+          `DELETE FROM active_sessions WHERE provider=? AND machine=?
+            AND json_extract(record,'$.needsReap')=1
+            AND (? IS NULL OR json_extract(record,'$.sessionId')=?) RETURNING record`,
+          cleanProvider, cleanMachineId, expectedSession ?? null, expectedSession ?? null,
+        );
+        return fallback && ActiveSessionSchema.parse(JSON.parse(fallback.record));
+      }
+      return undefined;
     } catch { return undefined; }
   }
   const file = activeSessionFile(resolved, cleanProvider, cleanMachineId);

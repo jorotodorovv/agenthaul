@@ -305,6 +305,11 @@ describe("modal provider", () => {
     const defaulted = fakeModal();
     await defaulted.provider.create({ labels: {} });
     expect(defaulted.log).toContainEqual(["images.fromRegistry", "ubuntu:24.04"]);
+    const defaultParams = defaulted.log.find((entry) => entry[0] === "sandboxes.create")![3] as Record<string, unknown>;
+    expect(defaultParams.timeoutMs).toBe(60 * 60_000);
+    const defaultTags = defaultParams.tags as Record<string, string>;
+    expect(Number.isFinite(Date.parse(defaultTags[EXPIRES_AT_LABEL]!))).toBe(true);
+    expect(Date.parse(defaultTags[EXPIRES_AT_LABEL]!) - Date.parse(defaultTags[CREATED_AT_LABEL]!)).toBe(60 * 60_000);
   });
 
   test("create terminates and detaches the sandbox if readiness fails", async () => {

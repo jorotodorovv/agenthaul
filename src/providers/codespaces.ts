@@ -8,6 +8,7 @@ import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, posix } from "node:path";
 import { getProviderCapabilities } from "../capabilities.js";
+import { DEFAULT_EPHEMERAL_LIFETIME_MINUTES } from "../core/machine.js";
 import {
   ProviderError,
   type CreateInput,
@@ -513,12 +514,13 @@ export function codespaces(options: CodespacesOptions = {}): Provider {
 
     async create(input: CreateInput): Promise<string> {
       const repo = await resolveRepo();
-      const displayName = buildDisplayName(input.labels, input.lifetimeMinutes);
-      const rawIdle = options.idleTimeoutMinutes ?? DEFAULT_IDLE_TIMEOUT_MINUTES;
-      const effectiveIdle =
+      const lifetimeMinutes =
         input.lifetimeMinutes !== undefined && Number.isFinite(input.lifetimeMinutes) && input.lifetimeMinutes > 0
-          ? Math.min(rawIdle, Math.round(input.lifetimeMinutes))
-          : rawIdle;
+          ? input.lifetimeMinutes
+          : DEFAULT_EPHEMERAL_LIFETIME_MINUTES;
+      const displayName = buildDisplayName(input.labels, lifetimeMinutes);
+      const rawIdle = options.idleTimeoutMinutes ?? DEFAULT_IDLE_TIMEOUT_MINUTES;
+      const effectiveIdle = Math.min(rawIdle, Math.round(lifetimeMinutes));
       const idleMinutes = Math.min(MAX_IDLE_TIMEOUT_MINUTES, Math.max(MIN_IDLE_TIMEOUT_MINUTES, Math.round(effectiveIdle)));
       const retentionHours = options.retentionPeriodHours ?? DEFAULT_RETENTION_PERIOD_HOURS;
       const devcontainerPath = input.from ?? options.devcontainerPath;
