@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { readFileSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { z } from "zod";
 import { validateConfig, loadConfig, makeCtx, runCustomTool, type AgenthaulConfig, type Ctx } from "./config.js";
@@ -11,7 +11,8 @@ import { acquire } from "./core/machine.js";
 import { workspace, workspaceActions } from "./presets/workspace.js";
 import { checkProbeRequirements, probe } from "./core/probe.js";
 import { formatReapTable, reap } from "./core/reaper.js";
-import type { SyncOptions } from "./core/sync.js";
+import { assertNoSecretsInText } from "./core/secrets.js";
+import { isExcludedSecretPath, type SyncOptions } from "./core/sync.js";
 import { formatUsageReport, summarizeUsage, withUsageLedger, type UsageConfig } from "./core/usage.js";
 import { log } from "./core/log.js";
 import { initMcpConfig } from "./mcp/init.js";
@@ -184,6 +185,17 @@ function effectiveSync(config: AgenthaulConfig, args: Parsed): SyncOptions | und
     return { ...config.sync, secretScan: false };
   }
   return config.sync;
+}
+
+function effectivePublishSync(config: AgenthaulConfig, args: Parsed): SyncOptions | undefined {
+  const base =
+    config.publish?.secretScan !== undefined
+      ? { ...config.sync, secretScan: config.publish.secretScan }
+      : config.sync;
+  if (one(args, "skip-secret-scan") === "true") {
+    return { ...base, secretScan: false };
+  }
+  return base;
 }
 
 /**
@@ -1205,12 +1217,24 @@ export async function main(argv: readonly string[]): Promise<number> {
       const markdownFile = one(args, "markdown-file");
       const explicitTitle = one(args, "title");
       const sinkName = one(args, "sink") ?? "default";
+      const sync = effectivePublishSync(config, sub);
       const sink = config.sinks?.[sinkName] ?? (sinkName === "default" ? localSink({ dir: resolve(root, "agenthaul-published") }) : undefined);
       if (markdownFile !== undefined) {
         if (prNumber === undefined || positional.length) throw new Error("--markdown-file requires --pr and no files to upload.");
         if (!sink) throw new Error(`No sink named ${sinkName} in the config.`);
+        const resolvedMd = resolve(markdownFile);
+        let realMd: string | undefined;
+        try {
+          realMd = realpathSync(resolvedMd);
+        } catch {
+          // Let readFileSync report missing/unreadable files normally.
+        }
+        if (isExcludedSecretPath(resolvedMd, sync?.allow) || (realMd !== undefined && isExcludedSecretPath(realMd, sync?.allow))) {
+          throw new Error(`Refusing to publish excluded secret file: ${markdownFile}`);
+        }
         const body = readFileSync(markdownFile, "utf8");
         if (!body.trim()) throw new Error("The Markdown comment is empty.");
+        assertNoSecretsInText(markdownFile, body, sync);
         const type = /\.html?$/i.test(markdownFile) ? "embedded_html" : "generic";
         const result = await publishPrReport(sink, {
           pr: prNumber,
@@ -1224,7 +1248,13 @@ export async function main(argv: readonly string[]): Promise<number> {
       if (!sink) throw new Error(`No sink named ${sinkName} in the config.`);
       const items = need(positional.length ? positional : undefined, "files to publish").map(parseArtifactArg);
       const prefix = one(args, "prefix") ?? (prNumber !== undefined ? `pr-${prNumber}` : "uploads");
-      const published = await upload(sink, items, prefix, prNumber !== undefined ? { pr: prNumber } : undefined);
+      const published = await upload(
+        sink,
+        items,
+        prefix,
+        prNumber !== undefined ? { pr: prNumber } : undefined,
+        sync !== undefined ? { sync } : undefined,
+      );
       for (const p of published) process.stdout.write(`${p.url}\n`);
       if (one(args, "upload-only") === "true") return 0;
       const table = markdownTable(published, explicitTitle ?? "Screenshots");

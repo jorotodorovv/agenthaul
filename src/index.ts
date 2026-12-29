@@ -1,5 +1,5 @@
 export { defineConfig, defineTool, loadConfig, makeCtx, runCustomTool, validateConfig } from "./config.js";
-export type { AgenthaulConfig, CheckConfig, CustomToolConfig, IosConfig, PhoneConfig, RunConfig, Ctx } from "./config.js";
+export type { AgenthaulConfig, CheckConfig, CustomToolConfig, IosConfig, PhoneConfig, PublishConfig, RunConfig, Ctx } from "./config.js";
 export {
   PROVIDER_CAPABILITIES,
   RUNNER_CAPABILITIES,
@@ -129,11 +129,13 @@ export type {
   RecordUsageInput,
   SummarizeUsageOptions,
 } from "./core/usage.js";
-export { listFiles, tarball, DEFAULT_SECRET_PATTERNS, type SyncOptions } from "./core/sync.js";
+export { listFiles, tarball, DEFAULT_SECRET_PATTERNS, DEFAULT_ALLOWED, isExcludedSecretPath, type SyncOptions } from "./core/sync.js";
 export {
   scanContent,
   scanFiles,
   assertNoSecrets,
+  assertNoSecretsInFiles,
+  assertNoSecretsInText,
   formatSecretFindings,
   isSecretScanEnabled,
   resolveSecretScanOptions,
@@ -220,6 +222,7 @@ export {
   type S3Options,
 } from "./sinks/index.js";
 export {
+  collectPublishArtifacts,
   upload,
   markdownTable,
   commentOnPr,
@@ -228,7 +231,10 @@ export {
   jobSummary,
   parseArtifactArg,
   type Artifact,
+  type CollectPublishArtifactsOptions,
   type Published,
+  type PublishFileInput,
+  type UploadOptions,
   type CommentOnPrOptions,
   type PublishPrArtifactOptions,
 } from "./reporters/index.js";

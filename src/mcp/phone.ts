@@ -1,6 +1,6 @@
 import { mkdirSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { z } from "zod";
 import type { AgenthaulConfig, Ctx } from "../config.js";
 import { raceAbort, raceResource } from "../core/abort.js";
@@ -45,12 +45,22 @@ export class PhoneTools {
   readonly #activePhones = new Map<string, Phone>();
   readonly #pooledMachines = new Map<string, Machine>();
   readonly #phoneLocks = new Map<string, Promise<void>>();
+  readonly #tempDirs = new Set<string>();
   shuttingDown = false;
 
   constructor(private readonly maxPhones: number | undefined) {}
 
   activePhoneIds(): string[] {
     return [...this.#activePhones.keys()];
+  }
+
+  /** Session-owned temp directories created by `mkdtempSync` for phone artifacts in this MCP session. */
+  allowedTempDirs(): string[] {
+    return [...this.#tempDirs];
+  }
+
+  #trackTempDir(dir: string): void {
+    this.#tempDirs.add(dir);
   }
 
   drain() {
@@ -231,6 +241,9 @@ export class PhoneTools {
                   }
                 : {}),
             });
+            if (!args.out && summary.outDir) {
+              this.#trackTempDir(summary.outDir);
+            }
             if (summary.pooled && summary.machineId) {
               const created = seenMachines.get(summary.machineId);
               if (created) this.#pooledMachines.set(summary.machineId, created);
@@ -528,7 +541,15 @@ export class PhoneTools {
       interactiveSchema.extend({ steps: z.array(PhoneActStepSchema).min(1) }),
       async (args, call) => runInteractive(args, call, "shots", async phone => {
         call.progress.emit(`Running ${args.steps.length} step(s) on phone ${args.id}...`);
-        return phone.act(args.steps);
+        const shotSteps = args.steps.filter((step) => step.action === "shot");
+        const res = await phone.act(args.steps);
+        for (let i = 0; i < res.shots.length; i++) {
+          if (!shotSteps[i]?.path) {
+            const shot = res.shots[i];
+            if (shot) this.#trackTempDir(dirname(shot.path));
+          }
+        }
+        return res;
       }),
     );
     register(
@@ -538,6 +559,7 @@ export class PhoneTools {
       async (args, call) => runInteractive(args, call, "screenshots", async phone => {
         call.progress.emit(`Running Maestro flows${args.flow ? ` (${args.flow})` : ""} on phone ${args.id}...`);
         const outDir = args.out ? resolve(ctx.root, args.out) : mkdtempSync(join(tmpdir(), "agenthaul-phone-maestro-"));
+        if (!args.out) this.#trackTempDir(outDir);
         mkdirSync(outDir, { recursive: true });
         const maestro = await raceAbort(phone.maestro(args.flow, outDir), call.signal);
         const shots = maestro.files.map(path => ({ path, bytes: readFileSync(path) }));
@@ -614,6 +636,9 @@ export class PhoneTools {
             },
             ...job,
           });
+          if (!args.out && result.outDir) {
+            this.#trackTempDir(result.outDir);
+          }
           const allShots = result.legs.flatMap((leg) => leg.shots);
           const legs = result.legs.map(({ shots, ...leg }) => ({
             ...leg,

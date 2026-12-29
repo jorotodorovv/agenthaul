@@ -9,6 +9,7 @@ import { log } from "./core/log.js";
 import type { WorkspaceConfig } from "./presets/workspace.js";
 import type { MachineSpec } from "./core/machine.js";
 import type { BatchRunner } from "./core/runner.js";
+import type { SecretScanConfig } from "./core/secrets.js";
 import type { SyncOptions } from "./core/sync.js";
 import { phoneConfigSchema, type PhoneConfig } from "./phone/index.js";
 export type { PhoneConfig } from "./phone/index.js";
@@ -139,6 +140,13 @@ export async function runCustomTool(tool: CustomToolConfig, rawInput: unknown, c
   return tool.run(inputValue, ctx);
 }
 
+export interface PublishConfig {
+  /** Additional directories (relative to repo root, absolute, or `~/...`) permitted for MCP `agenthaul_publish`. */
+  allowOutsidePaths?: string[];
+  /** Secret scanning configuration for published files and PR markdown (`false` to disable). Overrides `sync.secretScan` when set. */
+  secretScan?: SecretScanConfig;
+}
+
 export interface AgenthaulConfig {
   workspace?: WorkspaceConfig;
   check?: CheckConfig;
@@ -149,6 +157,8 @@ export interface AgenthaulConfig {
   ios?: IosConfig;
   /** Where artifacts go. `default` is used when no sink is named. */
   sinks?: Record<string, Sink>;
+  /** Containment and secret-scan settings for `agenthaul_publish` / `agenthaul publish`. */
+  publish?: PublishConfig;
   /** Turborepo Remote Cache settings, automatically injected into `check` and `run` jobs. */
   cache?: TurboCacheConfig;
   /** Upload filter and pre-upload secret scan settings, on top of .gitignore and the built-in secret patterns. */
@@ -334,6 +344,12 @@ const AgenthaulConfigSchema = z.object({
     .refine((c) => Boolean(c.runner || (c.runners && Object.keys(c.runners).length > 0)), "ios config needs runner or runners")
     .optional(),
   sinks: z.record(z.string(), SinkShapeSchema).optional(),
+  publish: z
+    .object({
+      allowOutsidePaths: z.array(z.string().min(1)).optional(),
+      secretScan: SecretScanConfigSchema.optional(),
+    })
+    .optional(),
   cache: z
     .object({
       url: z

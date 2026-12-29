@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { PassThrough } from "node:stream";
@@ -1459,6 +1459,187 @@ describe("MCP new tools: agenthaul_phone_maestro, agenthaul_publish, agenthaul_u
       expect(oneStepBody.created).toBe(false);
       expect(publishedArtifacts).toHaveLength(2);
       expect(publishedArtifacts[1]!.body).toContain("Fixed layout");
+    } finally {
+      await client.close();
+    }
+  });
+
+  test("agenthaul_publish enforces workspace containment, blocks secret files and contents, and omits allowOutside from tool schema", async () => {
+    const base = tempDir("agenthaul-mcp-pub-sec-");
+    const root = join(base, "ws");
+    const outside = join(base, "outside");
+    const allowedOutside = join(base, "allowed-outside");
+    const pubDir = join(base, "sink-out");
+    for (const d of [root, outside, allowedOutside, pubDir]) mkdirSync(d, { recursive: true });
+
+    const synthAnthropic = ["sk", "ant", "api03", "9xK2mP7qR4tV8wZ1nB3cF5hJ6kL0mN2pQ4rS8tU"].join("-");
+    const synthGithub = ["ghp", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"].join("_");
+    const synthOpenSsh = ["-----BEGIN OPENSSH", "PRIVATE KEY-----"].join(" ");
+
+    const outsideSecret = join(outside, "id_ed25519");
+    const outsideClean = join(outside, "plain.png");
+    const allowedClean = join(allowedOutside, "ok.png");
+    const allowedSecretName = join(allowedOutside, ".env.local");
+    const allowedSecretContent = join(allowedOutside, "token.txt");
+    writeFileSync(outsideSecret, `${synthOpenSsh}\n`);
+    writeFileSync(outsideClean, FAKE_PNG);
+    writeFileSync(allowedClean, FAKE_PNG);
+    writeFileSync(allowedSecretName, "SECRET=1\n");
+    writeFileSync(allowedSecretContent, `gh=${synthGithub}\n`);
+    writeFileSync(join(root, ".env.local"), "SECRET=1\n");
+    writeFileSync(join(root, "id_ed25519"), `${synthOpenSsh}\n`);
+    writeFileSync(join(root, "leaked.txt"), `key=${synthAnthropic}\n`);
+    symlinkSync(outsideClean, join(root, "symlink-outside.png"));
+    symlinkSync(join(root, ".env.local"), join(root, "symlink-env.png"));
+
+    let ghCalls = 0;
+    const fakeGitHubFetch = (async (_input: Parameters<typeof fetch>[0], _init?: RequestInit) => {
+      ghCalls++;
+      return new Response(JSON.stringify({ html_url: "https://github.com/acme/app/pull/1#issuecomment-1" }), { status: 201 });
+    }) as typeof fetch;
+
+    const config: AgenthaulConfig = {
+      sinks: { default: localSink({ dir: pubDir }) },
+      publish: {
+        allowOutsidePaths: [allowedOutside],
+        secretScan: { gitleaks: "never" },
+      },
+    };
+
+    const tools = await listTools(createMcpServer(config, makeCtx(root), { handleSignals: false }));
+    const pubProps = tools.find((t) => t.name === "agenthaul_publish")?.inputSchema.properties ?? {};
+    expect(pubProps).not.toHaveProperty("allowOutside");
+    expect(pubProps).not.toHaveProperty("allowOutsidePaths");
+    expect(pubProps).not.toHaveProperty("skipSecretScan");
+
+    const client = startStdioClient(config, root, {
+      github: { repo: "acme/app", token: "gh-test", fetch: fakeGitHubFetch },
+    });
+    try {
+      const blockedCases: Array<{ label: string; args: Record<string, unknown>; expected: RegExp; secrets?: string[] }> = [
+        { label: "absolute outside secret", args: { files: [outsideSecret] }, expected: /outside workspace/, secrets: [synthOpenSsh] },
+        { label: "absolute outside clean", args: { files: [outsideClean] }, expected: /outside workspace/ },
+        { label: "traversal outside", args: { files: ["../outside/plain.png"] }, expected: /outside workspace/ },
+        { label: "symlink outside", args: { files: ["symlink-outside.png"] }, expected: /outside workspace/ },
+        { label: "symlink to .env.local", args: { files: ["symlink-env.png"] }, expected: /excluded secret file/ },
+        { label: ".env.local in workspace", args: { files: [".env.local"] }, expected: /excluded secret file/ },
+        { label: "id_ed25519 in workspace", args: { files: ["id_ed25519"] }, expected: /excluded secret file/, secrets: [synthOpenSsh] },
+        { label: "secret text file", args: { files: ["leaked.txt"] }, expected: /anthropic-api-key/, secrets: [synthAnthropic] },
+        {
+          label: "secret markdown",
+          args: { pr: 42, markdown: `Report with ${synthGithub}` },
+          expected: /github-token/,
+          secrets: [synthGithub],
+        },
+        { label: "secret file in allowOutsidePaths", args: { files: [allowedSecretName] }, expected: /excluded secret file/ },
+        {
+          label: "secret content in allowOutsidePaths",
+          args: { files: [allowedSecretContent] },
+          expected: /github-token/,
+          secrets: [synthGithub],
+        },
+      ];
+
+      let id = 1;
+      for (const tc of blockedCases) {
+        const reqId = id++;
+        client.send({ jsonrpc: "2.0", id: reqId, method: "tools/call", params: { name: "agenthaul_publish", arguments: tc.args } });
+        const res = (await client.waitResponse(reqId)).result as McpToolResult;
+        expect(res.isError, `expected ${tc.label} to fail`).toBe(true);
+        const text = (res.content[0] as { text: string }).text;
+        expect(text, `expected ${tc.label} error message`).toMatch(tc.expected);
+        for (const s of tc.secrets ?? []) {
+          expect(text, `${tc.label} must redact secret`).not.toContain(s);
+        }
+      }
+      expect(ghCalls).toBe(0);
+
+      // Configured allowOutsidePaths permits a clean file from that directory.
+      const okId = id++;
+      client.send({
+        jsonrpc: "2.0",
+        id: okId,
+        method: "tools/call",
+        params: { name: "agenthaul_publish", arguments: { files: [allowedClean] } },
+      });
+      const okRes = (await client.waitResponse(okId)).result as McpToolResult;
+      expect(okRes.isError).toBeUndefined();
+      const okBody = JSON.parse((okRes.content[0] as { text: string }).text) as { published: Array<{ url: string }> };
+      expect(existsSync(okBody.published[0]!.url)).toBe(true);
+    } finally {
+      await client.close();
+    }
+  });
+
+  test("agenthaul_publish allows session-owned temp outDir from phone tools but blocks arbitrary temp dirs", async () => {
+    const root = tempDir("agenthaul-mcp-phone-pub-");
+    const pubDir = tempDir("agenthaul-mcp-phone-pub-sink-");
+    const rogueTmp = tempDir("agenthaul-mcp-rogue-tmp-");
+    const attackerOut = tempDir("agenthaul-mcp-attacker-out-");
+    mkdirSync(join(root, ".maestro"), { recursive: true });
+    writeFileSync(join(root, ".maestro/smoke.yaml"), "appId: ${APP_ID}\n");
+    writeFileSync(join(rogueTmp, "rogue.png"), FAKE_PNG);
+
+    const fake = fakePhoneProvider({
+      maestroExitCode: 0,
+      maestroShots: ["01-home.png"],
+    });
+    const config: AgenthaulConfig = {
+      phone: { machine: { provider: fake.provider, from: "snap", lifetimeMinutes: 15 } },
+      sinks: { default: localSink({ dir: pubDir }) },
+    };
+
+    const client = startStdioClient(config, root);
+    try {
+      // 1. Run agenthaul_phone_maestro without `out` -> session creates a tracked temp dir.
+      client.send({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "agenthaul_phone_session", arguments: { action: "up" } } });
+      const up = JSON.parse(((await client.waitResponse(1)).result as McpToolResult & { content: [{ text: string }] }).content[0].text) as {
+        id: string;
+      };
+      client.send({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: { name: "agenthaul_phone_maestro", arguments: { id: up.id, flow: ".maestro/smoke.yaml", includeImages: false } },
+      });
+      const maestroRes = (await client.waitResponse(2)).result as McpToolResult;
+      expect(maestroRes.isError).toBeUndefined();
+      const maestroBody = JSON.parse((maestroRes.content[0] as { text: string }).text) as { outDir: string };
+
+      // 2. Run agenthaul_phone_verify without `out` -> also tracks session-owned temp dir.
+      client.send({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: { name: "agenthaul_phone_verify", arguments: { flow: ".maestro/smoke.yaml", includeImages: false } },
+      });
+      const verifyRes = (await client.waitResponse(3)).result as McpToolResult;
+      expect(verifyRes.isError).toBeUndefined();
+      const verifyBody = JSON.parse((verifyRes.content[0] as { text: string }).text) as { outDir: string };
+
+      // 3. Run agenthaul_phone_maestro with attacker-supplied `out` outside workspace -> must NOT be tracked!
+      client.send({
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tools/call",
+        params: {
+          name: "agenthaul_phone_maestro",
+          arguments: { id: up.id, flow: ".maestro/smoke.yaml", out: attackerOut, includeImages: false },
+        },
+      });
+      await client.waitResponse(4);
+
+      // Publishing both session-owned temp outDirs succeeds.
+      client.send({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "agenthaul_publish", arguments: { dir: maestroBody.outDir } } });
+      expect(((await client.waitResponse(5)).result as McpToolResult).isError).toBeUndefined();
+      client.send({ jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "agenthaul_publish", arguments: { dir: verifyBody.outDir } } });
+      expect(((await client.waitResponse(6)).result as McpToolResult).isError).toBeUndefined();
+
+      // Arbitrary /tmp dir and attacker-supplied `out` dir are still blocked.
+      client.send({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "agenthaul_publish", arguments: { files: [join(rogueTmp, "rogue.png")] } } });
+      expect(((await client.waitResponse(7)).result as McpToolResult).isError).toBe(true);
+      client.send({ jsonrpc: "2.0", id: 8, method: "tools/call", params: { name: "agenthaul_publish", arguments: { dir: attackerOut } } });
+      expect(((await client.waitResponse(8)).result as McpToolResult).isError).toBe(true);
     } finally {
       await client.close();
     }

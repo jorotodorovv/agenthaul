@@ -17,7 +17,7 @@ export const DEFAULT_SECRET_PATTERNS: readonly string[] = [
 ];
 
 /** Files a secret pattern would drop but that are meant to be shared. */
-const DEFAULT_ALLOWED: readonly string[] = [".env.example", ".env.sample", ".env.template"];
+export const DEFAULT_ALLOWED: readonly string[] = [".env.example", ".env.sample", ".env.template"];
 
 /** A tiny glob: `*` matches within a path segment, `**` across segments. Patterns without a slash match the basename. */
 export function globToRegExp(pattern: string): RegExp {
@@ -40,6 +40,26 @@ export function globToRegExp(pattern: string): RegExp {
 export function matches(path: string, patterns: readonly string[]): boolean {
   const base = path.slice(path.lastIndexOf("/") + 1);
   return patterns.some((p) => globToRegExp(p).test(p.includes("/") ? path : base));
+}
+
+/**
+ * Like `matches`, but normalizes backslashes and allows slash-containing patterns (e.g.
+ * `.claude/settings.local.json`) to match at a segment boundary in absolute paths.
+ */
+export function matchesPath(filePath: string, patterns: readonly string[]): boolean {
+  const normalized = filePath.replace(/\\/g, "/");
+  const base = normalized.slice(normalized.lastIndexOf("/") + 1);
+  return patterns.some((p) => {
+    const re = globToRegExp(p);
+    if (!p.includes("/")) return re.test(base);
+    return re.test(normalized) || new RegExp(`(?:^|/)${re.source.slice(1)}`).test(normalized);
+  });
+}
+
+/** Return true when `filePath` matches `DEFAULT_SECRET_PATTERNS` and is not allowed by `DEFAULT_ALLOWED` or `allow`. */
+export function isExcludedSecretPath(filePath: string, allow?: readonly string[]): boolean {
+  const keep = allow?.length ? [...DEFAULT_ALLOWED, ...allow] : DEFAULT_ALLOWED;
+  return matchesPath(filePath, DEFAULT_SECRET_PATTERNS) && !matchesPath(filePath, keep);
 }
 
 export interface SyncOptions {
