@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { join } from "node:path";
 import { validateConfig, validateConfigCapabilities } from "../src/index.js";
 import { queueDepthScript } from "../src/core/lease.js";
 import { acquire, AGENTHAUL_LABEL, CREATED_AT_LABEL, EXPIRES_AT_LABEL, type MachineSpec } from "../src/core/machine.js";
@@ -14,6 +15,9 @@ import {
 import { observer } from "../src/core/telemetry.js";
 import { resolveSdk } from "../src/resolve-sdk.js";
 import * as sdk from "../src/sdk.js";
+import { tempDir } from "./helpers.js";
+
+const testLedger = () => join(tempDir(), "usage.db");
 
 function makeProvider(
   name: string,
@@ -144,22 +148,27 @@ describe("provider fallback acquisition", () => {
 
     try {
       const machine = await acquire([primary, secondary, tertiary], "check", {
+        ledgerPath: testLedger(),
         onFallback: (event) => events.push(event),
       });
-      expect(machine.provider.name).toBe("tertiary");
-      expect(machine.id).toBe("tertiary-vm-9");
-      expect(machine.spec).toBe(tertiary);
-      expect(calls).toEqual(["primary", "secondary", "tertiary"]);
-      expect(events.map((e) => `${e.from.provider.name}->${e.to.provider.name}:${e.reason}`)).toEqual([
-        "primary->secondary:quota",
-        "secondary->tertiary:unavailable",
-      ]);
-      const stderr = stderrChunks.join("");
-      expect(stderr).toContain("Fallback from primary (quota); trying secondary");
-      expect(stderr).toContain("Fallback from secondary (unavailable); trying tertiary");
-      // Raw provider response text must not be copied into default stderr diagnostics.
-      expect(stderr).not.toContain("Monthly free quota exhausted");
-      expect(stderr).not.toContain("Control plane 503");
+      try {
+        expect(machine.provider.name).toBe("tertiary");
+        expect(machine.id).toBe("tertiary-vm-9");
+        expect(machine.spec).toBe(tertiary);
+        expect(calls).toEqual(["primary", "secondary", "tertiary"]);
+        expect(events.map((e) => `${e.from.provider.name}->${e.to.provider.name}:${e.reason}`)).toEqual([
+          "primary->secondary:quota",
+          "secondary->tertiary:unavailable",
+        ]);
+        const stderr = stderrChunks.join("");
+        expect(stderr).toContain("Fallback from primary (quota); trying secondary");
+        expect(stderr).toContain("Fallback from secondary (unavailable); trying tertiary");
+        // Raw provider response text must not be copied into default stderr diagnostics.
+        expect(stderr).not.toContain("Monthly free quota exhausted");
+        expect(stderr).not.toContain("Control plane 503");
+      } finally {
+        await machine.destroy();
+      }
     } finally {
       process.stderr.write = origWrite;
     }
@@ -185,7 +194,7 @@ describe("provider fallback acquisition", () => {
         }),
       };
 
-      await expect(acquire([primary, secondary], "check")).rejects.toThrow(`boom ${code}`);
+      await expect(acquire([primary, secondary], "check", { ledgerPath: testLedger() })).rejects.toThrow(`boom ${code}`);
       expect(secondaryCalled).toBe(false);
     }
 
@@ -212,16 +221,20 @@ describe("provider fallback acquisition", () => {
     };
 
     const machine = await acquire([primary, fallback], "check", {
+      ledgerPath: testLedger(),
       queueName: "machine",
       onFallback: (event) => events.push(event),
     });
-
-    expect(machine.provider.name).toBe("modal");
-    expect(machine.owned).toBe(true);
-    expect(machine.spec).toBe(fallback);
-    expect(events).toHaveLength(1);
-    expect(events[0]?.reason).toBe("queue_depth");
-    expect(events[0]?.queueDepth).toBe(3);
+    try {
+      expect(machine.provider.name).toBe("modal");
+      expect(machine.owned).toBe(true);
+      expect(machine.spec).toBe(fallback);
+      expect(events).toHaveLength(1);
+      expect(events[0]?.reason).toBe("queue_depth");
+      expect(events[0]?.queueDepth).toBe(3);
+    } finally {
+      await machine.destroy();
+    }
   });
 
   test("keeps persistent machine when queue depth is within maxQueueDepth or no fallback exists", async () => {
@@ -237,10 +250,15 @@ describe("provider fallback acquisition", () => {
       lifetimeMinutes: 20,
     };
 
-    const m1 = await acquire([primary, fallback], "check", { queueName: "machine" });
-    expect(m1.provider.name).toBe("instabox");
-    expect(m1.owned).toBe(false);
-    expect(m1.spec).toBe(primary);
+    const ledgerPath = testLedger();
+    const m1 = await acquire([primary, fallback], "check", { ledgerPath, queueName: "machine" });
+    try {
+      expect(m1.provider.name).toBe("instabox");
+      expect(m1.owned).toBe(false);
+      expect(m1.spec).toBe(primary);
+    } finally {
+      await m1.close();
+    }
 
     // Even if depth exceeds maxQueueDepth, the last candidate is kept rather than failing.
     const busyOnly: MachineSpec = {
@@ -250,8 +268,12 @@ describe("provider fallback acquisition", () => {
       persistent: { name: "shared-box" },
       maxQueueDepth: 0,
     };
-    const m2 = await acquire([busyOnly], "check", { queueName: "machine" });
-    expect(m2.provider.name).toBe("instabox");
+    const m2 = await acquire([busyOnly], "check", { ledgerPath, queueName: "machine" });
+    try {
+      expect(m2.provider.name).toBe("instabox");
+    } finally {
+      await m2.close();
+    }
   });
 
   test("queueDepthScript quotes the queue name safely", () => {
@@ -279,14 +301,20 @@ describe("provider fallback acquisition", () => {
       lifetimeMinutes: 20,
     };
 
+    const ledgerPath = testLedger();
     const machine = await acquire([primary, fallback], "check", {
+      ledgerPath,
       queueName: "machine",
       onFallback: (e) => events.push(e),
     });
-    expect(machine.provider.name).toBe("modal");
-    expect(machine.id).toBe("modal-fb-1");
-    expect(events).toHaveLength(1);
-    expect(events[0]?.reason).toBe("unavailable");
+    try {
+      expect(machine.provider.name).toBe("modal");
+      expect(machine.id).toBe("modal-fb-1");
+      expect(events).toHaveLength(1);
+      expect(events[0]?.reason).toBe("unavailable");
+    } finally {
+      await machine.destroy();
+    }
 
     // Non-eligible error from queueDepth fails fast without touching fallback.
     let fallbackCalled = false;
@@ -305,7 +333,7 @@ describe("provider fallback acquisition", () => {
         },
       }),
     };
-    await expect(acquire([badPrimary, untouchedFallback], "check", { queueName: "machine" })).rejects.toThrow(
+    await expect(acquire([badPrimary, untouchedFallback], "check", { ledgerPath, queueName: "machine" })).rejects.toThrow(
       "Could not inspect queue depth",
     );
     expect(fallbackCalled).toBe(false);
@@ -340,7 +368,7 @@ describe("provider fallback acquisition", () => {
           lease: () => {},
           sync: () => {},
         },
-        () => acquire([primary, failingSecondary], "check", { queueName: "machine" }),
+        () => acquire([primary, failingSecondary], "check", { ledgerPath: testLedger(), queueName: "machine" }),
       ),
     ).rejects.toThrow("bad config");
 
@@ -368,7 +396,7 @@ describe("provider fallback acquisition", () => {
       }),
     };
 
-    await expect(acquire([primary, secondary], "check", { signal: ac.signal })).rejects.toThrow("cancelled");
+    await expect(acquire([primary, secondary], "check", { ledgerPath: testLedger(), signal: ac.signal })).rejects.toThrow("cancelled");
     expect(secondaryCalled).toBe(false);
   });
 
@@ -396,11 +424,15 @@ describe("provider fallback acquisition", () => {
       }),
     };
 
-    const machine = await acquire([primary, fallback], "check", { queueName: "machine" });
-    expect(machine.provider.name).toBe("instabox");
-    expect(machine.woke).toBe(true);
-    expect(execCalled).toBe(false);
-    expect(fallbackCalled).toBe(false);
+    const machine = await acquire([primary, fallback], "check", { ledgerPath: testLedger(), queueName: "machine" });
+    try {
+      expect(machine.provider.name).toBe("instabox");
+      expect(machine.woke).toBe(true);
+      expect(execCalled).toBe(false);
+      expect(fallbackCalled).toBe(false);
+    } finally {
+      await machine.close();
+    }
   });
 });
 
@@ -533,7 +565,7 @@ describe("config validation, SDK resolution, and reap compatibility", () => {
 
     expect(specsFromConfig(config)).toHaveLength(2);
 
-    const result = await reap(config, { now });
+    const result = await reap(config, { now, ledgerPath: testLedger() });
     expect(destroyed).toEqual(["instabox:ib-expired-1", "codespaces:fb-expired-2"]);
     expect(result.machines.find((m) => m.id === "ib-persistent-1")?.persistent).toBe(true);
     expect(result.machines.find((m) => m.id === "fb-persistent-2")?.persistent).toBe(true);
@@ -590,7 +622,7 @@ describe("config validation, SDK resolution, and reap compatibility", () => {
           steps: { test: "bun test" },
         },
       },
-      { now },
+      { now, ledgerPath: testLedger() },
     );
 
     // fallbackPool's bare "build-box" listing must NOT suppress persistentPool.lookup({ name: "build-box" }),

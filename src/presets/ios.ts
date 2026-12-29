@@ -1,5 +1,5 @@
-import { randomUUID } from "node:crypto";
-import { consumeActiveSession, recordUsageSession, registerActiveSession } from "../core/usage.js";
+import { raceResource } from "../core/abort.js";
+import { reserveUsage, recordUsageSession, registerActiveSession } from "../core/usage.js";
 import { observer } from "../core/telemetry.js";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -220,39 +220,57 @@ async function runBatchWorkflow(
   const signals = [run?.signal, options.signal].filter((s): s is AbortSignal => s !== undefined);
   const effectiveSignal = signals.length === 0 ? undefined : signals.length === 1 ? signals[0] : AbortSignal.any(signals);
   effectiveSignal?.throwIfAborted();
-  run?.admit(runner.name);
   const started = Date.now();
   const outDir = resolve(options.out);
   mkdirSync(outDir, { recursive: true });
 
   const execute = async (ref: string) => {
     effectiveSignal?.throwIfAborted();
-    const triggeredAt = new Date();
-    const triggered = await runner.trigger({
-      ref,
-      workflow,
-      env,
-      ...(options.secretEnv && Object.keys(options.secretEnv).length ? { secretEnv: options.secretEnv } : {}),
-      ...(options.machine !== undefined ? { machine: options.machine } : {}),
-    });
-    const sessionId = randomUUID();
+    run?.admit(runner.name);
     const billingMultiplier = runner.billingMultiplier?.(options.machine);
-    registerActiveSession({
-      sessionId,
-      provider: runner.name,
-      machineId: triggered.id,
-      purpose: "ios",
-      mode: "ephemeral",
+    const estimate = {
+      provider: runner.name, purpose: "ios", estimatedMinutes: options.timeoutMinutes,
+      ...(billingMultiplier !== undefined ? { billingMultiplier } : {}),
+    };
+    const reservation = reserveUsage(estimate);
+    const { sessionId, ledgerPath } = reservation;
+    const triggeredAt = new Date();
+    const register = (machineId: string, late = false) => registerActiveSession({
+      ...estimate, sessionId, ledgerPath, machineId, mode: "ephemeral",
       startedAt: triggeredAt.toISOString(),
       lifetimeMinutes: options.timeoutMinutes,
       expiresAt: new Date(triggeredAt.getTime() + options.timeoutMinutes * 60_000).toISOString(),
-      ...(billingMultiplier !== undefined ? { billingMultiplier } : {}),
-    });
+    }, late ? undefined : reservation);
+    let triggered: Awaited<ReturnType<BatchRunner["trigger"]>>;
+    try {
+      triggered = await raceResource(runner.trigger({
+        ref, workflow, env,
+        ...(options.secretEnv && Object.keys(options.secretEnv).length ? { secretEnv: options.secretEnv } : {}),
+        ...(options.machine !== undefined ? { machine: options.machine } : {}),
+      }), effectiveSignal, async ({ id }) => {
+        // A late dispatch may still be billable until cancellation is confirmed.
+        try { register(id, true); } finally { await runner.cancel(id); }
+      });
+      try {
+        register(triggered.id);
+      } catch (error) {
+        await runner.cancel(triggered.id).catch(() => log(`Warning: could not cancel ${runner.name} run ${triggered.id}.`));
+        throw error;
+      }
+    } catch (error) {
+      reservation.release();
+      throw error;
+    }
     log(
       `Triggered ${runner.name} run ${triggered.id} on ${ref}${triggered.url ? ` (${triggered.url})` : ""}`,
     );
     options.onTriggered?.(runner.name, triggered.id);
     run?.machine(runner.name, triggered.id, false);
+    const finish = () => recordUsageSession({
+      sessionId, ledgerPath, provider: runner.name, machineId: triggered.id, mode: "ephemeral",
+      purpose: "ios", outcome: "destroyed", startedAt: triggeredAt,
+      ...(billingMultiplier !== undefined ? { billingMultiplier } : {}),
+    }, reservation);
     let final: RunStatus;
     try {
       final = await waitForRun(runner, triggered.id, {
@@ -261,33 +279,10 @@ async function runBatchWorkflow(
         ...(options.pollMs !== undefined ? { pollMs: options.pollMs } : {}),
       });
     } catch (error) {
-      if (error instanceof RunnerError && error.code === "not_found") {
-        consumeActiveSession(runner.name, triggered.id, undefined, sessionId);
-        recordUsageSession({
-          sessionId,
-          provider: runner.name,
-          machineId: triggered.id,
-          mode: "ephemeral",
-          purpose: "ios",
-          outcome: "destroyed",
-          startedAt: triggeredAt,
-          ...(billingMultiplier !== undefined ? { billingMultiplier } : {}),
-        });
-      }
+      if (error instanceof RunnerError && error.code === "not_found") finish();
       throw error;
     }
-
-    consumeActiveSession(runner.name, triggered.id, undefined, sessionId);
-    recordUsageSession({
-      sessionId,
-      provider: runner.name,
-      machineId: triggered.id,
-      mode: "ephemeral",
-      purpose: "ios",
-      outcome: "destroyed",
-      startedAt: triggeredAt,
-      ...(billingMultiplier !== undefined ? { billingMultiplier } : {}),
-    });
+    finish();
     const files: string[] = [];
     const usedNames = new Set<string>();
     const artifacts = await runner.artifacts(triggered.id).catch((err: unknown) => {

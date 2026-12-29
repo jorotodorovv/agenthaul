@@ -14,7 +14,7 @@ import {
   type RunnerArtifact,
   type TriggerInput,
 } from "../src/core/runner.js";
-import { listActiveSessions, readUsageLedger, summarizeUsage, withUsageLedger } from "../src/core/usage.js";
+import { listActiveSessions, openLedger, readUsageLedger, summarizeUsage, withUsageLedger, withUsagePolicy } from "../src/core/usage.js";
 import { iosCheck, iosExec, iosInit, iosRun, pickRunner } from "../src/presets/ios.js";
 import { gitRepo, tempDir } from "./helpers.js";
 
@@ -555,4 +555,59 @@ test("a cancellation request is retried and only the runner can confirm terminat
   expect(attempts).toBe(2);
   const stuck = fakeRunner({ async status(id) { return { id, status: "running" }; } });
   await expect(waitForRun(stuck, "ci-42", options)).rejects.toThrow("Cancellation unconfirmed for fake-ci run ci-42");
+});
+
+test("batch admission reserves multiplied minutes before dispatch and releases on failure or promotion", async () => {
+  const ledgerPath = join(tempDir(), "runner.db");
+  const db = openLedger(ledgerPath);
+  const ctx = makeCtx(gitRepo({ "README.md": "hello" }));
+  let calls = 0;
+  const runner = fakeRunner({
+    billingMultiplier: () => 10,
+    async trigger() {
+      calls++;
+      expect(db.all("SELECT estimated_minutes, multiplier FROM budget_reservations"))
+        .toEqual([{ estimated_minutes: 2, multiplier: 10 }]);
+      if (calls === 1) throw Error("dispatch failed");
+      return { id: "batch" };
+    },
+    async status(id) {
+      expect(db.all("SELECT id FROM budget_reservations")).toEqual([]);
+      expect(listActiveSessions()).toMatchObject([{ machineId: id, estimatedMinutes: 2, billingMultiplier: 10 }]);
+      return { id, status: "succeeded" };
+    },
+    async artifacts() { return []; },
+  });
+  await withUsagePolicy({
+    ledgerPath, budgets: { "fake-ci": { unit: "machineMinutes", limit: 20 } },
+  }, async () => {
+    const run = (timeoutMinutes: number) => iosRun({ runner }, ctx, { ref: "main", out: tempDir(), timeoutMinutes });
+    await expect(run(3)).rejects.toThrow("budget exhausted");
+    expect(calls).toBe(0);
+    await expect(run(2)).rejects.toThrow("dispatch failed");
+    expect(db.all("SELECT id FROM budget_reservations")).toEqual([]);
+    expect((await run(2)).ok).toBe(true);
+    expect(listActiveSessions()).toEqual([]);
+    expect(readUsageLedger().records).toHaveLength(1);
+  });
+});
+
+test("aborting a pending batch dispatch releases its reservation and cancels a late run", async () => {
+  const ledgerPath = join(tempDir(), "abort.db");
+  const db = openLedger(ledgerPath);
+  const ctx = makeCtx(gitRepo({ "README.md": "hello" }));
+  const controller = new AbortController();
+  const late = Promise.withResolvers<{ id: string }>();
+  const cancelled = Promise.withResolvers<string>();
+  const runner = fakeRunner({
+    async trigger() { controller.abort(Error("stop")); return late.promise; },
+    async cancel(id) { cancelled.resolve(id); },
+  });
+  await withUsageLedger(ledgerPath, async () => {
+    await expect(iosRun({ runner }, ctx, { ref: "main", out: tempDir(), signal: controller.signal })).rejects.toThrow("stop");
+    expect(db.all("SELECT id FROM budget_reservations")).toEqual([]);
+    late.resolve({ id: "late" });
+    expect(await cancelled.promise).toBe("late");
+    expect(listActiveSessions()).toMatchObject([{ machineId: "late" }]);
+  });
 });

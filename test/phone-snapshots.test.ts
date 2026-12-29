@@ -357,10 +357,17 @@ describe("Named, versioned emulator snapshot library", () => {
         expect(stagedSnapshots.size).toBe(stagedBefore);
         expect(removedIds.length).toBeGreaterThanOrEqual(1);
 
-        // Restore fails health check; quarantine write fails, yet VM is still destroyed and original health error is preserved.
-        failHealth = true;
+        // A read-only ledger prevents the reservation before any provider create.
         const destroyedBefore = destroyedIds.length;
-        await expect(restoreNamedSnapshot(phoneConfig, ctx, "ro-test@1")).rejects.toThrow(/health check/i);
+        await expect(restoreNamedSnapshot(phoneConfig, ctx, "ro-test@1")).rejects.toThrow(/readonly/i);
+        expect(destroyedIds).toHaveLength(destroyedBefore);
+
+        // Inject the failure after admission to exercise quarantine and cleanup as well.
+        db.exec("PRAGMA query_only = OFF");
+        failHealth = true;
+        await expect(restoreNamedSnapshot(phoneConfig, ctx, "ro-test@1", {
+          onMachine: () => db.exec("PRAGMA query_only = ON"),
+        })).rejects.toThrow(/health check/i);
         expect(destroyedIds.length).toBe(destroyedBefore + 1);
       } finally {
         db.exec("PRAGMA query_only = OFF");

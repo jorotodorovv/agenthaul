@@ -2543,3 +2543,54 @@ describe("MCP cancellation cleanup and async agenthaul_job", () => {
     });
   });
 });
+
+test("stdio applies the checkout policy to check jobs and honors warn mode", async () => {
+  for (const warn of [false, true]) {
+    const root = gitRepo({ "README.md": "hello" });
+    let creates = 0;
+    const provider = {
+      ...localProvider(tempDir()),
+      async create() { creates++; return "local"; },
+    };
+    const { responses } = await runStdioSession({
+      check: { machine: { provider }, steps: { ok: "true" } },
+      usage: {
+        ledgerPath: "local.db", ...(warn ? { enforce: "warn" } : {}),
+        budgets: { local: { unit: "machineMinutes", limit: 1 } },
+      },
+    }, root, [JSON.stringify({
+      jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "agenthaul_check", arguments: {} },
+    })]);
+    expect(creates).toBe(warn ? 1 : 0);
+    const result = responseById(responses, 1).result;
+    if (warn) expect(JSON.stringify(result)).toContain("ok");
+    else {
+      expect(result).toMatchObject({ isError: true });
+      expect(JSON.stringify(result)).toContain("Monthly budget exhausted for local.");
+    }
+  }
+});
+
+test("a detached stdio check holds its slot against run until cancellation", async () => {
+  const started = deferred();
+  const late = deferred<string>();
+  const root = gitRepo({ "README.md": "hello" });
+  const provider = {
+    ...localProvider(tempDir()),
+    async create() { started.resolve(); return late.promise; },
+  };
+  const client = startStdioClient({
+    check: { machine: { provider }, steps: { ok: "true" } },
+    usage: { ledgerPath: "jobs.db", maxConcurrent: 1 },
+  }, root);
+  try {
+    client.send({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "agenthaul_check", arguments: { async: true } } });
+    await client.waitResponse(1);
+    await started.promise;
+    client.send({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "agenthaul_run", arguments: { command: "true" } } });
+    expect(JSON.stringify(await client.waitResponse(2))).toContain("Concurrent check/run limit");
+  } finally {
+    late.resolve("local");
+    await client.close();
+  }
+});

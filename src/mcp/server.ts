@@ -22,7 +22,7 @@ import { isNotFound } from "../core/provider.js";
 import { reap } from "../core/reaper.js";
 import { assertNoSecretsInText } from "../core/secrets.js";
 import type { SyncOptions } from "../core/sync.js";
-import { summarizeUsage } from "../core/usage.js";
+import { projectUsagePolicy, summarizeUsage, withUsagePolicy, type UsageConfig } from "../core/usage.js";
 import { workspace, workspaceActions } from "../presets/workspace.js";
 import { runCheck } from "../presets/check.js";
 import { claimIdleForRetirement, releaseRetirementClaim, removePooledPhone } from "../phone/index.js";
@@ -170,6 +170,7 @@ export async function runStdio(server: Server, { input, output, handleSignals = 
 
 export class McpServer extends SdkServer {
   readonly #options: McpServerOptions;
+  readonly #usage: UsageConfig;
   readonly #syncWaitMs: number;
   readonly #phones: PhoneTools;
   // Foreground calls also own machines, but only detached jobs belong in the client-visible history.
@@ -180,6 +181,11 @@ export class McpServer extends SdkServer {
   constructor(config: AgenthaulConfig, ctx: Ctx, options: McpServerOptions = {}) {
     super({ name: "agenthaul", version: options.version ?? packageVersion() });
     this.#options = options;
+    // HTTP workers all use the daemon's ledger and policy. A checkout must not
+    // be able to weaken the shared limits or redirect its own accounting.
+    this.#usage = process.env.AGENTHAUL_RUN_SCOPE
+      ? { ...JSON.parse(process.env.AGENTHAUL_POLICY ?? "{}"), ledgerPath: process.env.AGENTHAUL_USAGE_LEDGER }
+      : projectUsagePolicy(config.usage, ctx.root);
     this.#phones = new PhoneTools(options.maxPhones);
     this.#syncWaitMs = options.syncWaitMs ?? DEFAULT_SYNC_WAIT_SECONDS * 1000;
     registerSkills(this);
@@ -305,10 +311,11 @@ export class McpServer extends SdkServer {
       signal.throwIfAborted();
       const progress = reportProgress(mcpReq, name, this.#options);
       try {
-        if (!supportsAsync) return await track(`job-${randomUUID()}`, name, signal, false, () => handler(args, { progress, signal }));
+        const invoke = (ctx: ToolCallContext) => withUsagePolicy(this.#usage, () => handler(args, ctx));
+        if (!supportsAsync) return await track(`job-${randomUUID()}`, name, signal, false, () => invoke({ progress, signal }));
         const { async, waitSeconds } = args as { async?: boolean; waitSeconds?: number };
         const waitMs = async ? 0 : waitSeconds === undefined ? this.#syncWaitMs : Math.round(waitSeconds * 1000);
-        const job = this.#createBackgroundJob(name, ctx => handler(args, ctx), progress);
+        const job = this.#createBackgroundJob(name, invoke, progress);
         const cancel = () => job.controller.abort(signal.reason);
         signal.addEventListener("abort", cancel, { once: true });
         try {
@@ -463,7 +470,7 @@ export class McpServer extends SdkServer {
         let remote: RemoteRun | undefined;
         try {
           const result = await iosRun(ios, ctx, {
-            ...args, ...syncOptions(),
+            ...args, ...syncOptions(), signal: job.signal,
             onTriggered(runner, id) {
               remote = { runner, id };
               job.onRemote?.(remote);
@@ -710,14 +717,14 @@ export class McpServer extends SdkServer {
           job: z.enum(probeJobs),
           require: z.array(z.string()).optional(),
         }),
-        async ({ job, require: requirements }, { progress }) => {
+        async ({ job, require: requirements }, { progress, signal }) => {
           const spec = machines[job];
           if (!spec) throw new Error(`No ${job} machine configured.`);
           const probeSpec = normalizeMachineSpecs(spec).map((s) =>
             isPersistent(s) ? s : { ...s, lifetimeMinutes: s.lifetimeMinutes ?? DEFAULT_PROBE_LIFETIME_MINUTES },
           );
           progress.emit(`Probing ${job} machine...`);
-          const machine = await acquire(probeSpec, "probe");
+          const machine = await acquire(probeSpec, "probe", { signal });
           let probeResult: McpToolResult = jsonText({ ok: false }, true);
           let destroyError: Error | undefined;
           try {
@@ -762,7 +769,7 @@ export class McpServer extends SdkServer {
         async (args) => {
           const { ledger = config.usage?.ledgerPath, ...filters } = args;
           if (process.env.AGENTHAUL_RUN_SCOPE) return jsonText(summarizeUsage({
-            ...filters, config: JSON.parse(process.env.AGENTHAUL_POLICY ?? "{}"), records: records(),
+            ...filters, config: this.#usage, records: records(),
           }));
           return jsonText(summarizeUsage({
             ...filters,

@@ -122,7 +122,11 @@ export async function runCheck(
   };
   try {
     machine = await raceResource(
-      acquire(machineSpecs, "check", { queueName: MACHINE_QUEUE, ...(signal !== undefined ? { signal } : {}) }),
+      acquire(machineSpecs, "check", {
+        queueName: MACHINE_QUEUE,
+        estimatedMinutes: timeoutMinutes,
+        ...(signal !== undefined ? { signal } : {}),
+      }),
       signal,
       (m) => (m.owned ? destroyEphemeral(m, "check abort") : m.close()),
     );

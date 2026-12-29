@@ -83,6 +83,22 @@ CREATE TABLE job_cleanups (
 CREATE INDEX job_cleanups_queue ON job_cleanups(queue, created_at);
 PRAGMA user_version=3;`;
 
+// Cost admission is independent of queued work and its retry/cleanup lifecycle.
+const budgetSchema = `
+CREATE TABLE budget_reservations (
+  id TEXT PRIMARY KEY,
+  provider TEXT NOT NULL,
+  purpose TEXT NOT NULL,
+  estimated_minutes REAL NOT NULL CHECK(estimated_minutes > 0),
+  multiplier REAL NOT NULL CHECK(multiplier > 0),
+  pid INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL
+);
+CREATE INDEX budget_reservations_expiry ON budget_reservations(expires_at);
+CREATE INDEX budget_reservations_provider ON budget_reservations(provider);
+PRAGMA user_version=4;`;
+
 export class Database {
   private readonly connection: Connection;
   private readonly statements = new Map<string, ReturnType<Connection["prepare"]>>();
@@ -103,10 +119,11 @@ export class Database {
           throw new Error("The selected file is not an Agenthaul database.");
         }
         const version = this.get<{ user_version: number }>("PRAGMA user_version")?.user_version;
-        if (version === 0) this.connection.exec(schema);
-        if (version === 0 || version === 1) this.connection.exec(scopeMarkers);
-        if (version === 0 || version === 1 || version === 2) this.connection.exec(jobStoreSchema);
-        else if (version !== 3) throw new Error("Unsupported Agenthaul database version.");
+        if (version === undefined || version < 0 || version > 4) throw new Error("Unsupported Agenthaul database version.");
+        if (version < 1) this.connection.exec(schema);
+        if (version < 2) this.connection.exec(scopeMarkers);
+        if (version < 3) this.connection.exec(jobStoreSchema);
+        if (version < 4) this.connection.exec(budgetSchema);
       });
       if (this.get<{ journal_mode: string }>("PRAGMA journal_mode")?.journal_mode !== "wal") {
         this.connection.exec("PRAGMA journal_mode=WAL;");

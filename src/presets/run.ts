@@ -46,7 +46,11 @@ export async function runRemote(spec: MachineSpecInput, ctx: Ctx, options: RunOp
   );
   const cacheEnv = resolveCacheEnv(options.cache, { env: ctx.env });
   const machine = await raceResource(
-    acquire(machineSpecs, "run", { queueName: MACHINE_QUEUE, ...(signal !== undefined ? { signal } : {}) }),
+    acquire(machineSpecs, "run", {
+      queueName: MACHINE_QUEUE,
+      estimatedMinutes: timeoutMinutes,
+      ...(signal !== undefined ? { signal } : {}),
+    }),
     signal,
     (m) => (m.owned ? destroyEphemeral(m, "run abort") : m.close()),
   );

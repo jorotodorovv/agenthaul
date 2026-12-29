@@ -98,7 +98,7 @@ export interface PhoneConfig {
 }
 
 export function phoneConfigSchema<M extends z.ZodType, H extends z.ZodType>(machine: M, hook: H) {
-  return z.object({
+  return z.strictObject({
     machine,
     typeEnvAllowlist: z.array(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/, "Expected an environment variable name")).optional(),
     avd: z.string().optional(),
@@ -108,9 +108,9 @@ export function phoneConfigSchema<M extends z.ZodType, H extends z.ZodType>(mach
     quickBootTimeoutSeconds: z.number().int().positive().optional(),
     quickBootMinThroughputMBps: z.union([z.number().positive(), z.literal(false)]).optional(),
     bootTimeoutSeconds: z.number().int().positive().optional(),
-    expoGo: z.object({ sdk: hook }).optional(),
+    expoGo: z.strictObject({ sdk: hook }).optional(),
     reuse: z
-      .object({
+      .strictObject({
         maxLifetimeMinutes: z.number().positive().optional(),
         idleTimeoutMinutes: z.number().positive().optional(),
         maxReuses: z.number().int().positive().optional(),
@@ -119,7 +119,7 @@ export function phoneConfigSchema<M extends z.ZodType, H extends z.ZodType>(mach
       .optional(),
     prepare: hook.optional(),
     maestro: z
-      .object({
+      .strictObject({
         dir: z.string().optional(),
         version: z.string().optional(),
         appId: z.string().optional(),
@@ -127,13 +127,13 @@ export function phoneConfigSchema<M extends z.ZodType, H extends z.ZodType>(mach
       })
       .optional(),
     snapshots: z
-      .object({
+      .strictObject({
         maxVersions: z.number().int().positive().optional(),
         validate: z.boolean().optional(),
       })
       .optional(),
     image: z
-      .object({
+      .strictObject({
         snapshot: z.string().min(1),
         label: hook,
         autoRebuild: z.boolean().optional(),
@@ -143,7 +143,7 @@ export function phoneConfigSchema<M extends z.ZodType, H extends z.ZodType>(mach
         validate: z.boolean().optional(),
         ramMb: z.number().int().min(1024).optional(),
         recovery: z
-          .object({
+          .strictObject({
             quarantineThreshold: z.number().int().positive().optional(),
             maxAutoRebuilds: z.number().int().positive().optional(),
             rebuildCooldownMinutes: z.number().positive().optional(),

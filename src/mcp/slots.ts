@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { type Database } from "../core/database.js";
-import { openLedger, type ProviderBudget } from "../core/usage.js";
+import { openLedger } from "../core/usage.js";
 import { trustedConfig } from "./workspace.js";
 
 interface Slot {
@@ -19,7 +19,7 @@ export function alive(pid: number) {
   }
 }
 
-export function startPool(db: Database, scope: string, budgets: Record<string, ProviderBudget>) {
+export function startPool(db: Database, scope: string) {
   const daemon = randomUUID();
   db.transaction(() => {
     for (const old of db.all<{ pid: number; id: string }>("SELECT pid,id FROM daemons")) {
@@ -29,9 +29,6 @@ export function startPool(db: Database, scope: string, budgets: Record<string, P
       id TEXT PRIMARY KEY, daemon TEXT REFERENCES daemons(id) ON DELETE CASCADE, root TEXT NOT NULL
     )`);
     db.run("INSERT INTO daemons VALUES(?,?,?)", daemon, process.pid, scope);
-    for (const [provider, budget] of Object.entries(budgets)) {
-      db.run("INSERT INTO budgets VALUES(?,?,?)", daemon, provider, JSON.stringify(budget));
-    }
   });
   return daemon;
 }
