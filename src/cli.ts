@@ -13,7 +13,10 @@ import { checkProbeRequirements, probe } from "./core/probe.js";
 import { formatReapTable, reapSpecs, specsFromConfig } from "./core/reaper.js";
 import { assertNoSecretsInText } from "./core/secrets.js";
 import { isExcludedSecretPath, type SyncOptions } from "./core/sync.js";
-import { formatUsageReport, listReapableSessions, summarizeUsage, withUsageLedger, type UsageConfig } from "./core/usage.js";
+import {
+  formatUsageReport, listReapableSessions, projectUsagePolicy, summarizeUsage,
+  withUsageLedger, withUsagePolicy, type UsageConfig,
+} from "./core/usage.js";
 import { log } from "./core/log.js";
 import { discoverKnownProviders, isReapDiscoveryEnabled } from "./providers/discover.js";
 import { initMcpConfig } from "./mcp/init.js";
@@ -105,7 +108,7 @@ Usage: agenthaul [--config <file>] <command> [args]
   tool <name> [--json <json>]      run a custom tool defined in agenthaul.config.*
   mcp [--max-phones <n>]           start the built-in stdio MCP server backed by agenthaul.config.*
   mcp install | status | uninstall  manage the user service
-  mcp serve|install [--dashboard] [--port <n>] [--global | --project <name=path>...] [--max-phones <n>] [--retention-days <n>] [--budgets <file>]
+  mcp serve|install [--dashboard] [--port <n>] [--global | --project <name=path>...] [--max-phones <n>] [--max-runs <n>] [--retention-days <n>] [--budgets <file>] [--budget-mode hard|warn]
                                    share trusted project workers over authenticated loopback HTTP
   mcp --global                     discover one trusted checkout using MCP roots or cwd
   mcp trust | mcp untrust          allow or revoke global and HTTP access for this checkout
@@ -130,7 +133,7 @@ const phoneFlow = ["snapshot", "arg", "pr", "sink", "title", "prefix", "fail-on"
 const iosJob = ["runner", "ref", "machine", "workflow", "out", "timeout"];
 const cacheNames = ["name", "bucket", "team"];
 const daemon = {
-  values: ["port", "project", "max-phones", "budgets", "retention-days"],
+  values: ["port", "project", "max-phones", "max-runs", "budgets", "budget-mode", "retention-days"],
   booleans: ["dashboard", "global"],
   config: false,
 } satisfies FlagSpec;
@@ -856,9 +859,7 @@ async function loadOptionalConfig(explicit?: string): Promise<{ config: Agenthau
 
 function resolveConfiguredLedger(config: AgenthaulConfig | undefined, root: string | undefined): string | undefined {
   if (process.env.AGENTHAUL_RUN_SCOPE) return process.env.AGENTHAUL_USAGE_LEDGER;
-  const raw = config?.usage?.ledgerPath;
-  if (!raw || !root) return undefined;
-  return raw === "~" || raw.startsWith("~/") ? raw : resolve(root, raw);
+  return root ? projectUsagePolicy(config?.usage, root).ledgerPath : undefined;
 }
 
 function isAutoReapEnabled(): boolean {
@@ -1067,9 +1068,15 @@ export async function main(argv: readonly string[]): Promise<number> {
     const port = one(args, "port") === "0" ? 0 : parsePositiveInt(one(args, "port") ?? "3100", "--port");
     if (port > 65535) throw new Error("Invalid --port. Expected 0 through 65535.");
     const file = one(args, "budgets");
-    const policy = file === undefined ? {} : validateConfig({
-      usage: { budgets: parseJson(readFileSync(file, "utf8"), z.unknown(), `--budgets file ${file}`) },
-    }, `--budgets file ${file}`).usage;
+    const maxRuns = one(args, "max-runs");
+    const source = file === undefined ? "daemon options" : `--budgets file ${file}`;
+    const policy = validateConfig({
+      usage: {
+        ...(file !== undefined && { budgets: parseJson(readFileSync(file, "utf8"), z.unknown(), source) }),
+        ...(maxRuns !== undefined && { maxConcurrent: parsePositiveInt(maxRuns, "--max-runs") }),
+        enforce: one(args, "budget-mode") ?? "hard",
+      },
+    }, source).usage;
     const options = {
       dashboard: one(args, "dashboard") === "true",
       port, global: one(args, "global") === "true", policy: policy ?? {},
@@ -1217,7 +1224,10 @@ export async function main(argv: readonly string[]): Promise<number> {
   const sub: Parsed = { ...args, positional };
   const configuredLedger = resolveConfiguredLedger(config, root);
 
-  return withUsageLedger(configuredLedger, async () => {
+  return withUsagePolicy({
+    ...(!process.env.AGENTHAUL_RUN_SCOPE && config.usage),
+    ...(configuredLedger ? { ledgerPath: configuredLedger } : {}),
+  }, async () => {
   switch (command) {
     case "cache":
       return cacheStatus(config, ctx, sub);
