@@ -15,7 +15,7 @@ import { probeCache, resolveCacheConfig, resolveCacheEnv } from "../core/cache.j
 import type { GitHubOptions } from "../core/github.js";
 import { errorMessage, parseJson } from "../core/json.js";
 import { log } from "../core/log.js";
-import { acquire, type Machine } from "../core/machine.js";
+import { acquire, DEFAULT_PROBE_LIFETIME_MINUTES, destroyEphemeral, isPersistent, type Machine } from "../core/machine.js";
 import { checkProbeRequirements, probe } from "../core/probe.js";
 import { isNotFound } from "../core/provider.js";
 import { reap } from "../core/reaper.js";
@@ -712,8 +712,13 @@ export class McpServer extends SdkServer {
         async ({ job, require: requirements }, { progress }) => {
           const spec = machines[job];
           if (!spec) throw new Error(`No ${job} machine configured.`);
+          const probeSpec = isPersistent(spec)
+            ? spec
+            : { ...spec, lifetimeMinutes: spec.lifetimeMinutes ?? DEFAULT_PROBE_LIFETIME_MINUTES };
           progress.emit(`Probing ${job} machine...`);
-          const machine = await acquire(spec, "probe");
+          const machine = await acquire(probeSpec, "probe");
+          let probeResult: McpToolResult = jsonText({ ok: false }, true);
+          let destroyError: Error | undefined;
           try {
             const caps = await probe(machine);
             const check = requirements?.length ? checkProbeRequirements(caps, requirements) : undefined;
@@ -723,13 +728,21 @@ export class McpServer extends SdkServer {
               ...caps,
               ...(check ? { requirements: check } : {}),
             };
-            if (check && !check.ok) {
-              return { content: [{ type: "text" as const, text: JSON.stringify(payload, null, 2) }], isError: true };
-            }
-            return jsonText(payload);
+            probeResult = check && !check.ok
+              ? { content: [{ type: "text" as const, text: JSON.stringify(payload, null, 2) }], isError: true }
+              : jsonText(payload);
           } finally {
-            await (machine.owned ? machine.destroy().catch(() => undefined) : machine.close());
+            if (machine.owned) {
+              const cleanup = await destroyEphemeral(machine, "probe");
+              if (!cleanup.ok) {
+                destroyError = cleanup.error instanceof Error ? cleanup.error : new Error(String(cleanup.error));
+              }
+            } else {
+              await machine.close();
+            }
           }
+          if (destroyError) throw destroyError;
+          return probeResult;
         },
       );
     }

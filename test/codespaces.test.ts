@@ -243,7 +243,8 @@ describe("codespaces provider", () => {
     expect(await provider.create({ labels: { agenthaul: "run" } })).toBe("cs-auto-1");
     const createCall = calls.find((c) => c.cmd === "gh" && c.args[1] === "create")!;
     expect(createCall.args[createCall.args.indexOf("--repo") + 1]).toBe("org/repo");
-    // Default idle timeout is 15m and retention is 0h
+    // Default lifetime (60m) is encoded in the display name; default idle timeout is 15m and retention is 0h.
+    expect(createCall.args[createCall.args.indexOf("--display-name") + 1]).toMatch(/^agenthaul-run-60m-[0-9a-f]{4}$/);
     expect(createCall.args[createCall.args.indexOf("--idle-timeout") + 1]).toBe("15m");
     expect(createCall.args[createCall.args.indexOf("--retention-period") + 1]).toBe("0h");
 

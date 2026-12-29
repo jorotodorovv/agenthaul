@@ -1,8 +1,11 @@
 import { describe, expect, test } from "bun:test";
+import { chmodSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { instabox, SseParser, stateOf as instaboxState } from "../src/providers/instabox.js";
 import { freestyle, stateOf as freestyleState, type FreestyleClient, type FreestyleVm, type FreestyleVmData } from "../src/providers/freestyle.js";
-import { parseClaimMeta } from "../src/providers/ssh.js";
+import { parseClaimMeta, ssh } from "../src/providers/ssh.js";
 import { isNotFound, ProviderError } from "../src/core/provider.js";
+import { tempDir } from "./helpers.js";
 
 interface Call {
   method: string;
@@ -691,5 +694,61 @@ describe("instabox schema & canary guards", () => {
     const err = await provider.lookup({ id: "m1" }).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(Error);
     expect((err as Error).message).not.toContain(canary);
+  });
+});
+
+describe("provider default lifetimes", () => {
+  test("freestyle always sets positive ttlSeconds (never null) when lifetimeMinutes is omitted", async () => {
+    const { provider, log } = fakeFreestyle();
+    await provider.create({ labels: { agenthaul: "check" } });
+    expect(log[0]).toEqual([
+      "create",
+      {
+        snapshotId: null,
+        ttlSeconds: 3600,
+        idleTimeoutSeconds: -1,
+        metadata: { agenthaul: "check" },
+        firewall: { rules: [{ action: "allow", source: {}, destination: { public: true } }] },
+      },
+    ]);
+  });
+
+  test("instabox always sets clamped deleteAfterSeconds when lifetimeMinutes is omitted or extreme", async () => {
+    const { provider, calls } = fakeInstabox({
+      "POST /v1/machines": () => json({ id: "op1", machineId: "m1", state: "succeeded" }),
+    });
+    await provider.create({ labels: { agenthaul: "run" } });
+    expect((calls[0]!.body as Record<string, unknown>).deleteAfterSeconds).toBe(3600);
+
+    await provider.create({ lifetimeMinutes: 0.1, labels: { agenthaul: "run" } });
+    expect((calls[1]!.body as Record<string, unknown>).deleteAfterSeconds).toBe(60);
+
+    await provider.create({ lifetimeMinutes: 10_000, labels: { agenthaul: "run" } });
+    expect((calls[2]!.body as Record<string, unknown>).deleteAfterSeconds).toBe(86_400);
+  });
+
+  test("ssh always writes expiresAt and default lifetimeMinutes into claim meta.json", async () => {
+    const binDir = tempDir("agenthaul-ssh-shim-");
+    const captureFile = join(binDir, "cmd.txt");
+    const shimPath = join(binDir, "ssh");
+    writeFileSync(
+      shimPath,
+      `#!/usr/bin/env bash\nprintf '%s' "\${@: -1}" > ${JSON.stringify(captureFile)}\nexit 0\n`,
+    );
+    chmodSync(shimPath, 0o755);
+    const prevPath = process.env.PATH;
+    process.env.PATH = `${binDir}:${prevPath ?? ""}`;
+    try {
+      const provider = ssh({ hosts: [{ host: "127.0.0.1", port: 2222, user: "root" }], hostKeyChecking: "no" });
+      await provider.create({ labels: { agenthaul: "run" } });
+      const remoteScript = readFileSync(captureFile, "utf8");
+      const match = /meta\.json/.test(remoteScript) ? remoteScript.match(/'(\{"token":[^']+\})'/) : null;
+      expect(match?.[1]).toBeTruthy();
+      const meta = JSON.parse(match![1]!) as { createdAt: string; expiresAt: string; lifetimeMinutes: number };
+      expect(meta.lifetimeMinutes).toBe(60);
+      expect(Date.parse(meta.expiresAt) - Date.parse(meta.createdAt)).toBe(60 * 60_000);
+    } finally {
+      process.env.PATH = prevPath;
+    }
   });
 });

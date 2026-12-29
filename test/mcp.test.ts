@@ -7,9 +7,9 @@ import { pathToFileURL } from "node:url";
 import { z } from "zod";
 import { main } from "../src/cli.js";
 import { defineConfig, defineTool, makeCtx, runCustomTool, validateConfig, type AgenthaulConfig } from "../src/config.js";
-import { AGENTHAUL_LABEL } from "../src/core/machine.js";
-import type { Provider } from "../src/core/provider.js";
-import { recordUsageSession } from "../src/core/usage.js";
+import { AGENTHAUL_LABEL, DEFAULT_PROBE_LIFETIME_MINUTES } from "../src/core/machine.js";
+import type { CreateInput, Provider } from "../src/core/provider.js";
+import { listActiveSessions, recordUsageSession, withUsageLedger } from "../src/core/usage.js";
 import { buildMcpEntry, initMcpConfig } from "../src/mcp/init.js";
 import {
   createMcpServer,
@@ -2434,5 +2434,72 @@ describe("MCP cancellation cleanup and async agenthaul_job", () => {
     const badCheck = await client.callTool({ name: "agenthaul_check", arguments: { waitSeconds: 240 } });
     expect(badCheck.isError).toBe(true);
     await client.close();
+  });
+
+  test("agenthaul_probe applies default lifetime, surfaces destroy failure, and preserves primary probe error", async () => {
+    const root = tempDir();
+    const ledgerPath = join(tempDir(), "mcp-probe.db");
+    const makeProbeProvider = (name: string, opts: { failExec?: boolean; failDestroy?: boolean }) => {
+      const created: CreateInput[] = [];
+      const provider: Provider = {
+        name,
+        maxExecMs: 300_000,
+        async create(input) {
+          created.push(input);
+          return `probe-${created.length}`;
+        },
+        async lookup({ id }) {
+          return { id: id ?? "probe-1", state: "running" };
+        },
+        async wake() {},
+        async exec() {
+          if (opts.failExec) throw new Error("probe exec failed");
+          return {
+            code: 0,
+            stdout: "user=u\nhome=/tmp\narch=x86_64\ncpus=2\nmem=1024\ndisk=10\nkvm=absent\nsudo=false\nsystemd=false\n",
+            stderr: "",
+            timedOut: false,
+          };
+        },
+        async write() {},
+        async read() {
+          return new Uint8Array();
+        },
+        async destroy() {
+          if (opts.failDestroy) throw new Error("probe destroy boom");
+        },
+      };
+      return { provider, created };
+    };
+
+    await withUsageLedger(ledgerPath, async () => {
+      // 1. Destroy failure after successful probe returns isError: true and marks needsReap.
+      const p1 = makeProbeProvider("probefake-1", { failDestroy: true });
+      const s1 = createMcpServer({ check: { machine: { provider: p1.provider }, steps: { ok: "true" } } }, makeCtx(root), { handleSignals: false });
+      const c1 = await connectMcp(s1);
+      try {
+        const res = await c1.callTool({ name: "agenthaul_probe", arguments: { job: "check" } });
+        expect(p1.created[0]?.lifetimeMinutes).toBe(DEFAULT_PROBE_LIFETIME_MINUTES);
+        expect(res.isError).toBe(true);
+        expect(JSON.stringify(res.content)).toContain("probe destroy boom");
+        expect(listActiveSessions(ledgerPath).find((s) => s.provider === "probefake-1" && s.machineId === "probe-1")?.needsReap).toBe(true);
+      } finally {
+        await c1.close();
+      }
+
+      // 2. When both probe and destroy fail, the primary probe error is preserved while marking needsReap.
+      const p2 = makeProbeProvider("probefake-2", { failExec: true, failDestroy: true });
+      const s2 = createMcpServer({ check: { machine: { provider: p2.provider }, steps: { ok: "true" } } }, makeCtx(root), { handleSignals: false });
+      const c2 = await connectMcp(s2);
+      try {
+        const res = await c2.callTool({ name: "agenthaul_probe", arguments: { job: "check" } });
+        expect(p2.created[0]?.lifetimeMinutes).toBe(DEFAULT_PROBE_LIFETIME_MINUTES);
+        expect(res.isError).toBe(true);
+        expect(JSON.stringify(res.content)).toContain("probe exec failed");
+        expect(listActiveSessions(ledgerPath).find((s) => s.provider === "probefake-2" && s.machineId === "probe-1")?.needsReap).toBe(true);
+      } finally {
+        await c2.close();
+      }
+    });
   });
 });

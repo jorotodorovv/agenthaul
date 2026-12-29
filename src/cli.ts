@@ -7,14 +7,15 @@ import { normalizeCacheUrl, probeCache, resolveCacheConfig, resolveCacheEnv, sca
 import { deployCloudflareCache, writeTokenToEnvLocal } from "./core/cache-deploy.js";
 import { localEnv } from "./core/env.js";
 import { errorMessage, parseJson } from "./core/json.js";
-import { acquire } from "./core/machine.js";
+import { acquire, DEFAULT_PROBE_LIFETIME_MINUTES, destroyEphemeral, isPersistent } from "./core/machine.js";
 import { workspace, workspaceActions } from "./presets/workspace.js";
 import { checkProbeRequirements, probe } from "./core/probe.js";
-import { formatReapTable, reap } from "./core/reaper.js";
+import { formatReapTable, reapSpecs, specsFromConfig } from "./core/reaper.js";
 import { assertNoSecretsInText } from "./core/secrets.js";
 import { isExcludedSecretPath, type SyncOptions } from "./core/sync.js";
-import { formatUsageReport, summarizeUsage, withUsageLedger, type UsageConfig } from "./core/usage.js";
+import { formatUsageReport, listReapableSessions, summarizeUsage, withUsageLedger, type UsageConfig } from "./core/usage.js";
 import { log } from "./core/log.js";
+import { discoverKnownProviders, isReapDiscoveryEnabled } from "./providers/discover.js";
 import { initMcpConfig } from "./mcp/init.js";
 import { setTrust } from "./mcp/workspace.js";
 import { runCheck } from "./presets/check.js";
@@ -759,6 +760,126 @@ async function loadOptionalConfig(explicit?: string): Promise<{ config: Agenthau
   }
 }
 
+function resolveConfiguredLedger(config: AgenthaulConfig | undefined, root: string | undefined): string | undefined {
+  if (process.env.AGENTHAUL_RUN_SCOPE) return process.env.AGENTHAUL_USAGE_LEDGER;
+  const raw = config?.usage?.ledgerPath;
+  if (!raw || !root) return undefined;
+  return raw === "~" || raw.startsWith("~/") ? raw : resolve(root, raw);
+}
+
+function isAutoReapEnabled(): boolean {
+  const raw = process.env.AGENTHAUL_AUTO_REAP?.trim().toLowerCase();
+  return raw !== "0" && raw !== "false" && raw !== "off" && raw !== "none";
+}
+
+async function autoReapIfNeeded(config: AgenthaulConfig, root: string, ledgerPath?: string): Promise<void> {
+  if (!isAutoReapEnabled()) return;
+  const reapable = listReapableSessions(ledgerPath);
+  if (reapable.length === 0) return;
+
+  const neededProviders = new Set(reapable.map((session) => session.provider));
+  const allSpecs = specsFromConfig(config);
+  const matchingSpecs = allSpecs.filter((spec) => neededProviders.has(spec.provider.name));
+  const protect = [
+    ...allSpecs.filter(isPersistent),
+    ...(config.workspace ? [config.workspace.machine] : []),
+  ];
+  const matchedNames = new Set(matchingSpecs.map((spec) => spec.provider.name));
+  const hasMissingProvider = [...neededProviders].some((name) => !matchedNames.has(name));
+  const extraProviders = hasMissingProvider && isReapDiscoveryEnabled()
+    ? (await discoverKnownProviders({
+        existingNames: matchedNames,
+        env: (name) => localEnv(name, root),
+        ...(ledgerPath !== undefined ? { ledgerPath } : {}),
+      })).filter((provider) => neededProviders.has(provider.name))
+    : [];
+  if (matchingSpecs.length === 0 && extraProviders.length === 0) return;
+
+  try {
+    const result = await reapSpecs(matchingSpecs, {
+      dryRun: false,
+      all: false,
+      ...(protect.length ? { protect } : {}),
+      ...(extraProviders.length ? { extraProviders } : {}),
+      ...(ledgerPath !== undefined ? { ledgerPath } : {}),
+    });
+    const poolOpts = ledgerPath !== undefined ? { ledgerPath } : {};
+    for (const m of result.deleted) removePooledPhone(m.id, poolOpts);
+    for (const s of result.prunedSessions) removePooledPhone(s.machineId, poolOpts);
+    if (result.deleted.length > 0) log(`Auto-reaped ${result.deleted.length} expired/failed machine(s).`);
+    for (const err of result.errors) log(`Auto-reap warning (${err.provider}${err.id ? ` ${err.id}` : ""}): ${err.message}`);
+  } catch (error) {
+    log(`Auto-reap warning: ${errorMessage(error)}`);
+  }
+}
+
+async function runReapCommand(args: Parsed): Promise<number> {
+  const loaded = await loadOptionalConfig(one(args, "config"));
+  const config = loaded?.config;
+  const root = loaded?.root;
+  const configuredLedger = resolveConfiguredLedger(config, root);
+  const dryRun = one(args, "dry-run") === "true" || one(args, "list") === "true";
+  const all = one(args, "all") === "true";
+  const asJson = one(args, "json") === "true";
+
+  return withUsageLedger(configuredLedger, async () => {
+    const specs = config ? specsFromConfig(config) : [];
+    const protect = [
+      ...specs.filter(isPersistent),
+      ...(config?.workspace ? [config.workspace.machine] : []),
+    ];
+    const extraProviders = isReapDiscoveryEnabled()
+      ? await discoverKnownProviders({
+          existingNames: new Set(specs.map((spec) => spec.provider.name)),
+          env: (name) => localEnv(name, root ?? process.cwd()),
+          ...(configuredLedger !== undefined ? { ledgerPath: configuredLedger } : {}),
+        })
+      : [];
+    const result = await reapSpecs(specs, {
+      dryRun,
+      all,
+      ...(protect.length ? { protect } : {}),
+      ...(extraProviders.length ? { extraProviders } : {}),
+      ...(configuredLedger !== undefined ? { ledgerPath: configuredLedger } : {}),
+    });
+    if (!dryRun) {
+      const poolOpts = configuredLedger !== undefined ? { ledgerPath: configuredLedger } : {};
+      for (const m of result.deleted) removePooledPhone(m.id, poolOpts);
+      for (const s of result.prunedSessions) removePooledPhone(s.machineId, poolOpts);
+    }
+    for (const name of result.unsupported) log(`Skipping ${name}: provider does not support listing machines.`);
+    for (const err of result.errors) log(`Reaper error (${err.provider}${err.id ? ` ${err.id}` : ""}): ${err.message}`);
+    if (asJson) {
+      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    } else if (dryRun) {
+      if (result.machines.length) process.stdout.write(`${formatReapTable(result.machines)}\n`);
+      const eligible = result.machines.filter((m) => m.eligible).length;
+      const expired = result.machines.filter((m) => m.expired).length;
+      log(
+        result.machines.length
+          ? `Found ${result.machines.length} agenthaul machine(s) (${expired} expired, ${eligible} eligible to reap).`
+          : "No agenthaul machines found.",
+      );
+      if (result.staleSessions.length) {
+        log(`Found ${result.staleSessions.length} stale local session marker(s) (run \`agenthaul reap\` to prune).`);
+      }
+    } else {
+      if (result.deleted.length) process.stdout.write(`${formatReapTable(result.deleted, { deleted: true })}\n`);
+      log(
+        result.deleted.length
+          ? `Reaped ${result.deleted.length} machine(s).`
+          : all
+            ? "No agenthaul machines to reap."
+            : "No expired agenthaul machines to reap.",
+      );
+      if (result.prunedSessions.length) {
+        log(`Pruned ${result.prunedSessions.length} stale local session marker(s).`);
+      }
+    }
+    return result.errors.length ? 1 : 0;
+  });
+}
+
 async function runUsageCommand(args: Parsed): Promise<number> {
   const loaded = await loadOptionalConfig(one(args, "config"));
   const rawLedger = one(args, "ledger");
@@ -956,6 +1077,9 @@ export async function main(argv: readonly string[]): Promise<number> {
   if (command === "usage") {
     return runUsageCommand(args);
   }
+  if (command === "reap") {
+    return runReapCommand(args);
+  }
   if (command === "init") {
     const providerOpt = one(args, "provider");
     const presetOpt = one(args, "preset");
@@ -1045,17 +1169,14 @@ export async function main(argv: readonly string[]): Promise<number> {
   );
   const ctx = makeCtx(root);
   const sub: Parsed = { ...args, positional };
-  const configuredLedger = process.env.AGENTHAUL_RUN_SCOPE ? process.env.AGENTHAUL_USAGE_LEDGER : config.usage?.ledgerPath
-    ? config.usage.ledgerPath === "~" || config.usage.ledgerPath.startsWith("~/")
-      ? config.usage.ledgerPath
-      : resolve(root, config.usage.ledgerPath)
-    : undefined;
+  const configuredLedger = resolveConfiguredLedger(config, root);
 
   return withUsageLedger(configuredLedger, async () => {
   switch (command) {
     case "cache":
       return cacheStatus(config, ctx, sub);
     case "check": {
+      await autoReapIfNeeded(config, root, configuredLedger);
       const sync = effectiveSync(config, sub);
       const r = await withCliSignal((signal) =>
         runCheck(need(config.check, "check config"), ctx, positional, {
@@ -1067,6 +1188,7 @@ export async function main(argv: readonly string[]): Promise<number> {
       return r.ok ? 0 : 1;
     }
     case "run": {
+      await autoReapIfNeeded(config, root, configuredLedger);
       const spec = config.run?.machine ?? need(config.check, "run or check config").machine;
       const env: Record<string, string> = {};
       for (const name of config.run?.forwardEnv ?? []) {
@@ -1100,9 +1222,17 @@ export async function main(argv: readonly string[]): Promise<number> {
     }
     case "probe": {
       const job = need(positional[0], "job (check, run or phone)");
-      const spec = job === "phone" ? config.phone?.machine : job === "run" ? (config.run?.machine ?? config.check?.machine) : config.check?.machine;
+      const baseSpec = need(
+        job === "phone" ? config.phone?.machine : job === "run" ? (config.run?.machine ?? config.check?.machine) : config.check?.machine,
+        `${job} machine in the config`,
+      );
+      const probeSpec = isPersistent(baseSpec)
+        ? baseSpec
+        : { ...baseSpec, lifetimeMinutes: baseSpec.lifetimeMinutes ?? DEFAULT_PROBE_LIFETIME_MINUTES };
       const requirements = args.flags.get("require") ?? [];
-      const machine = await acquire(need(spec, `${job} machine in the config`), "probe");
+      const machine = await acquire(probeSpec, "probe");
+      let exitCode = 0;
+      let destroyError: Error | undefined;
       try {
         const caps = await probe(machine);
         const check = requirements.length > 0 ? checkProbeRequirements(caps, requirements) : undefined;
@@ -1122,60 +1252,32 @@ export async function main(argv: readonly string[]): Promise<number> {
           for (const m of check.missing) {
             process.stderr.write(`probe: missing required capability "${m.requirement}": ${m.reason}\n`);
           }
-          return 1;
+          exitCode = 1;
         }
       } finally {
-        await (machine.owned ? machine.destroy() : machine.close());
-      }
-      return 0;
-    }
-    case "reap": {
-      const dryRun = one(args, "dry-run") === "true" || one(args, "list") === "true";
-      const all = one(args, "all") === "true";
-      const asJson = one(args, "json") === "true";
-      const result = await reap(config, {
-        dryRun,
-        all,
-        ...(configuredLedger !== undefined ? { ledgerPath: configuredLedger } : {}),
-      });
-      if (!dryRun) {
-        const poolOpts = configuredLedger !== undefined ? { ledgerPath: configuredLedger } : {};
-        for (const m of result.deleted) removePooledPhone(m.id, poolOpts);
-        for (const s of result.prunedSessions) removePooledPhone(s.machineId, poolOpts);
-      }
-      for (const name of result.unsupported) log(`Skipping ${name}: provider does not support listing machines.`);
-      for (const err of result.errors) log(`Reaper error (${err.provider}${err.id ? ` ${err.id}` : ""}): ${err.message}`);
-      if (asJson) {
-        process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
-      } else if (dryRun) {
-        if (result.machines.length) process.stdout.write(`${formatReapTable(result.machines)}\n`);
-        const eligible = result.machines.filter((m) => m.eligible).length;
-        const expired = result.machines.filter((m) => m.expired).length;
-        log(
-          result.machines.length
-            ? `Found ${result.machines.length} agenthaul machine(s) (${expired} expired, ${eligible} eligible to reap).`
-            : "No agenthaul machines found.",
-        );
-        if (result.staleSessions.length) {
-          log(`Found ${result.staleSessions.length} stale local session marker(s) (run \`agenthaul reap\` to prune).`);
-        }
-      } else {
-        if (result.deleted.length) process.stdout.write(`${formatReapTable(result.deleted, { deleted: true })}\n`);
-        log(
-          result.deleted.length
-            ? `Reaped ${result.deleted.length} machine(s).`
-            : all
-              ? "No agenthaul machines to reap."
-              : "No expired agenthaul machines to reap.",
-        );
-        if (result.prunedSessions.length) {
-          log(`Pruned ${result.prunedSessions.length} stale local session marker(s).`);
+        if (machine.owned) {
+          const cleanup = await destroyEphemeral(machine, "probe");
+          if (!cleanup.ok) {
+            destroyError = cleanup.error instanceof Error ? cleanup.error : new Error(String(cleanup.error));
+          }
+        } else {
+          await machine.close();
         }
       }
-      return result.errors.length ? 1 : 0;
+      if (destroyError) throw destroyError;
+      return exitCode;
     }
-    case "phone":
+    case "phone": {
+      const phoneSub = positional[0];
+      const shouldAutoReap =
+        phoneSub === "up" ||
+        (phoneSub === "verify" && !one(sub, "phone")) ||
+        phoneSub === "shard" ||
+        phoneSub === "image" ||
+        (phoneSub === "snapshot" && positional[1] === "restore");
+      if (shouldAutoReap) await autoReapIfNeeded(config, root, configuredLedger);
       return phone(config, ctx, sub, argv);
+    }
     case "ios":
       return ios(config, ctx, sub);
     case "mcp": {

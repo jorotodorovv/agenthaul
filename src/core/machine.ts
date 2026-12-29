@@ -1,16 +1,24 @@
 import { observer } from "../core/telemetry.js";
 import { randomUUID } from "node:crypto";
 import { raceAbort, sleepAbortable, throwIfAborted } from "./abort.js";
-import type { Provider } from "./provider.js";
+import { isNotFound, type Provider } from "./provider.js";
+import { errorMessage } from "./json.js";
 import { exportsFor, quote } from "./shell.js";
 import { log } from "./log.js";
 import { cleanupScript, killScript, LineSplitter, parsePoll, pollScript, startScript, type JobLeaseFence } from "./jobs.js";
 import {
   consumeActiveSession,
+  markActiveSessionNeedsReap,
   recordUsageSession,
   registerActiveSession,
   type UsageSessionMode,
 } from "./usage.js";
+
+/** Default hard lifetime applied to ephemeral machines when no explicit `lifetimeMinutes` is given. */
+export const DEFAULT_EPHEMERAL_LIFETIME_MINUTES = 60;
+
+/** Default hard lifetime applied to ephemeral probe machines when no explicit `lifetimeMinutes` is given. */
+export const DEFAULT_PROBE_LIFETIME_MINUTES = 15;
 
 /** Where a job's machine comes from. */
 export type MachineSpec = EphemeralSpec | PersistentSpec;
@@ -397,6 +405,33 @@ export function ephemeralLabels(
   return labels;
 }
 
+export type DestroyEphemeralResult = { ok: true } | { ok: false; error: unknown };
+
+/**
+ * Destroy an ephemeral machine cleanly. Treats `not_found` as success; on any other failure,
+ * marks the active session `needsReap: true` in the local ledger and logs a loud WARNING to stderr.
+ */
+export async function destroyEphemeral(
+  machine: Machine,
+  context?: string,
+  ledgerPath?: string,
+): Promise<DestroyEphemeralResult> {
+  try {
+    await machine.destroy();
+    return { ok: true };
+  } catch (error) {
+    if (isNotFound(error)) return { ok: true };
+    const message = errorMessage(error);
+    markActiveSessionNeedsReap(machine.provider.name, machine.id, message, ledgerPath);
+    const scope = context ? ` (${context})` : "";
+    log(
+      `WARNING: failed to destroy ephemeral ${machine.provider.name} machine ${machine.id}${scope}: ${message}. ` +
+        `Marked for reaping — run \`agenthaul reap\` to clean it up.`,
+    );
+    return { ok: false, error };
+  }
+}
+
 /** Get the machine a spec describes: boot a fresh one, or wake and attach to the persistent one. */
 export async function acquire(spec: MachineSpec, purpose: string, options: AcquireOptions = {}): Promise<Machine> {
   const { provider } = spec;
@@ -406,17 +441,21 @@ export async function acquire(spec: MachineSpec, purpose: string, options: Acqui
   const sessionId = randomUUID();
 
   if (!isPersistent(spec)) {
+    const lifetimeMinutes =
+      spec.lifetimeMinutes !== undefined && Number.isFinite(spec.lifetimeMinutes) && spec.lifetimeMinutes > 0
+        ? spec.lifetimeMinutes
+        : DEFAULT_EPHEMERAL_LIFETIME_MINUTES;
     const labels = ephemeralLabels(
       purpose,
       {
-        ...(spec.lifetimeMinutes !== undefined ? { lifetimeMinutes: spec.lifetimeMinutes } : {}),
+        lifetimeMinutes,
         ...(spec.labels !== undefined ? { labels: spec.labels } : {}),
       },
       startedAt,
     );
     const id = await provider.create({
       ...(spec.from !== undefined ? { from: spec.from } : {}),
-      ...(spec.lifetimeMinutes !== undefined ? { lifetimeMinutes: spec.lifetimeMinutes } : {}),
+      lifetimeMinutes,
       labels,
     });
     registerActiveSession({
@@ -426,7 +465,7 @@ export async function acquire(spec: MachineSpec, purpose: string, options: Acqui
       purpose,
       mode: "ephemeral",
       startedAt: startedAt.toISOString(),
-      ...(spec.lifetimeMinutes !== undefined ? { lifetimeMinutes: spec.lifetimeMinutes } : {}),
+      lifetimeMinutes,
       ...(labels[EXPIRES_AT_LABEL] ? { expiresAt: labels[EXPIRES_AT_LABEL] } : {}),
       ...(options.ledgerPath !== undefined ? { ledgerPath: options.ledgerPath } : {}),
     });

@@ -1,8 +1,12 @@
+import { loadConfigFile, type AgenthaulConfig } from "../config.js";
 import { isDatabase } from "../core/database.js";
+import { isPersistent, type MachineSpec, type PersistentSpec } from "../core/machine.js";
+import { reapSpecs, specsFromConfig, startPeriodicReap, type ReapResult } from "../core/reaper.js";
+import { discoverKnownProviders, isReapDiscoveryEnabled } from "../providers/discover.js";
 import { dashboardHost, loadDashboard } from "./dashboard.js";
 import { isAbsolute, resolve } from "node:path";
 import { records, totals } from "./history.js";
-import { listPooledPhones, projectIsolationKey } from "../phone/index.js";
+import { listPooledPhones, projectIsolationKey, removePooledPhone } from "../phone/index.js";
 import { phones, startPool } from "./slots.js";
 import {
   openLedger,
@@ -23,11 +27,24 @@ import { log } from "../core/log.js";
 import { gateway, worker } from "./gateway.js";
 import { trustedConfig } from "./workspace.js";
 
+const DEFAULT_REAP_INTERVAL_MS = 10 * 60_000;
+
+function resolveReapIntervalMs(explicit?: number): number {
+  if (explicit !== undefined) return explicit;
+  const raw = process.env.AGENTHAUL_REAP_INTERVAL_MS?.trim();
+  if (raw !== undefined && raw !== "") {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed >= 0) return parsed;
+  }
+  return DEFAULT_REAP_INTERVAL_MS;
+}
+
 export interface ServeOptions {
   global?: boolean;
   dashboard?: boolean;
   retentionDays?: number;
   policy?: UsageConfig;
+  reapIntervalMs?: number;
   port: number;
   token: string;
   projects: string[];
@@ -235,6 +252,52 @@ export async function listen(options: ServeOptions) {
       res.end();
     });
   });
+  const configCache = new Map<string, AgenthaulConfig>();
+  async function sweepDaemon(): Promise<ReapResult> {
+    if (closing) {
+      return { machines: [], deleted: [], staleSessions: [], prunedSessions: [], unsupported: [], errors: [], dryRun: false };
+    }
+    const specs: MachineSpec[] = [];
+    const protect: PersistentSpec[] = [];
+    const projectRoots = [...new Set([...roots, ...workers.keys()])];
+    for (const root of projectRoots) {
+      const project = trustedConfig(root);
+      if (!project) continue;
+      let loaded = configCache.get(project.file);
+      if (!loaded) {
+        try {
+          loaded = await loadConfigFile(project.file, project.root, { silent: true });
+          configCache.set(project.file, loaded);
+        } catch {
+          continue;
+        }
+      }
+      const projectSpecs = specsFromConfig(loaded);
+      specs.push(...projectSpecs);
+      for (const s of projectSpecs) {
+        if (isPersistent(s)) protect.push(s);
+      }
+      if (loaded.workspace) protect.push(loaded.workspace.machine);
+    }
+    const existingNames = new Set(specs.map((spec) => spec.provider.name));
+    const extraProviders = isReapDiscoveryEnabled()
+      ? await discoverKnownProviders({ existingNames, ledgerPath: ledger })
+      : [];
+    if (specs.length === 0 && extraProviders.length === 0) {
+      return { machines: [], deleted: [], staleSessions: [], prunedSessions: [], unsupported: [], errors: [], dryRun: false };
+    }
+    const result = await reapSpecs(specs, {
+      dryRun: false,
+      all: false,
+      ...(protect.length ? { protect } : {}),
+      ...(extraProviders.length ? { extraProviders } : {}),
+      ledgerPath: ledger,
+    });
+    for (const m of result.deleted) removePooledPhone(m.id, { ledgerPath: ledger });
+    for (const s of result.prunedSessions) removePooledPhone(s.machineId, { ledgerPath: ledger });
+    return result;
+  }
+
   try {
     server.listen(options.port, "127.0.0.1");
     await once(server, "listening");
@@ -243,11 +306,16 @@ export async function listen(options: ServeOptions) {
     db.run("DELETE FROM daemons WHERE id=?", slots);
     throw error;
   }
+  const reaper = startPeriodicReap(sweepDaemon, resolveReapIntervalMs(options.reapIntervalMs));
   const address = server.address();
-  if (!address || typeof address === "string") throw new Error("Missing HTTP address");
+  if (!address || typeof address === "string") {
+    reaper.stop();
+    throw new Error("Missing HTTP address");
+  }
   return {
     urls: [...routes.keys()].map((path) => `http://127.0.0.1:${address.port}${path}`),
     async close() {
+      reaper.stop();
       closing = true;
       dashboard?.close();
       server.close();

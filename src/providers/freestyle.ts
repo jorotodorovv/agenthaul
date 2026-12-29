@@ -6,6 +6,7 @@ import { z } from "zod";
 import { getProviderCapabilities } from "../capabilities.js";
 import { errorMessage } from "../core/json.js";
 import { log, sleep } from "../core/log.js";
+import { DEFAULT_EPHEMERAL_LIFETIME_MINUTES } from "../core/machine.js";
 import { ProviderError, type ExecResult, type ImageStore, type ListedMachine, type MachineInfo, type MachineState, type Provider } from "../core/provider.js";
 import { bash, quote } from "../core/shell.js";
 
@@ -263,12 +264,16 @@ export function freestyle(options: FreestyleOptions = {}): Provider & { images: 
     images,
 
     async create(input) {
+      const lifetimeMinutes =
+        input.lifetimeMinutes !== undefined && Number.isFinite(input.lifetimeMinutes) && input.lifetimeMinutes > 0
+          ? input.lifetimeMinutes
+          : DEFAULT_EPHEMERAL_LIFETIME_MINUTES;
       const created = await run(
         "VM create",
         () =>
           sdk().vms.create({
             snapshotId: input.from ?? options.snapshot ?? null,
-            ttlSeconds: input.lifetimeMinutes ? Math.round(input.lifetimeMinutes * 60) : null,
+            ttlSeconds: Math.max(1, Math.round(lifetimeMinutes * 60)),
             idleTimeoutSeconds: options.idleTimeoutMinutes ? Math.round(options.idleTimeoutMinutes * 60) : -1,
             metadata: Object.fromEntries(Object.entries(input.labels).map(([k, v]) => [k.slice(0, 63), v.slice(0, 63)])),
             firewall: { rules: [{ action: "allow", source: {}, destination: { public: true } }] },

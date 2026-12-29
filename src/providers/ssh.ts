@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import { join, posix } from "node:path";
 import { z } from "zod";
 import { getProviderCapabilities } from "../capabilities.js";
+import { DEFAULT_EPHEMERAL_LIFETIME_MINUTES } from "../core/machine.js";
 import { ProviderError, type ExecResult, type ListedMachine, type MachineInfo, type Provider } from "../core/provider.js";
 import { tryParseJson } from "../core/json.js";
 import { log } from "../core/log.js";
@@ -145,17 +146,19 @@ export function ssh(options: SshOptions): Provider {
 
     async create(input) {
       const token = randomUUID();
-      const createdAt = new Date().toISOString();
-      const expiresAt =
+      const nowMs = Date.now();
+      const lifetimeMinutes =
         input.lifetimeMinutes !== undefined && Number.isFinite(input.lifetimeMinutes) && input.lifetimeMinutes > 0
-          ? new Date(Date.now() + Math.round(input.lifetimeMinutes * 60_000)).toISOString()
-          : undefined;
+          ? input.lifetimeMinutes
+          : DEFAULT_EPHEMERAL_LIFETIME_MINUTES;
+      const createdAt = new Date(nowMs).toISOString();
+      const expiresAt = new Date(nowMs + Math.round(lifetimeMinutes * 60_000)).toISOString();
       const meta = JSON.stringify({
         token,
         labels: input.labels,
         createdAt,
-        ...(expiresAt ? { expiresAt } : {}),
-        ...(input.lifetimeMinutes !== undefined ? { lifetimeMinutes: input.lifetimeMinutes } : {}),
+        expiresAt,
+        lifetimeMinutes,
       });
       for (const [id, h] of hosts) {
         let r;

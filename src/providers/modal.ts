@@ -20,7 +20,7 @@ import {
   SandboxTimeoutError,
   TimeoutError,
 } from "modal";
-import { CREATED_AT_LABEL, EXPIRES_AT_LABEL } from "../core/machine.js";
+import { CREATED_AT_LABEL, DEFAULT_EPHEMERAL_LIFETIME_MINUTES, EXPIRES_AT_LABEL } from "../core/machine.js";
 import {
   ProviderError,
   type ExecResult,
@@ -381,10 +381,11 @@ export function modal(options: ModalOptions = {}): Provider {
         : undefined;
 
       const now = new Date();
-      const timeoutMs =
+      const lifetimeMinutes =
         input.lifetimeMinutes !== undefined && Number.isFinite(input.lifetimeMinutes) && input.lifetimeMinutes > 0
-          ? minutesToModalTimeoutMs(input.lifetimeMinutes)
-          : undefined;
+          ? input.lifetimeMinutes
+          : DEFAULT_EPHEMERAL_LIFETIME_MINUTES;
+      const timeoutMs = minutesToModalTimeoutMs(lifetimeMinutes);
       const idleTimeoutMs =
         options.idleTimeoutMinutes !== undefined && Number.isFinite(options.idleTimeoutMinutes) && options.idleTimeoutMinutes > 0
           ? minutesToModalTimeoutMs(options.idleTimeoutMinutes)
@@ -392,7 +393,7 @@ export function modal(options: ModalOptions = {}): Provider {
 
       const tags: Record<string, string> = { ...input.labels };
       if (!tags[CREATED_AT_LABEL]) tags[CREATED_AT_LABEL] = now.toISOString();
-      if (timeoutMs !== undefined && !tags[EXPIRES_AT_LABEL]) {
+      if (!tags[EXPIRES_AT_LABEL]) {
         tags[EXPIRES_AT_LABEL] = new Date(now.getTime() + timeoutMs).toISOString();
       }
 
@@ -401,7 +402,7 @@ export function modal(options: ModalOptions = {}): Provider {
           ...(options.cpu !== undefined ? { cpu: options.cpu } : {}),
           ...(options.memoryMiB !== undefined ? { memoryMiB: options.memoryMiB } : {}),
           ...(options.gpu !== undefined ? { gpu: options.gpu } : {}),
-          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+          timeoutMs,
           ...(idleTimeoutMs !== undefined ? { idleTimeoutMs } : {}),
           ...(volumes ? { volumes } : {}),
           ...(Object.keys(tags).length ? { tags } : {}),
