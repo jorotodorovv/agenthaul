@@ -64,6 +64,15 @@ export function raceAbort<T>(promise: Promise<T>, signal: AbortSignal | undefine
   });
 }
 
+/** Register an async disposal promise with the enclosing `withDisposalDrain` scope, if any. */
+export function trackDisposal(promise: Promise<unknown>): void {
+  const tracked = disposalScope.getStore();
+  if (tracked) {
+    tracked.add(promise);
+    void promise.finally(() => tracked.delete(promise));
+  }
+}
+
 /**
  * Race resource creation against `signal`. If `signal` aborts while `create` is still pending,
  * rejects immediately and disposes the resource once `create` resolves.
@@ -81,11 +90,7 @@ export async function raceResource<T>(
         (value) => dispose(value).catch(() => undefined),
         () => undefined,
       );
-      const tracked = disposalScope.getStore();
-      if (tracked) {
-        tracked.add(cleanup);
-        void cleanup.finally(() => tracked.delete(cleanup));
-      }
+      trackDisposal(cleanup);
     }
     throw error;
   }

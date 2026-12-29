@@ -20,7 +20,8 @@ import {
   SandboxTimeoutError,
   TimeoutError,
 } from "modal";
-import { CREATED_AT_LABEL, EXPIRES_AT_LABEL } from "../core/machine.js";
+import { log } from "../core/log.js";
+import { CREATE_ID_LABEL, CREATED_AT_LABEL, DEFAULT_EPHEMERAL_LIFETIME_MINUTES, EXPIRES_AT_LABEL } from "../core/machine.js";
 import {
   ProviderError,
   type ExecResult,
@@ -381,39 +382,88 @@ export function modal(options: ModalOptions = {}): Provider {
         : undefined;
 
       const now = new Date();
-      const timeoutMs =
+      const lifetimeMinutes =
         input.lifetimeMinutes !== undefined && Number.isFinite(input.lifetimeMinutes) && input.lifetimeMinutes > 0
-          ? minutesToModalTimeoutMs(input.lifetimeMinutes)
-          : undefined;
+          ? input.lifetimeMinutes
+          : DEFAULT_EPHEMERAL_LIFETIME_MINUTES;
+      const timeoutMs = minutesToModalTimeoutMs(lifetimeMinutes);
       const idleTimeoutMs =
         options.idleTimeoutMinutes !== undefined && Number.isFinite(options.idleTimeoutMinutes) && options.idleTimeoutMinutes > 0
           ? minutesToModalTimeoutMs(options.idleTimeoutMinutes)
           : undefined;
 
+      const createId = (input.idempotencyKey ?? input.labels[CREATE_ID_LABEL])?.trim();
       const tags: Record<string, string> = { ...input.labels };
+      if (createId) tags[CREATE_ID_LABEL] = createId;
       if (!tags[CREATED_AT_LABEL]) tags[CREATED_AT_LABEL] = now.toISOString();
-      if (timeoutMs !== undefined && !tags[EXPIRES_AT_LABEL]) {
+      if (!tags[EXPIRES_AT_LABEL]) {
         tags[EXPIRES_AT_LABEL] = new Date(now.getTime() + timeoutMs).toISOString();
       }
 
-      const sb = await call("sandbox create", () =>
-        sdk().sandboxes.create(app, image, {
-          ...(options.cpu !== undefined ? { cpu: options.cpu } : {}),
-          ...(options.memoryMiB !== undefined ? { memoryMiB: options.memoryMiB } : {}),
-          ...(options.gpu !== undefined ? { gpu: options.gpu } : {}),
-          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
-          ...(idleTimeoutMs !== undefined ? { idleTimeoutMs } : {}),
-          ...(volumes ? { volumes } : {}),
-          ...(Object.keys(tags).length ? { tags } : {}),
-        }),
-      );
+      let sb: ModalSandbox;
+      try {
+        sb = await call("sandbox create", () =>
+          sdk().sandboxes.create(app, image, {
+            ...(options.cpu !== undefined ? { cpu: options.cpu } : {}),
+            ...(options.memoryMiB !== undefined ? { memoryMiB: options.memoryMiB } : {}),
+            ...(options.gpu !== undefined ? { gpu: options.gpu } : {}),
+            timeoutMs,
+            ...(idleTimeoutMs !== undefined ? { idleTimeoutMs } : {}),
+            ...(volumes ? { volumes } : {}),
+            ...(Object.keys(tags).length ? { tags } : {}),
+          }),
+        );
+      } catch (error) {
+        if (createId && error instanceof ProviderError && (error.code === "timeout" || error.code === "unavailable")) {
+          let adopted: ModalSandbox | undefined;
+          try {
+            for await (const candidate of sdk().sandboxes.list({ appId: app.appId, tags: { [CREATE_ID_LABEL]: createId } })) {
+              let candidateTags: Record<string, string>;
+              try {
+                candidateTags = await candidate.getTags();
+              } catch (tagError) {
+                if (errorCode(tagError) === "not_found") continue;
+                throw tagError;
+              }
+              if (candidateTags[CREATE_ID_LABEL] === createId) {
+                adopted = candidate;
+                break;
+              }
+            }
+          } catch (listError) {
+            log(
+              `WARNING: Modal sandbox create failed (${errorMessage(error)}) and lookup for create_id=${createId} also failed: ${errorMessage(listError)}.`,
+            );
+          }
+          if (adopted) {
+            log(`Adopted existing Modal sandbox ${adopted.sandboxId} after ambiguous create failure (create_id=${createId}).`);
+            sb = adopted;
+          } else {
+            throw error;
+          }
+        } else {
+          throw error;
+        }
+      }
 
       const waitUntilReady = sb.waitUntilReady;
       if (waitUntilReady) {
         try {
           await call("sandbox ready", () => waitUntilReady.call(sb));
         } catch (error) {
-          await sb.terminate({ wait: true }).catch(() => undefined);
+          try {
+            await sb.terminate({ wait: true });
+          } catch (termError) {
+            const alreadyGone =
+              errorCode(termError) === "not_found" ||
+              (await sb.poll().catch(() => null)) !== null;
+            if (!alreadyGone) {
+              log(
+                `WARNING: failed to terminate Modal sandbox ${sb.sandboxId} after readiness failure: ${errorMessage(termError)}. ` +
+                  `Run \`agenthaul reap\` to clean it up.`,
+              );
+            }
+          }
           sb.detach?.();
           throw error;
         }

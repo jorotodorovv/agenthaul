@@ -1,7 +1,7 @@
 import { dashboardHost, loadDashboard } from "./dashboard.js";
 import { observer } from "../core/telemetry.js";
 import {
-  estimateUnits,
+  activeSessionToUsageRecord,
   openLedger,
   resolveLedgerPath,
   currentUtcMonth,
@@ -32,19 +32,9 @@ export function records(ledger?: string, provider?: string, since?: number) {
   const nowMs = Date.now();
   for (const active of listActiveSessions(ledger)) {
     if (provider && active.provider !== provider) continue;
-    const startedMs = Date.parse(active.startedAt);
-    const expiresMs = active.expiresAt ? Date.parse(active.expiresAt) : Number.NaN;
-    const cappedMs = Number.isFinite(expiresMs) ? Math.min(nowMs, expiresMs) : nowMs;
-    const endedMs = Number.isFinite(startedMs) ? Math.max(startedMs, cappedMs) : cappedMs;
-    if (since !== undefined && endedMs < since) continue;
-    const durationMs = Number.isFinite(startedMs) ? Math.max(0, endedMs - startedMs) : 0;
-    data.push({
-      ...active,
-      durationMs,
-      endedAt: new Date(endedMs).toISOString(),
-      outcome: "closed",
-      units: estimateUnits(active.provider, active.purpose, durationMs),
-    });
+    const record = activeSessionToUsageRecord(active, nowMs);
+    if (since !== undefined && Date.parse(record.endedAt) < since) continue;
+    data.push(record);
   }
   return data;
 }

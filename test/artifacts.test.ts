@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { main } from "../src/cli.js";
 import {
@@ -12,6 +12,7 @@ import {
 } from "../src/sinks/index.js";
 import { contentTypeOf, safePath, type Sink } from "../src/sinks/types.js";
 import {
+  collectPublishArtifacts,
   commentOnPr,
   markdownTable,
   parseArtifactArg,
@@ -19,8 +20,13 @@ import {
   publishPrReport,
   upload,
 } from "../src/reporters/index.js";
+import { SecretScanError } from "../src/core/secrets.js";
 import { repoFromRemote } from "../src/core/github.js";
 import { tempDir } from "./helpers.js";
+
+const SYNTHETIC_ANTHROPIC = ["sk", "ant", "api03", "9xK2mP7qR4tV8wZ1nB3cF5hJ6kL0mN2pQ4rS8tU"].join("-");
+const SYNTHETIC_GITHUB = ["ghp", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"].join("_");
+const SYNTHETIC_OPENSSH = ["-----BEGIN OPENSSH", "PRIVATE KEY-----"].join(" ");
 
 type Call = { url: string; method: string; body?: unknown; rawBytes?: Uint8Array; headers: Headers };
 
@@ -413,5 +419,195 @@ export default {
     expect(recorded.map((r) => r.op)).toEqual(["upload", "publish", "publish"]);
     expect(recorded[1]).toMatchObject({ op: "publish", name: "UI Review", body: { type: "generic" } });
     expect(recorded[2]).toMatchObject({ op: "publish", name: "Visual Diff", body: { type: "embedded_html" } });
+  });
+
+  test("collectPublishArtifacts enforces containment, rejects symlinks and secret paths, and honors allowlists", () => {
+    const base = tempDir("agenthaul-collect-");
+    const root = join(base, "ws");
+    const prefixSibling = join(base, "ws-evil");
+    const allowedOutside = join(base, "shared");
+    const allowedTemp = join(base, "session-tmp");
+    const otherTemp = join(base, "other-tmp");
+    for (const d of [root, prefixSibling, allowedOutside, allowedTemp, otherTemp, join(root, "shots"), join(root, ".claude")]) {
+      mkdirSync(d, { recursive: true });
+    }
+
+    writeFileSync(join(root, "shots/ok.png"), "png");
+    writeFileSync(join(root, ".env.local"), "SECRET=1\n");
+    writeFileSync(join(root, "id_ed25519"), "key\n");
+    writeFileSync(join(root, ".claude/settings.local.json"), "{}\n");
+    writeFileSync(join(root, "shots/server.pem"), "pem\n");
+    writeFileSync(join(prefixSibling, "evil.png"), "evil");
+    writeFileSync(join(allowedOutside, "ok.png"), "shared-png");
+    writeFileSync(join(allowedOutside, "id_rsa"), "secret-rsa");
+    writeFileSync(join(allowedTemp, "shot.png"), "temp-png");
+    writeFileSync(join(otherTemp, "shot.png"), "other-png");
+    symlinkSync(join(prefixSibling, "evil.png"), join(root, "escape-file.png"));
+    symlinkSync(prefixSibling, join(root, "escape-dir"));
+    symlinkSync(join(root, ".env.local"), join(root, "link-env.png"));
+
+    // Valid file inside workspace works.
+    expect(collectPublishArtifacts(root, ["shots/ok.png"], undefined, { enforceContainment: true })).toEqual([
+      { file: join(root, "shots/ok.png") },
+    ]);
+
+    // Absolute outside path, ../ traversal, prefix sibling, symlink file/dir outside all fail.
+    for (const bad of [
+      join(prefixSibling, "evil.png"),
+      "../ws-evil/evil.png",
+      "escape-file.png",
+      "escape-dir/evil.png",
+    ]) {
+      expect(() => collectPublishArtifacts(root, [bad], undefined, { enforceContainment: true })).toThrow(/outside workspace/);
+    }
+    expect(() => collectPublishArtifacts(root, undefined, "escape-dir", { enforceContainment: true })).toThrow(/outside workspace/);
+
+    // Secret files and symlinks to secret files are always rejected (even inside workspace or allowlisted dir).
+    for (const secretPath of [".env.local", "id_ed25519", ".claude/settings.local.json", "link-env.png"]) {
+      expect(() => collectPublishArtifacts(root, [secretPath], undefined, { enforceContainment: true })).toThrow(
+        /excluded secret file/,
+      );
+      expect(() => collectPublishArtifacts(root, [secretPath], undefined, { enforceContainment: false })).toThrow(
+        /excluded secret file/,
+      );
+    }
+    expect(() => collectPublishArtifacts(root, undefined, "shots", { enforceContainment: true })).toThrow(/excluded secret file/);
+
+    // allowOutsidePaths permits only configured dir (ignoring non-existent entries) while still blocking secret filenames.
+    const opts = {
+      enforceContainment: true,
+      allowOutsidePaths: [allowedOutside, join(base, "does-not-exist")],
+      allowedTempDirs: [allowedTemp],
+    };
+    expect(collectPublishArtifacts(root, [join(allowedOutside, "ok.png"), join(allowedTemp, "shot.png")], undefined, opts)).toEqual([
+      { file: join(allowedOutside, "ok.png") },
+      { file: join(allowedTemp, "shot.png") },
+    ]);
+    expect(() => collectPublishArtifacts(root, [join(allowedOutside, "id_rsa")], undefined, opts)).toThrow(/excluded secret file/);
+    expect(() => collectPublishArtifacts(root, [join(otherTemp, "shot.png")], undefined, opts)).toThrow(/outside workspace/);
+  });
+
+  test("upload rejects secret filenames, symlinks to secrets, and secret content before any sink.put call", async () => {
+    const dir = tempDir("agenthaul-upload-guard-");
+    const clean = join(dir, "clean.txt");
+    const envFile = join(dir, ".env.local");
+    const sshKey = join(dir, "id_ed25519");
+    const envLink = join(dir, "innocent.png");
+    const secretText = join(dir, "notes.txt");
+    writeFileSync(clean, "safe notes\n");
+    writeFileSync(envFile, "API_KEY=secret\n");
+    writeFileSync(sshKey, `${SYNTHETIC_OPENSSH}\n`);
+    symlinkSync(envFile, envLink);
+    writeFileSync(secretText, `token=${SYNTHETIC_ANTHROPIC}\n`);
+
+    const puts: string[] = [];
+    const sink: Sink = { name: "spy", put: async (p) => (puts.push(p), { url: `u/${p}` }) };
+
+    for (const bad of [envFile, sshKey, envLink]) {
+      await expect(upload(sink, [{ file: clean }, { file: bad }], "pr-1")).rejects.toThrow(/excluded secret file/);
+      expect(puts).toHaveLength(0);
+    }
+
+    let scanErr: unknown;
+    try {
+      await upload(sink, [{ file: clean }, { file: secretText }], "pr-1", undefined, { sync: { secretScan: { gitleaks: "never" } } });
+    } catch (e) {
+      scanErr = e;
+    }
+    expect(scanErr).toBeInstanceOf(SecretScanError);
+    expect((scanErr as Error).message).not.toContain(SYNTHETIC_ANTHROPIC);
+    expect(puts).toHaveLength(0);
+
+    // Explicitly disabling secretScan skips content scan (but still blocks secret filenames).
+    const ok = await upload(sink, [{ file: secretText }], "pr-1", undefined, { sync: { secretScan: false } });
+    expect(ok).toHaveLength(1);
+    expect(puts).toHaveLength(1);
+    await expect(upload(sink, [{ file: envFile }], "pr-1", undefined, { sync: { secretScan: false } })).rejects.toThrow(
+      /excluded secret file/,
+    );
+  });
+
+  test("CLI publish blocks secret files, secret contents, and secret --markdown-file while still allowing clean outside paths", async () => {
+    const dir = tempDir("agenthaul-cli-publish-sec-");
+    const repo = join(dir, "repo");
+    const outside = join(dir, "outside");
+    mkdirSync(repo, { recursive: true });
+    mkdirSync(outside, { recursive: true });
+
+    const cleanOutside = join(outside, "shot.png");
+    const secretContent = join(outside, "notes.txt");
+    const envFile = join(outside, ".env.local");
+    const envMdLink = join(outside, "report.md");
+    const secretMd = join(outside, "secret-report.md");
+    writeFileSync(cleanOutside, new Uint8Array([0x89, 0x50, 0x4e, 0x47]));
+    writeFileSync(secretContent, `gh=${SYNTHETIC_GITHUB}\n`);
+    writeFileSync(envFile, "SECRET=1\n");
+    symlinkSync(envFile, envMdLink);
+    writeFileSync(secretMd, `Here is my key: ${SYNTHETIC_ANTHROPIC}\n`);
+
+    const indexUrl = pathToFileURL(join(process.cwd(), "src/index.ts")).href;
+    const callsLog = join(dir, "calls.json");
+    const configPath = join(repo, "agenthaul.config.ts");
+    writeFileSync(
+      configPath,
+      `
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { githubPrArtifactSink } from ${JSON.stringify(indexUrl)};
+
+const logFile = ${JSON.stringify(callsLog)};
+const record = (op: string) => {
+  const prev = existsSync(logFile) ? JSON.parse(readFileSync(logFile, "utf8")) : [];
+  prev.push(op);
+  writeFileSync(logFile, JSON.stringify(prev));
+};
+
+const fakeFetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+  const req = input instanceof Request ? input : new Request(String(input), init);
+  if (req.method === "GET" && req.url.endsWith("/pulls/8")) {
+    return new Response(JSON.stringify({ head: { sha: "abc" }, base: { repo: { id: 1 } } }), { status: 200 });
+  }
+  if (req.method === "POST" && req.url.endsWith("/attachment-uploads")) {
+    return new Response(JSON.stringify({ upload_token: "g" }), { status: 201 });
+  }
+  if (req.method === "POST" && req.url.startsWith("https://uploads.github.com/")) {
+    record("upload");
+    return new Response(JSON.stringify({ url: "https://github.com/user-attachments/assets/ok-1" }), { status: 201 });
+  }
+  if (req.method === "PUT" && req.url.includes("/pulls/8/artifacts/")) {
+    record("publish");
+    return new Response(JSON.stringify({ number: 1, name: "Screenshots", type: "generic" }), { status: 201 });
+  }
+  return new Response("unexpected", { status: 500 });
+}) as typeof fetch;
+
+export default {
+  sinks: {
+    default: githubPrArtifactSink({ repo: "me/app", token: "t", fetch: fakeFetch }),
+  },
+  sync: { secretScan: { gitleaks: "never" } },
+};
+`,
+    );
+
+    expect(dirname(cleanOutside)).not.toBe(repo);
+    await expect(main(["--config", configPath, "publish", "--pr", "8", envFile])).rejects.toThrow(/excluded secret file/);
+    await expect(main(["--config", configPath, "publish", "--pr", "8", secretContent])).rejects.toThrow(SecretScanError);
+    await expect(main(["--config", configPath, "publish", "--pr", "8", "--markdown-file", envMdLink])).rejects.toThrow(
+      /excluded secret file/,
+    );
+    await expect(main(["--config", configPath, "publish", "--pr", "8", "--markdown-file", secretMd])).rejects.toThrow(
+      SecretScanError,
+    );
+    expect(() => readFileSync(callsLog, "utf8")).toThrow();
+
+    // Legitimate CLI upload of a clean file outside repo root still succeeds.
+    const origWrite = process.stdout.write.bind(process.stdout);
+    process.stdout.write = (() => true) as typeof process.stdout.write;
+    try {
+      expect(await main(["--config", configPath, "publish", "--pr", "8", "--upload-only", cleanOutside])).toBe(0);
+    } finally {
+      process.stdout.write = origWrite;
+    }
+    expect(JSON.parse(readFileSync(callsLog, "utf8"))).toEqual(["upload"]);
   });
 });

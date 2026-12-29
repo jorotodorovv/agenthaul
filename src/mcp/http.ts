@@ -1,8 +1,12 @@
+import { loadConfigFile, type AgenthaulConfig } from "../config.js";
 import { isDatabase } from "../core/database.js";
+import { isPersistent, type MachineSpec, type PersistentSpec } from "../core/machine.js";
+import { reapSpecs, specsFromConfig, startPeriodicReap, type ReapResult } from "../core/reaper.js";
+import { discoverKnownProviders, isReapDiscoveryEnabled } from "../providers/discover.js";
 import { dashboardHost, loadDashboard } from "./dashboard.js";
 import { isAbsolute, resolve } from "node:path";
 import { records, totals } from "./history.js";
-import { listPooledPhones, projectIsolationKey } from "../phone/index.js";
+import { listPooledPhones, projectIsolationKey, removePooledPhone } from "../phone/index.js";
 import { phones, startPool } from "./slots.js";
 import {
   openLedger,
@@ -23,16 +27,37 @@ import { log } from "../core/log.js";
 import { gateway, worker } from "./gateway.js";
 import { trustedConfig } from "./workspace.js";
 
+const DEFAULT_REAP_INTERVAL_MS = 10 * 60_000;
+
+function resolveReapIntervalMs(explicit?: number): number {
+  if (explicit !== undefined) return explicit;
+  const raw = process.env.AGENTHAUL_REAP_INTERVAL_MS?.trim();
+  if (raw !== undefined && raw !== "") {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed >= 0) return parsed;
+  }
+  return DEFAULT_REAP_INTERVAL_MS;
+}
+
 export interface ServeOptions {
   global?: boolean;
   dashboard?: boolean;
   retentionDays?: number;
   policy?: UsageConfig;
+  reapIntervalMs?: number;
   port: number;
   token: string;
   projects: string[];
   maxPhones: number;
 }
+
+const PHONE_TOOLS = new Set([
+  "agenthaul_phone_act",
+  "agenthaul_phone_maestro",
+  "agenthaul_phone_session",
+  "agenthaul_phone_verify",
+  "agenthaul_phone_snapshot",
+]);
 
 type Project = NonNullable<ReturnType<typeof trustedConfig>>;
 export function validateToken(token: string) {
@@ -81,9 +106,12 @@ export async function listen(options: ServeOptions) {
   const ledger = isDatabase(source) ? source : source + ".db";
   const db = openLedger(ledger, isDatabase(source) ? undefined : source);
   const slots = startPool(db, scope, policy.budgets ?? {});
-  function connect(project: Project) {
+  async function connect(project: Project) {
     let child = workers.get(project.root);
-    if (child && child.file !== project.file) throw new Error("Config changed. Restart the server.");
+    if (child && (child.file !== project.file || child.hash !== project.hash)) {
+      await child.close();
+      throw new Error("Config changed. Re-trust and restart the server.");
+    }
     if (!child) {
       child = worker(project, options.maxPhones, {
         AGENTHAUL_DASHBOARD: addon ? "1" : "0",
@@ -107,7 +135,7 @@ export async function listen(options: ServeOptions) {
           false,
           async (name, args) => {
             const job = name === "agenthaul_job";
-            if (!job && !["agenthaul_phone_act", "agenthaul_phone_maestro", "agenthaul_phone_session", "agenthaul_phone_verify"].includes(name))
+            if (!job && !PHONE_TOOLS.has(name))
               return;
             if (args.action === "list" && name === "agenthaul_phone_session") {
               const owned = phones(db, slots).filter((p) => trustedConfig(p.root)?.key === project.key);
@@ -139,16 +167,19 @@ export async function listen(options: ServeOptions) {
               const summary = { jobs: results.flatMap((r) => r.jobs ?? []) };
               return { content: [{ type: "text", text: JSON.stringify({ ok: true, ...summary }) }] };
             }
-            const targetId = name === "agenthaul_phone_verify"
-              ? (typeof args.phoneId === "string" ? args.phoneId : undefined)
-              : (typeof args.id === "string" ? args.id : undefined);
+            const targetId =
+              typeof args.id === "string"
+                ? args.id
+                : !job && typeof args.phoneId === "string"
+                  ? args.phoneId
+                  : undefined;
             if (!targetId) return;
             const root = job
               ? db.get<{ root: string }>("SELECT root FROM job_owners WHERE daemon=? AND id=?", slots, targetId)?.root
               : phones(db, slots).find((p) => p.id === targetId)?.root;
             const target = root && workers.has(root) ? trustedConfig(root) : undefined;
             if (target?.key === project.key) return connect(target);
-            if (name === "agenthaul_phone_verify" && root && trustedConfig(root)?.key !== project.key) {
+            if (!job && root && trustedConfig(root)?.key !== project.key) {
               return {
                 isError: true,
                 content: [
@@ -156,7 +187,10 @@ export async function listen(options: ServeOptions) {
                     type: "text",
                     text: JSON.stringify({
                       ok: false,
-                      error: `Phone ${targetId} belongs to a different project and cannot be reused here.`,
+                      error:
+                        name === "agenthaul_phone_verify"
+                          ? `Phone ${targetId} belongs to a different project and cannot be reused here.`
+                          : `Phone ${targetId} belongs to a different project and cannot be accessed here.`,
                     }),
                   },
                 ],
@@ -218,6 +252,52 @@ export async function listen(options: ServeOptions) {
       res.end();
     });
   });
+  const configCache = new Map<string, AgenthaulConfig>();
+  async function sweepDaemon(): Promise<ReapResult> {
+    if (closing) {
+      return { machines: [], deleted: [], staleSessions: [], prunedSessions: [], unsupported: [], errors: [], dryRun: false };
+    }
+    const specs: MachineSpec[] = [];
+    const protect: PersistentSpec[] = [];
+    const projectRoots = [...new Set([...roots, ...workers.keys()])];
+    for (const root of projectRoots) {
+      const project = trustedConfig(root);
+      if (!project) continue;
+      let loaded = configCache.get(project.file);
+      if (!loaded) {
+        try {
+          loaded = await loadConfigFile(project.file, project.root, { silent: true });
+          configCache.set(project.file, loaded);
+        } catch {
+          continue;
+        }
+      }
+      const projectSpecs = specsFromConfig(loaded);
+      specs.push(...projectSpecs);
+      for (const s of projectSpecs) {
+        if (isPersistent(s)) protect.push(s);
+      }
+      if (loaded.workspace) protect.push(loaded.workspace.machine);
+    }
+    const existingNames = new Set(specs.map((spec) => spec.provider.name));
+    const extraProviders = isReapDiscoveryEnabled()
+      ? await discoverKnownProviders({ existingNames, ledgerPath: ledger })
+      : [];
+    if (specs.length === 0 && extraProviders.length === 0) {
+      return { machines: [], deleted: [], staleSessions: [], prunedSessions: [], unsupported: [], errors: [], dryRun: false };
+    }
+    const result = await reapSpecs(specs, {
+      dryRun: false,
+      all: false,
+      ...(protect.length ? { protect } : {}),
+      ...(extraProviders.length ? { extraProviders } : {}),
+      ledgerPath: ledger,
+    });
+    for (const m of result.deleted) removePooledPhone(m.id, { ledgerPath: ledger });
+    for (const s of result.prunedSessions) removePooledPhone(s.machineId, { ledgerPath: ledger });
+    return result;
+  }
+
   try {
     server.listen(options.port, "127.0.0.1");
     await once(server, "listening");
@@ -226,11 +306,16 @@ export async function listen(options: ServeOptions) {
     db.run("DELETE FROM daemons WHERE id=?", slots);
     throw error;
   }
+  const reaper = startPeriodicReap(sweepDaemon, resolveReapIntervalMs(options.reapIntervalMs));
   const address = server.address();
-  if (!address || typeof address === "string") throw new Error("Missing HTTP address");
+  if (!address || typeof address === "string") {
+    reaper.stop();
+    throw new Error("Missing HTTP address");
+  }
   return {
     urls: [...routes.keys()].map((path) => `http://127.0.0.1:${address.port}${path}`),
     async close() {
+      reaper.stop();
       closing = true;
       dashboard?.close();
       server.close();

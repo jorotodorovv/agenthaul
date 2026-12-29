@@ -31,6 +31,8 @@ export interface ReapOptions {
   ledgerPath?: string;
   /** Additional persistent specs protected from deletion without adding their providers to the sweep. */
   protect?: readonly PersistentSpec[];
+  /** Additional providers to sweep alongside those referenced by `specs` (deduplicated). */
+  extraProviders?: readonly Provider[];
 }
 
 export interface ReapMachine {
@@ -44,9 +46,11 @@ export interface ReapMachine {
   expiresAt?: string;
   ageMs?: number;
   expired: boolean;
+  /** True when a prior `destroy()` failed and the session was marked for immediate reaping. */
+  needsReap?: boolean;
   /** True when the machine matches a configured `persistent` spec; never deleted. */
   persistent: boolean;
-  /** Whether this machine matches the reap criteria (not persistent, and expired or --all). */
+  /** Whether this machine matches the reap criteria (not persistent, and expired, needsReap, or --all). */
   eligible: boolean;
 }
 
@@ -130,6 +134,19 @@ export async function reapSpecs(specs: readonly MachineSpec[], options: ReapOpti
       providers.push(spec.provider);
     }
   }
+  const seenNames = new Set(providers.map((p) => p.name));
+  for (const extra of options.extraProviders ?? []) {
+    if (seenProviders.has(extra) || seenNames.has(extra.name)) continue;
+    seenProviders.add(extra);
+    seenNames.add(extra.name);
+    providers.push(extra);
+  }
+
+  const needsReapKeys = new Set(
+    listActiveSessions(options.ledgerPath)
+      .filter((session) => session.needsReap === true)
+      .map((session) => `${session.provider}:${session.machineId}`),
+  );
 
   // Track configured persistent machines per provider instance (and by provider name for protect-only specs).
   const persistentSpecs: PersistentSpec[] = [];
@@ -230,7 +247,8 @@ export async function reapSpecs(specs: readonly MachineSpec[], options: ReapOpti
           (m.name !== undefined && sharedNames?.has(m.name)),
       );
       const timing = resolveExpiry(m, nowMs);
-      const eligible = !persistent && (all || timing.expired);
+      const needsReap = needsReapKeys.has(key);
+      const eligible = !persistent && (all || timing.expired || needsReap);
       const entry: ReapMachine = {
         provider: provider.name,
         id: m.id,
@@ -239,6 +257,7 @@ export async function reapSpecs(specs: readonly MachineSpec[], options: ReapOpti
         state: m.state,
         labels: { ...m.labels },
         ...timing,
+        ...(needsReap ? { needsReap: true } : {}),
         persistent,
         eligible,
       };
@@ -255,7 +274,13 @@ export async function reapSpecs(specs: readonly MachineSpec[], options: ReapOpti
       try {
         await provider.destroy(machine.id);
         deleted.push(machine);
-        const marker = consumeActiveSession(machine.provider, machine.id, options.ledgerPath);
+        const marker = consumeActiveSession(
+          machine.provider,
+          machine.id,
+          options.ledgerPath,
+          undefined,
+          !process.env.AGENTHAUL_INVENTORY_ROOT,
+        );
         const markerStartMs = marker ? Date.parse(marker.startedAt) : Number.NaN;
         const startedAt =
           marker && Number.isFinite(markerStartMs) && markerStartMs <= nowMs
@@ -270,6 +295,7 @@ export async function reapSpecs(specs: readonly MachineSpec[], options: ReapOpti
           outcome: "reaped",
           startedAt,
           endedAt,
+          ...(marker?.billingMultiplier !== undefined ? { billingMultiplier: marker.billingMultiplier } : {}),
           ...(options.ledgerPath !== undefined ? { ledgerPath: options.ledgerPath } : {}),
         });
       } catch (error) {
@@ -322,6 +348,7 @@ export async function reapSpecs(specs: readonly MachineSpec[], options: ReapOpti
           outcome: "reaped",
           startedAt: consumed.startedAt,
           endedAt: new Date(endMs),
+          ...(consumed.billingMultiplier !== undefined ? { billingMultiplier: consumed.billingMultiplier } : {}),
           ...(options.ledgerPath !== undefined ? { ledgerPath: options.ledgerPath } : {}),
         });
         terminalSessionIds.add(consumed.sessionId);
@@ -372,14 +399,66 @@ export function formatReapTable(machines: readonly ReapMachine[], options: { now
         ? "deleted"
         : m.persistent
           ? "persistent"
-          : m.expired
-            ? "expired"
-            : m.eligible
-              ? "would-delete"
-              : "active";
+          : m.needsReap
+            ? "needs-reap"
+            : m.expired
+              ? "expired"
+              : m.eligible
+                ? "would-delete"
+                : "active";
       return [m.provider, m.id, m.purpose, m.state, age, expiry, status];
     }),
   ];
   const widths = (rows[0] ?? []).map((_, col) => Math.max(...rows.map((r) => (r[col] ?? "").length)));
   return rows.map((r) => r.map((cell, col) => (col === widths.length - 1 ? cell : cell.padEnd(widths[col] ?? 0))).join("  ")).join("\n");
+}
+
+export interface PeriodicReapHandle {
+  stop(): void;
+}
+
+/**
+ * Run an asynchronous startup reap sweep immediately (without blocking startup) and repeat on
+ * `intervalMs`. Overlap-guarded so slow sweeps never pile up; timers are unref'd so they never
+ * keep the process alive.
+ */
+export function startPeriodicReap(sweep: () => Promise<ReapResult>, intervalMs: number): PeriodicReapHandle {
+  if (!Number.isFinite(intervalMs) || intervalMs <= 0) {
+    return { stop() {} };
+  }
+  let stopped = false;
+  let inFlight = false;
+  const runOnce = () => {
+    if (stopped || inFlight) return;
+    inFlight = true;
+    void Promise.resolve()
+      .then(() => sweep())
+      .then(
+        (result) => {
+          if (result.deleted.length > 0) {
+            log(`Auto-reaped ${result.deleted.length} machine(s).`);
+          }
+          for (const err of result.errors) {
+            log(`Auto-reap error (${err.provider}${err.id ? ` ${err.id}` : ""}): ${err.message}`);
+          }
+        },
+        (error: unknown) => {
+          log(`Auto-reap sweep failed: ${error instanceof Error ? error.message : String(error)}`);
+        },
+      )
+      .finally(() => {
+        inFlight = false;
+      });
+  };
+  const startupTimer = setTimeout(runOnce, 0);
+  startupTimer.unref();
+  const timer = setInterval(runOnce, intervalMs);
+  timer.unref();
+  return {
+    stop() {
+      stopped = true;
+      clearTimeout(startupTimer);
+      clearInterval(timer);
+    },
+  };
 }

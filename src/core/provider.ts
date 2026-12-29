@@ -25,6 +25,8 @@ export interface CreateInput {
   /** Hard lifetime: the provider deletes the machine after this long, even if nobody asks. */
   lifetimeMinutes?: number;
   labels: Record<string, string>;
+  /** Optional idempotency key for safe create retries and partial-create reconciliation. */
+  idempotencyKey?: string;
 }
 
 export type MachineState = "running" | "paused" | "stopped" | "starting";

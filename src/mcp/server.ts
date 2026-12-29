@@ -3,8 +3,8 @@ import { jobOwner, releasePhones } from "./slots.js";
 import { iosRun } from "../presets/ios.js";
 import { observer } from "../core/telemetry.js";
 import { randomUUID } from "node:crypto";
-import { readdirSync, readFileSync, statSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { McpServer as SdkServer, type Server, type ServerContext } from "@modelcontextprotocol/server";
 import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
@@ -15,10 +15,13 @@ import { probeCache, resolveCacheConfig, resolveCacheEnv } from "../core/cache.j
 import type { GitHubOptions } from "../core/github.js";
 import { errorMessage, parseJson } from "../core/json.js";
 import { log } from "../core/log.js";
-import { acquire, type Machine } from "../core/machine.js";
+import { acquire, DEFAULT_PROBE_LIFETIME_MINUTES, destroyEphemeral, isPersistent, type Machine } from "../core/machine.js";
+import { normalizeMachineSpecs } from "../core/routing.js";
 import { checkProbeRequirements, probe } from "../core/probe.js";
 import { isNotFound } from "../core/provider.js";
 import { reap } from "../core/reaper.js";
+import { assertNoSecretsInText } from "../core/secrets.js";
+import type { SyncOptions } from "../core/sync.js";
 import { summarizeUsage } from "../core/usage.js";
 import { workspace, workspaceActions } from "../presets/workspace.js";
 import { runCheck } from "../presets/check.js";
@@ -28,7 +31,7 @@ import {
   jsonText, MAX_JOB_WAIT_SECONDS, toolFields, type McpToolResult, type ProgressReporter, type RemoteRun, type ToolCallContext,
 } from "./tools.js";
 import { runRemote } from "../presets/run.js";
-import { jobSummary, markdownTable, parseArtifactArg, publishPrReport, upload, type Artifact } from "../reporters/index.js";
+import { collectPublishArtifacts, jobSummary, markdownTable, publishPrReport, upload } from "../reporters/index.js";
 import { localSink } from "../sinks/index.js";
 
 const DEFAULT_JOB_WAIT_SECONDS = 60;
@@ -113,31 +116,6 @@ function reportProgress(req: ServerContext["mcpReq"], name: string, { progressHe
     },
     stop: () => clearTimeout(timer),
   };
-}
-
-type PublishFileInput = string | (Artifact & { caption?: string });
-
-function collectPublishArtifacts(root: string, files: readonly PublishFileInput[] = [], dir?: string): Artifact[] {
-  const items = new Map<string, Artifact>();
-  function add(file: string, description?: string, requireDir = false) {
-    const stat = statSync(file, { throwIfNoEntry: false });
-    if (!stat) throw new Error(`File or directory not found: ${file}`);
-    if (stat.isDirectory()) {
-      for (const name of readdirSync(file).sort((a, b) => a.localeCompare(b))) {
-        if (!name.startsWith(".")) add(join(file, name), description);
-      }
-    } else if (requireDir) {
-      throw new Error(`Not a directory: ${file}`);
-    } else if (stat.isFile() && !items.has(file)) {
-      items.set(file, description === undefined ? { file } : { file, description });
-    }
-  }
-  for (const entry of files) {
-    const { file, description, caption }: Artifact & { caption?: string } = typeof entry === "string" ? parseArtifactArg(entry) : entry;
-    add(resolve(root, file), description ?? caption);
-  }
-  if (dir) add(resolve(root, dir), undefined, true);
-  return [...items.values()];
 }
 
 function resolveConfiguredPath(value: string, base: string): string {
@@ -578,6 +556,10 @@ export class McpServer extends SdkServer {
           const sinkName = args.sink ?? "default";
           const sink =
             config.sinks?.[sinkName] ?? (sinkName === "default" ? localSink({ dir: resolve(ctx.root, "agenthaul-published") }) : undefined);
+          const publishSync: SyncOptions | undefined =
+            config.publish?.secretScan !== undefined
+              ? { ...config.sync, secretScan: config.publish.secretScan }
+              : config.sync;
           if (args.markdown !== undefined) {
             if (args.pr === undefined || args.files || args.dir) {
               return jsonText({ ok: false, error: 'Use "markdown" with "pr" and without "files" or "dir".' }, true);
@@ -585,6 +567,7 @@ export class McpServer extends SdkServer {
             if (!sink) {
               return jsonText({ ok: false, error: `No sink named ${sinkName} in the config.` }, true);
             }
+            assertNoSecretsInText("markdown", args.markdown, publishSync);
             const report = await publishPrReport(
               sink,
               {
@@ -613,13 +596,26 @@ export class McpServer extends SdkServer {
           if (!sink) {
             return jsonText({ ok: false, error: `No sink named ${sinkName} in the config.` }, true);
           }
-          const items = collectPublishArtifacts(ctx.root, args.files, args.dir);
+          const items = collectPublishArtifacts(ctx.root, args.files, args.dir, {
+            enforceContainment: true,
+            ...(config.publish?.allowOutsidePaths !== undefined
+              ? { allowOutsidePaths: config.publish.allowOutsidePaths }
+              : {}),
+            allowedTempDirs: this.#phones.allowedTempDirs(),
+            ...(publishSync !== undefined ? { sync: publishSync } : {}),
+          });
           if (!items.length) {
             return jsonText({ ok: false, error: "No files found to publish." }, true);
           }
           const prefix = args.prefix ?? (args.pr !== undefined ? `pr-${args.pr}` : "uploads");
           progress.emit(`Uploading ${items.length} file(s) to sink "${sinkName}"...`);
-          const published = await upload(sink, items, prefix, args.pr !== undefined ? { pr: args.pr } : undefined);
+          const published = await upload(
+            sink,
+            items,
+            prefix,
+            args.pr !== undefined ? { pr: args.pr } : undefined,
+            publishSync !== undefined ? { sync: publishSync } : undefined,
+          );
           const markdown = markdownTable(published, title);
           let prCommentUrl: string | undefined;
           let prArtifactUrl: string | undefined;
@@ -717,8 +713,13 @@ export class McpServer extends SdkServer {
         async ({ job, require: requirements }, { progress }) => {
           const spec = machines[job];
           if (!spec) throw new Error(`No ${job} machine configured.`);
+          const probeSpec = normalizeMachineSpecs(spec).map((s) =>
+            isPersistent(s) ? s : { ...s, lifetimeMinutes: s.lifetimeMinutes ?? DEFAULT_PROBE_LIFETIME_MINUTES },
+          );
           progress.emit(`Probing ${job} machine...`);
-          const machine = await acquire(spec, "probe");
+          const machine = await acquire(probeSpec, "probe");
+          let probeResult: McpToolResult = jsonText({ ok: false }, true);
+          let destroyError: Error | undefined;
           try {
             const caps = await probe(machine);
             const check = requirements?.length ? checkProbeRequirements(caps, requirements) : undefined;
@@ -728,13 +729,21 @@ export class McpServer extends SdkServer {
               ...caps,
               ...(check ? { requirements: check } : {}),
             };
-            if (check && !check.ok) {
-              return { content: [{ type: "text" as const, text: JSON.stringify(payload, null, 2) }], isError: true };
-            }
-            return jsonText(payload);
+            probeResult = check && !check.ok
+              ? { content: [{ type: "text" as const, text: JSON.stringify(payload, null, 2) }], isError: true }
+              : jsonText(payload);
           } finally {
-            await (machine.owned ? machine.destroy().catch(() => undefined) : machine.close());
+            if (machine.owned) {
+              const cleanup = await destroyEphemeral(machine, "probe");
+              if (!cleanup.ok) {
+                destroyError = cleanup.error instanceof Error ? cleanup.error : new Error(String(cleanup.error));
+              }
+            } else {
+              await machine.close();
+            }
           }
+          if (destroyError) throw destroyError;
+          return probeResult;
         },
       );
     }

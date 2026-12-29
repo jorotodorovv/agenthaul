@@ -2,7 +2,7 @@ import { getProviderCapabilities } from "../capabilities.js";
 import { throwIfAborted } from "./abort.js";
 import { queueDepth } from "./lease.js";
 import { log } from "./log.js";
-import { isPersistent, type AcquireOptions, type Machine, type MachineSpec } from "./machine.js";
+import { destroyEphemeral, isPersistent, type AcquireOptions, type Machine, type MachineSpec } from "./machine.js";
 import { ProviderError, type CapabilitySupport, type PauseSemantics, type Provider, type ProviderErrorCode } from "./provider.js";
 import { observer } from "./telemetry.js";
 
@@ -217,6 +217,7 @@ export async function acquireWithFallback(
     try {
       machine = await acquireSingle(candidate, purpose, {
         ...options,
+        ...(effectiveSignal !== undefined ? { signal: effectiveSignal } : {}),
         ...(mayInspectQueue ? { deferObserve: true } : {}),
       });
     } catch (error) {
@@ -229,7 +230,9 @@ export async function acquireWithFallback(
     }
 
     if (effectiveSignal?.aborted) {
-      await (machine.owned ? machine.destroy() : machine.close()).catch(() => undefined);
+      await (machine.owned ? destroyEphemeral(machine, `${purpose} abort`, options.ledgerPath) : machine.close()).catch(
+        () => undefined,
+      );
       throwIfAborted(effectiveSignal);
     }
 

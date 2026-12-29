@@ -424,7 +424,12 @@ export class RunStore {
         buckets.set(key, entry);
       }
       entry.count += 1;
-      entry.machineMinutes += r.units.machineMinutes;
+      const multiplier =
+        r.billingMultiplier !== undefined && Number.isFinite(r.billingMultiplier) && r.billingMultiplier > 0
+          ? r.billingMultiplier
+          : undefined;
+      const machineMinutes = multiplier !== undefined ? (r.durationMs / 60_000) * multiplier : r.units.machineMinutes;
+      entry.machineMinutes += machineMinutes;
       entry.phoneHours += r.units.phoneHours;
       if (vcpuValue !== undefined) {
         entry.vcpuHours += vcpuValue;
@@ -436,7 +441,7 @@ export class RunStore {
       }
       if (r.outcome === "reaped") {
         entry.reapedCount += 1;
-        entry.reapedMinutes += r.units.machineMinutes;
+        entry.reapedMinutes += machineMinutes;
       }
     }
 
@@ -519,7 +524,13 @@ export class RunStore {
       const defaults = this.host.DEFAULT_PROVIDER_BUDGETS[record.provider];
       const override = policy.budgets?.[record.provider];
       const budget: ProviderBudget | undefined = defaults || override ? { ...defaults, ...override } : undefined;
-      const minutes = effectiveDurationMs / 60_000;
+      const multiplier =
+        record.billingMultiplier !== undefined &&
+        Number.isFinite(record.billingMultiplier) &&
+        record.billingMultiplier > 0
+          ? record.billingMultiplier
+          : 1;
+      const minutes = (effectiveDurationMs / 60_000) * multiplier;
       const hours = effectiveDurationMs / 3_600_000;
       const unit = budget?.unit;
       let unitAmount = minutes;

@@ -1,5 +1,7 @@
 # agenthaul
 
+[![M8ven Score](https://m8ven.ai/badge/mcp/jorotodorovv/agenthaul)](https://m8ven.ai/mcp/jorotodorovv/agenthaul?s=readme) [![npm](https://img.shields.io/npm/v/agenthaul)](https://www.npmjs.com/package/agenthaul) [![Docs](https://img.shields.io/badge/docs-mintlify-18E299)](https://agenthaul.mintlify.site/)
+
 Haul heavy dev work off your laptop. agenthaul uploads your working tree to a cloud machine, runs your checks there, boots a cloud Android phone for UI checks, and posts screenshots to your pull request. It's built for coding agents running in parallel, and works the same for people and CI.
 
 ```sh

@@ -1,17 +1,25 @@
 import { observer } from "../core/telemetry.js";
-import { randomUUID } from "node:crypto";
-import { raceAbort, sleepAbortable, throwIfAborted } from "./abort.js";
-import type { Provider } from "./provider.js";
+import { createHash, randomUUID } from "node:crypto";
+import { raceAbort, sleepAbortable, throwIfAborted, trackDisposal } from "./abort.js";
+import { isNotFound, ProviderError, type Provider } from "./provider.js";
+import { errorMessage } from "./json.js";
 import { exportsFor, quote } from "./shell.js";
 import { log } from "./log.js";
 import { cleanupScript, killScript, LineSplitter, parsePoll, pollScript, startScript, type JobLeaseFence } from "./jobs.js";
 import {
   consumeActiveSession,
+  markActiveSessionNeedsReap,
   recordUsageSession,
   registerActiveSession,
   type UsageSessionMode,
 } from "./usage.js";
 import { acquireWithFallback, type FallbackAcquireOptions, type MachineSpecInput } from "./routing.js";
+
+/** Default hard lifetime applied to ephemeral machines when no explicit `lifetimeMinutes` is given. */
+export const DEFAULT_EPHEMERAL_LIFETIME_MINUTES = 60;
+
+/** Default hard lifetime applied to ephemeral probe machines when no explicit `lifetimeMinutes` is given. */
+export const DEFAULT_PROBE_LIFETIME_MINUTES = 15;
 
 /** Where a job's machine comes from. */
 export type MachineSpec = EphemeralSpec | PersistentSpec;
@@ -115,6 +123,8 @@ export interface AcquireOptions {
   ledgerPath?: string;
   /** Optional clock for deterministic tests. */
   now?: () => Date;
+  /** Optional abort signal; aborting during create triggers orphan reconciliation and late disposal. */
+  signal?: AbortSignal;
 }
 
 export interface AttachOptions extends AcquireOptions {
@@ -393,6 +403,70 @@ export const AGENTHAUL_LABEL = "agenthaul";
 export const CREATED_AT_LABEL = "agenthaul_created_at";
 export const EXPIRES_AT_LABEL = "agenthaul_expires_at";
 export const LIFETIME_MINUTES_LABEL = "agenthaul_lifetime_minutes";
+export const CREATE_ID_LABEL = "agenthaul_create_id";
+export const CREATE_SUFFIX_LABEL = "agenthaul_create_suffix";
+
+/** Derive a deterministic 8-hex-char suffix from a create ID (used for short display names like Codespaces). */
+export function createIdSuffix(createId: string): string {
+  return createHash("sha256").update(createId).digest("hex").slice(0, 8);
+}
+
+/** Whether a machine's labels match the given create ID (exact `agenthaul_create_id` or Codespaces suffix). */
+export function matchesCreateId(labels: Record<string, string>, createId: string): boolean {
+  if (!createId) return false;
+  const fullId = labels[CREATE_ID_LABEL];
+  if (fullId !== undefined) return fullId === createId;
+  const suffix = labels[CREATE_SUFFIX_LABEL];
+  return suffix !== undefined && suffix.toLowerCase() === createIdSuffix(createId);
+}
+
+function isAmbiguousCreateError(error: unknown): boolean {
+  return !(error instanceof ProviderError) || error.code === "timeout" || error.code === "unavailable" || error.code === "provider";
+}
+
+/**
+ * Reconcile orphaned machines left behind by an ambiguous or aborted `provider.create()` call.
+ * Lists machines matching `createId` and destroys each one; non-`not_found` destroy failures are
+ * marked `needsReap: true` in the local ledger and logged loudly. Never throws.
+ */
+export async function reconcileOrphanCreate(
+  provider: Provider,
+  createId: string,
+  options?: { ledgerPath?: string },
+): Promise<string[]> {
+  if (!createId || !provider.list) return [];
+  let listed;
+  try {
+    listed = await provider.list();
+  } catch (error) {
+    log(
+      `WARNING: failed to list ${provider.name} machines while reconciling partial create ${createId}: ${errorMessage(error)}. ` +
+        `Run \`agenthaul reap\` to clean up any orphaned machine.`,
+    );
+    return [];
+  }
+  const matches = listed.filter((m) => matchesCreateId(m.labels, createId));
+  const reconciled: string[] = [];
+  for (const m of matches) {
+    log(`Reconciling orphaned ${provider.name} machine ${m.id} from failed create ${createId}...`);
+    try {
+      await provider.destroy(m.id);
+      reconciled.push(m.id);
+    } catch (err) {
+      if (isNotFound(err)) {
+        reconciled.push(m.id);
+        continue;
+      }
+      const message = errorMessage(err);
+      markActiveSessionNeedsReap(provider.name, m.id, message, options?.ledgerPath);
+      log(
+        `WARNING: failed to destroy orphaned ${provider.name} machine ${m.id} from failed create ${createId}: ${message}. ` +
+          `Marked for reaping — run \`agenthaul reap\` to clean it up.`,
+      );
+    }
+  }
+  return reconciled;
+}
 
 /** Build consistent labels for an ephemeral machine (keys and values stay within 63 chars). */
 export function ephemeralLabels(
@@ -412,27 +486,95 @@ export function ephemeralLabels(
   return labels;
 }
 
+export type DestroyEphemeralResult = { ok: true } | { ok: false; error: unknown };
+
+/**
+ * Destroy an ephemeral machine cleanly. Treats `not_found` as success; on any other failure,
+ * marks the active session `needsReap: true` in the local ledger and logs a loud WARNING to stderr.
+ */
+export async function destroyEphemeral(
+  machine: Machine,
+  context?: string,
+  ledgerPath?: string,
+): Promise<DestroyEphemeralResult> {
+  try {
+    await machine.destroy();
+    return { ok: true };
+  } catch (error) {
+    if (isNotFound(error)) return { ok: true };
+    const message = errorMessage(error);
+    markActiveSessionNeedsReap(machine.provider.name, machine.id, message, ledgerPath);
+    const scope = context ? ` (${context})` : "";
+    log(
+      `WARNING: failed to destroy ephemeral ${machine.provider.name} machine ${machine.id}${scope}: ${message}. ` +
+        `Marked for reaping — run \`agenthaul reap\` to clean it up.`,
+    );
+    return { ok: false, error };
+  }
+}
+
 async function acquireSingle(spec: MachineSpec, purpose: string, options: AcquireOptions = {}): Promise<Machine> {
   const { provider } = spec;
   observer.getStore()?.admit(provider.name);
+  throwIfAborted(options.signal);
   const now = options.now ?? (() => new Date());
   const startedAt = now();
   const sessionId = randomUUID();
 
   if (!isPersistent(spec)) {
-    const labels = ephemeralLabels(
-      purpose,
-      {
-        ...(spec.lifetimeMinutes !== undefined ? { lifetimeMinutes: spec.lifetimeMinutes } : {}),
-        ...(spec.labels !== undefined ? { labels: spec.labels } : {}),
-      },
-      startedAt,
-    );
-    const id = await provider.create({
+    const lifetimeMinutes =
+      spec.lifetimeMinutes !== undefined && Number.isFinite(spec.lifetimeMinutes) && spec.lifetimeMinutes > 0
+        ? spec.lifetimeMinutes
+        : DEFAULT_EPHEMERAL_LIFETIME_MINUTES;
+    const createId = sessionId;
+    const labels: Record<string, string> = {
+      ...ephemeralLabels(
+        purpose,
+        {
+          lifetimeMinutes,
+          ...(spec.labels !== undefined ? { labels: spec.labels } : {}),
+        },
+        startedAt,
+      ),
+      [CREATE_ID_LABEL]: createId,
+    };
+    const reconcileOpts = options.ledgerPath !== undefined ? { ledgerPath: options.ledgerPath } : undefined;
+    const createPromise = provider.create({
       ...(spec.from !== undefined ? { from: spec.from } : {}),
-      ...(spec.lifetimeMinutes !== undefined ? { lifetimeMinutes: spec.lifetimeMinutes } : {}),
+      lifetimeMinutes,
       labels,
+      idempotencyKey: createId,
     });
+    let id: string;
+    try {
+      id = await raceAbort(createPromise, options.signal);
+    } catch (error) {
+      if (options.signal?.aborted) {
+        await reconcileOrphanCreate(provider, createId, reconcileOpts);
+        const lateCleanup = createPromise.then(
+          async (lateId) => {
+            try {
+              await provider.destroy(lateId);
+            } catch (destroyError) {
+              if (isNotFound(destroyError)) return;
+              const msg = errorMessage(destroyError);
+              markActiveSessionNeedsReap(provider.name, lateId, msg, options.ledgerPath);
+              log(
+                `WARNING: failed to destroy late-created ${provider.name} machine ${lateId} after aborted create ${createId}: ${msg}. ` +
+                  `Marked for reaping — run \`agenthaul reap\` to clean it up.`,
+              );
+            }
+          },
+          async () => {
+            await reconcileOrphanCreate(provider, createId, reconcileOpts);
+          },
+        );
+        trackDisposal(lateCleanup);
+      } else if (isAmbiguousCreateError(error)) {
+        await reconcileOrphanCreate(provider, createId, reconcileOpts);
+      }
+      throw error;
+    }
     registerActiveSession({
       sessionId,
       provider: provider.name,
@@ -440,7 +582,7 @@ async function acquireSingle(spec: MachineSpec, purpose: string, options: Acquir
       purpose,
       mode: "ephemeral",
       startedAt: startedAt.toISOString(),
-      ...(spec.lifetimeMinutes !== undefined ? { lifetimeMinutes: spec.lifetimeMinutes } : {}),
+      lifetimeMinutes,
       ...(labels[EXPIRES_AT_LABEL] ? { expiresAt: labels[EXPIRES_AT_LABEL] } : {}),
       ...(options.ledgerPath !== undefined ? { ledgerPath: options.ledgerPath } : {}),
     });
@@ -457,14 +599,17 @@ async function acquireSingle(spec: MachineSpec, purpose: string, options: Acquir
   }
   const { id, name } = spec.persistent;
   if (!id && !name) throw new Error(`The persistent machine for ${purpose} needs an id or a name.`);
-  const info = await provider.lookup({
-    ...(id !== undefined ? { id } : {}),
-    ...(name !== undefined ? { name } : {}),
-  });
+  const info = await raceAbort(
+    provider.lookup({
+      ...(id !== undefined ? { id } : {}),
+      ...(name !== undefined ? { name } : {}),
+    }),
+    options.signal,
+  );
   const woke = info.state !== "running";
   if (woke) {
     log(`Waking ${provider.name} machine ${name ?? info.id}...`);
-    await provider.wake(info.id);
+    await raceAbort(provider.wake(info.id), options.signal);
   }
   return new Machine(provider, info.id, false, {
     sessionId,

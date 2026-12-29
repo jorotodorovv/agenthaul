@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { PassThrough } from "node:stream";
@@ -7,7 +7,9 @@ import { pathToFileURL } from "node:url";
 import { z } from "zod";
 import { main } from "../src/cli.js";
 import { defineConfig, defineTool, makeCtx, runCustomTool, validateConfig, type AgenthaulConfig } from "../src/config.js";
-import { recordUsageSession } from "../src/core/usage.js";
+import { AGENTHAUL_LABEL, DEFAULT_PROBE_LIFETIME_MINUTES } from "../src/core/machine.js";
+import type { CreateInput, Provider } from "../src/core/provider.js";
+import { listActiveSessions, recordUsageSession, registerActiveSession, withUsageLedger } from "../src/core/usage.js";
 import { buildMcpEntry, initMcpConfig } from "../src/mcp/init.js";
 import {
   createMcpServer,
@@ -16,6 +18,7 @@ import {
   type McpServerOptions,
   type McpToolResult,
 } from "../src/mcp/server.js";
+import { PROJECT_LABEL, projectIsolationKey } from "../src/phone/index.js";
 import { githubPrArtifactSink, localSink } from "../src/sinks/index.js";
 import { connectMcp, listTools, FAKE_PNG, fakePhoneProvider, gitRepo, localProvider, tempDir } from "./helpers.js";
 
@@ -1178,8 +1181,12 @@ describe("MCP new tools: agenthaul_phone_maestro, agenthaul_publish, agenthaul_u
     writeFileSync(join(root, ".maestro/smoke.yaml"), "appId: ${APP_ID}\n");
 
     const fake = fakePhoneProvider({ maestroExitCode: 0, maestroShots: ["attached.png"] });
-    // Pre-create a phone outside this MCP server session.
-    const externalId = await fake.provider.create({ from: "snap", lifetimeMinutes: 15, labels: { "agenthaul.purpose": "phone" } });
+    // Pre-create a phone outside this MCP server session owned by this project.
+    const externalId = await fake.provider.create({
+      from: "snap",
+      lifetimeMinutes: 15,
+      labels: { [AGENTHAUL_LABEL]: "phone", [PROJECT_LABEL]: projectIsolationKey(root) },
+    });
     const config: AgenthaulConfig = {
       phone: { machine: { provider: fake.provider, from: "snap", lifetimeMinutes: 15 } },
     };
@@ -1198,6 +1205,127 @@ describe("MCP new tools: agenthaul_phone_maestro, agenthaul_publish, agenthaul_u
     expect(res.content).toHaveLength(2);
     // Untracked phone must NOT be destroyed when the MCP session closes!
     expect(fake.destroyed).toEqual([]);
+  });
+
+  test("phone_act, phone_maestro, and phone_session(down) reject unowned phones without calling lookup or destroy", async () => {
+    const root = tempDir("agenthaul-mcp-ownership-owner-");
+    const otherRoot = tempDir("agenthaul-mcp-ownership-other-");
+    mkdirSync(join(root, ".maestro"), { recursive: true });
+    writeFileSync(join(root, ".maestro/smoke.yaml"), "appId: ${APP_ID}\n");
+
+    const fake = fakePhoneProvider({ maestroExitCode: 0 });
+    const lookupCalls: string[] = [];
+    const origLookup = fake.provider.lookup.bind(fake.provider);
+    fake.provider.lookup = async (ref) => {
+      lookupCalls.push(ref.id ?? ref.name ?? "");
+      return origLookup(ref);
+    };
+
+    const otherProjectPhoneId = await fake.provider.create({
+      from: "snap",
+      lifetimeMinutes: 15,
+      labels: { [AGENTHAUL_LABEL]: "phone", [PROJECT_LABEL]: projectIsolationKey(otherRoot) },
+    });
+    const checkVmId = await fake.provider.create({
+      from: "snap",
+      lifetimeMinutes: 15,
+      labels: { [AGENTHAUL_LABEL]: "check", [PROJECT_LABEL]: projectIsolationKey(root) },
+    });
+    const unlabelledVmId = await fake.provider.create({
+      from: "snap",
+      lifetimeMinutes: 15,
+      labels: {},
+    });
+
+    // Override list() so the unlabelled VM truly carries no labels at all (not even fakePhoneProvider's default).
+    const origList = fake.provider.list!;
+    fake.provider.list = async () =>
+      (await origList()).map((m) => (m.id === unlabelledVmId ? { id: m.id, state: m.state, labels: {} } : m));
+
+    const config: AgenthaulConfig = {
+      phone: { machine: { provider: fake.provider, from: "snap", lifetimeMinutes: 15 } },
+    };
+
+    const client = startStdioClient(config, root);
+    try {
+      let reqId = 1;
+      const callsFor = (id: string) => [
+        { name: "agenthaul_phone_act", arguments: { id, steps: [{ action: "ui" }] } },
+        { name: "agenthaul_phone_maestro", arguments: { id, flow: ".maestro/smoke.yaml" } },
+        { name: "agenthaul_phone_session", arguments: { action: "down", id } },
+      ];
+
+      for (const targetId of [otherProjectPhoneId, checkVmId, unlabelledVmId]) {
+        for (const params of callsFor(targetId)) {
+          const id = reqId++;
+          client.send({ jsonrpc: "2.0", id, method: "tools/call", params });
+          const res = (await client.waitResponse(id)).result as McpToolResult;
+          expect(res.isError).toBe(true);
+        }
+      }
+      expect(lookupCalls).toEqual([]);
+      expect(fake.destroyed).toEqual([]);
+    } finally {
+      await client.close();
+    }
+  });
+
+  test("phone_act, phone_maestro, and phone_session(down) reject untracked ids when provider lacks list() while allowing tracked sessions", async () => {
+    const root = tempDir("agenthaul-mcp-ownership-nolist-");
+    mkdirSync(join(root, ".maestro"), { recursive: true });
+    writeFileSync(join(root, ".maestro/smoke.yaml"), "appId: ${APP_ID}\n");
+
+    const fake = fakePhoneProvider({ maestroExitCode: 0 });
+    const lookupCalls: string[] = [];
+    const origLookup = fake.provider.lookup.bind(fake.provider);
+    fake.provider.lookup = async (ref) => {
+      lookupCalls.push(ref.id ?? ref.name ?? "");
+      return origLookup(ref);
+    };
+
+    const untrackedId = await fake.provider.create({
+      from: "snap",
+      lifetimeMinutes: 15,
+      labels: { [AGENTHAUL_LABEL]: "phone", [PROJECT_LABEL]: projectIsolationKey(root) },
+    });
+
+    const providerWithoutList: Provider = { ...fake.provider };
+    delete providerWithoutList.list;
+
+    const config: AgenthaulConfig = {
+      phone: { machine: { provider: providerWithoutList, from: "snap", lifetimeMinutes: 15 } },
+    };
+
+    const client = startStdioClient(config, root);
+    try {
+      const calls = [
+        { name: "agenthaul_phone_act", arguments: { id: untrackedId, steps: [{ action: "ui" }] } },
+        { name: "agenthaul_phone_maestro", arguments: { id: untrackedId, flow: ".maestro/smoke.yaml" } },
+        { name: "agenthaul_phone_session", arguments: { action: "down", id: untrackedId } },
+      ];
+      let reqId = 1;
+      for (const params of calls) {
+        const id = reqId++;
+        client.send({ jsonrpc: "2.0", id, method: "tools/call", params });
+        const res = (await client.waitResponse(id)).result as McpToolResult;
+        expect(res.isError).toBe(true);
+        const text = (res.content[0] as { text: string }).text;
+        expect(text).toContain("not an active session");
+      }
+      expect(lookupCalls).toEqual([]);
+      expect(fake.destroyed).toEqual([]);
+
+      // Tracked session booted by this worker still works for act and down without provider.list().
+      client.send({ jsonrpc: "2.0", id: 10, method: "tools/call", params: { name: "agenthaul_phone_session", arguments: { action: "up" } } });
+      const up = JSON.parse(((await client.waitResponse(10)).result as McpToolResult & { content: [{ text: string }] }).content[0].text) as { id: string };
+      client.send({ jsonrpc: "2.0", id: 11, method: "tools/call", params: { name: "agenthaul_phone_act", arguments: { id: up.id, steps: [{ action: "ui" }] } } });
+      expect(((await client.waitResponse(11)).result as McpToolResult).isError).toBeUndefined();
+      client.send({ jsonrpc: "2.0", id: 12, method: "tools/call", params: { name: "agenthaul_phone_session", arguments: { action: "down", id: up.id } } });
+      expect(((await client.waitResponse(12)).result as McpToolResult).isError).toBeUndefined();
+      expect(fake.destroyed).toEqual([up.id]);
+    } finally {
+      await client.close();
+    }
   });
 
   test("agenthaul_publish uploads files and directories and posts or updates PR comments", async () => {
@@ -1464,6 +1592,187 @@ describe("MCP new tools: agenthaul_phone_maestro, agenthaul_publish, agenthaul_u
     }
   });
 
+  test("agenthaul_publish enforces workspace containment, blocks secret files and contents, and omits allowOutside from tool schema", async () => {
+    const base = tempDir("agenthaul-mcp-pub-sec-");
+    const root = join(base, "ws");
+    const outside = join(base, "outside");
+    const allowedOutside = join(base, "allowed-outside");
+    const pubDir = join(base, "sink-out");
+    for (const d of [root, outside, allowedOutside, pubDir]) mkdirSync(d, { recursive: true });
+
+    const synthAnthropic = ["sk", "ant", "api03", "9xK2mP7qR4tV8wZ1nB3cF5hJ6kL0mN2pQ4rS8tU"].join("-");
+    const synthGithub = ["ghp", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"].join("_");
+    const synthOpenSsh = ["-----BEGIN OPENSSH", "PRIVATE KEY-----"].join(" ");
+
+    const outsideSecret = join(outside, "id_ed25519");
+    const outsideClean = join(outside, "plain.png");
+    const allowedClean = join(allowedOutside, "ok.png");
+    const allowedSecretName = join(allowedOutside, ".env.local");
+    const allowedSecretContent = join(allowedOutside, "token.txt");
+    writeFileSync(outsideSecret, `${synthOpenSsh}\n`);
+    writeFileSync(outsideClean, FAKE_PNG);
+    writeFileSync(allowedClean, FAKE_PNG);
+    writeFileSync(allowedSecretName, "SECRET=1\n");
+    writeFileSync(allowedSecretContent, `gh=${synthGithub}\n`);
+    writeFileSync(join(root, ".env.local"), "SECRET=1\n");
+    writeFileSync(join(root, "id_ed25519"), `${synthOpenSsh}\n`);
+    writeFileSync(join(root, "leaked.txt"), `key=${synthAnthropic}\n`);
+    symlinkSync(outsideClean, join(root, "symlink-outside.png"));
+    symlinkSync(join(root, ".env.local"), join(root, "symlink-env.png"));
+
+    let ghCalls = 0;
+    const fakeGitHubFetch = (async (_input: Parameters<typeof fetch>[0], _init?: RequestInit) => {
+      ghCalls++;
+      return new Response(JSON.stringify({ html_url: "https://github.com/acme/app/pull/1#issuecomment-1" }), { status: 201 });
+    }) as typeof fetch;
+
+    const config: AgenthaulConfig = {
+      sinks: { default: localSink({ dir: pubDir }) },
+      publish: {
+        allowOutsidePaths: [allowedOutside],
+        secretScan: { gitleaks: "never" },
+      },
+    };
+
+    const tools = await listTools(createMcpServer(config, makeCtx(root), { handleSignals: false }));
+    const pubProps = tools.find((t) => t.name === "agenthaul_publish")?.inputSchema.properties ?? {};
+    expect(pubProps).not.toHaveProperty("allowOutside");
+    expect(pubProps).not.toHaveProperty("allowOutsidePaths");
+    expect(pubProps).not.toHaveProperty("skipSecretScan");
+
+    const client = startStdioClient(config, root, {
+      github: { repo: "acme/app", token: "gh-test", fetch: fakeGitHubFetch },
+    });
+    try {
+      const blockedCases: Array<{ label: string; args: Record<string, unknown>; expected: RegExp; secrets?: string[] }> = [
+        { label: "absolute outside secret", args: { files: [outsideSecret] }, expected: /outside workspace/, secrets: [synthOpenSsh] },
+        { label: "absolute outside clean", args: { files: [outsideClean] }, expected: /outside workspace/ },
+        { label: "traversal outside", args: { files: ["../outside/plain.png"] }, expected: /outside workspace/ },
+        { label: "symlink outside", args: { files: ["symlink-outside.png"] }, expected: /outside workspace/ },
+        { label: "symlink to .env.local", args: { files: ["symlink-env.png"] }, expected: /excluded secret file/ },
+        { label: ".env.local in workspace", args: { files: [".env.local"] }, expected: /excluded secret file/ },
+        { label: "id_ed25519 in workspace", args: { files: ["id_ed25519"] }, expected: /excluded secret file/, secrets: [synthOpenSsh] },
+        { label: "secret text file", args: { files: ["leaked.txt"] }, expected: /anthropic-api-key/, secrets: [synthAnthropic] },
+        {
+          label: "secret markdown",
+          args: { pr: 42, markdown: `Report with ${synthGithub}` },
+          expected: /github-token/,
+          secrets: [synthGithub],
+        },
+        { label: "secret file in allowOutsidePaths", args: { files: [allowedSecretName] }, expected: /excluded secret file/ },
+        {
+          label: "secret content in allowOutsidePaths",
+          args: { files: [allowedSecretContent] },
+          expected: /github-token/,
+          secrets: [synthGithub],
+        },
+      ];
+
+      let id = 1;
+      for (const tc of blockedCases) {
+        const reqId = id++;
+        client.send({ jsonrpc: "2.0", id: reqId, method: "tools/call", params: { name: "agenthaul_publish", arguments: tc.args } });
+        const res = (await client.waitResponse(reqId)).result as McpToolResult;
+        expect(res.isError, `expected ${tc.label} to fail`).toBe(true);
+        const text = (res.content[0] as { text: string }).text;
+        expect(text, `expected ${tc.label} error message`).toMatch(tc.expected);
+        for (const s of tc.secrets ?? []) {
+          expect(text, `${tc.label} must redact secret`).not.toContain(s);
+        }
+      }
+      expect(ghCalls).toBe(0);
+
+      // Configured allowOutsidePaths permits a clean file from that directory.
+      const okId = id++;
+      client.send({
+        jsonrpc: "2.0",
+        id: okId,
+        method: "tools/call",
+        params: { name: "agenthaul_publish", arguments: { files: [allowedClean] } },
+      });
+      const okRes = (await client.waitResponse(okId)).result as McpToolResult;
+      expect(okRes.isError).toBeUndefined();
+      const okBody = JSON.parse((okRes.content[0] as { text: string }).text) as { published: Array<{ url: string }> };
+      expect(existsSync(okBody.published[0]!.url)).toBe(true);
+    } finally {
+      await client.close();
+    }
+  });
+
+  test("agenthaul_publish allows session-owned temp outDir from phone tools but blocks arbitrary temp dirs", async () => {
+    const root = tempDir("agenthaul-mcp-phone-pub-");
+    const pubDir = tempDir("agenthaul-mcp-phone-pub-sink-");
+    const rogueTmp = tempDir("agenthaul-mcp-rogue-tmp-");
+    const attackerOut = tempDir("agenthaul-mcp-attacker-out-");
+    mkdirSync(join(root, ".maestro"), { recursive: true });
+    writeFileSync(join(root, ".maestro/smoke.yaml"), "appId: ${APP_ID}\n");
+    writeFileSync(join(rogueTmp, "rogue.png"), FAKE_PNG);
+
+    const fake = fakePhoneProvider({
+      maestroExitCode: 0,
+      maestroShots: ["01-home.png"],
+    });
+    const config: AgenthaulConfig = {
+      phone: { machine: { provider: fake.provider, from: "snap", lifetimeMinutes: 15 } },
+      sinks: { default: localSink({ dir: pubDir }) },
+    };
+
+    const client = startStdioClient(config, root);
+    try {
+      // 1. Run agenthaul_phone_maestro without `out` -> session creates a tracked temp dir.
+      client.send({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "agenthaul_phone_session", arguments: { action: "up" } } });
+      const up = JSON.parse(((await client.waitResponse(1)).result as McpToolResult & { content: [{ text: string }] }).content[0].text) as {
+        id: string;
+      };
+      client.send({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: { name: "agenthaul_phone_maestro", arguments: { id: up.id, flow: ".maestro/smoke.yaml", includeImages: false } },
+      });
+      const maestroRes = (await client.waitResponse(2)).result as McpToolResult;
+      expect(maestroRes.isError).toBeUndefined();
+      const maestroBody = JSON.parse((maestroRes.content[0] as { text: string }).text) as { outDir: string };
+
+      // 2. Run agenthaul_phone_verify without `out` -> also tracks session-owned temp dir.
+      client.send({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: { name: "agenthaul_phone_verify", arguments: { flow: ".maestro/smoke.yaml", includeImages: false } },
+      });
+      const verifyRes = (await client.waitResponse(3)).result as McpToolResult;
+      expect(verifyRes.isError).toBeUndefined();
+      const verifyBody = JSON.parse((verifyRes.content[0] as { text: string }).text) as { outDir: string };
+
+      // 3. Run agenthaul_phone_maestro with attacker-supplied `out` outside workspace -> must NOT be tracked!
+      client.send({
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tools/call",
+        params: {
+          name: "agenthaul_phone_maestro",
+          arguments: { id: up.id, flow: ".maestro/smoke.yaml", out: attackerOut, includeImages: false },
+        },
+      });
+      await client.waitResponse(4);
+
+      // Publishing both session-owned temp outDirs succeeds.
+      client.send({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "agenthaul_publish", arguments: { dir: maestroBody.outDir } } });
+      expect(((await client.waitResponse(5)).result as McpToolResult).isError).toBeUndefined();
+      client.send({ jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "agenthaul_publish", arguments: { dir: verifyBody.outDir } } });
+      expect(((await client.waitResponse(6)).result as McpToolResult).isError).toBeUndefined();
+
+      // Arbitrary /tmp dir and attacker-supplied `out` dir are still blocked.
+      client.send({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "agenthaul_publish", arguments: { files: [join(rogueTmp, "rogue.png")] } } });
+      expect(((await client.waitResponse(7)).result as McpToolResult).isError).toBe(true);
+      client.send({ jsonrpc: "2.0", id: 8, method: "tools/call", params: { name: "agenthaul_publish", arguments: { dir: attackerOut } } });
+      expect(((await client.waitResponse(8)).result as McpToolResult).isError).toBe(true);
+    } finally {
+      await client.close();
+    }
+  });
+
   test("agenthaul_usage summarizes the usage ledger with month, provider, all, and config overrides", async () => {
     const root = tempDir("agenthaul-mcp-usage-");
     const ledgerPath = join(root, "usage.jsonl");
@@ -1548,6 +1857,46 @@ describe("MCP new tools: agenthaul_phone_maestro, agenthaul_publish, agenthaul_u
     };
     expect(modalBody.totalSessions).toBe(1);
     expect(modalBody.providers[0]!.provider).toBe("modal");
+  });
+
+  test("agenthaul_usage in stdio mode immediately meters active github-actions sessions with 10x multiplier", async () => {
+    const root = tempDir("agenthaul-mcp-active-usage-");
+    const ledgerPath = join(root, "usage.jsonl");
+    const month = new Date().toISOString().slice(0, 7);
+    registerActiveSession({
+      sessionId: "stdio-gha-active",
+      provider: "github-actions",
+      machineId: "run-99",
+      purpose: "ios",
+      mode: "ephemeral",
+      startedAt: new Date(Date.now() - 25 * 60_000).toISOString(),
+      expiresAt: new Date(Date.now() - 5 * 60_000).toISOString(),
+      billingMultiplier: 10,
+      ledgerPath,
+    });
+
+    const { responses } = await runStdioSession({ usage: { ledgerPath: "usage.jsonl" } }, root, [
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "agenthaul_usage", arguments: { month } },
+      }),
+    ]);
+
+    const body = JSON.parse(((responseById(responses, 1).result as McpToolResult).content[0] as { text: string }).text) as {
+      totalSessions: number;
+      totalDurationMs: number;
+      totalMachineMinutes: number;
+      providers: Array<{ provider: string; budget?: { used: number; limit: number; unit: string } }>;
+    };
+    expect(body.totalSessions).toBe(1);
+    expect(body.totalDurationMs).toBe(20 * 60_000);
+    expect(body.totalMachineMinutes).toBe(200);
+    expect(body.providers[0]).toMatchObject({
+      provider: "github-actions",
+      budget: { used: 200, limit: 2000, unit: "machineMinutes" },
+    });
   });
 
   test("agenthaul_cache_status checks reachability and roundtrip without leaking token", async () => {
@@ -2125,5 +2474,72 @@ describe("MCP cancellation cleanup and async agenthaul_job", () => {
     const badCheck = await client.callTool({ name: "agenthaul_check", arguments: { waitSeconds: 240 } });
     expect(badCheck.isError).toBe(true);
     await client.close();
+  });
+
+  test("agenthaul_probe applies default lifetime, surfaces destroy failure, and preserves primary probe error", async () => {
+    const root = tempDir();
+    const ledgerPath = join(tempDir(), "mcp-probe.db");
+    const makeProbeProvider = (name: string, opts: { failExec?: boolean; failDestroy?: boolean }) => {
+      const created: CreateInput[] = [];
+      const provider: Provider = {
+        name,
+        maxExecMs: 300_000,
+        async create(input) {
+          created.push(input);
+          return `probe-${created.length}`;
+        },
+        async lookup({ id }) {
+          return { id: id ?? "probe-1", state: "running" };
+        },
+        async wake() {},
+        async exec() {
+          if (opts.failExec) throw new Error("probe exec failed");
+          return {
+            code: 0,
+            stdout: "user=u\nhome=/tmp\narch=x86_64\ncpus=2\nmem=1024\ndisk=10\nkvm=absent\nsudo=false\nsystemd=false\n",
+            stderr: "",
+            timedOut: false,
+          };
+        },
+        async write() {},
+        async read() {
+          return new Uint8Array();
+        },
+        async destroy() {
+          if (opts.failDestroy) throw new Error("probe destroy boom");
+        },
+      };
+      return { provider, created };
+    };
+
+    await withUsageLedger(ledgerPath, async () => {
+      // 1. Destroy failure after successful probe returns isError: true and marks needsReap.
+      const p1 = makeProbeProvider("probefake-1", { failDestroy: true });
+      const s1 = createMcpServer({ check: { machine: { provider: p1.provider }, steps: { ok: "true" } } }, makeCtx(root), { handleSignals: false });
+      const c1 = await connectMcp(s1);
+      try {
+        const res = await c1.callTool({ name: "agenthaul_probe", arguments: { job: "check" } });
+        expect(p1.created[0]?.lifetimeMinutes).toBe(DEFAULT_PROBE_LIFETIME_MINUTES);
+        expect(res.isError).toBe(true);
+        expect(JSON.stringify(res.content)).toContain("probe destroy boom");
+        expect(listActiveSessions(ledgerPath).find((s) => s.provider === "probefake-1" && s.machineId === "probe-1")?.needsReap).toBe(true);
+      } finally {
+        await c1.close();
+      }
+
+      // 2. When both probe and destroy fail, the primary probe error is preserved while marking needsReap.
+      const p2 = makeProbeProvider("probefake-2", { failExec: true, failDestroy: true });
+      const s2 = createMcpServer({ check: { machine: { provider: p2.provider }, steps: { ok: "true" } } }, makeCtx(root), { handleSignals: false });
+      const c2 = await connectMcp(s2);
+      try {
+        const res = await c2.callTool({ name: "agenthaul_probe", arguments: { job: "check" } });
+        expect(p2.created[0]?.lifetimeMinutes).toBe(DEFAULT_PROBE_LIFETIME_MINUTES);
+        expect(res.isError).toBe(true);
+        expect(JSON.stringify(res.content)).toContain("probe exec failed");
+        expect(listActiveSessions(ledgerPath).find((s) => s.provider === "probefake-2" && s.machineId === "probe-1")?.needsReap).toBe(true);
+      } finally {
+        await c2.close();
+      }
+    });
   });
 });

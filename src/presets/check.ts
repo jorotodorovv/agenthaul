@@ -5,7 +5,7 @@ import { join } from "node:path";
 import type { CheckConfig, Ctx } from "../config.js";
 import { raceAbort, raceResource, throwIfAborted } from "../core/abort.js";
 import { resolveCacheEnv, type TurboCacheConfig } from "../core/cache.js";
-import { acquire, isPersistent, type Machine } from "../core/machine.js";
+import { acquire, destroyEphemeral, isPersistent, type Machine } from "../core/machine.js";
 import { normalizeMachineSpecs } from "../core/routing.js";
 import { takeLease, type Lease } from "../core/lease.js";
 import { repoName, uploadTree } from "../core/workspace.js";
@@ -95,10 +95,16 @@ export async function runCheck(
     if (value !== undefined) forwarded[name] = value;
   }
 
+  const defaultLifetime = Math.max(timeoutMinutes + 15, 30);
+  const machineSpecs = normalizeMachineSpecs(config.machine).map((s) =>
+    isPersistent(s) ? s : { ...s, lifetimeMinutes: s.lifetimeMinutes ?? defaultLifetime },
+  );
   let machine: Machine | undefined;
   let lease: Lease | undefined;
   let remoteWorkUnclean = false;
+  let destroyError: Error | undefined;
   const results: CheckResult["steps"] = [];
+  let result: CheckResult = { ok: false, steps: results, logs };
   const runSettled = async <T>(promise: Promise<T>, activeSignal: AbortSignal | undefined): Promise<T> => {
     try {
       return await raceAbort(promise, activeSignal);
@@ -116,9 +122,9 @@ export async function runCheck(
   };
   try {
     machine = await raceResource(
-      acquire(config.machine, "check", { queueName: MACHINE_QUEUE, ...(signal !== undefined ? { signal } : {}) }),
+      acquire(machineSpecs, "check", { queueName: MACHINE_QUEUE, ...(signal !== undefined ? { signal } : {}) }),
       signal,
-      (m) => (m.owned ? m.destroy() : m.close()),
+      (m) => (m.owned ? destroyEphemeral(m, "check abort") : m.close()),
     );
     onMachine?.(machine);
     const selectedSpec = machine.spec ?? normalizeMachineSpecs(config.machine)[0];
@@ -186,6 +192,7 @@ export async function runCheck(
       }
     };
 
+    let setupFailed = false;
     if (config.setup) {
       const { hash, hasPackageJson } = setupDigest(ctx.root, config.setup);
       const setupMarker = `${ws.home}/.agenthaul/manifests/${repoName(ctx.root)}.setup`;
@@ -201,31 +208,46 @@ export async function runCheck(
         reportStep(outcome);
         if (!outcome.ok) {
           await activeMachine.sh(`rm -f ${quote(setupMarker)}`).catch(() => undefined);
-          return { ok: false, steps: results, logs };
+          setupFailed = true;
+          result = { ok: false, steps: results, logs };
+        } else {
+          await activeMachine.write(setupMarker, hash);
         }
-        await activeMachine.write(setupMarker, hash);
       }
     }
 
-    if (config.parallel && steps.length > 1) {
-      const outcomes = await Promise.all(
-        steps.flatMap((step) => {
+    if (!setupFailed) {
+      if (config.parallel && steps.length > 1) {
+        const outcomes = await Promise.all(
+          steps.flatMap((step) => {
+            const script = config.steps[step];
+            return script !== undefined ? [executeStep(step, script)] : [];
+          }),
+        );
+        for (const o of outcomes) reportStep(o);
+      } else {
+        for (const step of steps) {
           const script = config.steps[step];
-          return script !== undefined ? [executeStep(step, script)] : [];
-        }),
-      );
-      for (const o of outcomes) reportStep(o);
-    } else {
-      for (const step of steps) {
-        const script = config.steps[step];
-        if (script !== undefined) reportStep(await executeStep(step, script));
+          if (script !== undefined) reportStep(await executeStep(step, script));
+        }
       }
+      result = { ok: results.every((s) => s.ok), steps: results, logs };
     }
-    return { ok: results.every((s) => s.ok), steps: results, logs };
   } finally {
     if (remoteWorkUnclean) lease?.abandon();
     else await lease?.release();
-    if (machine) await (machine.owned ? machine.destroy().catch(() => undefined) : machine.close());
+    if (machine) {
+      if (machine.owned) {
+        const cleanup = await destroyEphemeral(machine, "check");
+        if (!cleanup.ok) {
+          destroyError = cleanup.error instanceof Error ? cleanup.error : new Error(String(cleanup.error));
+        }
+      } else {
+        await machine.close();
+      }
+    }
     log(`total ${seconds(Date.now() - started)}, logs: ${logs}`);
   }
+  if (destroyError) throw destroyError;
+  return result;
 }

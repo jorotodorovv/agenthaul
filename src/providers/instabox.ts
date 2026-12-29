@@ -4,9 +4,10 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { getProviderCapabilities } from "../capabilities.js";
+import { CREATE_ID_LABEL, createIdSuffix, DEFAULT_EPHEMERAL_LIFETIME_MINUTES } from "../core/machine.js";
 import { ProviderError, type ExecResult, type ListedMachine, type MachineInfo, type MachineState, type Provider } from "../core/provider.js";
 import { errorMessage, parseJson, tryParseJson } from "../core/json.js";
-import { sleep } from "../core/log.js";
+import { log, sleep } from "../core/log.js";
 
 export interface InstaboxOptions {
   /** Default: INSTABOX_API_KEY from the environment. */
@@ -15,6 +16,8 @@ export interface InstaboxOptions {
   baseUrl?: string | undefined;
   /** Template for new machines when a spec gives no `from` (a snapshot id `sn_...` or a template id). */
   template?: string | undefined;
+  /** Base backoff delay in ms for transient retries. Default 500. */
+  retryDelayMs?: number;
   /** For tests. */
   fetch?: typeof fetch;
 }
@@ -35,6 +38,8 @@ interface Request {
   accept?: string;
   /** POSTs that are safe to replay carry an Idempotency-Key, reused across retries. */
   idempotent?: boolean;
+  /** Explicit Idempotency-Key header value (overrides generated UUID). */
+  idempotencyKey?: string;
   confirmDelete?: string;
   timeoutMs?: number;
   signal?: AbortSignal;
@@ -133,6 +138,7 @@ function errorOf(status: number, body: string): ProviderError {
 export function instabox(options: InstaboxOptions = {}): Provider {
   const base = (options.baseUrl ?? process.env.INSTABOX_API_URL ?? "https://api.instabox.sh").replace(/\/+$/, "");
   const doFetch = options.fetch ?? fetch;
+  const retryDelayMs = options.retryDelayMs ?? 500;
   const apiKey = () => {
     const key = (options.apiKey ?? process.env.INSTABOX_API_KEY)?.trim();
     if (!key) throw fail("No Instabox API key: set INSTABOX_API_KEY or pass apiKey.", "invalid");
@@ -143,7 +149,7 @@ export function instabox(options: InstaboxOptions = {}): Provider {
   async function send(req: Request): Promise<Response> {
     const url = new URL(base + req.path);
     for (const [k, v] of Object.entries(req.query ?? {})) if (v !== undefined) url.searchParams.set(k, v);
-    const idempotencyKey = req.idempotent ? randomUUID() : undefined;
+    const idempotencyKey = req.idempotencyKey ?? (req.idempotent ? randomUUID() : undefined);
     const replayable = req.method !== "POST" || idempotencyKey !== undefined;
     for (let attempt = 0; ; attempt++) {
       const headers = new Headers({ "X-API-Key": apiKey(), "User-Agent": "agenthaul" });
@@ -171,7 +177,8 @@ export function instabox(options: InstaboxOptions = {}): Provider {
       } catch (error) {
         if (req.signal?.aborted) throw error;
         if (replayable && attempt < 4) {
-          await sleep(500 * 2 ** attempt);
+          const delayMs = retryDelayMs > 0 ? retryDelayMs * 2 ** attempt : 0;
+          if (delayMs > 0) await sleep(delayMs);
           continue;
         }
         throw fail(`Instabox ${req.method} ${req.path} failed: ${errorMessage(error)}`, timeout.aborted ? "timeout" : "unavailable", error);
@@ -181,7 +188,8 @@ export function instabox(options: InstaboxOptions = {}): Provider {
       const retry = res.status === 429 || (replayable && [502, 503, 504].includes(res.status));
       if (retry && attempt < 6) {
         const after = Number(res.headers.get("retry-after"));
-        await sleep(Math.max(Number.isFinite(after) ? after * 1000 : 0, 500 * 2 ** attempt));
+        const delayMs = Math.max(Number.isFinite(after) ? after * 1000 : 0, retryDelayMs > 0 ? retryDelayMs * 2 ** attempt : 0);
+        if (delayMs > 0) await sleep(delayMs);
         continue;
       }
       throw errorOf(res.status, text);
@@ -244,6 +252,58 @@ export function instabox(options: InstaboxOptions = {}): Provider {
     }
   }
 
+  async function list(): Promise<ListedMachine[]> {
+    const all: ListedMachine[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await json(
+        {
+          method: "GET",
+          path: "/v1/machines",
+          query: { limit: "200", cursor },
+        },
+        MachineListPageSchema,
+      );
+      for (const m of page.machines ?? []) {
+        if (m.state === "deleting") continue;
+        all.push({
+          id: m.id,
+          ...(m.name ? { name: m.name } : {}),
+          state: stateOf(m.state),
+          labels: m.metadata ?? {},
+          ...(m.createdAt ? { createdAt: m.createdAt } : {}),
+          ...(m.deleteAt ? { expiresAt: m.deleteAt } : {}),
+        });
+      }
+      cursor = page.nextCursor ?? undefined;
+    } while (cursor);
+    return all;
+  }
+
+  async function reconcileCreateOrphan(createId: string, createError: unknown): Promise<void> {
+    let listed: ListedMachine[];
+    try {
+      listed = await list();
+    } catch (listError) {
+      log(
+        `WARNING: Instabox create failed (${errorMessage(createError)}) and lookup for create_id=${createId} also failed: ${errorMessage(listError)}.`,
+      );
+      return;
+    }
+    for (const m of listed) {
+      if (m.labels[CREATE_ID_LABEL] !== createId) continue;
+      log(`Reconciling orphaned Instabox machine ${m.id} after failed create (create_id=${createId})...`);
+      try {
+        await destroy(m.id);
+      } catch (destroyError) {
+        log(
+          `WARNING: failed to destroy orphaned Instabox machine ${m.id} after failed create (create_id=${createId}): ${errorMessage(destroyError)}. ` +
+            `Run \`agenthaul reap\` to clean it up.`,
+        );
+      }
+    }
+  }
+
   return {
     name: NAME,
     capabilities: getProviderCapabilities({ name: NAME }),
@@ -251,15 +311,49 @@ export function instabox(options: InstaboxOptions = {}): Provider {
 
     async create(input) {
       const from = input.from ?? options.template;
-      const body: Record<string, unknown> = { name: `agenthaul-${randomUUID().slice(0, 8)}`, metadata: input.labels };
+      const lifetimeMinutes =
+        input.lifetimeMinutes !== undefined && Number.isFinite(input.lifetimeMinutes) && input.lifetimeMinutes > 0
+          ? input.lifetimeMinutes
+          : DEFAULT_EPHEMERAL_LIFETIME_MINUTES;
+      const createId = (input.idempotencyKey ?? input.labels[CREATE_ID_LABEL])?.trim();
+      const metadata: Record<string, string> = { ...input.labels };
+      if (createId) metadata[CREATE_ID_LABEL] = createId;
+      const body: Record<string, unknown> = {
+        name: `agenthaul-${createId ? createIdSuffix(createId) : randomUUID().slice(0, 8)}`,
+        metadata,
+        deleteAfterSeconds: Math.min(86_400, Math.max(60, Math.round(lifetimeMinutes * 60))),
+      };
       if (from?.startsWith("sn_")) body.snapshotId = from;
       else if (from) body.templateId = from;
-      if (input.lifetimeMinutes) body.deleteAfterSeconds = Math.min(86_400, Math.max(60, Math.round(input.lifetimeMinutes * 60)));
-      const op = await json({ method: "POST", path: "/v1/machines", json: body, idempotent: true }, OperationSchema);
+      let op: Operation;
+      try {
+        op = await json(
+          {
+            method: "POST",
+            path: "/v1/machines",
+            json: body,
+            idempotent: true,
+            ...(createId ? { idempotencyKey: createId } : {}),
+          },
+          OperationSchema,
+        );
+      } catch (error) {
+        if (createId && error instanceof ProviderError && (error.code === "timeout" || error.code === "unavailable" || error.code === "provider")) {
+          await reconcileCreateOrphan(createId, error);
+        }
+        throw error;
+      }
       try {
         await settle(op);
       } catch (error) {
-        await destroy(op.machineId).catch(() => undefined);
+        try {
+          await destroy(op.machineId);
+        } catch (destroyError) {
+          log(
+            `WARNING: failed to destroy Instabox machine ${op.machineId} after failed create operation ${op.id}: ${errorMessage(destroyError)}. ` +
+              `Run \`agenthaul reap\` to clean it up.`,
+          );
+        }
         throw error;
       }
       return op.machineId;
@@ -362,32 +456,6 @@ export function instabox(options: InstaboxOptions = {}): Provider {
 
     destroy,
 
-    async list(): Promise<ListedMachine[]> {
-      const all: ListedMachine[] = [];
-      let cursor: string | undefined;
-      do {
-        const page = await json(
-          {
-            method: "GET",
-            path: "/v1/machines",
-            query: { limit: "200", cursor },
-          },
-          MachineListPageSchema,
-        );
-        for (const m of page.machines ?? []) {
-          if (m.state === "deleting") continue;
-          all.push({
-            id: m.id,
-            ...(m.name ? { name: m.name } : {}),
-            state: stateOf(m.state),
-            labels: m.metadata ?? {},
-            ...(m.createdAt ? { createdAt: m.createdAt } : {}),
-            ...(m.deleteAt ? { expiresAt: m.deleteAt } : {}),
-          });
-        }
-        cursor = page.nextCursor ?? undefined;
-      } while (cursor);
-      return all;
-    },
+    list,
   };
 }
