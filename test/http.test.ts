@@ -521,6 +521,37 @@ test("reap releases retained phone reservations for both interactive and keepOnF
   }
 }, 20000);
 
+test("HTTP daemon returns 403 after config modification and closes stale worker on re-trust", async () => {
+  const home = tempDir();
+  const repo = gitRepo({
+    "agenthaul.config.mjs": `export default { tools: { version: { description: "v", run: () => ({ v: 1 }) } } };`,
+  });
+  const daemon = await start([repo], home);
+  try {
+    const client = await daemon.connect();
+    expect(await tool(client, "agenthaul_tool_version")).toEqual({ v: 1 });
+
+    // Modify config on disk without re-trusting: HTTP immediately returns 403.
+    writeFileSync(
+      join(repo, "agenthaul.config.mjs"),
+      `export default { tools: { version: { description: "v", run: () => ({ v: 2 }) } } };`,
+    );
+    const modifiedRes = await fetch(daemon.url, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ jsonrpc: "2.0", id: 99, method: "tools/list" }),
+    });
+    expect(modifiedRes.status).toBe(403);
+
+    // Re-trust without restarting the daemon: stale worker is closed and call fails until restart.
+    const env = { ...process.env, HOME: home, AGENTHAUL_USAGE_LEDGER: join(home, "usage.jsonl"), AGENTHAUL_MCP_TOKEN: token };
+    expect(spawnSync(process.execPath, [cli, "mcp", "trust"], { cwd: repo, env }).status).toBe(0);
+    await expect(client.listTools()).rejects.toThrow(/Config changed\. Re-trust and restart the server\./);
+  } finally {
+    await daemon.close();
+  }
+}, 15000);
+
 test("iOS run preserves active usage when status polling fails without falsely closing the workflow", async () => {
   const home = tempDir();
   const budgets = join(home, "budgets.json");

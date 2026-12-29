@@ -81,9 +81,12 @@ export async function listen(options: ServeOptions) {
   const ledger = isDatabase(source) ? source : source + ".db";
   const db = openLedger(ledger, isDatabase(source) ? undefined : source);
   const slots = startPool(db, scope, policy.budgets ?? {});
-  function connect(project: Project) {
+  async function connect(project: Project) {
     let child = workers.get(project.root);
-    if (child && child.file !== project.file) throw new Error("Config changed. Restart the server.");
+    if (child && (child.file !== project.file || child.hash !== project.hash)) {
+      await child.close();
+      throw new Error("Config changed. Re-trust and restart the server.");
+    }
     if (!child) {
       child = worker(project, options.maxPhones, {
         AGENTHAUL_DASHBOARD: addon ? "1" : "0",
