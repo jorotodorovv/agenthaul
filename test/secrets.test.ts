@@ -653,7 +653,7 @@ describe("pre-upload secret scan integration: uploadTree, check, run, CLI, and w
   });
 
   test("CLI --skip-secret-scan escape hatch bypasses the scanner on check and run", async () => {
-    const parsed = parseArgs(["check", "--skip-secret-scan", "test"], ["skip-secret-scan"]);
+    const parsed = parseArgs(["check", "--skip-secret-scan", "test"]);
     expect(parsed.positional).toEqual(["check", "test"]);
     expect(parsed.flags.get("skip-secret-scan")).toEqual(["true"]);
 

@@ -33,6 +33,7 @@ import { runInit } from "./init/index.js";
 const HELP = `agenthaul - haul heavy dev work off your laptop
 
 Usage: agenthaul [--config <file>] <command> [args]
+       agenthaul --help | -h | --version | -v
 
   init [--provider <name>] [--preset <preset>] [--mode <keep|extend|overwrite>] [--non-interactive] [--no-run] [--json]
                                    interactive (or flag-driven) setup from zero to first successful run
@@ -54,7 +55,8 @@ Usage: agenthaul [--config <file>] <command> [args]
                                    atomic flow: boot (or opt-in reuse), prepare, Maestro, logcat, publish, and cleanup
   phone shard [flow|dir] [--flows <a,b,...>] [--concurrency <n>] [--snapshot <name[@version]>] [--leg-timeout <sec>] [--pr <n>] [--sink <name>] [--title <text>] [--prefix <path>] [--fail-on <text>]... [--out <dir>] [--no-prepare] [--arg key=value]... [--json]
                                    shard Maestro flows across parallel cloud phones (one flow per phone) with a merged report
-  phone pool [list|clear] [--scope <scope>] [--all] [--json]
+  phone pool [list] [--scope <scope>] [--json]
+  phone pool clear [--scope <scope>] [--all] [--json]
                                    inspect or destroy opt-in reusable phones for this project
   phone snapshot create <id> <name> [--app <pkg>] [--description <text>] [--retention <n>] [--no-validate] [--json]
                                    capture a named, versioned snapshot from a running phone
@@ -80,18 +82,18 @@ Usage: agenthaul [--config <file>] <command> [args]
   phone down <id>                  delete the phone
   phone image [--full]             (re)build the phone image (Freestyle snapshot)
 
-  ios run [--runner <name>] [--ref <branch>] [--device <name>] [--url <url>] [--flow <path>] [--out <dir>] [--timeout <min>]
+  ios run [--runner <name>] [--ref <branch>] [--machine <label>] [--workflow <id>] [--skip-secret-scan] [--device <name>] [--url <url>] [--flow <path>] [--out <dir>] [--timeout <min>]
                                    boot an iOS Simulator on a CI runner, run Maestro/URL, download screenshots
-  ios check [--runner <name>] [--ref <branch>] [--out <dir>] [--timeout <min>] [step...]
+  ios check [--runner <name>] [--ref <branch>] [--machine <label>] [--workflow <id>] [--skip-secret-scan] [--out <dir>] [--timeout <min>] [step...]
                                    run configured ios.checks (build, lint, test) on a CI runner
-  ios exec [--runner <name>] [--ref <branch>] [--artifact <glob>]... [--out <dir>] [--timeout <min>] -- <command...>
+  ios exec [--runner <name>] [--ref <branch>] [--machine <label>] [--workflow <id>] [--skip-secret-scan] [--artifact <glob>]... [--out <dir>] [--timeout <min>] -- <command...>
                                    run any command on a CI runner and copy matching artifacts back
   ios init [--runner <name>] [--force]
                                    write starter CI workflow template(s) for configured iOS runner(s)
 
-  publish [--sink <name>] [--pr <n>] [--title <text>] [--prefix <path>] [--upload-only] <file[::caption]>...
+  publish [--skip-secret-scan] [--sink <name>] [--pr <n>] [--title <text>] [--prefix <path>] [--upload-only] <file[::caption]>...
                                    upload files to a sink; with --pr, post a PR comment or PR artifact (unless --upload-only)
-  publish --pr <n> [--sink <name>] [--title <text>] --markdown-file <path>
+  publish [--skip-secret-scan] --pr <n> [--sink <name>] [--title <text>] --markdown-file <path>
                                    post a finished Markdown (or HTML) report using already uploaded URLs
 
   cache deploy [--name <worker>] [--bucket <r2-bucket>] [--team <slug[,slug2]>] [--expire-days <n>] [--token <token>] [--read-only] [--account-id <id>] [--write-env] [--no-probe] [--json]
@@ -101,9 +103,9 @@ Usage: agenthaul [--config <file>] <command> [args]
                                    eject/scaffold a customizable Cloudflare Workers + R2 cache project
 
   tool <name> [--json <json>]      run a custom tool defined in agenthaul.config.*
-  mcp                              start the built-in stdio MCP server backed by agenthaul.config.*
+  mcp [--max-phones <n>]           start the built-in stdio MCP server backed by agenthaul.config.*
   mcp install | status | uninstall  manage the user service
-  mcp serve [--dashboard] [--port <n>] [--global | --project <name=path>...] [--max-phones <n>] [--retention-days <n>] [--budgets <file>]
+  mcp serve|install [--dashboard] [--port <n>] [--global | --project <name=path>...] [--max-phones <n>] [--retention-days <n>] [--budgets <file>]
                                    share trusted project workers over authenticated loopback HTTP
   mcp --global                     discover one trusted checkout using MCP roots or cwd
   mcp trust | mcp untrust          allow or revoke global and HTTP access for this checkout
@@ -118,43 +120,135 @@ interface Parsed {
   rest: string[];
 }
 
-/** `--name value` flags (repeatable), positionals, and everything after `--`. Boolean flags take no value. */
-export function parseArgs(argv: readonly string[], booleans: readonly string[] = []): Parsed {
+interface FlagSpec {
+  values?: string[];
+  booleans?: string[];
+  config?: false;
+}
+
+const phoneFlow = ["snapshot", "arg", "pr", "sink", "title", "prefix", "fail-on", "out"];
+const iosJob = ["runner", "ref", "machine", "workflow", "out", "timeout"];
+const cacheNames = ["name", "bucket", "team"];
+const daemon = {
+  values: ["port", "project", "max-phones", "budgets", "retention-days"],
+  booleans: ["dashboard", "global"],
+  config: false,
+} satisfies FlagSpec;
+
+const commandFlags: Record<string, FlagSpec> = {
+  init: {
+    values: [
+      "provider", "preset", "section", "mode", "format", "env-file", "machine", "template", "repo",
+      "machine-type", "image", "gpu", "host", "user", "port", "identity-file", "snapshot", "setup", "step",
+    ],
+    booleans: ["non-interactive", "yes", "force", "write-env", "no-write-env", "run", "no-run", "no-gitignore", "json"],
+  },
+  check: { booleans: ["skip-secret-scan"] },
+  run: { values: ["artifact", "out", "timeout"], booleans: ["skip-secret-scan"] },
+  probe: { values: ["require"] },
+  usage: { values: ["ledger", "month", "provider"], booleans: ["all", "json"] },
+  reap: { booleans: ["dry-run", "list", "all", "json"] },
+  publish: { values: ["pr", "sink", "title", "prefix", "markdown-file"], booleans: ["upload-only", "skip-secret-scan"] },
+  tool: { values: ["json"] },
+
+  "phone up": { values: ["snapshot", "arg"], booleans: ["no-prepare"] },
+  "phone verify": {
+    values: [...phoneFlow, "phone", "reuse-scope"],
+    booleans: ["no-prepare", "keep-on-failure", "reuse-phone", "keep-phone"],
+  },
+  "phone shard": { values: [...phoneFlow, "flows", "concurrency", "leg-timeout"], booleans: ["no-prepare", "json"] },
+  "phone pool list": { values: ["scope"], booleans: ["json"] },
+  "phone pool clear": { values: ["scope"], booleans: ["all", "json"] },
+  "phone snapshot create": { values: ["app", "description", "retention"], booleans: ["no-validate", "json"] },
+  "phone snapshot list": { booleans: ["no-quarantined", "json"] },
+  "phone snapshot restore": { values: ["arg"], booleans: ["prepare"] },
+  "phone snapshot delete": { booleans: ["json"] },
+  "phone image": { booleans: ["full"] },
+  "phone open": { booleans: ["browser"] },
+  "phone tap": { values: ["retries", "retry-delay-ms"] },
+  "phone logcat": { values: ["fail-on"] },
+
+  "ios run": { values: [...iosJob, "device", "url", "flow"], booleans: ["skip-secret-scan"] },
+  "ios check": { values: iosJob, booleans: ["skip-secret-scan"] },
+  "ios exec": { values: [...iosJob, "artifact"], booleans: ["skip-secret-scan"] },
+  "ios init": { values: ["runner"], booleans: ["force"] },
+  "cache deploy": {
+    values: [...cacheNames, "expire-days", "token", "account-id"],
+    booleans: ["read-only", "write-env", "no-probe", "json"],
+  },
+  "cache init": { values: cacheNames, booleans: ["force"] },
+  "cache status": { booleans: ["probe", "json"] },
+
+  mcp: { values: ["max-phones"], booleans: ["global"] },
+  "mcp init": { values: ["path", "command"], booleans: ["force"] },
+  "mcp serve": { ...daemon, booleans: [...daemon.booleans, "service"] },
+  "mcp install": daemon,
+  "mcp status": { config: false },
+  "mcp uninstall": { config: false },
+  "mcp trust": { config: false },
+  "mcp untrust": { config: false },
+};
+
+// Commands without an entry (including all workspace actions) accept only global flags.
+function commandName([command = "", sub, action]: string[]): string {
+  if (command === "phone" && (sub === "pool" || sub === "snapshot")) return `phone ${sub} ${action ?? "list"}`;
+  if (sub && ["workspace", "phone", "ios", "cache", "mcp"].includes(command)) return `${command} ${sub}`;
+  return command;
+}
+
+const valueFlags = new Set(["config", ...Object.values(commandFlags).flatMap(spec => spec.values ?? [])]);
+const isFlag = (arg: string) => arg.startsWith("-") && arg !== "-" && !/^-\d+(?:\.\d+)?$/.test(arg);
+
+/** Collect interleaved flags and positionals, then validate against the resolved subcommand. */
+export function parseArgs(argv: readonly string[]): Parsed {
   const positional: string[] = [];
-  const flags = new Map<string, string[]>();
+  const options: { flag: string; value: string | undefined }[] = [];
   let rest: string[] = [];
   for (let i = 0; i < argv.length; i++) {
-    const a = argv[i];
-    if (a === undefined) continue;
-    if (a === "--") {
+    const arg = argv[i];
+    if (arg === undefined) continue;
+    if (arg === "--") {
       rest = argv.slice(i + 1);
       break;
     }
-    if (a.startsWith("--") && a.length > 2) {
-      const rawFlag = a.slice(2);
-      const eq = rawFlag.indexOf("=");
-      const name = eq >= 0 ? rawFlag.slice(0, eq) : rawFlag;
-      const inline = eq >= 0 ? rawFlag.slice(eq + 1) : undefined;
-      const value = inline ?? (booleans.includes(name) ? "true" : argv[++i]);
-      if (value === undefined) throw new Error(`--${name} needs a value`);
-      flags.set(name, [...(flags.get(name) ?? []), value]);
-    } else positional.push(a);
+    if (!isFlag(arg)) {
+      positional.push(arg);
+      // adb arguments and typed text are opaque, including literal "--" and agenthaul flags.
+      if (positional.length === 3 && positional[0] === "phone" && (positional[1] === "adb" || positional[1] === "type")) {
+        rest = argv.slice(i + 1);
+        break;
+      }
+      continue;
+    }
+    const eq = arg.indexOf("=");
+    const flag = arg === "-h" ? "--help" : arg === "-v" ? "--version" : eq < 0 ? arg : arg.slice(0, eq);
+    let value = eq < 0 ? undefined : arg.slice(eq + 1);
+    // Only tool takes JSON input. Everywhere else --json toggles output formatting.
+    const takesValue = flag === "--json" ? positional[0] === "tool" : valueFlags.has(flag.slice(2));
+    const next = argv[i + 1];
+    if (value === undefined && takesValue && next !== undefined && !isFlag(next)) value = argv[++i];
+    options.push({ flag, value });
+  }
+
+  const command = commandName(positional);
+  const spec = commandFlags[command] ?? {};
+  const flags = new Map<string, string[]>();
+  const target = command ? `agenthaul ${command}` : "agenthaul";
+  for (const { flag, value } of options) {
+    const name = flag.slice(2);
+    const boolean = name === "help" || name === "version" || spec.booleans?.includes(name);
+    const allowed = boolean || (name === "config" && spec.config !== false) || spec.values?.includes(name);
+    if (!flag.startsWith("--") || !allowed) throw new Error(`Unknown flag ${flag} for ${target}. Run \`agenthaul help\`.`);
+    if (boolean && value !== undefined && value !== "true" && value !== "false") {
+      throw new Error(`Invalid ${flag} for ${target}. Expected true or false. Run \`agenthaul help\`.`);
+    }
+    if (!boolean && value === undefined) throw new Error(`${flag} needs a value for ${target}. Run \`agenthaul help\`.`);
+    flags.set(name, [...(flags.get(name) ?? []), value ?? "true"]);
   }
   return { positional, flags, rest };
 }
 
 const one = (p: Parsed, name: string) => p.flags.get(name)?.at(-1);
-
-/**
- * The arguments after `prefix` exactly as given, for commands that pass them on (`phone adb`,
- * `phone type`), so `--flags` and `--` reach adb instead of being parsed as agenthaul's own.
- */
-export function rawAfter(argv: readonly string[], prefix: readonly string[]): string[] {
-  for (let i = 0; i + prefix.length <= argv.length; i++) {
-    if (prefix.every((p, j) => argv[i + j] === p)) return argv.slice(i + prefix.length);
-  }
-  return [];
-}
 
 const PackageJsonSchema = z.object({ version: z.string() });
 const PositiveIntSchema = z.coerce.number().int().positive();
@@ -224,7 +318,7 @@ async function withCliSignal<T>(fn: (signal: AbortSignal) => Promise<T>): Promis
   }
 }
 
-async function phone(config: AgenthaulConfig, ctx: Ctx, args: Parsed, argv: readonly string[]): Promise<number> {
+async function phone(config: AgenthaulConfig, ctx: Ctx, args: Parsed): Promise<number> {
   const phoneConfig = need(config.phone, "phone config (phone: {...} in agenthaul.config.ts)");
   const [sub, id, ...more] = args.positional;
   if (sub === "up") {
@@ -501,7 +595,7 @@ async function phone(config: AgenthaulConfig, ctx: Ctx, args: Parsed, argv: read
         return 0;
       }
       case "type":
-        await p.type(need(rawAfter(argv, ["phone", sub ?? "", id ?? ""])[0], "text"));
+        await p.type(need(args.rest[0], "text"));
         return 0;
       case "type-env":
         await p.typeEnv(need(more[0], "variable name"));
@@ -524,7 +618,7 @@ async function phone(config: AgenthaulConfig, ctx: Ctx, args: Parsed, argv: read
         return 0;
       }
       case "adb": {
-        const r = await p.adbRun(rawAfter(argv, ["phone", sub ?? "", id ?? ""]));
+        const r = await p.adbRun(args.rest);
         process.stdout.write(r.stdout);
         process.stderr.write(r.stderr);
         return r.code ?? 1;
@@ -919,64 +1013,17 @@ async function runUsageCommand(args: Parsed): Promise<number> {
   return 0;
 }
 
-function firstCommand(argv: readonly string[]): string | undefined {
-  for (let i = 0; i < argv.length; i++) {
-    const a = argv[i];
-    if (a === undefined || a === "--") return undefined;
-    if (a === "--config") {
-      i += 1;
-      continue;
-    }
-    if (a.startsWith("--")) continue;
-    return a;
-  }
-  return undefined;
-}
-
 export async function main(argv: readonly string[]): Promise<number> {
-  const booleans = [
-    "dashboard",
-    "global",
-    "service",
-    "full",
-    "browser",
-    "help",
-    "version",
-    "dry-run",
-    "list",
-    "all",
-    "force",
-    "probe",
-    "no-probe",
-    "read-only",
-    "write-env",
-    "no-prepare",
-    "prepare",
-    "no-validate",
-    "no-quarantined",
-    "keep-on-failure",
-    "reuse-phone",
-    "keep-phone",
-    "skip-secret-scan",
-    "upload-only",
-    "non-interactive",
-    "yes",
-    "run",
-    "no-run",
-    "no-gitignore",
-    "no-write-env",
-  ];
-  if (firstCommand(argv) !== "tool") booleans.push("json");
-  const args = parseArgs(argv, booleans);
+  const args = parseArgs(argv);
   const [command, ...positional] = args.positional;
-  if (command === "version" || one(args, "version")) {
+  if (command === "version" || one(args, "version") === "true") {
     const pkg = parseJson(readFileSync(new URL("../package.json", import.meta.url), "utf8"), PackageJsonSchema, "package.json");
     process.stdout.write(`${pkg.version}\n`);
     return 0;
   }
-  if (!command || command === "help" || one(args, "help")) {
+  if (!command || command === "help" || one(args, "help") === "true") {
     process.stdout.write(`${HELP}\n`);
-    return command || one(args, "help") ? 0 : 2;
+    return command || one(args, "help") === "true" ? 0 : 2;
   }
   if (command === "cache") {
     const [cacheSub, ...cacheRest] = positional;
@@ -1008,25 +1055,24 @@ export async function main(argv: readonly string[]): Promise<number> {
     const action = positional[0] ?? "";
     if (positional.length !== 1) throw new Error("Unexpected service arguments.");
     if (action === "status" || action === "uninstall") {
-      if (args.flags.size) throw new Error("Unexpected service flags.");
       service(action);
       return 0;
     }
     const { serve, validateToken, daemonLedger } = await import("./mcp/http.js");
-    if (action === "serve" && args.flags.size === 1 && one(args,"service")) {
+    if (action === "serve" && one(args, "service") === "true") {
+      if (args.flags.size !== 1) throw new Error("Run agenthaul mcp serve --service without other flags.");
       await serve(JSON.parse(readFileSync(settings, "utf8")));
       return 0;
     }
-    if ([...args.flags.keys()].some(key => !["dashboard","global","port","project","max-phones","budgets","retention-days"].includes(key))) {
-      throw new Error("Unknown daemon option. Run agenthaul help.");
-    }
     const port = one(args, "port") === "0" ? 0 : parsePositiveInt(one(args, "port") ?? "3100", "--port");
     if (port > 65535) throw new Error("Invalid --port. Expected 0 through 65535.");
-    const file = one(args,"budgets");
-    const policy = file ? validateConfig({ usage: { budgets: JSON.parse(readFileSync(file,"utf8")) } }).usage : {};
+    const file = one(args, "budgets");
+    const policy = file === undefined ? {} : validateConfig({
+      usage: { budgets: parseJson(readFileSync(file, "utf8"), z.unknown(), `--budgets file ${file}`) },
+    }, `--budgets file ${file}`).usage;
     const options = {
-      dashboard: Boolean(one(args,"dashboard")),
-      port, global: Boolean(one(args,"global")), policy: policy ?? {},
+      dashboard: one(args, "dashboard") === "true",
+      port, global: one(args, "global") === "true", policy: policy ?? {},
       retentionDays: parsePositiveInt(one(args,"retention-days") ?? "30","--retention-days"),
       token: process.env.AGENTHAUL_MCP_TOKEN ?? "",
       projects: args.flags.get("project") ?? [],
@@ -1040,14 +1086,14 @@ export async function main(argv: readonly string[]): Promise<number> {
     } else await serve(options);
     return 0;
   }
-  if (command === "mcp" && one(args, "global")) {
-    if (positional.length || one(args, "config")) throw new Error("Use mcp --global without a subcommand or --config.");
+  if (command === "mcp" && one(args, "global") === "true") {
+    if (args.flags.has("config") || args.flags.has("max-phones")) throw new Error("Use agenthaul mcp --global without --config or --max-phones.");
     const { serveWorkspace } = await import("./mcp/gateway.js");
     await serveWorkspace();
     return 0;
   }
   if (command === "mcp" && (positional[0] === "trust" || positional[0] === "untrust")) {
-    if (positional.length !== 1 || one(args, "config")) throw new Error("Run mcp trust or mcp untrust inside the target checkout.");
+    if (positional.length !== 1) throw new Error("Run mcp trust or mcp untrust inside the target checkout.");
     setTrust(positional[0] === "trust");
     return 0;
   }
@@ -1276,7 +1322,7 @@ export async function main(argv: readonly string[]): Promise<number> {
         phoneSub === "image" ||
         (phoneSub === "snapshot" && positional[1] === "restore");
       if (shouldAutoReap) await autoReapIfNeeded(config, root, configuredLedger);
-      return phone(config, ctx, sub, argv);
+      return phone(config, ctx, sub);
     }
     case "ios":
       return ios(config, ctx, sub);
