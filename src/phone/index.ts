@@ -9,6 +9,7 @@ export {
   shardWork,
 } from "./shard.js";
 export type {
+  DurableShardOptions,
   PhoneShardOptions,
   PhoneShardResult,
   ShardCostSummary,

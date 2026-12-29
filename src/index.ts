@@ -83,6 +83,21 @@ export type {
   RefSyncOptions,
 } from "./core/runner.js";
 export { takeLease } from "./core/lease.js";
+export { JobStore, openJobStore } from "./core/job-store.js";
+export type {
+  JobUnitState,
+  JobUnit,
+  EnqueueInput,
+  ClaimOptions,
+  RenewOptions,
+  CompleteOptions,
+  FailOptions,
+  ExpireOptions,
+  ExpiredJobUnit,
+  TicketPosition,
+} from "./core/job-store.js";
+export { LeaseQueue } from "./core/lease-queue.js";
+export type { LeaseQueueOptions, AcquireLeaseOptions, QueuedLease } from "./core/lease-queue.js";
 export { checkProbeRequirements, probe, type Capabilities, type ProbeRequirementFailure, type ProbeRequirementResult } from "./core/probe.js";
 export { reap, reapSpecs, specsFromConfig, resolveExpiry, formatReapTable, formatDuration } from "./core/reaper.js";
 export type { ReapOptions, ReapMachine, ReapError, ReapResult } from "./core/reaper.js";
@@ -184,7 +199,7 @@ export {
 export type {
   PhoneActStep, PhoneActOptions, PhoneActResult, PhoneBootOptions, PhoneHealthResult, PhoneShot, PhoneUpOptions,
   PhoneVerifyOptions, PhoneVerifyResult,
-  PhoneShardOptions, PhoneShardResult, ShardCostSummary, ShardLegResult, ShardWorkOptions, ShardWorkOutcome, ShardWorkerContext,
+  DurableShardOptions, PhoneShardOptions, PhoneShardResult, ShardCostSummary, ShardLegResult, ShardWorkOptions, ShardWorkOutcome, ShardWorkerContext,
   SnapshotInfo, ExpoGoStatus, NormalizedExpoSdk, SnapshotHealthKey,
   SnapshotHealthRecord, SnapshotRecoveryOptions, PooledPhone, PoolCriteria, UiNode,
   NamedSnapshotRef, NamedSnapshotRecord, NamedSnapshotHealthStatus, SnapshotLibraryOptions,

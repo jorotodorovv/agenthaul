@@ -50,6 +50,29 @@ DROP TABLE old_sessions;
 CREATE TABLE imported_sessions (session TEXT PRIMARY KEY);
 PRAGMA user_version=2;`;
 
+const jobStoreSchema = `
+CREATE TABLE job_units (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
+  queue TEXT NOT NULL,
+  state TEXT NOT NULL CHECK(state IN ('pending', 'claimed', 'done', 'failed')),
+  payload TEXT NOT NULL,
+  result TEXT,
+  error TEXT,
+  cost TEXT,
+  claim_token TEXT,
+  claim_owner TEXT,
+  claim_meta TEXT,
+  created_at INTEGER NOT NULL,
+  claimed_at INTEGER,
+  expires_at INTEGER,
+  finished_at INTEGER,
+  attempts INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX job_units_queue_state_seq ON job_units(queue, state, seq);
+CREATE INDEX job_units_state_expires ON job_units(state, expires_at);
+PRAGMA user_version=3;`;
+
 export class Database {
   private readonly connection: Connection;
   private readonly statements = new Map<string, ReturnType<Connection["prepare"]>>();
@@ -72,7 +95,8 @@ export class Database {
         const version = this.get<{ user_version: number }>("PRAGMA user_version")?.user_version;
         if (version === 0) this.connection.exec(schema);
         if (version === 0 || version === 1) this.connection.exec(scopeMarkers);
-        else if (version !== 2) throw new Error("Unsupported Agenthaul database version.");
+        if (version === 0 || version === 1 || version === 2) this.connection.exec(jobStoreSchema);
+        else if (version !== 3) throw new Error("Unsupported Agenthaul database version.");
       });
       if (this.get<{ journal_mode: string }>("PRAGMA journal_mode")?.journal_mode !== "wal") {
         this.connection.exec("PRAGMA journal_mode=WAL;");

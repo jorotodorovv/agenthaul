@@ -7,10 +7,13 @@ import {
   collapseSessions,
   estimateUnits,
   errorMessage,
+  type ExpiredJobUnit,
+  type JobStore,
   jobSummary,
   localSink,
   log,
   type Machine,
+  openJobStore,
   type ProviderBudget,
   type Published,
   publishPrReport,
@@ -55,6 +58,21 @@ export interface ShardWorkerContext {
   shardIndex: number;
   /** Per-leg abort signal (aborts on per-leg timeout OR suite cancellation). */
   signal: AbortSignal;
+  /** Optional hook to attach opaque metadata (e.g. machine ID) to the durable claim while running. */
+  setClaimMeta?: (meta: unknown) => void;
+}
+
+export interface DurableShardOptions {
+  /** Durable SQLite job store instance. */
+  store: JobStore;
+  /** Stable run identifier; restarting with the same `runId` resumes unfinished legs without re-running completed ones. */
+  runId: string;
+  /** Claim TTL in milliseconds (default: 60_000). Automatically renewed while a leg is executing. */
+  claimTtlMs?: number;
+  /** Optional opaque owner label recorded on claims. */
+  owner?: string;
+  /** Optional callback invoked for each stale claim returned to `pending` (e.g. to reap leaked machines). */
+  onExpiredClaim?: (expired: ExpiredJobUnit) => void | Promise<void>;
 }
 
 export interface ShardWorkOptions<R = unknown> {
@@ -64,6 +82,8 @@ export interface ShardWorkOptions<R = unknown> {
   legTimeoutMs?: number;
   /** Optional suite-wide abort signal. Cancels in-flight legs and skips queued legs. */
   signal?: AbortSignal;
+  /** Optional durable SQLite job store configuration for crash-resume. */
+  durable?: DurableShardOptions;
   /** Optional callback when a leg starts. */
   onLegStart?: (index: number, shardIndex: number) => void;
   /** Optional callback when a leg finishes (pass, fail, timeout, or cancel). */
@@ -105,6 +125,17 @@ function normalizeLegTimeoutMs(legTimeoutMs: number | undefined): number | undef
   return legTimeoutMs;
 }
 
+interface DurableLegPayload {
+  index: number;
+}
+
+interface DurableLegResult<R> {
+  value?: R;
+  durationMs: number;
+}
+
+const DEFAULT_SHARD_CLAIM_TTL_MS = 60_000;
+
 /**
  * Generic concurrency-capped sharding orchestrator.
  *
@@ -113,6 +144,8 @@ function normalizeLegTimeoutMs(legTimeoutMs: number | undefined): number | undef
  * - Cancellation: when `options.signal` aborts, every in-flight leg receives an aborted signal,
  *   queued legs are marked cancelled, and `shardWork` waits for all in-flight legs to finish
  *   their teardown before returning.
+ * - Crash-resume: when `options.durable` is provided, legs are persisted in the SQLite JobStore
+ *   so restarting with the same `runId` resumes only unfinished legs without re-running completed ones.
  */
 export async function shardWork<T, R>(
   items: readonly T[],
@@ -124,14 +157,90 @@ export async function shardWork<T, R>(
   const results = new Array<ShardWorkOutcome<T, R>>(items.length);
   if (items.length === 0) return results;
 
+  const durable = options.durable;
+  const claimTtlMs = durable?.claimTtlMs ?? DEFAULT_SHARD_CLAIM_TTL_MS;
+
+  const expireDurable = async (): Promise<void> => {
+    if (!durable) return;
+    const expired = durable.store.expire({ queue: durable.runId });
+    for (const entry of expired) {
+      await durable.onExpiredClaim?.(entry);
+    }
+  };
+
+  if (durable) {
+    for (let i = 0; i < items.length; i++) {
+      const unitId = `${durable.runId}:${i}`;
+      const unit = durable.store.enqueue<DurableLegPayload>({
+        id: unitId,
+        queue: durable.runId,
+        payload: { index: i },
+      });
+      if (unit.state === "done") {
+        const stored = unit.result as DurableLegResult<R> | undefined;
+        results[i] = {
+          item: items[i] as T,
+          index: i,
+          ok: true,
+          ...(stored && "value" in stored ? { value: stored.value } : {}),
+          durationMs: stored?.durationMs ?? 0,
+        };
+      } else if (unit.state === "failed") {
+        results[i] = {
+          item: items[i] as T,
+          index: i,
+          ok: false,
+          durationMs: 0,
+          ...(unit.error !== undefined ? { error: unit.error } : {}),
+        };
+      }
+    }
+    await expireDurable();
+  }
+
   let nextIndex = 0;
   const workerCount = Math.min(concurrency, items.length);
 
   const runWorker = async (shardIndex: number): Promise<void> => {
     try {
       for (;;) {
-        const index = nextIndex++;
-        if (index >= items.length) return;
+        let index: number;
+        let claimUnitId: string | undefined;
+        let claimToken: string | undefined;
+
+        if (durable) {
+          await expireDurable();
+          if (options.signal?.aborted) {
+            for (const pending of durable.store.list<DurableLegPayload>(durable.runId, "pending")) {
+              const idx = pending.payload.index;
+              if (!results[idx]) {
+                results[idx] = {
+                  item: items[idx] as T,
+                  index: idx,
+                  ok: false,
+                  durationMs: 0,
+                  cancelled: true,
+                  error: "Cancelled before start.",
+                };
+                safeNotify(() => options.onLegEnd?.(idx, false));
+              }
+            }
+            return;
+          }
+          const claimed = durable.store.claim<DurableLegPayload>({
+            queue: durable.runId,
+            ttlMs: claimTtlMs,
+            ...(durable.owner !== undefined ? { owner: durable.owner } : {}),
+          });
+          if (!claimed) return;
+          index = claimed.payload.index;
+          claimUnitId = claimed.id;
+          claimToken = claimed.claimToken;
+        } else {
+          index = nextIndex++;
+          if (index >= items.length) return;
+        }
+
         const item = items[index] as T;
 
         if (options.signal?.aborted) {
@@ -166,10 +275,33 @@ export async function shardWork<T, R>(
           timer.unref?.();
         }
 
+        let heartbeat: ReturnType<typeof setInterval> | undefined;
+        if (durable && claimUnitId && claimToken) {
+          const intervalMs = Math.max(50, Math.floor(claimTtlMs / 3));
+          const uId = claimUnitId;
+          const tok = claimToken;
+          heartbeat = setInterval(() => {
+            durable.store.renew(uId, { claimToken: tok, ttlMs: claimTtlMs });
+          }, intervalMs);
+          heartbeat.unref?.();
+        }
+
+        const setClaimMeta =
+          durable && claimUnitId && claimToken
+            ? (meta: unknown) => {
+                durable.store.renew(claimUnitId, { claimToken, ttlMs: claimTtlMs, meta });
+              }
+            : undefined;
+
         const started = Date.now();
         try {
           safeNotify(() => options.onLegStart?.(index, shardIndex));
-          const value = await worker(item, { index, shardIndex, signal: legController.signal });
+          const value = await worker(item, {
+            index,
+            shardIndex,
+            signal: legController.signal,
+            ...(setClaimMeta ? { setClaimMeta } : {}),
+          });
           const durationMs = Math.max(0, Date.now() - started);
           if (legController.signal.aborted) {
             const cancelled = Boolean(options.signal?.aborted) && !timedOut;
@@ -178,6 +310,9 @@ export async function shardWork<T, R>(
               : cancelled
                 ? "Cancelled."
                 : errorMessage(legController.signal.reason ?? new Error("Aborted."));
+            if (durable && claimUnitId && claimToken && !cancelled) {
+              durable.store.fail(claimUnitId, { claimToken, error: message });
+            }
             results[index] = {
               item,
               index,
@@ -190,6 +325,12 @@ export async function shardWork<T, R>(
             };
             safeNotify(() => options.onLegEnd?.(index, false, value));
           } else {
+            if (durable && claimUnitId && claimToken) {
+              durable.store.complete<DurableLegResult<R>>(claimUnitId, {
+                claimToken,
+                result: { value, durationMs },
+              });
+            }
             results[index] = { item, index, ok: true, value, durationMs };
             safeNotify(() => options.onLegEnd?.(index, true, value));
           }
@@ -201,6 +342,9 @@ export async function shardWork<T, R>(
             : cancelled
               ? "Cancelled."
               : errorMessage(err);
+          if (durable && claimUnitId && claimToken && !cancelled) {
+            durable.store.fail(claimUnitId, { claimToken, error: message });
+          }
           results[index] = {
             item,
             index,
@@ -212,6 +356,7 @@ export async function shardWork<T, R>(
           };
           safeNotify(() => options.onLegEnd?.(index, false));
         } finally {
+          if (heartbeat !== undefined) clearInterval(heartbeat);
           if (timer !== undefined) clearTimeout(timer);
           if (options.signal) {
             options.signal.removeEventListener("abort", onSuiteAbort);
@@ -367,6 +512,14 @@ export interface PhoneShardOptions<D extends MobileDevice = Phone> {
   onMachine?: (machine: Machine) => void;
   /** Internal hook called when a shard worker slot finishes all of its assigned legs (e.g. to release MCP slots early). */
   onShardDone?: (shardIndex: number) => void;
+  /** Optional durable run ID for SQLite crash-resume. Re-running with the same `runId` skips completed legs. */
+  runId?: string;
+  /** Optional durable SQLite job store instance (defaults to the ledger DB when `runId` is set). */
+  jobStore?: JobStore;
+  /** Optional claim TTL in milliseconds for durable runs (default: 60_000). */
+  claimTtlMs?: number;
+  /** Optional callback invoked when a stale durable claim expires (e.g. to reap leaked machines). */
+  onExpiredClaim?: (expired: ExpiredJobUnit) => void | Promise<void>;
   /**
    * Optional custom per-leg runner (defaults to `verifyDevice` for Maestro flows).
    * Enables non-Maestro drivers and deterministic unit testing.
@@ -535,6 +688,7 @@ export async function shardDeviceFlows<D extends MobileDevice>(
         signal: workerCtx.signal,
         onMachine: (machine) => {
           acquiredMachineIds.set(workerCtx.index, machine.id);
+          workerCtx.setClaimMeta?.({ provider: machine.provider?.name ?? providerName, machineId: machine.id });
           if (machine.provider?.name && machine.startedAt instanceof Date) {
             const startedAtIso = machine.startedAt.toISOString();
             const key = `${machine.provider.name}\0${machine.id}\0${startedAtIso}`;
@@ -611,6 +765,16 @@ export async function shardDeviceFlows<D extends MobileDevice>(
       concurrency,
       ...(legTimeoutMs !== undefined ? { legTimeoutMs } : {}),
       ...(signal !== undefined ? { signal } : {}),
+      ...(options.runId !== undefined
+        ? {
+            durable: {
+              store: options.jobStore ?? openJobStore(resolveLedgerPath(usage?.ledgerPath)),
+              runId: options.runId,
+              ...(options.claimTtlMs !== undefined ? { claimTtlMs: options.claimTtlMs } : {}),
+              ...(options.onExpiredClaim !== undefined ? { onExpiredClaim: options.onExpiredClaim } : {}),
+            },
+          }
+        : {}),
       onLegStart: (index, shardIndex) => {
         safeNotify(() => options.onProgress?.(`Starting flow ${index + 1}/${flows.length} on shard #${shardIndex + 1}: ${flows[index]}`));
       },
