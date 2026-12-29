@@ -4,8 +4,8 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { main, parseKeyValueArgs } from "../src/cli.js";
 import { makeCtx, validateConfig, type AgenthaulConfig, type PhoneConfig } from "../src/config.js";
-import { Machine } from "../src/core/machine.js";
-import { Phone, phoneUp, phoneVerify } from "../src/phone/index.js";
+import { AGENTHAUL_LABEL, Machine } from "../src/core/machine.js";
+import { Phone, PROJECT_LABEL, phoneUp, phoneVerify, projectIsolationKey } from "../src/phone/index.js";
 import { githubPrArtifactSink, localSink } from "../src/sinks/index.js";
 import { createMcpServer } from "../src/mcp/server.js";
 import { FAKE_PNG, connectMcp, fakePhoneProvider, tempDir } from "./helpers.js";
@@ -139,15 +139,20 @@ describe("phone.typeEnvAllowlist", () => {
   });
 
   test("MCP actions and verification share the phone allowlist", async () => {
+    const root = tempDir();
     const fake = fakePhoneProvider();
-    fake.created.push("interactive");
+    const interactiveId = await fake.provider.create({
+      from: "snap",
+      lifetimeMinutes: 10,
+      labels: { [AGENTHAUL_LABEL]: "phone", [PROJECT_LABEL]: projectIsolationKey(root) },
+    });
     const phone = {
       machine: { provider: fake.provider, from: "snap", lifetimeMinutes: 10 },
       typeEnvAllowlist: ["LOGIN_PIN"],
     };
     const reads: string[] = [];
     const server = createMcpServer({ phone }, {
-      root: tempDir(),
+      root,
       env: (name) => { reads.push(name); return "fixture-pin"; },
     }, { handleSignals: false });
     const client = await connectMcp(server);
@@ -156,7 +161,7 @@ describe("phone.typeEnvAllowlist", () => {
         const call = (name: string) => client.callTool({
           name: tool,
           arguments: {
-            ...(tool === "agenthaul_phone_act" ? { id: "interactive" } : {}),
+            ...(tool === "agenthaul_phone_act" ? { id: interactiveId } : {}),
             steps: [{ action: "typeEnv", name }],
           },
         });

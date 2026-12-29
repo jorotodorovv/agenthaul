@@ -1,7 +1,7 @@
 /** Host services used by the phone runtime. Persistence has a separate ledger adapter. */
 export type { AgenthaulConfig, Ctx } from "../config.js";
-export { acquire, attach, isPersistent, type Machine, type MachineSpec, type ShResult } from "../core/machine.js";
-export { isNotFound, type ImageStore } from "../core/provider.js";
+export { acquire, AGENTHAUL_LABEL, attach, isPersistent, type Machine, type MachineSpec, type ShResult } from "../core/machine.js";
+export { isNotFound, ProviderError, type ImageStore } from "../core/provider.js";
 export { raceAbort, raceResource, sleepAbortable, throwIfAborted, withDisposalDrain } from "../core/abort.js";
 export { errorMessage } from "../core/json.js";
 export { runLocal } from "../core/proc.js";

@@ -5,14 +5,17 @@ import {
   throwIfAborted,
   errorMessage,
   acquire,
+  AGENTHAUL_LABEL,
   attach,
   isPersistent,
   type Machine,
   isNotFound,
+  ProviderError,
   log,
 } from "../host.js";
 import type { PhoneConfig } from "../config.js";
-import { PROJECT_LABEL, projectIsolationKey } from "../pool/ledger.js";
+import { listPooledPhones, PROJECT_LABEL, projectIsolationKey } from "../pool/ledger.js";
+import type { PooledPhone } from "../pool/types.js";
 import { namedSnapshotHealthKey, namedSnapshotSlug, quarantineNamedSnapshot, resolveNamedSnapshot } from "./snapshot-library.js";
 import { recordQuickBootSuccess } from "./snapshot-health.js";
 import { timed } from "../timing/stages.js";
@@ -145,6 +148,46 @@ export async function startDevice<D extends MobileDevice>(
     }
     throw error;
   }
+}
+
+export async function assertPhoneOwnership(
+  config: PhoneConfig,
+  ctx: Ctx,
+  id: string,
+  options?: { trackedIds?: ReadonlySet<string>; signal?: AbortSignal },
+): Promise<{
+  source: "tracked" | "pool" | "provider";
+  poolEntry?: PooledPhone & { status: "idle" | "in-use" | "expired" | "retiring" };
+}> {
+  throwIfAborted(options?.signal);
+  if (options?.trackedIds?.has(id)) {
+    return { source: "tracked" };
+  }
+  const projectKey = projectIsolationKey(ctx.root);
+  const provider = config.machine.provider;
+  const poolEntry = listPooledPhones({ provider: provider.name }).find((p) => p.machineId === id);
+  if (poolEntry) {
+    if (poolEntry.projectKey !== projectKey) {
+      throw new Error(`Phone ${id} belongs to a different project and cannot be accessed here.`);
+    }
+    return { source: "pool", poolEntry };
+  }
+  const providerList = provider.list;
+  if (!providerList) {
+    throw new Error(`Phone ${id} is not an active session in this worker or owned by this project.`);
+  }
+  const machines = await raceAbort(providerList.call(provider), options?.signal);
+  const found = machines.find((m) => m.id === id);
+  if (!found) {
+    throw new ProviderError(`Phone ${id} not found.`, "not_found", provider.name);
+  }
+  if (found.labels[AGENTHAUL_LABEL] !== "phone") {
+    throw new Error(`Machine ${id} is not an agenthaul phone (not owned as a phone by this project).`);
+  }
+  if (found.labels[PROJECT_LABEL] !== projectKey) {
+    throw new Error(`Phone ${id} is not owned by this project.`);
+  }
+  return { source: "provider" };
 }
 
 export async function attachDevice<D extends MobileDevice>(
