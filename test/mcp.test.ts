@@ -9,7 +9,7 @@ import { main } from "../src/cli.js";
 import { defineConfig, defineTool, makeCtx, runCustomTool, validateConfig, type AgenthaulConfig } from "../src/config.js";
 import { AGENTHAUL_LABEL, DEFAULT_PROBE_LIFETIME_MINUTES } from "../src/core/machine.js";
 import type { CreateInput, Provider } from "../src/core/provider.js";
-import { listActiveSessions, recordUsageSession, withUsageLedger } from "../src/core/usage.js";
+import { listActiveSessions, recordUsageSession, registerActiveSession, withUsageLedger } from "../src/core/usage.js";
 import { buildMcpEntry, initMcpConfig } from "../src/mcp/init.js";
 import {
   createMcpServer,
@@ -1857,6 +1857,46 @@ describe("MCP new tools: agenthaul_phone_maestro, agenthaul_publish, agenthaul_u
     };
     expect(modalBody.totalSessions).toBe(1);
     expect(modalBody.providers[0]!.provider).toBe("modal");
+  });
+
+  test("agenthaul_usage in stdio mode immediately meters active github-actions sessions with 10x multiplier", async () => {
+    const root = tempDir("agenthaul-mcp-active-usage-");
+    const ledgerPath = join(root, "usage.jsonl");
+    const month = new Date().toISOString().slice(0, 7);
+    registerActiveSession({
+      sessionId: "stdio-gha-active",
+      provider: "github-actions",
+      machineId: "run-99",
+      purpose: "ios",
+      mode: "ephemeral",
+      startedAt: new Date(Date.now() - 25 * 60_000).toISOString(),
+      expiresAt: new Date(Date.now() - 5 * 60_000).toISOString(),
+      billingMultiplier: 10,
+      ledgerPath,
+    });
+
+    const { responses } = await runStdioSession({ usage: { ledgerPath: "usage.jsonl" } }, root, [
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "agenthaul_usage", arguments: { month } },
+      }),
+    ]);
+
+    const body = JSON.parse(((responseById(responses, 1).result as McpToolResult).content[0] as { text: string }).text) as {
+      totalSessions: number;
+      totalDurationMs: number;
+      totalMachineMinutes: number;
+      providers: Array<{ provider: string; budget?: { used: number; limit: number; unit: string } }>;
+    };
+    expect(body.totalSessions).toBe(1);
+    expect(body.totalDurationMs).toBe(20 * 60_000);
+    expect(body.totalMachineMinutes).toBe(200);
+    expect(body.providers[0]).toMatchObject({
+      provider: "github-actions",
+      budget: { used: 200, limit: 2000, unit: "machineMinutes" },
+    });
   });
 
   test("agenthaul_cache_status checks reachability and roundtrip without leaking token", async () => {

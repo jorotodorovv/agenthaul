@@ -17,6 +17,7 @@ import {
 } from "../dashboard/src/ui/format.js";
 import { openLedger, recordUsageSession, registerActiveSession, type UsageRecord } from "../src/core/usage.js";
 import { dashboardHost } from "../src/mcp/dashboard.js";
+import { records as historyRecords } from "../src/mcp/history.js";
 import { gitRepo, tempDir } from "./helpers.js";
 
 const cli = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
@@ -185,6 +186,95 @@ describe("dashboard RunStore analytics, usage breakdown, and detailed search", (
       reapedCount: 1,
       reapedMinutes: 60,
       vcpuHours: 12,
+    });
+  });
+
+  test("preserves billingMultiplier in history records, daily aggregates, and usageReport breakdown", () => {
+    const dir = tempDir();
+    const ledger = join(dir, "agenthaul.db");
+    const db = openLedger(ledger);
+    const store = new RunStore(db, "scope-gha", dashboardHost);
+    const month = dashboardHost.currentUtcMonth();
+    const base = Date.parse(`${month}-10T10:00:00.000Z`);
+
+    registerActiveSession({
+      sessionId: "gha-act",
+      provider: "github-actions",
+      machineId: "run-act",
+      purpose: "ios",
+      mode: "ephemeral",
+      startedAt: new Date(base).toISOString(),
+      expiresAt: new Date(base + 15 * 60_000).toISOString(),
+      billingMultiplier: 10,
+      ledgerPath: ledger,
+    });
+
+    const activeList = dashboardHost.listActiveSessions(ledger);
+    const synthesized = historyRecords(ledger, "github-actions");
+    expect(synthesized).toHaveLength(1);
+    expect(synthesized[0]).toMatchObject({
+      sessionId: "gha-act",
+      billingMultiplier: 10,
+      durationMs: 15 * 60_000,
+      units: { machineMinutes: 150, phoneHours: 0 },
+    });
+
+    const recDone: UsageRecord = {
+      version: 1,
+      sessionId: "gha-done",
+      provider: "github-actions",
+      machineId: "run-done",
+      purpose: "ios",
+      mode: "ephemeral",
+      outcome: "destroyed",
+      startedAt: new Date(base + 3_600_000).toISOString(),
+      endedAt: new Date(base + 3_600_000 + 20 * 60_000).toISOString(),
+      durationMs: 20 * 60_000,
+      billingMultiplier: 10,
+      units: { machineMinutes: 200, phoneHours: 0 },
+    };
+    const recReaped: UsageRecord = {
+      version: 1,
+      sessionId: "gha-reap",
+      provider: "github-actions",
+      machineId: "run-reap",
+      purpose: "ios",
+      mode: "ephemeral",
+      outcome: "reaped",
+      startedAt: new Date(base + 7_200_000).toISOString(),
+      endedAt: new Date(base + 7_200_000 + 10 * 60_000).toISOString(),
+      durationMs: 10 * 60_000,
+      billingMultiplier: 2,
+      units: { machineMinutes: 20, phoneHours: 0 },
+    };
+
+    const collapsed = [recDone, recReaped, ...synthesized];
+    const report = store.usageReport(month, {}, collapsed, activeList);
+    expect(report.usageBreakdown["github-actions"]).toMatchObject({
+      completedSessions: 1,
+      reapedSessions: 1,
+      activeSessions: 1,
+      completedMinutes: 200,
+      reapedMinutes: 20,
+      activeMinutes: 150,
+      completedUnits: 200,
+      reapedUnits: 20,
+      activeUnits: 150,
+    });
+    expect(report.usage.providers[0]?.budget).toMatchObject({
+      unit: "machineMinutes",
+      used: 370,
+      limit: 2000,
+    });
+
+    const daily = store.daily(collapsed, {}, 365);
+    expect(daily).toHaveLength(1);
+    expect(daily[0]).toMatchObject({
+      provider: "github-actions",
+      count: 3,
+      machineMinutes: 370,
+      reapedCount: 1,
+      reapedMinutes: 20,
     });
   });
 

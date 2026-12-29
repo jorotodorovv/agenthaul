@@ -68,12 +68,13 @@ export const UsageRecordSchema = z.object({
   startedAt: z.string().min(1),
   endedAt: z.string().min(1),
   durationMs: z.number().int().nonnegative(),
+  billingMultiplier: z.number().positive().optional(),
   units: UsageUnitsSchema,
 });
 
 export type UsageRecord = z.infer<typeof UsageRecordSchema>;
 
-const ActiveSessionSchema = z.object({
+export const ActiveSessionSchema = z.object({
   version: z.literal(1),
   sessionId: z.string().min(1),
   provider: z.string().min(1),
@@ -83,6 +84,7 @@ const ActiveSessionSchema = z.object({
   startedAt: z.string().min(1),
   lifetimeMinutes: z.number().positive().optional(),
   expiresAt: z.string().min(1).optional(),
+  billingMultiplier: z.number().positive().optional(),
   needsReap: z.boolean().optional(),
   destroyFailedAt: z.string().min(1).optional(),
   destroyError: z.string().min(1).optional(),
@@ -176,6 +178,13 @@ export const DEFAULT_PROVIDER_BUDGETS: Readonly<Record<string, ProviderBudget>> 
     unit: "machineMinutes",
     warnAt: DEFAULT_WARN_AT,
     note: "500 macOS M2 build min/mo",
+  },
+  "github-actions": {
+    label: "GitHub Free (private)",
+    limit: 2000,
+    unit: "machineMinutes",
+    warnAt: DEFAULT_WARN_AT,
+    note: "2,000 Linux min/mo on private repos (macOS 10x = 200m, Windows 2x = 1,000m; public repos unlimited)",
   },
   instabox: {
     label: "Free tier",
@@ -328,12 +337,23 @@ function activeSessionFile(ledgerPath: string, provider: string, machineId: stri
   return join(dirname(ledgerPath), "sessions", `${key}.json`);
 }
 
+function normalizeBillingMultiplier(value: number | undefined): number | undefined {
+  return value !== undefined && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
 /** Compute estimated resource units for a single session duration. */
-export function estimateUnits(provider: string, purpose: string, durationMs: number, budget?: ProviderBudget): UsageUnits {
+export function estimateUnits(
+  provider: string,
+  purpose: string,
+  durationMs: number,
+  budget?: ProviderBudget,
+  billingMultiplier = 1,
+): UsageUnits {
   const safeMs = Math.max(0, Number.isFinite(durationMs) ? durationMs : 0);
   const hours = safeMs / 3_600_000;
   const effective = budget ?? DEFAULT_PROVIDER_BUDGETS[provider];
-  const machineMinutes = roundTo(safeMs / 60_000, 4);
+  const multiplier = normalizeBillingMultiplier(billingMultiplier) ?? 1;
+  const machineMinutes = roundTo((safeMs / 60_000) * multiplier, 4);
   const phoneHours = purpose === "phone" ? roundTo(hours, 6) : 0;
   const vcpuHours = effective?.vcpus !== undefined ? roundTo(hours * effective.vcpus, 6) : undefined;
   const estimatedUsd = effective?.usdPerHour !== undefined ? roundTo(hours * effective.usdPerHour, 6) : undefined;
@@ -354,6 +374,7 @@ export interface RegisterActiveSessionInput {
   startedAt: string;
   lifetimeMinutes?: number;
   expiresAt?: string;
+  billingMultiplier?: number;
   ledgerPath?: string;
 }
 
@@ -365,6 +386,7 @@ export interface RegisterActiveSessionInput {
 export function registerActiveSession(input: RegisterActiveSessionInput): void {
   const ledgerPath = resolveLedgerPath(input.ledgerPath);
   if (!ledgerPath) return;
+  const billingMultiplier = normalizeBillingMultiplier(input.billingMultiplier);
   const payload: ActiveSession = {
     version: 1,
     sessionId: sanitizeIdentifier(input.sessionId, randomUUID()),
@@ -377,6 +399,7 @@ export function registerActiveSession(input: RegisterActiveSessionInput): void {
       ? { lifetimeMinutes: input.lifetimeMinutes }
       : {}),
     ...(input.expiresAt ? { expiresAt: input.expiresAt } : {}),
+    ...(billingMultiplier !== undefined ? { billingMultiplier } : {}),
   };
   try {
     if (isDatabase(ledgerPath)) {
@@ -588,6 +611,39 @@ export function consumeActiveSession(
   return session;
 }
 
+/** Synthesize an interim `"closed"` usage record for an active session marker, capped at expiry or `nowMs`. */
+export function activeSessionToUsageRecord(active: ActiveSession, nowMs: number = Date.now()): UsageRecord {
+  const startedMs = Date.parse(active.startedAt);
+  let expiresMs = active.expiresAt ? Date.parse(active.expiresAt) : Number.NaN;
+  if (
+    !Number.isFinite(expiresMs) &&
+    Number.isFinite(startedMs) &&
+    active.lifetimeMinutes !== undefined &&
+    Number.isFinite(active.lifetimeMinutes) &&
+    active.lifetimeMinutes > 0
+  ) {
+    expiresMs = startedMs + Math.round(active.lifetimeMinutes * 60_000);
+  }
+  const cappedMs = Number.isFinite(expiresMs) ? Math.min(nowMs, expiresMs) : nowMs;
+  const endedMs = Number.isFinite(startedMs) ? Math.max(startedMs, cappedMs) : cappedMs;
+  const durationMs = Number.isFinite(startedMs) ? Math.max(0, Math.round(endedMs - startedMs)) : 0;
+  const billingMultiplier = normalizeBillingMultiplier(active.billingMultiplier);
+  return {
+    version: 1,
+    sessionId: active.sessionId,
+    provider: active.provider,
+    machineId: active.machineId,
+    purpose: active.purpose,
+    mode: active.mode,
+    outcome: "closed",
+    startedAt: active.startedAt,
+    endedAt: new Date(endedMs).toISOString(),
+    durationMs,
+    ...(billingMultiplier !== undefined ? { billingMultiplier } : {}),
+    units: estimateUnits(active.provider, active.purpose, durationMs, undefined, billingMultiplier),
+  };
+}
+
 export interface RecordUsageInput {
   sessionId?: string;
   provider: string;
@@ -597,6 +653,7 @@ export interface RecordUsageInput {
   outcome: UsageSessionOutcome;
   startedAt: Date | string;
   endedAt?: Date | string;
+  billingMultiplier?: number;
   ledgerPath?: string;
 }
 
@@ -621,6 +678,7 @@ export function recordUsageSession(input: RecordUsageInput): UsageRecord | undef
   const machineId = sanitizeIdentifier(input.machineId, "unknown");
   const purpose = sanitizeIdentifier(input.purpose, "session");
   const sessionId = sanitizeIdentifier(input.sessionId ?? randomUUID(), randomUUID());
+  const billingMultiplier = normalizeBillingMultiplier(input.billingMultiplier);
 
   const record: UsageRecord = {
     version: 1,
@@ -633,7 +691,8 @@ export function recordUsageSession(input: RecordUsageInput): UsageRecord | undef
     startedAt: startDate.toISOString(),
     endedAt: endDate.toISOString(),
     durationMs,
-    units: estimateUnits(provider, purpose, durationMs),
+    ...(billingMultiplier !== undefined ? { billingMultiplier } : {}),
+    units: estimateUnits(provider, purpose, durationMs, undefined, billingMultiplier),
   };
 
   try {
@@ -830,6 +889,8 @@ export interface SummarizeUsageOptions {
   now?: Date;
   /** Optional pre-loaded records (bypasses reading from disk; useful for unit tests). */
   records?: readonly UsageRecord[];
+  /** Include in-flight active session markers when reading from disk. Default `true` when `records` is omitted. */
+  includeActive?: boolean;
 }
 
 /** Roll up ledger records per provider and evaluate against default or configured free-tier budgets. */
@@ -845,10 +906,17 @@ export function summarizeUsage(options: SummarizeUsageOptions = {}): UsageSummar
     rawRecords = options.records;
     ledgerPath = options.ledgerPath ?? resolveLedgerPath(options.config?.ledgerPath) ?? defaultLedgerPath();
   } else {
-    const loaded = readUsageLedger(options.ledgerPath ?? options.config?.ledgerPath);
-    rawRecords = loaded.records;
+    const explicitLedger = options.ledgerPath ?? options.config?.ledgerPath;
+    const loaded = readUsageLedger(explicitLedger);
     skippedLines = loaded.skippedLines;
     ledgerPath = loaded.ledgerPath;
+    if (options.includeActive !== false) {
+      const nowMs = (options.now ?? new Date()).getTime();
+      const activeRecords = listActiveSessions(explicitLedger).map((active) => activeSessionToUsageRecord(active, nowMs));
+      rawRecords = activeRecords.length > 0 ? [...loaded.records, ...activeRecords] : loaded.records;
+    } else {
+      rawRecords = loaded.records;
+    }
   }
 
   const collapsed = collapseSessions(rawRecords);
@@ -859,12 +927,13 @@ export function summarizeUsage(options: SummarizeUsageOptions = {}): UsageSummar
     sessions: number;
     reapedSessions: number;
     durationMs: number;
+    billedDurationMs: number;
     phoneDurationMs: number;
     vcpuHoursSum: number;
     hasVcpuHours: boolean;
     estimatedUsdSum: number;
     hasEstimatedUsd: boolean;
-    byPurpose: Map<string, { sessions: number; durationMs: number; phoneDurationMs: number }>;
+    byPurpose: Map<string, { sessions: number; durationMs: number; billedDurationMs: number; phoneDurationMs: number }>;
   }
 
   const byProvider = new Map<string, ProviderAccumulator>();
@@ -892,6 +961,7 @@ export function summarizeUsage(options: SummarizeUsageOptions = {}): UsageSummar
         sessions: 0,
         reapedSessions: 0,
         durationMs: 0,
+        billedDurationMs: 0,
         phoneDurationMs: 0,
         vcpuHoursSum: 0,
         hasVcpuHours: false,
@@ -902,9 +972,13 @@ export function summarizeUsage(options: SummarizeUsageOptions = {}): UsageSummar
       byProvider.set(record.provider, acc);
     }
 
+    const multiplier = normalizeBillingMultiplier(record.billingMultiplier) ?? 1;
+    const billedDurationMs = effectiveDurationMs * multiplier;
+
     acc.sessions += 1;
     if (record.outcome === "reaped") acc.reapedSessions += 1;
     acc.durationMs += effectiveDurationMs;
+    acc.billedDurationMs += billedDurationMs;
     const isPhone = record.purpose === "phone";
     if (isPhone) acc.phoneDurationMs += effectiveDurationMs;
 
@@ -935,9 +1009,15 @@ export function summarizeUsage(options: SummarizeUsageOptions = {}): UsageSummar
       acc.hasEstimatedUsd = true;
     }
 
-    const pEntry = acc.byPurpose.get(record.purpose) ?? { sessions: 0, durationMs: 0, phoneDurationMs: 0 };
+    const pEntry = acc.byPurpose.get(record.purpose) ?? {
+      sessions: 0,
+      durationMs: 0,
+      billedDurationMs: 0,
+      phoneDurationMs: 0,
+    };
     pEntry.sessions += 1;
     pEntry.durationMs += effectiveDurationMs;
+    pEntry.billedDurationMs += billedDurationMs;
     if (isPhone) pEntry.phoneDurationMs += effectiveDurationMs;
     acc.byPurpose.set(record.purpose, pEntry);
   }
@@ -945,14 +1025,16 @@ export function summarizeUsage(options: SummarizeUsageOptions = {}): UsageSummar
   const providers: ProviderUsageSummary[] = [];
   let totalSessions = 0;
   let totalDurationMs = 0;
+  let totalBilledDurationMs = 0;
   let totalPhoneDurationMs = 0;
 
   for (const acc of byProvider.values()) {
     totalSessions += acc.sessions;
     totalDurationMs += acc.durationMs;
+    totalBilledDurationMs += acc.billedDurationMs;
     totalPhoneDurationMs += acc.phoneDurationMs;
 
-    const machineMinutes = roundTo(acc.durationMs / 60_000, 2);
+    const machineMinutes = roundTo(acc.billedDurationMs / 60_000, 2);
     const phoneHours = roundTo(acc.phoneDurationMs / 3_600_000, 3);
     const vcpuHours = acc.hasVcpuHours ? roundTo(acc.vcpuHoursSum, 3) : undefined;
     const estimatedUsd = acc.hasEstimatedUsd ? roundTo(acc.estimatedUsdSum, 4) : undefined;
@@ -962,7 +1044,7 @@ export function summarizeUsage(options: SummarizeUsageOptions = {}): UsageSummar
       byPurpose[purpose] = {
         sessions: entry.sessions,
         durationMs: entry.durationMs,
-        machineMinutes: roundTo(entry.durationMs / 60_000, 2),
+        machineMinutes: roundTo(entry.billedDurationMs / 60_000, 2),
         phoneHours: roundTo(entry.phoneDurationMs / 3_600_000, 3),
       };
     }
@@ -1043,7 +1125,7 @@ export function summarizeUsage(options: SummarizeUsageOptions = {}): UsageSummar
     ledgerPath,
     totalSessions,
     totalDurationMs,
-    totalMachineMinutes: roundTo(totalDurationMs / 60_000, 2),
+    totalMachineMinutes: roundTo(totalBilledDurationMs / 60_000, 2),
     totalPhoneHours: roundTo(totalPhoneDurationMs / 3_600_000, 3),
     providers,
     warnings,

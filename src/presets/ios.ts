@@ -11,9 +11,11 @@ import { runLocal } from "../core/proc.js";
 import { assertNoSecrets, scanContent } from "../core/secrets.js";
 import {
   extractArtifact,
+  RunnerError,
   waitForRun,
   withTempBranch,
   type BatchRunner,
+  type RunStatus,
   type RunnerStatus,
 } from "../core/runner.js";
 import type { SyncOptions } from "../core/sync.js";
@@ -234,6 +236,7 @@ async function runBatchWorkflow(
       ...(options.machine !== undefined ? { machine: options.machine } : {}),
     });
     const sessionId = randomUUID();
+    const billingMultiplier = runner.billingMultiplier?.(options.machine);
     registerActiveSession({
       sessionId,
       provider: runner.name,
@@ -243,17 +246,36 @@ async function runBatchWorkflow(
       startedAt: triggeredAt.toISOString(),
       lifetimeMinutes: options.timeoutMinutes,
       expiresAt: new Date(triggeredAt.getTime() + options.timeoutMinutes * 60_000).toISOString(),
+      ...(billingMultiplier !== undefined ? { billingMultiplier } : {}),
     });
     log(
       `Triggered ${runner.name} run ${triggered.id} on ${ref}${triggered.url ? ` (${triggered.url})` : ""}`,
     );
     options.onTriggered?.(runner.name, triggered.id);
     run?.machine(runner.name, triggered.id, false);
-    const final = await waitForRun(runner, triggered.id, {
-      ...(effectiveSignal ? { signal: effectiveSignal, handleSignals: false, confirmCancellation: true } : {}),
-      timeoutMs: options.timeoutMinutes * 60_000,
-      ...(options.pollMs !== undefined ? { pollMs: options.pollMs } : {}),
-    });
+    let final: RunStatus;
+    try {
+      final = await waitForRun(runner, triggered.id, {
+        ...(effectiveSignal ? { signal: effectiveSignal, handleSignals: false, confirmCancellation: true } : {}),
+        timeoutMs: options.timeoutMinutes * 60_000,
+        ...(options.pollMs !== undefined ? { pollMs: options.pollMs } : {}),
+      });
+    } catch (error) {
+      if (error instanceof RunnerError && error.code === "not_found") {
+        consumeActiveSession(runner.name, triggered.id, undefined, sessionId);
+        recordUsageSession({
+          sessionId,
+          provider: runner.name,
+          machineId: triggered.id,
+          mode: "ephemeral",
+          purpose: "ios",
+          outcome: "destroyed",
+          startedAt: triggeredAt,
+          ...(billingMultiplier !== undefined ? { billingMultiplier } : {}),
+        });
+      }
+      throw error;
+    }
 
     consumeActiveSession(runner.name, triggered.id, undefined, sessionId);
     recordUsageSession({
@@ -264,6 +286,7 @@ async function runBatchWorkflow(
       purpose: "ios",
       outcome: "destroyed",
       startedAt: triggeredAt,
+      ...(billingMultiplier !== undefined ? { billingMultiplier } : {}),
     });
     const files: string[] = [];
     const usedNames = new Set<string>();

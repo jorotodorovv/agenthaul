@@ -83,6 +83,8 @@ export interface BatchRunner {
   downloadArtifact(runId: string, artifact: RunnerArtifact): Promise<Uint8Array>;
   /** Optional: fetch plain-text logs for the run. */
   logs?(id: string): Promise<string>;
+  /** Optional: billing multiplier for a runner machine label (e.g. macOS 10x, Windows 2x on GitHub Actions). */
+  billingMultiplier?(machine?: string): number;
   /** Optional: render a ready-to-commit CI workflow config file for `agenthaul ios init`. */
   workflowTemplate?(options?: { workflow?: string; machine?: string; secretNames?: readonly string[] }): WorkflowTemplate;
 }

@@ -4,8 +4,13 @@ import { join } from "node:path";
 import { makeCtx, type IosConfig } from "../src/config.js";
 import { runLocal } from "../src/core/proc.js";
 import { RunnerError, type RunnerStatus } from "../src/core/runner.js";
+import { readUsageLedger, withUsageLedger } from "../src/core/usage.js";
 import { iosCheck, iosInit, iosRun } from "../src/presets/ios.js";
-import { githubActions, type GitHubActionsOptions } from "../src/runners/github-actions.js";
+import {
+  githubActions,
+  githubActionsBillingMultiplier,
+  type GitHubActionsOptions,
+} from "../src/runners/github-actions.js";
 import { gitRepo, tempDir } from "./helpers.js";
 
 interface RecordedCall {
@@ -933,8 +938,11 @@ describe("github-actions runner", () => {
     );
 
     // iosRun runs on macos-latest, omits forwardEnv secrets from dispatch inputs, and downloads screenshots
+    const ledgerPath = join(tempDir(), "gha-usage.db");
     const iosOut = tempDir();
-    const runRes = await iosRun(config, ctx, { ref: "main", url: "exp://u.expo.dev/123", out: iosOut, pollMs: 1 });
+    const runRes = await withUsageLedger(ledgerPath, () =>
+      iosRun(config, ctx, { ref: "main", url: "exp://u.expo.dev/123", out: iosOut, pollMs: 1 }),
+    );
     expect(runRes.ok).toBe(true);
     expect(runRes.runner).toBe("github-actions");
     expect(runRes.status).toBe("succeeded");
@@ -949,17 +957,46 @@ describe("github-actions runner", () => {
 
     // iosCheck runs cmd mode with ubuntu-latest machine override and downloads command.log
     const checkOut = tempDir();
-    const checkRes = await iosCheck(config, ctx, ["lint"], {
-      ref: "main",
-      machine: "ubuntu-latest",
-      out: checkOut,
-      pollMs: 1,
-    });
+    const checkRes = await withUsageLedger(ledgerPath, () =>
+      iosCheck(config, ctx, ["lint"], {
+        ref: "main",
+        machine: "ubuntu-latest",
+        out: checkOut,
+        pollMs: 1,
+      }),
+    );
     expect(checkRes.ok).toBe(true);
     expect(dispatched[1]!.machine).toBe("ubuntu-latest");
     expect(dispatched[1]!.env.AGENTHAUL_MODE).toBe("cmd");
     expect(dispatched[1]!.env.AGENTHAUL_CMD).toContain("bun run lint");
     expect(dispatched[1]!.env.AGENTHAUL_CMD).not.toContain("bun test");
     expect(readFileSync(join(checkOut, "command.log"), "utf8")).toContain("lint ok");
+
+    const { records } = readUsageLedger(ledgerPath);
+    expect(records).toHaveLength(2);
+    expect(records[0]).toMatchObject({ provider: "github-actions", billingMultiplier: 10 });
+    expect(records[1]).toMatchObject({ provider: "github-actions", billingMultiplier: 1 });
+  });
+
+  test("githubActionsBillingMultiplier and runner.billingMultiplier reflect OS tiers", () => {
+    expect(githubActionsBillingMultiplier()).toBe(10);
+    expect(githubActionsBillingMultiplier("")).toBe(10);
+    expect(githubActionsBillingMultiplier("macos-latest")).toBe(10);
+    expect(githubActionsBillingMultiplier("macos-15")).toBe(10);
+    expect(githubActionsBillingMultiplier("macOS-14-large")).toBe(10);
+    expect(githubActionsBillingMultiplier("windows-latest")).toBe(2);
+    expect(githubActionsBillingMultiplier("Windows-2022")).toBe(2);
+    expect(githubActionsBillingMultiplier("ubuntu-latest")).toBe(1);
+    expect(githubActionsBillingMultiplier("ubuntu-24.04")).toBe(1);
+    expect(githubActionsBillingMultiplier("self-hosted")).toBe(1);
+
+    const macDefault = githubActions();
+    expect(macDefault.billingMultiplier?.()).toBe(10);
+    expect(macDefault.billingMultiplier?.("windows-latest")).toBe(2);
+    expect(macDefault.billingMultiplier?.("ubuntu-latest")).toBe(1);
+
+    const linuxDefault = githubActions({ machine: "ubuntu-latest" });
+    expect(linuxDefault.billingMultiplier?.()).toBe(1);
+    expect(linuxDefault.billingMultiplier?.("macos-15")).toBe(10);
   });
 });

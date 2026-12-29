@@ -112,6 +112,7 @@ export {
   UsageSessionModeSchema,
   UsageSessionOutcomeSchema,
   UsageRecordSchema,
+  ActiveSessionSchema,
   defaultLedgerPath,
   resolveLedgerPath,
   withUsageLedger,

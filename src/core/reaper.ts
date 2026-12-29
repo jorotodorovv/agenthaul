@@ -271,6 +271,7 @@ export async function reapSpecs(specs: readonly MachineSpec[], options: ReapOpti
           outcome: "reaped",
           startedAt,
           endedAt,
+          ...(marker?.billingMultiplier !== undefined ? { billingMultiplier: marker.billingMultiplier } : {}),
           ...(options.ledgerPath !== undefined ? { ledgerPath: options.ledgerPath } : {}),
         });
       } catch (error) {
@@ -323,6 +324,7 @@ export async function reapSpecs(specs: readonly MachineSpec[], options: ReapOpti
           outcome: "reaped",
           startedAt: consumed.startedAt,
           endedAt: new Date(endMs),
+          ...(consumed.billingMultiplier !== undefined ? { billingMultiplier: consumed.billingMultiplier } : {}),
           ...(options.ledgerPath !== undefined ? { ledgerPath: options.ledgerPath } : {}),
         });
         terminalSessionIds.add(consumed.sessionId);

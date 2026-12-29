@@ -367,6 +367,14 @@ function renderWorkflowYaml(machine: string, secretNames: readonly string[] = []
   ].join("\n");
 }
 
+/** Billing multiplier for a GitHub-hosted runner label (macOS 10x, Windows 2x, Linux/other 1x). */
+export function githubActionsBillingMultiplier(machine?: string): number {
+  const label = machine?.trim() || DEFAULT_MACHINE;
+  if (/^macos/i.test(label)) return 10;
+  if (/^windows/i.test(label)) return 2;
+  return 1;
+}
+
 /** GitHub Actions batch CI runner for Apple Silicon iOS Simulators (`macos-latest`) and Linux checks (`ubuntu-latest`). */
 export function githubActions(options: GitHubActionsOptions = {}): BatchRunner {
   const defaultWorkflow = options.workflow ?? DEFAULT_WORKFLOW;
@@ -435,6 +443,10 @@ export function githubActions(options: GitHubActionsOptions = {}): BatchRunner {
   return {
     name: NAME,
     defaultWorkflow,
+
+    billingMultiplier(machine?: string): number {
+      return githubActionsBillingMultiplier(machine ?? defaultMachine);
+    },
 
     async trigger(input: TriggerInput): Promise<{ id: string; url?: string }> {
       return wrap(async () => {
