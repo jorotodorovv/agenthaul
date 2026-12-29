@@ -649,7 +649,7 @@ describe("reaper formatting", () => {
 
 describe("cli reap", () => {
   test("parses reap boolean flags", () => {
-    const p = parseArgs(["reap", "--dry-run", "--list", "--all", "--json"], ["dry-run", "list", "all", "json"]);
+    const p = parseArgs(["reap", "--dry-run", "--list", "--all", "--json"]);
     expect(p.positional).toEqual(["reap"]);
     expect(p.flags.get("dry-run")).toEqual(["true"]);
     expect(p.flags.get("list")).toEqual(["true"]);

@@ -6,7 +6,7 @@ Haul heavy dev work off your laptop. agenthaul uploads your working tree to a cl
 
 ```sh
 bunx agenthaul check typecheck test        # your repo's checks, on a remote machine
-bunx agenthaul run -- ./gradlew assembleDebug --artifact 'app/build/outputs/**/*.apk'
+bunx agenthaul run --artifact 'app/build/outputs/**/*.apk' -- ./gradlew assembleDebug
 vm=$(bunx agenthaul phone up)              # a cloud Android phone, in about 30 seconds
 bunx agenthaul phone open "$vm" exp://u.expo.dev/...
 bunx agenthaul phone shot "$vm" home.png
