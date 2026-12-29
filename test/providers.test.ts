@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { instabox, SseParser, stateOf as instaboxState } from "../src/providers/instabox.js";
 import { freestyle, stateOf as freestyleState, type FreestyleClient, type FreestyleVm, type FreestyleVmData } from "../src/providers/freestyle.js";
 import { parseClaimMeta, ssh } from "../src/providers/ssh.js";
+import { CREATE_ID_LABEL, createIdSuffix } from "../src/core/machine.js";
 import { isNotFound, ProviderError } from "../src/core/provider.js";
 import { tempDir } from "./helpers.js";
 
@@ -649,6 +650,202 @@ describe("freestyle provider", () => {
     expect(execErr).toBeInstanceOf(ProviderError);
     expect((execErr as ProviderError).code).toBe("timeout");
     expect(execAttempts).toBe(1); // never retries TimeoutError on exec
+  });
+
+  test("create preserves CREATE_ID_LABEL and adopts existing VM on ambiguous timeout/5xx failures", async () => {
+    const createId = "create-uuid-fs-1234";
+    const makeClient = (opts: {
+      createError: Error;
+      vms?: FreestyleVmData[];
+    }) => {
+      const seen: unknown[][] = [];
+      let createCalls = 0;
+      let listCalls = 0;
+      const client: FreestyleClient = {
+        vms: {
+          async create(o) {
+            createCalls += 1;
+            seen.push(["create", o]);
+            throw opts.createError;
+          },
+          async get() {
+            return { id: "vm-adopted", state: "running" };
+          },
+          async list() {
+            listCalls += 1;
+            return { vms: opts.vms ?? [], totalCount: opts.vms?.length ?? 0 };
+          },
+          ref: () => ({
+            async exec() {
+              return { stdout: "", stderr: "", statusCode: 0 };
+            },
+            async start() {},
+            async delete() {},
+            async snapshot() {},
+            fs: { writeFile: async () => {}, readFile: async () => new Uint8Array() },
+          }),
+          snapshots: {
+            async get() {
+              return { id: "s1", displayName: "d" };
+            },
+            async update() {},
+            async delete() {},
+          },
+        },
+      };
+      return { provider: freestyle({ client, retryDelayMs: 0 }), seen, getCounts: () => ({ createCalls, listCalls }) };
+    };
+
+    // TimeoutError where server created the VM -> adopts it without creating a duplicate.
+    const onTimeout = makeClient({
+      createError: Object.assign(new Error("request timed out"), { name: "TimeoutError" }),
+      vms: [
+        { id: "vm-other", state: "running", metadata: { [CREATE_ID_LABEL]: "other-id" } },
+        { id: "vm-adopted", state: "running", metadata: { [CREATE_ID_LABEL]: createId } },
+      ],
+    });
+    expect(await onTimeout.provider.create({ labels: { agenthaul: "check" }, idempotencyKey: createId })).toBe("vm-adopted");
+    expect(onTimeout.getCounts()).toEqual({ createCalls: 1, listCalls: 1 });
+    expect((onTimeout.seen[0]![1] as { metadata: Record<string, string> }).metadata[CREATE_ID_LABEL]).toBe(createId);
+
+    // HTTP 500 where server created the VM -> adopts it via CREATE_ID_LABEL even when passed in labels.
+    const on500 = makeClient({
+      createError: Object.assign(new Error("Internal server error"), { status: 500 }),
+      vms: [{ id: "vm-500", state: "running", metadata: { [CREATE_ID_LABEL]: createId } }],
+    });
+    expect(await on500.provider.create({ labels: { agenthaul: "check", [CREATE_ID_LABEL]: createId } })).toBe("vm-500");
+    expect(on500.getCounts()).toEqual({ createCalls: 1, listCalls: 1 });
+
+    // TimeoutError where VM is NOT in list() -> rethrows original timeout error.
+    const notFound = makeClient({
+      createError: Object.assign(new Error("request timed out"), { name: "TimeoutError" }),
+      vms: [],
+    });
+    const missingErr = await notFound.provider.create({ labels: { agenthaul: "check" }, idempotencyKey: createId }).catch((e: unknown) => e);
+    expect(missingErr).toBeInstanceOf(ProviderError);
+    expect((missingErr as ProviderError).code).toBe("timeout");
+    expect(notFound.getCounts()).toEqual({ createCalls: 1, listCalls: 1 });
+
+    // Definitive HTTP 400 invalid error -> never calls list().
+    const invalid = makeClient({
+      createError: Object.assign(new Error("bad request"), { status: 400 }),
+      vms: [{ id: "vm-should-not-adopt", state: "running", metadata: { [CREATE_ID_LABEL]: createId } }],
+    });
+    const invalidErr = await invalid.provider.create({ labels: { agenthaul: "check" }, idempotencyKey: createId }).catch((e: unknown) => e);
+    expect(invalidErr).toBeInstanceOf(ProviderError);
+    expect((invalidErr as ProviderError).code).toBe("invalid");
+    expect(invalid.getCounts()).toEqual({ createCalls: 1, listCalls: 0 });
+  });
+});
+
+describe("instabox create idempotency and reconciliation", () => {
+  test("forwards idempotencyKey across retries, preserves CREATE_ID_LABEL, and uses deterministic name", async () => {
+    const createId = "ib-create-key-42";
+    const calls: Call[] = [];
+    let attempts = 0;
+    const provider = instabox({
+      apiKey: "test-key",
+      baseUrl: "https://api.test",
+      retryDelayMs: 0,
+      fetch: (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+        const url = new URL(String(input));
+        const headers = new Headers(init?.headers);
+        const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+        calls.push({ method: init?.method ?? "GET", path: url.pathname, query: Object.fromEntries(url.searchParams), headers, body });
+        if (url.pathname === "/v1/machines" && init?.method === "POST") {
+          attempts += 1;
+          if (attempts < 3) return new Response("unavailable", { status: 503 });
+          return json({ id: "op-1", machineId: "m-idem", state: "succeeded" });
+        }
+        return json({ error: { code: "not_found" } }, 404);
+      }) as typeof fetch,
+    });
+
+    const id = await provider.create({ labels: { agenthaul: "run" }, idempotencyKey: createId });
+    expect(id).toBe("m-idem");
+    expect(attempts).toBe(3);
+    expect(calls.map((c) => c.headers.get("Idempotency-Key"))).toEqual([createId, createId, createId]);
+    for (const c of calls) {
+      const body = c.body as { name: string; metadata: Record<string, string> };
+      expect(body.name).toBe(`agenthaul-${createIdSuffix(createId)}`);
+      expect(body.metadata[CREATE_ID_LABEL]).toBe(createId);
+    }
+  });
+
+  test("reconciles orphaned machine via list()+destroy() when POST /v1/machines fails ambiguously after retries", async () => {
+    const createId = "ib-orphan-99";
+    const calls: Call[] = [];
+    const provider = instabox({
+      apiKey: "test-key",
+      baseUrl: "https://api.test",
+      retryDelayMs: 0,
+      fetch: (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+        const url = new URL(String(input));
+        const headers = new Headers(init?.headers);
+        const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+        calls.push({ method: init?.method ?? "GET", path: url.pathname, query: Object.fromEntries(url.searchParams), headers, body });
+        if (url.pathname === "/v1/machines" && init?.method === "POST") {
+          return new Response("bad gateway", { status: 503 });
+        }
+        if (url.pathname === "/v1/machines" && init?.method === "GET") {
+          return json({
+            machines: [
+              { id: "m-other", name: "other", state: "running", metadata: { [CREATE_ID_LABEL]: "other" } },
+              { id: "m-orphan", name: "agenthaul-x", state: "running", metadata: { [CREATE_ID_LABEL]: createId } },
+            ],
+            nextCursor: null,
+          });
+        }
+        if (url.pathname === "/v1/machines/m-orphan" && init?.method === "DELETE") {
+          return json({ id: "op-del", machineId: "m-orphan", state: "succeeded" });
+        }
+        return json({ error: { code: "not_found" } }, 404);
+      }) as typeof fetch,
+    });
+
+    const err = await provider.create({ labels: { agenthaul: "run" }, idempotencyKey: createId }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ProviderError);
+    expect((err as ProviderError).code).toBe("unavailable");
+    expect(calls.filter((c) => c.method === "POST" && c.path === "/v1/machines")).toHaveLength(7); // 1 initial + 6 retries
+    expect(calls.some((c) => c.method === "GET" && c.path === "/v1/machines")).toBe(true);
+    const del = calls.find((c) => c.method === "DELETE" && c.path === "/v1/machines/m-orphan");
+    expect(del).toBeDefined();
+    expect(del!.headers.get("X-Confirm-Delete")).toBe("m-orphan");
+  });
+
+  test("logs loudly when cleanup destroy fails after settle(op) error", async () => {
+    const stderr: string[] = [];
+    const origErr = process.stderr.write.bind(process.stderr);
+    process.stderr.write = ((chunk: string | Uint8Array) => {
+      stderr.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
+      return true;
+    }) as typeof process.stderr.write;
+    try {
+      const provider = instabox({
+        apiKey: "test-key",
+        baseUrl: "https://api.test",
+        retryDelayMs: 0,
+        fetch: (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+          const url = new URL(String(input));
+          if (url.pathname === "/v1/machines" && init?.method === "POST") {
+            return json({ id: "op-bad", machineId: "m-half", state: "failed", error: { code: "no_capacity" } });
+          }
+          if (url.pathname === "/v1/machines/m-half" && init?.method === "DELETE") {
+            return new Response("server down", { status: 500 });
+          }
+          return json({ error: { code: "not_found" } }, 404);
+        }) as typeof fetch,
+      });
+
+      await expect(provider.create({ labels: { agenthaul: "run" } })).rejects.toThrow(/no_capacity/);
+      const output = stderr.join("");
+      expect(output).toContain("WARNING");
+      expect(output).toContain("m-half");
+      expect(output).toContain("op-bad");
+      expect(output).toContain("agenthaul reap");
+    } finally {
+      process.stderr.write = origErr;
+    }
   });
 });
 

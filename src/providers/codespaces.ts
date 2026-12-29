@@ -8,7 +8,8 @@ import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, posix } from "node:path";
 import { getProviderCapabilities } from "../capabilities.js";
-import { DEFAULT_EPHEMERAL_LIFETIME_MINUTES } from "../core/machine.js";
+import { errorMessage } from "../core/json.js";
+import { CREATE_ID_LABEL, CREATE_SUFFIX_LABEL, createIdSuffix, DEFAULT_EPHEMERAL_LIFETIME_MINUTES } from "../core/machine.js";
 import {
   ProviderError,
   type CreateInput,
@@ -175,20 +176,26 @@ export function parseDisplayName(displayName: string | undefined): {
 } {
   if (!displayName) return { labels: {} };
   const withLifetime = /^agenthaul-([A-Za-z0-9_.-]+)-(\d+)m-([0-9a-f]{4,8})$/.exec(displayName);
-  if (withLifetime?.[1]) {
+  if (withLifetime?.[1] && withLifetime[2] && withLifetime[3]) {
     const purpose = withLifetime[1];
     const lifetimeMinutes = Number(withLifetime[2]);
     return {
       labels: {
         agenthaul: purpose,
         agenthaul_lifetime_minutes: String(lifetimeMinutes),
+        [CREATE_SUFFIX_LABEL]: withLifetime[3],
       },
       lifetimeMinutes,
     };
   }
   const withoutLifetime = /^agenthaul-([A-Za-z0-9_.-]+)-([0-9a-f]{4,8})$/.exec(displayName);
-  if (withoutLifetime?.[1]) {
-    return { labels: { agenthaul: withoutLifetime[1] } };
+  if (withoutLifetime?.[1] && withoutLifetime[2]) {
+    return {
+      labels: {
+        agenthaul: withoutLifetime[1],
+        [CREATE_SUFFIX_LABEL]: withoutLifetime[2],
+      },
+    };
   }
   return { labels: {} };
 }
@@ -518,7 +525,9 @@ export function codespaces(options: CodespacesOptions = {}): Provider {
         input.lifetimeMinutes !== undefined && Number.isFinite(input.lifetimeMinutes) && input.lifetimeMinutes > 0
           ? input.lifetimeMinutes
           : DEFAULT_EPHEMERAL_LIFETIME_MINUTES;
-      const displayName = buildDisplayName(input.labels, lifetimeMinutes);
+      const createKey = (input.idempotencyKey ?? input.labels[CREATE_ID_LABEL])?.trim();
+      const suffix = createKey ? createIdSuffix(createKey) : undefined;
+      const displayName = buildDisplayName(input.labels, lifetimeMinutes, suffix);
       const rawIdle = options.idleTimeoutMinutes ?? DEFAULT_IDLE_TIMEOUT_MINUTES;
       const effectiveIdle = Math.min(rawIdle, Math.round(lifetimeMinutes));
       const idleMinutes = Math.min(MAX_IDLE_TIMEOUT_MINUTES, Math.max(MIN_IDLE_TIMEOUT_MINUTES, Math.round(effectiveIdle)));
@@ -544,19 +553,52 @@ export function codespaces(options: CodespacesOptions = {}): Provider {
       if (options.location) args.push("--location", options.location);
 
       const deadline = Date.now() + readyTimeoutMs;
+      let readyDeadline = deadline;
       log(`Creating codespace ${displayName} for ${repo}...`);
-      const out = await gh(args, "codespace create", { timeoutMs: readyTimeoutMs });
-      const lines = out
-        .split(/\r?\n/)
-        .map((l) => l.trim())
-        .filter(Boolean);
-      const id = lines.at(-1);
-      if (!id) throw fail("gh codespace create did not return a codespace name", "provider");
+      let id: string;
+      try {
+        const out = await gh(args, "codespace create", { timeoutMs: readyTimeoutMs });
+        const lines = out
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(Boolean);
+        const parsedId = lines.at(-1);
+        if (!parsedId) throw fail("gh codespace create did not return a codespace name", "provider");
+        id = parsedId;
+      } catch (error) {
+        if (error instanceof ProviderError && (error.code === "timeout" || error.code === "unavailable" || error.code === "provider")) {
+          let existing: GhCodespaceRecord | undefined;
+          try {
+            const records = await listRecords();
+            existing = records.find((r) => r.displayName === displayName);
+          } catch (listError) {
+            log(
+              `WARNING: gh codespace create failed (${errorMessage(error)}) and lookup for ${displayName} also failed: ${errorMessage(listError)}.`,
+            );
+          }
+          if (existing) {
+            log(`Adopted existing codespace ${existing.name} (${displayName}) after ambiguous create failure.`);
+            id = existing.name;
+            readyDeadline = Math.max(deadline, Date.now() + Math.min(readyTimeoutMs, 60_000));
+          } else {
+            throw error;
+          }
+        } else {
+          throw error;
+        }
+      }
 
       try {
-        await waitReady(id, deadline);
+        await waitReady(id, readyDeadline);
       } catch (error) {
-        await destroy(id).catch(() => undefined);
+        try {
+          await destroy(id);
+        } catch (destroyError) {
+          log(
+            `WARNING: failed to destroy codespace ${id} (${displayName}) after readiness failure: ${errorMessage(destroyError)}. ` +
+              `Run \`agenthaul reap\` to clean it up.`,
+          );
+        }
         throw error;
       }
       return id;

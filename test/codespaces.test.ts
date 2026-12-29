@@ -15,6 +15,7 @@ import {
   type CommandResult,
   type CommandRunner,
 } from "../src/providers/codespaces.js";
+import { CREATE_ID_LABEL, CREATE_SUFFIX_LABEL, createIdSuffix, matchesCreateId } from "../src/core/machine.js";
 import { isNotFound, ProviderError } from "../src/core/provider.js";
 
 interface RecordedCall {
@@ -115,13 +116,13 @@ describe("codespaces helpers", () => {
     expect(withLife).toBe("agenthaul-conformance-20m-a1b2");
     expect(withLife.length).toBeLessThanOrEqual(48);
     expect(parseDisplayName(withLife)).toEqual({
-      labels: { agenthaul: "conformance", agenthaul_lifetime_minutes: "20" },
+      labels: { agenthaul: "conformance", agenthaul_lifetime_minutes: "20", [CREATE_SUFFIX_LABEL]: "a1b2" },
       lifetimeMinutes: 20,
     });
 
     const noLife = buildDisplayName({ agenthaul: "check" }, undefined, "cafe");
     expect(noLife).toBe("agenthaul-check-cafe");
-    expect(parseDisplayName(noLife)).toEqual({ labels: { agenthaul: "check" } });
+    expect(parseDisplayName(noLife)).toEqual({ labels: { agenthaul: "check", [CREATE_SUFFIX_LABEL]: "cafe" } });
 
     const veryLong = buildDisplayName({ agenthaul: "x".repeat(80) }, 120, "dead");
     expect(veryLong.length).toBeLessThanOrEqual(48);
@@ -331,7 +332,7 @@ describe("codespaces provider", () => {
         id: "cs-eph",
         name: "agenthaul-check-30m-1a2b",
         state: "running",
-        labels: { agenthaul: "check", agenthaul_lifetime_minutes: "30" },
+        labels: { agenthaul: "check", agenthaul_lifetime_minutes: "30", [CREATE_SUFFIX_LABEL]: "1a2b" },
         createdAt: "2026-12-07T10:00:00.000Z",
         expiresAt: "2026-12-07T10:30:00.000Z",
       },
@@ -525,5 +526,94 @@ describe("codespaces provider", () => {
     });
     const notFoundErr = await missingSshHarness.provider.exec("cs-gone", "true", { timeoutMs: 5_000 }).catch((e: unknown) => e);
     expect(isNotFound(notFoundErr)).toBe(true);
+  });
+
+  test("create derives deterministic 8-hex suffix, exposes agenthaul_create_suffix, and adopts on ambiguous errors", async () => {
+    const createId = "cs-idempotency-key-42";
+    const expectedSuffix = createIdSuffix(createId);
+    const expectedDisplayName = `agenthaul-check-15m-${expectedSuffix}`;
+    expect(matchesCreateId(parseDisplayName(expectedDisplayName).labels, createId)).toBe(true);
+
+    const adopt = harness(
+      (call) => {
+        if (call.cmd === "gh" && call.args[1] === "create") {
+          return errRes(1, "context deadline exceeded: timed out");
+        }
+        if (call.cmd === "gh" && call.args[1] === "list") {
+          return ok(
+            JSON.stringify([
+              { name: "cs-other", displayName: "agenthaul-check-15m-00000000", state: "Available" },
+              { name: "cs-adopted", displayName: expectedDisplayName, state: "Available" },
+            ]),
+          );
+        }
+        if (call.cmd === "gh" && call.args[1] === "ssh") return ok(sshConfigFor("cs-adopted"));
+        if (call.cmd === "ssh") return ok("");
+        throw new Error(`Unexpected call: ${call.cmd} ${call.args.join(" ")}`);
+      },
+      { repo: "acme/app" },
+    );
+
+    const id = await adopt.provider.create({
+      lifetimeMinutes: 15,
+      labels: { agenthaul: "check", [CREATE_ID_LABEL]: createId },
+      idempotencyKey: createId,
+    });
+    expect(id).toBe("cs-adopted");
+    const createCall = adopt.calls.find((c) => c.cmd === "gh" && c.args[1] === "create")!;
+    expect(createCall.args[createCall.args.indexOf("--display-name") + 1]).toBe(expectedDisplayName);
+    const listed = await adopt.provider.list!();
+    const matched = listed.find((m) => m.id === "cs-adopted")!;
+    expect(matched.labels[CREATE_SUFFIX_LABEL]).toBe(expectedSuffix);
+    expect(matchesCreateId(matched.labels, createId)).toBe(true);
+
+    // Ambiguous failure with no matching displayName rethrows original error.
+    const noMatch = harness(
+      (call) => {
+        if (call.cmd === "gh" && call.args[1] === "create") return errRes(1, "HTTP 503: Service Unavailable");
+        if (call.cmd === "gh" && call.args[1] === "list") return ok(JSON.stringify([]));
+        throw new Error(`Unexpected call: ${call.cmd} ${call.args.join(" ")}`);
+      },
+      { repo: "acme/app" },
+    );
+    const err = await noMatch.provider
+      .create({ lifetimeMinutes: 15, labels: { agenthaul: "check" }, idempotencyKey: createId })
+      .catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ProviderError);
+    expect((err as ProviderError).code).toBe("unavailable");
+  });
+
+  test("adopted codespace logs loudly when cleanup destroy fails after waitReady error", async () => {
+    const createId = "cs-ready-fail-99";
+    const expectedDisplayName = `agenthaul-check-15m-${createIdSuffix(createId)}`;
+    const stderr: string[] = [];
+    const origErr = process.stderr.write.bind(process.stderr);
+    process.stderr.write = ((chunk: string | Uint8Array) => {
+      stderr.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
+      return true;
+    }) as typeof process.stderr.write;
+    try {
+      const h = harness(
+        (call) => {
+          if (call.cmd === "gh" && call.args[1] === "create") return errRes(1, "unexpected create disconnect");
+          if (call.cmd === "gh" && call.args[1] === "list") {
+            return ok(JSON.stringify([{ name: "cs-broken", displayName: expectedDisplayName, state: "Failed" }]));
+          }
+          if (call.cmd === "gh" && call.args[1] === "delete") return errRes(1, "HTTP 500: internal error");
+          throw new Error(`Unexpected call: ${call.cmd} ${call.args.join(" ")}`);
+        },
+        { repo: "acme/app" },
+      );
+
+      await expect(
+        h.provider.create({ lifetimeMinutes: 15, labels: { agenthaul: "check" }, idempotencyKey: createId }),
+      ).rejects.toThrow(/Failed state/);
+      const output = stderr.join("");
+      expect(output).toContain("WARNING");
+      expect(output).toContain("cs-broken");
+      expect(output).toContain("agenthaul reap");
+    } finally {
+      process.stderr.write = origErr;
+    }
   });
 });

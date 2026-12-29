@@ -15,7 +15,7 @@ import {
   SandboxTimeoutError,
   TimeoutError,
 } from "modal";
-import { CREATED_AT_LABEL, EXPIRES_AT_LABEL } from "../src/core/machine.js";
+import { CREATE_ID_LABEL, CREATED_AT_LABEL, EXPIRES_AT_LABEL } from "../src/core/machine.js";
 import { isNotFound, ProviderError } from "../src/core/provider.js";
 import {
   errorCode,
@@ -576,5 +576,137 @@ describe("modal provider", () => {
     expect(err).toBeInstanceOf(ProviderError);
     expect((err as ProviderError).code).toBe("invalid");
     expect((err as ProviderError).message).toMatch(/tokenId and tokenSecret/);
+  });
+
+  test("create preserves CREATE_ID_LABEL and adopts matching sandbox on ambiguous timeout/unavailable errors", async () => {
+    const createId = "modal-create-id-123";
+    const makeAdoptionHarness = (opts: {
+      createError: Error;
+      candidates?: ModalSandbox[];
+    }) => {
+      const log: unknown[][] = [];
+      let listCalls = 0;
+      const client: ModalClient = {
+        apps: {
+          async fromName(name) {
+            return { appId: `ap-${name}`, name };
+          },
+        },
+        images: {
+          async fromId(id) {
+            return { imageId: id, dockerfileCommands: () => ({ imageId: id, dockerfileCommands: () => { throw new Error("unused"); } }) };
+          },
+          fromRegistry(tag) {
+            return { imageId: tag, dockerfileCommands: () => { throw new Error("unused"); } };
+          },
+        },
+        volumes: {
+          async fromName(name) {
+            return { volumeId: `vo-${name}`, name };
+          },
+        },
+        sandboxes: {
+          async create(_app, _image, params) {
+            log.push(["create", params]);
+            throw opts.createError;
+          },
+          async fromId(sandboxId) {
+            throw new NotFoundError(`missing ${sandboxId}`);
+          },
+          async fromName(_app, name) {
+            throw new NotFoundError(`missing ${name}`);
+          },
+          async *list(params) {
+            listCalls += 1;
+            log.push(["list", params]);
+            for (const c of opts.candidates ?? []) yield c;
+          },
+        },
+      };
+      return { log, provider: modal({ app: "ci-app", client }), getListCalls: () => listCalls };
+    };
+
+    const helper = fakeModal();
+    const wrong = helper.makeSandbox({ sandboxId: "sb-wrong", tags: { [CREATE_ID_LABEL]: "other-id" } });
+    const match = helper.makeSandbox({ sandboxId: "sb-match", tags: { [CREATE_ID_LABEL]: createId } });
+
+    const onTimeout = makeAdoptionHarness({
+      createError: new TimeoutError("create RPC timed out"),
+      candidates: [wrong, match],
+    });
+    expect(await onTimeout.provider.create({ labels: { agenthaul: "check" }, idempotencyKey: createId })).toBe("sb-match");
+    const createParams = onTimeout.log.find((e) => e[0] === "create")![1] as { tags: Record<string, string> };
+    expect(createParams.tags[CREATE_ID_LABEL]).toBe(createId);
+    expect(onTimeout.log).toContainEqual(["list", { appId: "ap-ci-app", tags: { [CREATE_ID_LABEL]: createId } }]);
+    expect(helper.log.some((e) => e[0] === "waitUntilReady" && e[1] === "sb-match")).toBe(true);
+
+    // Ambiguous InternalFailure with no matching sandbox rethrows original unavailable error.
+    const noMatch = makeAdoptionHarness({
+      createError: new InternalFailure("backend hiccup"),
+      candidates: [wrong],
+    });
+    const noMatchErr = await noMatch.provider.create({ labels: { agenthaul: "check" }, idempotencyKey: createId }).catch((e: unknown) => e);
+    expect(noMatchErr).toBeInstanceOf(ProviderError);
+    expect((noMatchErr as ProviderError).code).toBe("unavailable");
+    expect(noMatch.getListCalls()).toBe(1);
+
+    // Definitive InvalidError never calls sandboxes.list.
+    const invalid = makeAdoptionHarness({
+      createError: new InvalidError("bad image"),
+      candidates: [match],
+    });
+    const invalidErr = await invalid.provider.create({ labels: { agenthaul: "check" }, idempotencyKey: createId }).catch((e: unknown) => e);
+    expect(invalidErr).toBeInstanceOf(ProviderError);
+    expect((invalidErr as ProviderError).code).toBe("invalid");
+    expect(invalid.getListCalls()).toBe(0);
+  });
+
+  test("adopted sandbox logs loudly if terminate fails after waitUntilReady error", async () => {
+    const createId = "modal-ready-fail-7";
+    const helper = fakeModal();
+    const flaky = helper.makeSandbox({
+      sandboxId: "sb-adopted-flaky",
+      tags: { [CREATE_ID_LABEL]: createId },
+      async waitUntilReady() {
+        throw new TimeoutError("never became ready");
+      },
+      async terminate() {
+        throw new InternalFailure("terminate failed");
+      },
+    });
+    const client: ModalClient = {
+      apps: { async fromName(name) { return { appId: `ap-${name}`, name }; } },
+      images: {
+        async fromId(id) { return { imageId: id, dockerfileCommands: () => { throw new Error("unused"); } }; },
+        fromRegistry(tag) { return { imageId: tag, dockerfileCommands: () => { throw new Error("unused"); } }; },
+      },
+      volumes: { async fromName(name) { return { volumeId: `vo-${name}`, name }; } },
+      sandboxes: {
+        async create() { throw new InternalFailure("lost response"); },
+        async fromId(id) { throw new NotFoundError(id); },
+        async fromName(_app, name) { throw new NotFoundError(name); },
+        async *list() { yield flaky; },
+      },
+    };
+    const stderr: string[] = [];
+    const origErr = process.stderr.write.bind(process.stderr);
+    process.stderr.write = ((chunk: string | Uint8Array) => {
+      stderr.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
+      return true;
+    }) as typeof process.stderr.write;
+    try {
+      const provider = modal({ client });
+      const err = await provider.create({ labels: { agenthaul: "check" }, idempotencyKey: createId }).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(ProviderError);
+      expect((err as ProviderError).code).toBe("timeout");
+      expect(helper.log).toContainEqual(["detach", "sb-adopted-flaky"]);
+      const output = stderr.join("");
+      expect(output).toContain("WARNING");
+      expect(output).toContain("sb-adopted-flaky");
+      expect(output).toContain("terminate failed");
+      expect(output).toContain("agenthaul reap");
+    } finally {
+      process.stderr.write = origErr;
+    }
   });
 });
