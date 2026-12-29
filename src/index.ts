@@ -94,6 +94,7 @@ export type {
   FailOptions,
   ExpireOptions,
   ExpiredJobUnit,
+  JobCleanupRecord,
   TicketPosition,
 } from "./core/job-store.js";
 export { LeaseQueue } from "./core/lease-queue.js";

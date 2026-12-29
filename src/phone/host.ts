@@ -9,5 +9,6 @@ export { exportsFor, join as joinArgv, quote } from "../core/shell.js";
 export { log, sleep } from "../core/log.js";
 export { jobSummary, markdownTable, publishPrReport, upload, type Artifact, type Published } from "../reporters/index.js";
 export { localSink, type Sink } from "../sinks/index.js";
-export { collapseSessions, estimateUnits, readUsageLedger, resolveLedgerPath, type ProviderBudget, type UsageConfig } from "../core/usage.js";
+export { collapseSessions, defaultLedgerPath, estimateUnits, readUsageLedger, resolveLedgerPath, type ProviderBudget, type UsageConfig } from "../core/usage.js";
+export { isDatabase } from "../core/database.js";
 export { JobStore, openJobStore, type ExpiredJobUnit } from "../core/job-store.js";

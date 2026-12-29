@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { Database, database } from "./database.js";
+import { Database, database, isDatabase } from "./database.js";
 import { defaultLedgerPath, resolveLedgerPath } from "./usage.js";
 
 export type JobUnitState = "pending" | "claimed" | "done" | "failed";
@@ -85,10 +85,21 @@ export interface ExpireOptions {
 }
 
 export interface ExpiredJobUnit<P = unknown, M = unknown> {
+  cleanupId: string;
   unit: JobUnit<P, unknown, unknown, M>;
   previousClaimToken: string;
   previousClaimOwner?: string;
   previousClaimMeta?: M;
+}
+
+export interface JobCleanupRecord<M = unknown> {
+  id: string;
+  unitId: string;
+  queue: string;
+  claimToken: string;
+  claimOwner?: string;
+  claimMeta?: M;
+  createdAt: number;
 }
 
 export interface TicketPosition {
@@ -369,8 +380,72 @@ export class JobStore {
   }
 
   /**
+   * Atomically cancel a `pending` unit by transitioning it to `failed`.
+   * Returns `false` if the unit does not exist or is no longer `pending`.
+   */
+  cancelPending(id: string, error = "Cancelled.", now = Date.now()): boolean {
+    return this.db.transaction(() => {
+      const existing = this.db.get<JobUnitRow>(
+        "SELECT * FROM job_units WHERE id=? AND state='pending'",
+        id,
+      );
+      if (!existing) return false;
+      this.db.run(
+        "UPDATE job_units SET state='failed', error=?, finished_at=? WHERE id=? AND state='pending'",
+        error,
+        now,
+        id,
+      );
+      return true;
+    });
+  }
+
+  /**
+   * List persisted expiry cleanup obligations that have not yet been acknowledged.
+   */
+  listCleanups<M = unknown>(queue?: string): JobCleanupRecord<M>[] {
+    interface CleanupRow {
+      id: string;
+      unit_id: string;
+      queue: string;
+      claim_token: string;
+      claim_owner: string | null;
+      claim_meta: string | null;
+      created_at: number;
+    }
+    const rows = queue
+      ? this.db.all<CleanupRow>(
+          "SELECT * FROM job_cleanups WHERE queue=? ORDER BY created_at ASC",
+          queue,
+        )
+      : this.db.all<CleanupRow>("SELECT * FROM job_cleanups ORDER BY created_at ASC");
+    return rows.map((r) => ({
+      id: r.id,
+      unitId: r.unit_id,
+      queue: r.queue,
+      claimToken: r.claim_token,
+      ...(r.claim_owner !== null ? { claimOwner: r.claim_owner } : {}),
+      ...(r.claim_meta !== null ? { claimMeta: JSON.parse(r.claim_meta) as M } : {}),
+      createdAt: r.created_at,
+    }));
+  }
+
+  /**
+   * Acknowledge and delete a persisted cleanup obligation after cleanup succeeds.
+   */
+  ackCleanup(cleanupId: string): boolean {
+    return this.db.transaction(() => {
+      const existing = this.db.get<{ id: string }>("SELECT id FROM job_cleanups WHERE id=?", cleanupId);
+      if (!existing) return false;
+      this.db.run("DELETE FROM job_cleanups WHERE id=?", cleanupId);
+      return true;
+    });
+  }
+
+  /**
    * Return stale claimed units (`expires_at <= now`) back to `pending`.
-   * Returns the expired units along with their previous claim metadata so callers can reap leaked resources.
+   * Persists a durable cleanup record in `job_cleanups` atomically with the transition
+   * so callers can reap leaked resources reliably across retries and restarts.
    */
   expire<P = unknown, M = unknown>(options: ExpireOptions = {}): ExpiredJobUnit<P, M>[] {
     const now = options.now ?? Date.now();
@@ -389,6 +464,17 @@ export class JobStore {
 
       const expired: ExpiredJobUnit<P, M>[] = [];
       for (const row of stale) {
+        const cleanupId = randomUUID();
+        this.db.run(
+          "INSERT INTO job_cleanups (id, unit_id, queue, claim_token, claim_owner, claim_meta, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+          cleanupId,
+          row.id,
+          row.queue,
+          row.claim_token ?? "",
+          row.claim_owner,
+          row.claim_meta,
+          now,
+        );
         this.db.run(
           `UPDATE job_units
            SET state='pending',
@@ -403,6 +489,7 @@ export class JobStore {
         const reset = this.db.get<JobUnitRow>("SELECT * FROM job_units WHERE id=?", row.id);
         if (!reset) continue;
         expired.push({
+          cleanupId,
           unit: toUnit<P, unknown, unknown, M>(reset),
           previousClaimToken: row.claim_token ?? "",
           ...(row.claim_owner !== null ? { previousClaimOwner: row.claim_owner } : {}),
@@ -461,5 +548,12 @@ export class JobStore {
 }
 
 export function openJobStore(path?: string): JobStore {
-  return new JobStore(path ?? resolveLedgerPath() ?? defaultLedgerPath());
+  if (path !== undefined) {
+    if (!isDatabase(path)) {
+      throw new Error(`JobStore requires a SQLite database path (.db/.sqlite/.sqlite3), got: ${path}`);
+    }
+    return new JobStore(path);
+  }
+  const candidate = resolveLedgerPath();
+  return new JobStore(candidate && isDatabase(candidate) ? candidate : defaultLedgerPath());
 }

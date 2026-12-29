@@ -6,6 +6,7 @@ import { join, resolve } from "node:path";
 import { Database } from "../src/core/database.js";
 import { JobStore, type TicketPosition } from "../src/core/job-store.js";
 import { LeaseQueue } from "../src/core/lease-queue.js";
+import { shardWork } from "../src/phone/shard.js";
 
 function tempDir(): string {
   return mkdtempSync(join(tmpdir(), "agenthaul-job-store-test-"));
@@ -217,18 +218,23 @@ describe("LeaseQueue", () => {
     }
   });
 
-  test("reaps leaked machine metadata when an abandoned lease expires and re-claims slot", async () => {
+  test("reaps leaked machine metadata (retrying failed cleanup), retires expired lease ticket, and unblocks waiting caller", async () => {
     const dir = tempDir();
     try {
       const store = new JobStore(new Database(join(dir, "ledger.sqlite")));
       const reaped: string[] = [];
+      let failFirstCleanup = true;
       const queue = new LeaseQueue({
         store,
         pool: "single-slot",
         capacity: 1,
-        ttlMs: 120,
+        ttlMs: 80,
         pollIntervalMs: 15,
         onExpired: (expired) => {
+          if (failFirstCleanup) {
+            failFirstCleanup = false;
+            throw new Error("transient reap error");
+          }
           const meta = expired.previousClaimMeta as { machineId?: string } | undefined;
           if (meta?.machineId) reaped.push(meta.machineId);
         },
@@ -239,21 +245,92 @@ describe("LeaseQueue", () => {
       // Simulate crashed holder: stops heartbeating without releasing.
       first.abandon();
 
-      // Waiter blocks until dead-holder's lease expires, then dead-holder returns to pending,
-      // reaps vm-abandoned-42, and can be re-claimed (or another waiter can claim).
-      const expired = await new Promise<void>((resolveDone) => {
-        const timer = setInterval(async () => {
-          const list = await queue.expire();
-          if (list.length > 0) {
-            clearInterval(timer);
-            resolveDone();
-          }
-        }, 20);
-      });
-      void expired;
+      // A waiting caller must actually acquire the slot once dead-holder expires,
+      // and the persisted cleanup obligation must be retried until it succeeds.
+      const second = await queue.acquire({ id: "next-waiter", owner: "proc-2" });
+      expect(second.id).toBe("next-waiter");
+      second.release();
+
+      // Ensure any remaining cleanup obligation is drained on next expire.
+      await queue.expire();
 
       expect(reaped).toEqual(["vm-abandoned-42"]);
-      expect(store.get("dead-holder")?.state).toBe("pending");
+      expect(store.get("dead-holder")?.state).toBe("failed");
+      expect(store.listCleanups("single-slot")).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("removes pending ticket when a waiter aborts so later FIFO waiters are not blocked", async () => {
+    const dir = tempDir();
+    try {
+      const store = new JobStore(new Database(join(dir, "ledger.sqlite")));
+      const queue = new LeaseQueue({
+        store,
+        pool: "abort-pool",
+        capacity: 1,
+        ttlMs: 5_000,
+        pollIntervalMs: 10,
+      });
+
+      const holder = await queue.acquire({ id: "holder" });
+      const ac = new AbortController();
+      const waiterA = queue.acquire({ id: "waiter-a", signal: ac.signal });
+      const waiterB = queue.acquire({ id: "waiter-b" });
+
+      // Abort waiter A while holder still occupies the pool.
+      ac.abort(new Error("caller cancelled"));
+      await expect(waiterA).rejects.toThrow("caller cancelled");
+      expect(store.get("waiter-a")?.state).toBe("failed");
+
+      // Releasing holder must immediately unblock waiter B.
+      holder.release();
+      const leaseB = await waiterB;
+      expect(leaseB.id).toBe("waiter-b");
+      leaseB.release();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Durable shardWork edge cases", () => {
+  test("rejects mismatched work-item identity on resume", async () => {
+    const dir = tempDir();
+    try {
+      const store = new JobStore(new Database(join(dir, "ledger.sqlite")));
+      await shardWork(["a.yaml", "b.yaml"], async (item) => item, {
+        concurrency: 2,
+        durable: { store, runId: "mismatch-run" },
+      });
+
+      await expect(
+        shardWork(["b.yaml", "a.yaml"], async (item) => item, {
+          concurrency: 2,
+          durable: { store, runId: "mismatch-run" },
+        }),
+      ).rejects.toThrow(/item mismatch/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("waits for outstanding claims to expire instead of returning incomplete results", async () => {
+    const dir = tempDir();
+    try {
+      const store = new JobStore(new Database(join(dir, "ledger.sqlite")));
+      store.enqueue({ id: "wait-run:0", queue: "wait-run", payload: { index: 0, itemKey: "only-leg" } });
+      store.claim({ queue: "wait-run", ttlMs: 80, owner: "crashed-driver" });
+
+      // Restart immediately before the 80ms claim expires: shardWork must wait and then reclaim & complete it.
+      const outcomes = await shardWork(["only-leg"], async (item) => `ran:${item}`, {
+        concurrency: 1,
+        durable: { store, runId: "wait-run", claimTtlMs: 80 },
+      });
+      expect(outcomes).toHaveLength(1);
+      expect(outcomes[0]?.ok).toBe(true);
+      expect(outcomes[0]?.value).toBe("ran:only-leg");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

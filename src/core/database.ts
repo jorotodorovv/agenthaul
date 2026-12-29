@@ -71,6 +71,16 @@ CREATE TABLE job_units (
 );
 CREATE INDEX job_units_queue_state_seq ON job_units(queue, state, seq);
 CREATE INDEX job_units_state_expires ON job_units(state, expires_at);
+CREATE TABLE job_cleanups (
+  id TEXT PRIMARY KEY,
+  unit_id TEXT NOT NULL,
+  queue TEXT NOT NULL,
+  claim_token TEXT NOT NULL,
+  claim_owner TEXT,
+  claim_meta TEXT,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX job_cleanups_queue ON job_cleanups(queue, created_at);
 PRAGMA user_version=3;`;
 
 export class Database {
