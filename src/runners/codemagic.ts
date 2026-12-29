@@ -356,6 +356,7 @@ export function codemagic(options: CodemagicOptions = {}): BatchRunner {
 
     async trigger(input) {
       const appId = requireAppId();
+      const variables = input.secretEnv ? { ...input.env, ...input.secretEnv } : input.env;
       const data = await json(
         {
           method: "POST",
@@ -365,7 +366,7 @@ export function codemagic(options: CodemagicOptions = {}): BatchRunner {
             branch: input.ref,
             instance_type: input.machine ?? instanceType,
             environment: {
-              variables: input.env,
+              variables,
             },
           },
         },

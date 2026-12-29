@@ -191,11 +191,93 @@ describe("ios preset", () => {
     expect(env.AGENTHAUL_IOS_EXPO_SDK).toBe("58");
     expect(env.AGENTHAUL_IOS_OPEN_URL).toBe("exp://example");
     expect(env.AGENTHAUL_MAESTRO_TARGET).toBe(".maestro");
-    expect(env.ALLOWED).toBe("yes");
+    expect(env.ALLOWED).toBeUndefined();
     expect(env.HIDDEN).toBeUndefined();
+    expect(runner.triggers[0]!.secretEnv).toEqual({ ALLOWED: "yes" });
     expect(JSON.parse(Buffer.from(env.AGENTHAUL_MAESTRO_ENV_B64!, "base64").toString("utf8"))).toEqual({
       FLOW_VAR: "hello",
     });
+  });
+
+  test("routes secret-bearing ios.env, iosExec env, and maestro.env entries into secretEnv", async () => {
+    const repo = gitRepo({ "package.json": "{}" });
+    const runner = fakeRunner();
+    const leakedToken = "ghp_123456789012345678901234567890123456";
+    const smuggledB64 = Buffer.from(JSON.stringify({ API_SECRET: "hidden-val" }), "utf8").toString("base64");
+
+    const runConfig: IosConfig = {
+      runner,
+      env: {
+        APP_MODE: "staging",
+        MY_API_TOKEN: "tok-val",
+        CUSTOM_VALUE: leakedToken,
+        AGENTHAUL_MAESTRO_ENV_B64: smuggledB64,
+      },
+      maestro: {
+        dir: ".maestro",
+        env: () => ({ FLOW_LABEL: "home", FLOW_PASSWORD: "secret-password" }),
+      },
+    };
+    await iosRun(runConfig, makeCtx(repo), { ref: "main", out: tempDir(), pollMs: 5 });
+    const trigger1 = runner.triggers[0]!;
+    expect(trigger1.env.APP_MODE).toBe("staging");
+    expect(trigger1.env.MY_API_TOKEN).toBeUndefined();
+    expect(trigger1.env.CUSTOM_VALUE).toBeUndefined();
+    expect(trigger1.env.AGENTHAUL_MAESTRO_ENV_B64).toBeUndefined();
+    expect(trigger1.secretEnv?.MY_API_TOKEN).toBe("tok-val");
+    expect(trigger1.secretEnv?.CUSTOM_VALUE).toBe(leakedToken);
+    expect(JSON.parse(Buffer.from(trigger1.secretEnv!.AGENTHAUL_MAESTRO_ENV_B64!, "base64").toString("utf8"))).toEqual({
+      FLOW_LABEL: "home",
+      FLOW_PASSWORD: "secret-password",
+    });
+
+    // iosExec routes secret-bearing options.env entries into secretEnv and keeps plain env in env.
+    await iosExec({ runner }, makeCtx(repo), {
+      ref: "main",
+      command: "echo ok",
+      env: { PLAIN_FLAG: "1", EXTRA_CREDENTIAL: "cred-val" },
+      out: tempDir(),
+      pollMs: 5,
+    });
+    expect(runner.triggers[1]!.env.PLAIN_FLAG).toBe("1");
+    expect(runner.triggers[1]!.env.EXTRA_CREDENTIAL).toBeUndefined();
+    expect(runner.triggers[1]!.secretEnv).toEqual({ EXTRA_CREDENTIAL: "cred-val" });
+
+    // Non-secret maestro.env and config.env omit secretEnv entirely.
+    await iosRun(
+      { runner, env: { APP_MODE: "dev" }, maestro: { dir: ".maestro", env: () => ({ FLOW_FLAG: "yes" }) } },
+      makeCtx(repo),
+      { ref: "main", out: tempDir(), pollMs: 5 },
+    );
+    expect(runner.triggers[2]!.secretEnv).toBeUndefined();
+    expect(runner.triggers[2]!.env.AGENTHAUL_MAESTRO_ENV_B64).toBeTruthy();
+
+    // Config-level smuggled AGENTHAUL_MAESTRO_ENV_B64 without maestro.env override also moves into secretEnv.
+    await iosRun({ runner, env: { AGENTHAUL_MAESTRO_ENV_B64: smuggledB64 } }, makeCtx(repo), {
+      ref: "main",
+      out: tempDir(),
+      pollMs: 5,
+    });
+    expect(runner.triggers[3]!.env.AGENTHAUL_MAESTRO_ENV_B64).toBeUndefined();
+    expect(runner.triggers[3]!.secretEnv).toEqual({ AGENTHAUL_MAESTRO_ENV_B64: smuggledB64 });
+  });
+
+  test("iosInit passes forwardEnv as secretNames to workflowTemplate", () => {
+    const repo = gitRepo({ "README.md": "hi\n" });
+    const seen: Array<{ workflow?: string; machine?: string; secretNames?: readonly string[] } | undefined> = [];
+    const runner = fakeRunner({
+      workflowTemplate(opts) {
+        seen.push(opts);
+        return { path: ".fake-ci/ios.yml", content: "name: ios\n" };
+      },
+    });
+
+    iosInit({ runner, forwardEnv: ["API_KEY", "SESSION_TOKEN"] }, makeCtx(repo), { force: true });
+    expect(seen[0]).toEqual({ secretNames: ["API_KEY", "SESSION_TOKEN"] });
+
+    iosInit({ runner, forwardEnv: [] }, makeCtx(repo), { force: true });
+    expect(seen[1]).toEqual({});
+    expect("secretNames" in (seen[1] ?? {})).toBe(false);
   });
 
   test("iosCheck and iosExec run cmd mode and collect artifacts", async () => {

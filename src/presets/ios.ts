@@ -8,7 +8,7 @@ import type { Ctx, IosConfig } from "../config.js";
 import { isLinuxRunnerMachine } from "../capabilities.js";
 import { log, seconds } from "../core/log.js";
 import { runLocal } from "../core/proc.js";
-import { assertNoSecrets } from "../core/secrets.js";
+import { assertNoSecrets, scanContent } from "../core/secrets.js";
 import {
   extractArtifact,
   waitForRun,
@@ -94,13 +94,57 @@ export function pickRunner(config: IosConfig, name?: string): BatchRunner {
   throw new Error("ios config needs either `runner` or `runners`.");
 }
 
-function collectForwardedEnv(config: IosConfig, ctx: Ctx, extra?: Record<string, string>): Record<string, string> {
-  const out: Record<string, string> = { ...config.env, ...extra };
+const SECRET_ENV_KEY_RE = /(?:SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|PRIVATE_KEY|ACCESS_KEY|CREDENTIAL)/i;
+
+function isSecretEnvEntry(key: string, value: string): boolean {
+  if (!value) return false;
+  if (value.trim().length > 0 && SECRET_ENV_KEY_RE.test(key)) return true;
+  return scanContent(`env:${key}`, `${key}=${value}\n${key}=${JSON.stringify(value)}`).length > 0;
+}
+
+function hasSecretInMaestroEnvB64(b64: string): boolean {
+  if (!b64) return false;
+  const decoded = Buffer.from(b64, "base64").toString("utf8");
+  if (scanContent("env:AGENTHAUL_MAESTRO_ENV_B64", decoded).length > 0) return true;
+  try {
+    const parsed: unknown = JSON.parse(decoded);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return Object.entries(parsed as Record<string, unknown>).some(
+        ([k, v]) => typeof v === "string" && isSecretEnvEntry(k, v),
+      );
+    }
+  } catch {
+    // Non-JSON payload was already scanned as raw text above.
+  }
+  return false;
+}
+
+function collectForwardedEnv(
+  config: IosConfig,
+  ctx: Ctx,
+  extra?: Record<string, string>,
+): { env: Record<string, string>; secretEnv: Record<string, string> } {
+  const env: Record<string, string> = {};
+  const secretEnv: Record<string, string> = {};
+  for (const [key, value] of Object.entries({ ...config.env, ...extra })) {
+    const isSecret =
+      key === "AGENTHAUL_MAESTRO_ENV_B64"
+        ? hasSecretInMaestroEnvB64(value)
+        : isSecretEnvEntry(key, value);
+    if (isSecret) {
+      secretEnv[key] = value;
+    } else {
+      env[key] = value;
+    }
+  }
   for (const name of config.forwardEnv ?? []) {
     const value = ctx.env(name);
-    if (value !== undefined) out[name] = value;
+    if (value !== undefined) {
+      secretEnv[name] = value;
+      delete env[name];
+    }
   }
-  return out;
+  return { env, secretEnv };
 }
 
 function isArchiveArtifact(bytes: Uint8Array, name: string): boolean {
@@ -158,6 +202,7 @@ async function runBatchWorkflow(
   env: Record<string, string>,
   ctx: Ctx,
   options: {
+    secretEnv?: Record<string, string>;
     ref?: string;
     skipTempBranch?: boolean;
     machine?: string;
@@ -185,6 +230,7 @@ async function runBatchWorkflow(
       ref,
       workflow,
       env,
+      ...(options.secretEnv && Object.keys(options.secretEnv).length ? { secretEnv: options.secretEnv } : {}),
       ...(options.machine !== undefined ? { machine: options.machine } : {}),
     });
     const sessionId = randomUUID();
@@ -291,10 +337,11 @@ export async function iosRun(config: IosConfig, ctx: Ctx, options: IosRunOptions
   }
   const runner = pickRunner(config, options.runner);
   const workflow = options.workflow ?? config.workflow ?? runner.defaultWorkflow ?? "agenthaul-ios";
-  const env = collectForwardedEnv(config, ctx);
+  const { env, secretEnv } = collectForwardedEnv(config, ctx);
   const harnessRef =
     (options.harnessRef ?? config.harnessRef ?? config.env?.AGENTHAUL_HARNESS_REF)?.trim() || undefined;
   delete env.AGENTHAUL_HARNESS_REF;
+  delete secretEnv.AGENTHAUL_HARNESS_REF;
   env.AGENTHAUL_MODE = "ios";
   env.AGENTHAUL_IOS_DEVICE = options.device ?? config.device ?? "iPhone 16";
   if (config.setup) env.AGENTHAUL_SETUP = config.setup;
@@ -325,12 +372,20 @@ export async function iosRun(config: IosConfig, ctx: Ctx, options: IosRunOptions
     if (config.maestro?.appId) env.AGENTHAUL_MAESTRO_APP_ID = config.maestro.appId;
     const maestroEnv = await config.maestro?.env?.(ctx);
     if (maestroEnv && Object.keys(maestroEnv).length) {
-      env.AGENTHAUL_MAESTRO_ENV_B64 = Buffer.from(JSON.stringify(maestroEnv), "utf8").toString("base64");
+      const encoded = Buffer.from(JSON.stringify(maestroEnv), "utf8").toString("base64");
+      const hasSecret = Object.entries(maestroEnv).some(([k, v]) => isSecretEnvEntry(k, v));
+      if (hasSecret) {
+        secretEnv.AGENTHAUL_MAESTRO_ENV_B64 = encoded;
+        delete env.AGENTHAUL_MAESTRO_ENV_B64;
+      } else {
+        env.AGENTHAUL_MAESTRO_ENV_B64 = encoded;
+      }
     }
   }
 
   const ref = options.ref ?? harnessRef;
   return runBatchWorkflow(runner, workflow, env, ctx, {
+    ...(Object.keys(secretEnv).length ? { secretEnv } : {}),
     ...(ref !== undefined ? { ref } : {}),
     ...(harnessRef ? { skipTempBranch: true } : {}),
     ...(effectiveMachine ? { machine: effectiveMachine } : {}),
@@ -364,13 +419,14 @@ export async function iosCheck(
 export async function iosExec(config: IosConfig, ctx: Ctx, options: IosExecOptions): Promise<IosBatchResult> {
   const runner = pickRunner(config, options.runner);
   const workflow = options.workflow ?? config.workflow ?? runner.defaultWorkflow ?? "agenthaul-ios";
-  const env = collectForwardedEnv(config, ctx, options.env);
+  const { env, secretEnv } = collectForwardedEnv(config, ctx, options.env);
   env.AGENTHAUL_MODE = "cmd";
   env.AGENTHAUL_CMD = options.command;
   if (config.setup) env.AGENTHAUL_SETUP = config.setup;
   if (options.artifacts?.length) env.AGENTHAUL_ARTIFACTS = options.artifacts.join("\n");
 
   return runBatchWorkflow(runner, workflow, env, ctx, {
+    ...(Object.keys(secretEnv).length ? { secretEnv } : {}),
     ...(options.ref !== undefined ? { ref: options.ref } : {}),
     ...(options.machine ?? config.machine ? { machine: options.machine ?? config.machine } : {}),
     out: options.out ?? "agenthaul-ios-artifacts",
@@ -406,6 +462,7 @@ export function iosInit(
     const tpl = r.workflowTemplate({
       ...(config.workflow !== undefined ? { workflow: config.workflow } : {}),
       ...(config.machine !== undefined ? { machine: config.machine } : {}),
+      ...(config.forwardEnv?.length ? { secretNames: config.forwardEnv } : {}),
     });
     const dest = resolve(ctx.root, tpl.path);
     if (existsSync(dest) && !options.force) {
