@@ -465,7 +465,7 @@ describe("MCP toolset profiles and tool list measurement", () => {
     const cfg = fullConfig(root);
 
     const fullTools = await listTools(createMcpServer(cfg, makeCtx(root), { handleSignals: false, toolset: "full" }));
-    expect(fullTools).toHaveLength(17);
+    expect(fullTools).toHaveLength(18);
 
     const coreServer = createMcpServer(cfg, makeCtx(root), { handleSignals: false, toolset: "core" });
     const coreClient = await connectMcp(coreServer);
@@ -477,6 +477,7 @@ describe("MCP toolset profiles and tool list measurement", () => {
         "agenthaul_run",
         "agenthaul_job",
         "agenthaul_tool_preview_url",
+        "agenthaul_progress_state",
       ]);
       // Unlisted tool must be rejected.
       await expect(
@@ -501,6 +502,7 @@ describe("MCP toolset profiles and tool list measurement", () => {
         "agenthaul_job",
         "agenthaul_publish",
         "agenthaul_tool_preview_url",
+        "agenthaul_progress_state",
       ]);
       await expect(phoneClient.callTool({ name: "agenthaul_check", arguments: {} })).rejects.toThrow(/agenthaul_check/);
     } finally {
@@ -531,6 +533,7 @@ describe("MCP toolset profiles and tool list measurement", () => {
         "agenthaul_run",
         "agenthaul_job",
         "agenthaul_tool_preview_url",
+        "agenthaul_progress_state",
       ]);
 
       process.env[MCP_TOOLSET_ENV] = "bogus";
@@ -579,10 +582,14 @@ describe("MCP toolset profiles and tool list measurement", () => {
         "agenthaul_run",
         "agenthaul_job",
         "agenthaul_tool_preview_url",
+        "agenthaul_progress_state",
       ]);
       // Calling an allowed custom tool succeeds through the gateway.
       const ok = await client.callTool({ name: "agenthaul_tool_preview_url", arguments: { branch: "feat" } });
       expect(parseTextBody<{ url: string }>(ok)).toEqual({ url: "https://example.test/feat" });
+      // App-only progress card polling tool remains callable under filtered toolset profiles.
+      const progressState = await client.callTool({ name: "agenthaul_progress_state", arguments: {} });
+      expect(parseTextBody<{ ok: boolean }>(progressState).ok).toBe(false);
       // Calling a tool excluded by the profile is rejected by the gateway.
       await expect(client.callTool({ name: "agenthaul_reap", arguments: { dryRun: true } })).rejects.toThrow(/Unknown tool: agenthaul_reap/);
     } finally {

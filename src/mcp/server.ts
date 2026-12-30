@@ -3,9 +3,9 @@ import { jobOwner, releasePhones } from "./slots.js";
 import { iosRun } from "../presets/ios.js";
 import { observer } from "../core/telemetry.js";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync } from "node:fs";
+import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, mkdtempSync, openSync, readFileSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { McpServer as SdkServer, type Server, type ServerContext } from "@modelcontextprotocol/server";
 import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
@@ -39,11 +39,20 @@ import {
 } from "./output.js";
 import { PhoneTools } from "./phone.js";
 import {
+  PROGRESS_CARD_TOOL_META,
+  PROGRESS_STATE_TOOL_META,
+  PROGRESS_STATE_TOOL_NAME,
+  ProgressCardTracker,
+  registerUiResources,
+  type ProgressStructuredEvent,
+} from "./progress-card.js";
+import {
   jsonText, MAX_JOB_WAIT_SECONDS, toolFields, type McpToolResult, type ProgressReporter, type RemoteRun, type ToolCallContext,
 } from "./tools.js";
 import { runRemote } from "../presets/run.js";
 import { collectPublishArtifacts, jobSummary, markdownTable, publishPrReport, upload } from "../reporters/index.js";
 import { localSink } from "../sinks/index.js";
+import { contentTypeOf } from "../sinks/types.js";
 
 const DEFAULT_JOB_WAIT_SECONDS = 60;
 const DEFAULT_SYNC_WAIT_SECONDS = 120;
@@ -130,6 +139,35 @@ function reportProgress(req: ServerContext["mcpReq"], name: string, { progressHe
   };
 }
 
+function readContainedRegularFile(file: string, rootDir: string): Buffer | undefined {
+  let stat;
+  try {
+    stat = lstatSync(file);
+  } catch {
+    return undefined;
+  }
+  if (!stat.isFile()) return undefined;
+  let realFile: string;
+  try {
+    realFile = realpathSync(file);
+  } catch {
+    return undefined;
+  }
+  const rel = relative(rootDir, realFile);
+  if (!rel || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return undefined;
+  let fd: number | undefined;
+  try {
+    const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+    fd = openSync(realFile, flags);
+    if (!fstatSync(fd).isFile()) return undefined;
+    return readFileSync(fd);
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
 function resolveConfiguredPath(value: string, base: string): string {
   return value === "~" || value.startsWith("~/") ? value : resolve(base, value);
 }
@@ -166,6 +204,8 @@ export interface McpServerOptions {
   toolset?: McpToolsetProfile;
   /** Caps on inline log tails and inline image payloads returned in MCP tool responses. */
   outputBudget?: McpOutputBudgetOptions;
+  /** Optional progress card tracker instance (primarily for tests). */
+  progressCards?: ProgressCardTracker;
 }
 
 export async function runStdio(server: Server, { input, output, handleSignals = true }: McpServerOptions = {}) {
@@ -192,6 +232,8 @@ export class McpServer extends SdkServer {
   readonly #outputBudget: Required<McpOutputBudgetOptions>;
   readonly #phones: PhoneTools;
   #hasAsyncTools = false;
+  readonly #progressCards: ProgressCardTracker;
+  #hasUiTools = false;
   // Foreground calls also own machines, but only detached jobs belong in the client-visible history.
   readonly #running = new Set<BackgroundJob>();
   readonly #jobs = new Map<string, BackgroundJob>();
@@ -200,6 +242,7 @@ export class McpServer extends SdkServer {
   constructor(config: AgenthaulConfig, ctx: Ctx, options: McpServerOptions = {}) {
     super({ name: "agenthaul", version: options.version ?? packageVersion() });
     this.#options = options;
+    this.#progressCards = options.progressCards ?? new ProgressCardTracker();
     // HTTP workers all use the daemon's ledger and policy. A checkout must not
     // be able to weaken the shared limits or redirect its own accounting.
     this.#usage = process.env.AGENTHAUL_RUN_SCOPE
@@ -210,6 +253,7 @@ export class McpServer extends SdkServer {
     this.#phones = new PhoneTools(options.maxPhones, this.#outputBudget);
     this.#syncWaitMs = options.syncWaitMs ?? DEFAULT_SYNC_WAIT_SECONDS * 1000;
     registerSkills(this);
+    registerUiResources(this);
     this.#registerTools(config, ctx);
   }
 
@@ -227,6 +271,7 @@ export class McpServer extends SdkServer {
     const cleaned = message.trim().slice(0, 200);
     if (!cleaned) return;
     job.stage = cleaned;
+    this.#progressCards.recordStageMessage(job.id, cleaned, isDetail);
     if (!isDetail) {
       job.recent.push(cleaned);
       if (job.recent.length > MAX_JOB_RECENT_EVENTS) {
@@ -261,9 +306,12 @@ export class McpServer extends SdkServer {
     }
   }
 
-  #createBackgroundJob(name: string, run: (ctx: ToolCallContext) => Promise<McpToolResult>, listener: ProgressReporter): BackgroundJob {
+  #createBackgroundJob(name: string, run: (ctx: ToolCallContext) => Promise<McpToolResult>, listener: ProgressReporter, trackCard = false): BackgroundJob {
     const id = `job-${randomUUID()}`;
     const controller = new AbortController();
+    if (trackCard) {
+      this.#progressCards.startRun({ runId: id, jobId: id, tool: name });
+    }
     const job: BackgroundJob = {
       id,
       tool: name,
@@ -278,20 +326,36 @@ export class McpServer extends SdkServer {
       listeners: new Set([listener]),
       machines: new Set(),
     };
-    const progress = {
+    const progress: ProgressReporter = {
       emit: (message: string) => this.#recordJobStage(job, message, false),
       detail: (line: string) => this.#recordJobStage(job, line, true),
+      event: (event: ProgressStructuredEvent) => {
+        if (trackCard) this.#progressCards.recordEvent(id, event);
+      },
     };
     this.#running.add(job);
     job.completion = track(id, name, controller.signal, true, () => run({
       progress, signal: controller.signal,
       onRemote: remote => { job.remote = remote; },
-      onMachine: machine => { if (machine.owned) job.machines.add(machine); },
+      onMachine: machine => {
+        if (machine.owned) job.machines.add(machine);
+        if (trackCard) {
+          this.#progressCards.recordEvent(id, {
+            type: "machine",
+            machineId: machine.id,
+            provider: machine.provider.name,
+            stage: `Machine ready (${machine.id})`,
+          });
+        }
+      },
     }))
       .catch(error => jsonText(errorMessage(error), true))
       .then(result => {
         job.status = job.remote?.status ?? (controller.signal.aborted && !job.remote ? "cancelled" : "done");
-        if (job.remote || job.status === "done") job.result = result;
+        const finalResult = trackCard
+          ? this.#progressCards.attachToResult(id, result, job.status === "cancelled" ? "cancelled" : result.isError ? "failed" : "done")
+          : result;
+        if (job.remote || job.status === "done") job.result = finalResult;
         job.finishedAt = performance.now();
         this.#running.delete(job);
         job.listeners.clear();
@@ -325,9 +389,13 @@ export class McpServer extends SdkServer {
     schema: z.ZodType<T>,
     handler: (args: T, callCtx: ToolCallContext) => Promise<McpToolResult>,
     supportsAsync = false,
+    ui: boolean | "passthrough" = true,
   ): void {
     if (!isToolInProfile(name, this.#toolset)) return;
     if (supportsAsync) this.#hasAsyncTools = true;
+    const advertiseUi = ui !== false;
+    const trackCard = ui === true;
+    if (advertiseUi) this.#hasUiTools = true;
     const defaultWaitLabel =
       this.#syncWaitMs >= 1000 ? `${Math.round(this.#syncWaitMs / 1000)}s` : `${this.#syncWaitMs}ms`;
     this.registerTool(name, {
@@ -335,16 +403,46 @@ export class McpServer extends SdkServer {
         ? `${description} Automatically detaches into a background job after \`waitSeconds\` (default ${defaultWaitLabel}, max ${MAX_JOB_WAIT_SECONDS}s) and returns \`{ status: "running", jobId }\` to avoid MCP client RPC timeouts (e.g. 180s). Pass \`async: true\` to return a \`jobId\` immediately and poll with \`agenthaul_job\` instead of falling back to the CLI.`
         : description,
       inputSchema: schema,
+      ...(advertiseUi ? { _meta: PROGRESS_CARD_TOOL_META } : {}),
     }, async (args, { mcpReq }) => {
       const { signal } = mcpReq;
       signal.throwIfAborted();
       const progress = reportProgress(mcpReq, name, this.#options);
       try {
         const invoke = (ctx: ToolCallContext) => withUsagePolicy(this.#usage, () => handler(args, ctx));
-        if (!supportsAsync) return await track(`job-${randomUUID()}`, name, signal, false, () => invoke({ progress, signal }));
+        if (!supportsAsync) {
+          const runId = `job-${randomUUID()}`;
+          if (trackCard) this.#progressCards.startRun({ runId, tool: name });
+          const syncProgress: ProgressReporter = {
+            emit: (message: string) => {
+              progress.emit(message);
+              if (trackCard) this.#progressCards.recordStageMessage(runId, message, false);
+            },
+            detail: (line: string) => {
+              progress.detail(line);
+              if (trackCard) this.#progressCards.recordStageMessage(runId, line, true);
+            },
+            event: (event: ProgressStructuredEvent) => {
+              if (trackCard) this.#progressCards.recordEvent(runId, event);
+            },
+          };
+          try {
+            const result = await track(runId, name, signal, false, () => invoke({ progress: syncProgress, signal }));
+            return trackCard ? this.#progressCards.attachToResult(runId, result) : result;
+          } catch (error) {
+            if (trackCard) {
+              this.#progressCards.finishRun(
+                runId,
+                signal.aborted ? "cancelled" : "failed",
+                jsonText(errorMessage(error), true),
+              );
+            }
+            throw error;
+          }
+        }
         const { async, waitSeconds } = args as { async?: boolean; waitSeconds?: number };
         const waitMs = async ? 0 : waitSeconds === undefined ? this.#syncWaitMs : Math.round(waitSeconds * 1000);
-        const job = this.#createBackgroundJob(name, invoke, progress);
+        const job = this.#createBackgroundJob(name, invoke, progress, trackCard);
         const cancel = () => job.controller.abort(signal.reason);
         signal.addEventListener("abort", cancel, { once: true });
         try {
@@ -357,11 +455,15 @@ export class McpServer extends SdkServer {
         if (job.status !== "running") return this.#jobResult(job);
         this.#jobs.set(job.id, job);
         jobOwner(job.id, true);
-        if (!waitMs) return this.#jobResult(job);
-        return jsonText({
+        if (!waitMs) {
+          const pending = this.#jobResult(job);
+          return trackCard ? this.#progressCards.attachToResult(job.id, pending, "running") : pending;
+        }
+        const detached = jsonText({
           ok: true, ...this.#jobSnapshot(job), backgrounded: true,
           message: `Still running after ${waitMs}ms. Call agenthaul_job({ action: "wait", id: "${job.id}" }) or cancel with action "cancel".`,
         });
+        return trackCard ? this.#progressCards.attachToResult(job.id, detached, "running") : detached;
       } finally {
         progress.stop();
       }
@@ -461,6 +563,7 @@ export class McpServer extends SdkServer {
           return jsonText({ ok: r.ok, steps, logsDir: r.logs }, !r.ok);
         },
         true,
+        true,
       );
     }
 
@@ -523,6 +626,7 @@ export class McpServer extends SdkServer {
           );
         },
         true,
+        true,
       );
     }
 
@@ -546,11 +650,33 @@ export class McpServer extends SdkServer {
         try {
           const result = await iosRun(ios, ctx, {
             ...args, ...syncOptions(), signal: job.signal,
+            onProgress: job.progress.emit,
             onTriggered(runner, id) {
               remote = { runner, id };
               job.onRemote?.(remote);
+              job.progress.event?.({ type: "machine", machineId: id, provider: runner, stage: `Triggered ${runner} run ${id}` });
             },
           });
+          let outDirRoot: string | undefined;
+          try {
+            outDirRoot = realpathSync(result.outDir);
+          } catch {
+            outDirRoot = undefined;
+          }
+          if (outDirRoot) {
+            for (const file of result.screenshots) {
+              const bytes = readContainedRegularFile(file, outDirRoot);
+              if (!bytes) continue;
+              const mimeType = contentTypeOf(file);
+              job.progress.event?.({
+                type: "capture",
+                key: file,
+                name: basename(file),
+                dataUrl: `data:${mimeType};base64,${bytes.toString("base64")}`,
+                mimeType,
+              });
+            }
+          }
           if (remote && result.status === "cancelled") remote.status = result.status;
           const runnerLog = join(result.outDir, "runner.log");
           if (!result.ok && existsSync(runnerLog)) {
@@ -579,7 +705,7 @@ export class McpServer extends SdkServer {
           remote.status = "unknown";
           return jsonText({ ok: false, ...remote, error: errorMessage(error) }, true);
         }
-      }, true);
+      }, true, true);
     }
     const hasManagedMachines = Boolean(runMachine || config.phone);
     if (this.#hasAsyncTools) {
@@ -609,7 +735,10 @@ export class McpServer extends SdkServer {
               await this.#waitForJob(job, JOB_CANCEL_WAIT_MS, signal);
             }
             if (job.remote && job.result) return job.result;
-            return jsonText({ ok: true, ...this.#jobSnapshot(job), cancellationRequested: job.controller.signal.aborted });
+            return this.#progressCards.attachExisting(
+              job.id,
+              jsonText({ ok: true, ...this.#jobSnapshot(job), cancellationRequested: job.controller.signal.aborted }),
+            );
           }
           const waitMs = Math.round((args.waitSeconds ?? DEFAULT_JOB_WAIT_SECONDS) * 1000);
           if (job.status === "running" && waitMs > 0) {
@@ -621,8 +750,10 @@ export class McpServer extends SdkServer {
               job.listeners.delete(progress);
             }
           }
-          return this.#jobResult(job);
+          return this.#progressCards.attachExisting(job.id, this.#jobResult(job));
         },
+        false,
+        "passthrough",
       );
     }
 
@@ -821,6 +952,7 @@ export class McpServer extends SdkServer {
           );
           progress.emit(`Probing ${job} machine...`);
           const machine = await acquire(probeSpec, "probe", { signal });
+          progress.event?.({ type: "machine", machineId: machine.id, provider: machine.provider.name, stage: `Probing ${machine.id}...` });
           let probeResult: McpToolResult = jsonText({ ok: false }, true);
           let destroyError: Error | undefined;
           try {
@@ -905,6 +1037,34 @@ export class McpServer extends SdkServer {
         const result = await tool.run(args, ctx);
         return jsonText(result === undefined ? "ok" : result);
       });
+    }
+
+    if (this.#hasUiTools) {
+      this.registerTool(
+        PROGRESS_STATE_TOOL_NAME,
+        {
+          description: "Return live structured progress card state for an active or recent Agenthaul MCP run (used by the MCP Apps progress card).",
+          inputSchema: z.object({
+            runId: text.exactOptional(),
+            jobId: text.exactOptional(),
+          }),
+          _meta: PROGRESS_STATE_TOOL_META,
+        },
+        async (args) => {
+          if (!args.runId && !args.jobId) {
+            return jsonText({ ok: false, error: "Provide runId or jobId to query progress state." });
+          }
+          const state = this.#progressCards.getState({
+            ...(args.runId ? { runId: args.runId } : {}),
+            ...(args.jobId ? { jobId: args.jobId } : {}),
+          });
+          const result = jsonText({ ok: Boolean(state), ...(state ? { state } : { error: "No matching run found." }) });
+          if (state) {
+            result["_meta"] = { progressCard: state };
+          }
+          return result;
+        },
+      );
     }
   }
 

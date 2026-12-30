@@ -4,6 +4,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { McpServer, ProtocolError } from "@modelcontextprotocol/server";
 import { isToolInProfile, MCP_TOOLSET_ENV, type McpToolsetProfile } from "./output.js";
 import { type McpToolResult, packageVersion, registerSkills, runStdio } from "./server.js";
+import { registerUiResources } from "./progress-card.js";
 import { trustedConfig } from "./workspace.js";
 
 const info = { name: "agenthaul", version: packageVersion() };
@@ -56,6 +57,7 @@ export function gateway(current: (call: boolean) => Promise<Client | undefined>,
 ) {
   const mcp = new McpServer(info, { capabilities: { tools: { listChanged: dynamic } } });
   registerSkills(mcp);
+  registerUiResources(mcp);
   const { server } = mcp;
   server.setRequestHandler("tools/list", async () => {
     const client = await current(false);

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
+import { PROGRESS_STATE_TOOL_NAME } from "./progress-card.js";
 import type { McpToolResult } from "./tools.js";
 
 export const MCP_TOOLSET_PROFILES = ["full", "core", "phone"] as const;
@@ -90,7 +91,7 @@ export function resolveToolsetProfile(explicit?: McpToolsetProfile): McpToolsetP
 
 /** Check whether an MCP tool name belongs to the selected toolset profile. */
 export function isToolInProfile(name: string, profile: McpToolsetProfile): boolean {
-  if (profile === "full") return true;
+  if (profile === "full" || name === PROGRESS_STATE_TOOL_NAME) return true;
   if (profile === "core") {
     return (
       name === "agenthaul_check" ||

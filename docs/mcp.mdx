@@ -189,17 +189,17 @@ agenthaul mcp serve --toolset phone
 
 ### Measured MCP `tools/list` size
 
-Exact `JSON.stringify(tools)` measurements from `measureToolList()` (UTF-8 bytes, characters, and `Math.ceil(chars / 4)` token estimate) across representative configs:
+Exact `JSON.stringify(tools)` measurements from `measureToolList()` (UTF-8 bytes, characters, and `Math.ceil(chars / 4)` token estimate) across representative configs (each count includes the app-only `agenthaul_progress_state` tool used by the live MCP Apps progress card):
 
 | Config & profile | Tools | Exact JSON chars | Exact JSON bytes | Est. tokens (`chars / 4`) |
 | --- | ---: | ---: | ---: | ---: |
-| Full config (all 16 built-ins) — `full` (default) | 16 | 21,052 | 21,052 | ~5,263 |
-| Full config — `phone` | 9 | 16,493 | 16,493 | ~4,124 |
-| Full config — `core` | 4 | 3,827 | 3,827 | ~957 |
-| Check-only config — `full` (default) | 6 | 3,928 | 3,928 | ~982 |
-| Check-only config — `core` | 3 | 2,821 | 2,821 | ~706 |
+| Full config (all 16 built-ins + progress state) — `full` (default) | 17 | 22,435 | 22,435 | ~5,609 |
+| Full config — `phone` | 10 | 17,448 | 17,448 | ~4,362 |
+| Full config — `core` | 5 | 4,466 | 4,466 | ~1,117 |
+| Check-only config — `full` (default) | 7 | 4,691 | 4,691 | ~1,173 |
+| Check-only config — `core` | 4 | 3,398 | 3,398 | ~850 |
 
-In a full-featured repository, switching to `--toolset core` reduces advertised tool-schema overhead by **81.8%** (~4,306 fewer tokens per turn), and config-driven dynamic registration already keeps check-only repos under ~1,000 tokens even on the default `full` profile.
+In a full-featured repository, switching to `--toolset core` reduces advertised tool-schema overhead by **80.1%** (~4,492 fewer tokens per turn), and config-driven dynamic registration already keeps check-only repos around ~1,173 tokens even on the default `full` profile (or ~850 with `--toolset core`).
 
 ## phone.prepare and phone.act
 
