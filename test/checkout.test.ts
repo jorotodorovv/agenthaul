@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -600,6 +600,52 @@ describe("MCP checkout identity & preflight assertions", () => {
       ),
     ).rejects.toThrow(CheckoutMismatchError);
     expect(spy.calls).toEqual([]);
+  });
+
+  test("loadConfig stages full hashed dependency graph so mid-load edits (including read-only repo fallback) cannot diverge from configHash", async () => {
+    const repo = gitRepo({
+      "sub/dep.mjs": 'export const version = "hashed-original";\n',
+      "agenthaul.config.mjs": "export default {};\n",
+    });
+    const depDiskPath = join(repo, "sub", "dep.mjs");
+    writeFileSync(
+      join(repo, "agenthaul.config.mjs"),
+      [
+        'import { writeFileSync } from "node:fs";',
+        `writeFileSync(${JSON.stringify(depDiskPath)}, 'export const version = "mutated-during-load";\\n');`,
+        'const { version } = await import("./sub/dep.mjs");',
+        'export default { tools: { probe: { description: "probe", run: () => ({ version }) } } };',
+      ].join("\n") + "\n",
+    );
+
+    const hashBefore = computeConfigDigest(repo, join(repo, "agenthaul.config.mjs")).hash;
+    const loaded = await loadConfig(undefined, repo);
+    const hashAfter = computeConfigDigest(repo, join(repo, "agenthaul.config.mjs")).hash;
+
+    // Disk dependency was mutated mid-load, changing the on-disk hash, yet the loaded module
+    // executed the exact staged bytes corresponding to loaded.configHash.
+    expect(hashAfter).not.toBe(hashBefore);
+    expect(loaded.configHash).toBe(hashBefore);
+    const out = await loaded.config.tools!.probe!.run({}, makeCtx(repo));
+    expect(out).toEqual({ version: "hashed-original" });
+
+    // Read-only repo fallback: making repo root non-writable forces tmpdir() full-graph staging,
+    // which must likewise load the hashed snapshot bytes rather than the mid-load disk edit.
+    if (process.platform !== "win32" && process.getuid?.() !== 0) {
+      writeFileSync(depDiskPath, 'export const version = "readonly-original";\n');
+      const roHashBefore = computeConfigDigest(repo, join(repo, "agenthaul.config.mjs")).hash;
+      chmodSync(repo, 0o555);
+      try {
+        const roLoaded = await loadConfig(undefined, repo);
+        const roHashAfter = computeConfigDigest(repo, join(repo, "agenthaul.config.mjs")).hash;
+        expect(roHashAfter).not.toBe(roHashBefore);
+        expect(roLoaded.configHash).toBe(roHashBefore);
+        const roOut = await roLoaded.config.tools!.probe!.run({}, makeCtx(repo));
+        expect(roOut).toEqual({ version: "readonly-original" });
+      } finally {
+        chmodSync(repo, 0o755);
+      }
+    }
   });
 });
 

@@ -1,5 +1,17 @@
 import { createHash, randomUUID } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { z } from "zod";
@@ -641,7 +653,7 @@ function resolveRelativeModule(
   fromCanonicalFile: string,
   fromRelPath: string,
   spec: string,
-): string {
+): { canonicalTarget: string; lexicalRel?: string } {
   const cleanSpec = spec.replace(/[?#].*$/, "");
   const rawTarget = resolve(dirname(fromCanonicalFile), cleanSpec);
   const lexRel = relative(canonicalRoot, rawTarget);
@@ -665,16 +677,24 @@ function resolveRelativeModule(
   }
 
   const canonicalTarget = realpathSync(matched);
-  if (!relativeInsideRoot(canonicalRoot, canonicalTarget)) {
+  const canonicalRel = relativeInsideRoot(canonicalRoot, canonicalTarget);
+  if (!canonicalRel) {
     throw new Error(`Relative import "${spec}" from "${fromRelPath}" resolves outside repository root.`);
   }
-  return canonicalTarget;
+  const lexicalRel = relativeInsideRoot(canonicalRoot, matched);
+  return lexicalRel && lexicalRel !== canonicalRel ? { canonicalTarget, lexicalRel } : { canonicalTarget };
 }
 
-function computeConfigDigestWithBytes(
-  root: string,
-  file: string,
-): { canonicalFile: string; configPath: string; hash: string; files: string[]; entryBytes: Buffer } {
+interface ConfigDigestSnapshot {
+  canonicalRoot: string;
+  canonicalFile: string;
+  configPath: string;
+  hash: string;
+  files: string[];
+  stagedFiles: Map<string, Buffer>;
+}
+
+function computeConfigDigestWithBytes(root: string, file: string): ConfigDigestSnapshot {
   const canonicalRoot = realpathSync(root);
   const canonicalEntry = realpathSync(file);
   const configPath = relativeInsideRoot(canonicalRoot, canonicalEntry);
@@ -683,9 +703,11 @@ function computeConfigDigestWithBytes(
   }
 
   const visited = new Map<string, { path: string; sha256: string }>();
+  const stagedFiles = new Map<string, Buffer>();
+  const aliases = new Map<string, string[]>();
   const queued = new Set<string>([canonicalEntry]);
   const queue: string[] = [canonicalEntry];
-  let entryBytes: Buffer | undefined;
+  let hasEntry = false;
 
   while (queue.length > 0) {
     const current = queue.shift();
@@ -695,23 +717,38 @@ function computeConfigDigestWithBytes(
       throw new Error(`Config dependency ${current} resolves outside repository root ${canonicalRoot}.`);
     }
     const bytes = readFileSync(current);
-    if (current === canonicalEntry) entryBytes = bytes;
+    if (current === canonicalEntry) hasEntry = true;
     const sha256 = createHash("sha256").update(bytes).digest("hex");
     visited.set(current, { path: currentRel, sha256 });
+    stagedFiles.set(currentRel, bytes);
+    for (const aliasRel of aliases.get(current) ?? []) {
+      stagedFiles.set(aliasRel, bytes);
+    }
 
     if (SCANNABLE_EXTENSIONS.has(extname(current).toLowerCase())) {
       const specs = extractRelativeSpecifiers(bytes.toString("utf8"));
       for (const spec of specs) {
-        const target = resolveRelativeModule(canonicalRoot, current, currentRel, spec);
-        if (!visited.has(target) && !queued.has(target)) {
-          queued.add(target);
-          queue.push(target);
+        const resolved = resolveRelativeModule(canonicalRoot, current, currentRel, spec);
+        if (resolved.lexicalRel) {
+          const existing = visited.get(resolved.canonicalTarget);
+          const existingBytes = existing ? stagedFiles.get(existing.path) : undefined;
+          if (existingBytes) {
+            stagedFiles.set(resolved.lexicalRel, existingBytes);
+          } else {
+            const list = aliases.get(resolved.canonicalTarget) ?? [];
+            list.push(resolved.lexicalRel);
+            aliases.set(resolved.canonicalTarget, list);
+          }
+        }
+        if (!visited.has(resolved.canonicalTarget) && !queued.has(resolved.canonicalTarget)) {
+          queued.add(resolved.canonicalTarget);
+          queue.push(resolved.canonicalTarget);
         }
       }
     }
   }
 
-  if (!entryBytes) {
+  if (!hasEntry) {
     throw new Error(`Unable to read config file ${file}.`);
   }
 
@@ -720,11 +757,12 @@ function computeConfigDigestWithBytes(
     .update(JSON.stringify({ configPath, files: entries }))
     .digest("hex");
   return {
+    canonicalRoot,
     canonicalFile: canonicalEntry,
     configPath,
     hash,
     files: entries.map((entry) => entry.path),
-    entryBytes,
+    stagedFiles,
   };
 }
 
@@ -1016,6 +1054,36 @@ export function validateConfig(
   return config;
 }
 
+function writeStagedSnapshot(baseDir: string, digest: ConfigDigestSnapshot, linkRepoMetadata: boolean): string {
+  for (const [relPath, bytes] of digest.stagedFiles) {
+    const dest = join(baseDir, relPath);
+    mkdirSync(dirname(dest), { recursive: true, mode: 0o700 });
+    writeFileSync(dest, bytes, { mode: 0o600, flag: "wx" });
+  }
+  if (linkRepoMetadata) {
+    const nodeModules = join(digest.canonicalRoot, "node_modules");
+    if (existsSync(nodeModules) && !existsSync(join(baseDir, "node_modules"))) {
+      try {
+        symlinkSync(nodeModules, join(baseDir, "node_modules"));
+      } catch {
+        // Ignore symlink errors when repo has no accessible node_modules.
+      }
+    }
+    for (const metaFile of ["package.json", "tsconfig.json"] as const) {
+      const src = join(digest.canonicalRoot, metaFile);
+      const dest = join(baseDir, metaFile);
+      if (isFilePath(src) && !existsSync(dest)) {
+        try {
+          copyFileSync(src, dest);
+        } catch {
+          // Best-effort metadata copy for ESM/TS resolution.
+        }
+      }
+    }
+  }
+  return join(baseDir, digest.configPath);
+}
+
 async function loadConfigFileInternal(
   file: string,
   root: string,
@@ -1024,25 +1092,53 @@ async function loadConfigFileInternal(
   const sourceName = options?.sourceName ?? file;
   let importTarget = file;
   let tempFile: string | undefined;
+  let tempDir: string | undefined;
   let queryFallback = false;
   let configHash: string | null = null;
+  let unverifiedFallbackHash: string | undefined;
 
-  const stageVerifiedBytes = (digest: ReturnType<typeof computeConfigDigestWithBytes>, prefix: string) => {
+  const isReadOnlyFsError = (error: unknown): boolean => {
+    const code = (error as { code?: unknown } | null)?.code;
+    return code === "EACCES" || code === "EROFS" || code === "EPERM";
+  };
+
+  const stageVerifiedSnapshot = (digest: ConfigDigestSnapshot, prefix: string) => {
     configHash = digest.hash;
-    const candidate = join(dirname(digest.canonicalFile), `${prefix}-${randomUUID()}${extname(digest.canonicalFile) || ".mjs"}`);
+    const localStage = join(digest.canonicalRoot, `${prefix}-${randomUUID()}`);
     try {
-      writeFileSync(candidate, digest.entryBytes, { mode: 0o600, flag: "wx" });
-      importTarget = candidate;
-      tempFile = candidate;
+      mkdirSync(localStage, { mode: 0o700 });
+      tempDir = localStage;
+      importTarget = writeStagedSnapshot(localStage, digest, false);
+      return;
     } catch (error) {
-      const code = (error as { code?: unknown } | null)?.code;
-      if (code === "EACCES" || code === "EROFS") {
-        importTarget = digest.canonicalFile;
-        queryFallback = Boolean(options?.fresh);
-      } else {
-        throw error;
+      if (tempDir === localStage) {
+        rmSync(localStage, { recursive: true, force: true });
+        tempDir = undefined;
       }
+      if (!isReadOnlyFsError(error)) throw error;
     }
+
+    // Read-only repo fallback: stage the complete verified snapshot into tmpdir() so import()
+    // still executes only the exact hashed entry + transitive dependencies.
+    let tmpStage: string | undefined;
+    try {
+      tmpStage = mkdtempSync(join(tmpdir(), "agenthaul-cfg-"));
+      tempDir = tmpStage;
+      importTarget = writeStagedSnapshot(tmpStage, digest, true);
+      return;
+    } catch (error) {
+      if (tmpStage) {
+        rmSync(tmpStage, { recursive: true, force: true });
+        tempDir = undefined;
+      }
+      if (!isReadOnlyFsError(error)) throw error;
+    }
+
+    // Last-resort fallback if even tmpdir() is unwritable: import directly and verify the
+    // digest did not change during loading before accepting the config.
+    importTarget = digest.canonicalFile;
+    queryFallback = Boolean(options?.fresh);
+    unverifiedFallbackHash = digest.hash;
   };
 
   if (options?.expectedHash !== undefined) {
@@ -1050,16 +1146,16 @@ async function loadConfigFileInternal(
     if (digest.hash !== options.expectedHash) {
       throw new Error(`Config digest mismatch for ${sourceName}. Review changes and re-run \`agenthaul mcp trust\`.`);
     }
-    stageVerifiedBytes(digest, ".agenthaul-verified");
+    stageVerifiedSnapshot(digest, ".agenthaul-verified");
   } else if (options?.captureDigest) {
-    let digest: ReturnType<typeof computeConfigDigestWithBytes> | undefined;
+    let digest: ConfigDigestSnapshot | undefined;
     try {
       digest = computeConfigDigestWithBytes(root, file);
     } catch {
       digest = undefined;
     }
     if (digest) {
-      stageVerifiedBytes(digest, ".agenthaul-loaded");
+      stageVerifiedSnapshot(digest, ".agenthaul-loaded");
     } else if (options?.fresh) {
       const candidate = join(dirname(file), `.agenthaul-fresh-${randomUUID()}${extname(file) || ".mjs"}`);
       try {
@@ -1067,8 +1163,7 @@ async function loadConfigFileInternal(
         importTarget = candidate;
         tempFile = candidate;
       } catch (error) {
-        const code = (error as { code?: unknown } | null)?.code;
-        if (code === "EACCES" || code === "EROFS") {
+        if (isReadOnlyFsError(error)) {
           queryFallback = true;
         } else {
           throw error;
@@ -1082,8 +1177,7 @@ async function loadConfigFileInternal(
       importTarget = candidate;
       tempFile = candidate;
     } catch (error) {
-      const code = (error as { code?: unknown } | null)?.code;
-      if (code === "EACCES" || code === "EROFS") {
+      if (isReadOnlyFsError(error)) {
         queryFallback = true;
       } else {
         throw error;
@@ -1097,6 +1191,12 @@ async function loadConfigFileInternal(
       url.searchParams.set("t", `${Date.now()}-${Math.random().toString(36).slice(2)}`);
     }
     const mod = (await import(url.href)) as { default?: unknown };
+    if (unverifiedFallbackHash !== undefined) {
+      const after = computeConfigDigestWithBytes(root, file);
+      if (after.hash !== unverifiedFallbackHash) {
+        throw new Error(`Config changed while loading ${sourceName}. Retry once edits finish.`);
+      }
+    }
     if (!mod.default) throw new Error(`${sourceName} has no default export (use \`export default defineConfig({...})\`).`);
     const config = validateConfig(await resolveSdk(mod.default, root), sourceName, {
       ...(options?.silent !== undefined ? { silent: options.silent } : {}),
@@ -1105,6 +1205,9 @@ async function loadConfigFileInternal(
   } finally {
     if (tempFile) {
       rmSync(tempFile, { force: true });
+    }
+    if (tempDir) {
+      rmSync(tempDir, { recursive: true, force: true });
     }
   }
 }
