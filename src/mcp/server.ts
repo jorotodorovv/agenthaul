@@ -9,7 +9,7 @@ import type { Readable, Writable } from "node:stream";
 import { McpServer as SdkServer, type Server, type ServerContext } from "@modelcontextprotocol/server";
 import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
 import { z } from "zod";
-import { checkCheckout, inspectCheckout, type CheckoutExpectation } from "../checkout.js";
+import { checkCheckout, inspectCheckout, type CheckoutExpectation, type InspectCheckoutOptions } from "../checkout.js";
 import type { AgenthaulConfig, Ctx } from "../config.js";
 import { raceAbort } from "../core/abort.js";
 import { probeCache, resolveCacheConfig, resolveCacheEnv } from "../core/cache.js";
@@ -191,6 +191,8 @@ export interface McpServerOptions {
   cacheFetch?: typeof fetch;
   /** Optional explicit config file path loaded for this checkout (used by `agenthaul_checkout`). */
   configFile?: string;
+  /** Optional SHA-256 digest of the exact config bytes loaded by this worker. */
+  configHash?: string | null;
   /** Optional progress card tracker instance (primarily for tests). */
   progressCards?: ProgressCardTracker;
 }
@@ -361,6 +363,13 @@ export class McpServer extends SdkServer {
     return jsonText({ ok: true, ...this.#jobSnapshot(job) });
   }
 
+  #checkoutInspectOptions(): InspectCheckoutOptions {
+    return {
+      ...(this.#options.configFile !== undefined ? { configFile: this.#options.configFile } : {}),
+      ...(this.#options.configHash !== undefined ? { configHash: this.#options.configHash } : {}),
+    };
+  }
+
   #register<T>(
     name: string,
     description: string,
@@ -389,7 +398,7 @@ export class McpServer extends SdkServer {
         const expectedCheckout = (args as { expectedCheckout?: CheckoutExpectation }).expectedCheckout;
         if (expectedCheckout !== undefined) {
           const check = checkCheckout(this.#root, expectedCheckout, {
-            ...(this.#options.configFile !== undefined ? { configFile: this.#options.configFile } : {}),
+            ...this.#checkoutInspectOptions(),
             action: name,
           });
           if (!check.ok) return checkoutMismatchResult(check.error);
@@ -473,7 +482,7 @@ export class McpServer extends SdkServer {
       async () =>
         jsonText({
           ok: true,
-          ...inspectCheckout(ctx.root, this.#options.configFile !== undefined ? { configFile: this.#options.configFile } : {}),
+          ...inspectCheckout(ctx.root, this.#checkoutInspectOptions()),
         }),
       false,
       true,

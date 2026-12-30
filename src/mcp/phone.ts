@@ -198,6 +198,7 @@ export class PhoneTools {
       id: text,
       includeImages: z.boolean().optional(),
       logcatFailOn: strings.exactOptional(),
+      ...checkoutFields,
     });
     const phoneVerifySchema = z.object({
       flow: text.exactOptional(),
@@ -599,7 +600,7 @@ export class PhoneTools {
     register(
       "agenthaul_phone_maestro",
       "Run a Maestro flow or suite on an open cloud Android phone session, returning captured screenshots inline and optional logcat checks. Prefer `async: true` for multi-flow suites.",
-      interactiveSchema.extend({ flow: text.exactOptional(), out: text.exactOptional(), ...checkoutFields, ...asyncFields }),
+      interactiveSchema.extend({ flow: text.exactOptional(), out: text.exactOptional(), ...asyncFields }),
       async (args, call) => runInteractive(args, call, "screenshots", async phone => {
         call.progress.event?.({ type: "machine", machineId: phone.machine.id, provider: phone.machine.provider.name });
         call.progress.emit(`Running Maestro flows${args.flow ? ` (${args.flow})` : ""} on phone ${args.id}...`);

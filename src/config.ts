@@ -1016,23 +1016,20 @@ export function validateConfig(
   return config;
 }
 
-/** Load and validate a specific config file relative to `root` (even outside a git checkout). */
-export async function loadConfigFile(
+async function loadConfigFileInternal(
   file: string,
   root: string,
-  options?: { fresh?: boolean; silent?: boolean; sourceName?: string; expectedHash?: string },
-): Promise<AgenthaulConfig> {
+  options?: { fresh?: boolean; silent?: boolean; sourceName?: string; expectedHash?: string; captureDigest?: boolean },
+): Promise<{ config: AgenthaulConfig; configHash: string | null }> {
   const sourceName = options?.sourceName ?? file;
   let importTarget = file;
   let tempFile: string | undefined;
   let queryFallback = false;
+  let configHash: string | null = null;
 
-  if (options?.expectedHash !== undefined) {
-    const digest = computeConfigDigestWithBytes(root, file);
-    if (digest.hash !== options.expectedHash) {
-      throw new Error(`Config digest mismatch for ${sourceName}. Review changes and re-run \`agenthaul mcp trust\`.`);
-    }
-    const candidate = join(dirname(digest.canonicalFile), `.agenthaul-verified-${randomUUID()}${extname(digest.canonicalFile) || ".mjs"}`);
+  const stageVerifiedBytes = (digest: ReturnType<typeof computeConfigDigestWithBytes>, prefix: string) => {
+    configHash = digest.hash;
+    const candidate = join(dirname(digest.canonicalFile), `${prefix}-${randomUUID()}${extname(digest.canonicalFile) || ".mjs"}`);
     try {
       writeFileSync(candidate, digest.entryBytes, { mode: 0o600, flag: "wx" });
       importTarget = candidate;
@@ -1044,6 +1041,38 @@ export async function loadConfigFile(
         queryFallback = Boolean(options?.fresh);
       } else {
         throw error;
+      }
+    }
+  };
+
+  if (options?.expectedHash !== undefined) {
+    const digest = computeConfigDigestWithBytes(root, file);
+    if (digest.hash !== options.expectedHash) {
+      throw new Error(`Config digest mismatch for ${sourceName}. Review changes and re-run \`agenthaul mcp trust\`.`);
+    }
+    stageVerifiedBytes(digest, ".agenthaul-verified");
+  } else if (options?.captureDigest) {
+    let digest: ReturnType<typeof computeConfigDigestWithBytes> | undefined;
+    try {
+      digest = computeConfigDigestWithBytes(root, file);
+    } catch {
+      digest = undefined;
+    }
+    if (digest) {
+      stageVerifiedBytes(digest, ".agenthaul-loaded");
+    } else if (options?.fresh) {
+      const candidate = join(dirname(file), `.agenthaul-fresh-${randomUUID()}${extname(file) || ".mjs"}`);
+      try {
+        copyFileSync(file, candidate);
+        importTarget = candidate;
+        tempFile = candidate;
+      } catch (error) {
+        const code = (error as { code?: unknown } | null)?.code;
+        if (code === "EACCES" || code === "EROFS") {
+          queryFallback = true;
+        } else {
+          throw error;
+        }
       }
     }
   } else if (options?.fresh) {
@@ -1069,14 +1098,25 @@ export async function loadConfigFile(
     }
     const mod = (await import(url.href)) as { default?: unknown };
     if (!mod.default) throw new Error(`${sourceName} has no default export (use \`export default defineConfig({...})\`).`);
-    return validateConfig(await resolveSdk(mod.default, root), sourceName, {
+    const config = validateConfig(await resolveSdk(mod.default, root), sourceName, {
       ...(options?.silent !== undefined ? { silent: options.silent } : {}),
     });
+    return { config, configHash };
   } finally {
     if (tempFile) {
       rmSync(tempFile, { force: true });
     }
   }
+}
+
+/** Load and validate a specific config file relative to `root` (even outside a git checkout). */
+export async function loadConfigFile(
+  file: string,
+  root: string,
+  options?: { fresh?: boolean; silent?: boolean; sourceName?: string; expectedHash?: string },
+): Promise<AgenthaulConfig> {
+  const { config } = await loadConfigFileInternal(file, root, options);
+  return config;
 }
 
 /** Validate proposed config source text using a sibling temp file before modifying `targetFile`. */
@@ -1106,11 +1146,12 @@ export async function loadConfig(
   explicit?: string,
   cwd: string = process.cwd(),
   options?: { fresh?: boolean; expectedHash?: string },
-): Promise<{ config: AgenthaulConfig; root: string; file: string }> {
+): Promise<{ config: AgenthaulConfig; root: string; file: string; configHash: string | null }> {
   const root = repoRoot(cwd);
   const file = explicit ? resolve(cwd, explicit) : discoverConfig(root);
   if (!file || !existsSync(file)) {
     throw new Error(`No agenthaul config found. Create ${CONFIG_FILES[0]} at ${root}, or pass --config <file>.`);
   }
-  return { config: await loadConfigFile(file, root, options), root, file };
+  const { config, configHash } = await loadConfigFileInternal(file, root, { ...options, captureDigest: true });
+  return { config, root, file, configHash };
 }

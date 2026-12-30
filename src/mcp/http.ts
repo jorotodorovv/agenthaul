@@ -197,7 +197,12 @@ export async function listen(options: ServeOptions) {
               if (args.expectedCheckout !== undefined) {
                 const parsed = CheckoutExpectationSchema.safeParse(args.expectedCheckout);
                 if (!parsed.success) return;
-                const check = checkCheckout(project.root, parsed.data, { configFile: project.file, action: name });
+                const activeWorker = workers.get(project.root);
+                const check = checkCheckout(project.root, parsed.data, {
+                  configFile: activeWorker?.file ?? project.file,
+                  configHash: activeWorker?.hash ?? project.hash,
+                  action: name,
+                });
                 if (!check.ok) return checkoutMismatchResult(check.error);
               }
               const owned = phones(db, slots).filter((p) => trustedConfig(p.root)?.key === project.key);

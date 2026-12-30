@@ -12,9 +12,10 @@ import {
   assertCheckout,
   checkCheckout,
   inspectCheckout,
+  matchCheckout,
   sanitizeRemoteUrl,
 } from "../src/checkout.js";
-import { computeConfigDigest, makeCtx, type AgenthaulConfig } from "../src/config.js";
+import { computeConfigDigest, loadConfig, makeCtx, type AgenthaulConfig } from "../src/config.js";
 import type { Provider } from "../src/core/provider.js";
 import { readUsageLedger, withUsageLedger } from "../src/core/usage.js";
 import { createMcpServer } from "../src/mcp/server.js";
@@ -186,13 +187,39 @@ describe("checkout identity inspection", () => {
 
     expect(sanitizeRemoteUrl("https://token@github.com/org/repo.git")).toBe("https://github.com/org/repo.git");
     expect(sanitizeRemoteUrl("https://user:pass@github.com/org/repo.git")).toBe("https://github.com/org/repo.git");
+    expect(sanitizeRemoteUrl("https://example.test/repo.git?access_token=secret123")).toBe(
+      "https://example.test/repo.git",
+    );
+    expect(sanitizeRemoteUrl("https://user:pass@example.test/repo.git?token=secret#frag")).toBe(
+      "https://example.test/repo.git",
+    );
+    expect(sanitizeRemoteUrl("hg::https://user:pass@example.test/repo.git")).toBe("hg::https://example.test/repo.git");
+    expect(sanitizeRemoteUrl("gcrypt::hg::https://user:pass@example.test/repo.git?access_token=secret")).toBe(
+      "gcrypt::hg::https://example.test/repo.git",
+    );
+    expect(sanitizeRemoteUrl("ext::ssh -i /tmp/secret.key user@example.test repo")).toBe("");
+    expect(sanitizeRemoteUrl("user:pass@github.com:org/repo.git")).toBe("github.com:org/repo.git");
     expect(sanitizeRemoteUrl("ssh://user:secret@git.example.com/repo.git")).toBe("ssh://git.example.com/repo.git");
     expect(sanitizeRemoteUrl("ssh://git@github.com/org/repo.git")).toBe("ssh://git@github.com/org/repo.git");
     expect(sanitizeRemoteUrl("git@github.com:org/repo.git")).toBe("git@github.com:org/repo.git");
+
+    // Helper URLs, query-string credentials, and unsafe ext:: helpers never leak through inspectCheckout.
+    const helperRepo = gitRepo({ "README.md": "hi\n" });
+    gitIn(helperRepo, "remote", "add", "origin", "hg::https://user:supersecret@example.test/repo.git?access_token=tok999");
+    const helperInfo = inspectCheckout(helperRepo);
+    expect(helperInfo.remote).toBe("hg::https://example.test/repo.git");
+    expect(JSON.stringify(helperInfo)).not.toContain("supersecret");
+    expect(JSON.stringify(helperInfo)).not.toContain("tok999");
+
+    gitIn(helperRepo, "remote", "set-url", "origin", "ext::curl -H secret-header https://example.test/repo.git");
+    const extInfo = inspectCheckout(helperRepo);
+    expect(extInfo.remote).toBeNull();
+    expect(JSON.stringify(extInfo)).not.toContain("secret-header");
   });
 
   test("validates CheckoutExpectationSchema rules (absolute paths, non-empty object, hex prefix bounds)", () => {
     expect(CheckoutExpectationSchema.safeParse({}).success).toBe(false);
+    expect(CheckoutExpectationSchema.safeParse({ root: undefined }).success).toBe(false);
     expect(CheckoutExpectationSchema.safeParse({ root: "." }).success).toBe(false);
     expect(CheckoutExpectationSchema.safeParse({ root: "relative/path" }).success).toBe(false);
     expect(CheckoutExpectationSchema.safeParse({ mainRoot: "../other" }).success).toBe(false);
@@ -201,6 +228,17 @@ describe("checkout identity inspection", () => {
     expect(CheckoutExpectationSchema.safeParse({ unknownField: "x" }).success).toBe(false);
     expect(CheckoutExpectationSchema.safeParse({ root: "/tmp/repo", commit: "abcdef1" }).success).toBe(true);
     expect(CheckoutExpectationSchema.safeParse({ configHash: "a1b2c3d4e5f6" }).success).toBe(true);
+
+    // Direct SDK boundary rejects empty/malformed expectations before matching.
+    const repo = gitRepo({ "agenthaul.config.mjs": "export default {};\n" });
+    const actual = inspectCheckout(repo);
+    expect(() => checkCheckout(repo, {})).toThrow(/Invalid expectedCheckout/i);
+    expect(() => checkCheckout(repo, { root: undefined } as unknown as { root?: string })).toThrow(/Invalid expectedCheckout/i);
+    expect(() => checkCheckout(repo, { commit: "" })).toThrow(/Invalid expectedCheckout/i);
+    expect(() => checkCheckout(repo, { configHash: "" })).toThrow(/Invalid expectedCheckout/i);
+    expect(() => assertCheckout(repo, { commit: "abc" })).toThrow(/Invalid expectedCheckout/i);
+    expect(() => matchCheckout(actual, {})).toThrow(/Invalid expectedCheckout/i);
+    expect(() => matchCheckout(actual, { configHash: "" })).toThrow(/Invalid expectedCheckout/i);
   });
 });
 
@@ -379,6 +417,7 @@ describe("MCP checkout identity & preflight assertions", () => {
         ["agenthaul_probe", { job: "run", expectedCheckout: expectation }],
         ["agenthaul_phone_verify", { async: true, expectedCheckout: expectation }],
         ["agenthaul_phone_session", { action: "up", async: true, expectedCheckout: expectation }],
+        ["agenthaul_phone_act", { id: "phone-1", steps: [{ action: "ui" }], expectedCheckout: expectation }],
         ["agenthaul_publish", { files: ["b.txt"], expectedCheckout: expectation }],
       ];
 
@@ -482,6 +521,23 @@ describe("MCP checkout identity & preflight assertions", () => {
           { expectedCheckout: { branch: "nonexistent-branch" } },
         ),
       ).rejects.toThrow(CheckoutMismatchError);
+
+      // Invalid direct expectations fail before touching any provider.
+      await expect(
+        runRemote({ provider: spy.provider, from: "base" }, makeCtx(repo), {
+          command: "echo hi",
+          expectedCheckout: { configHash: "" },
+        }),
+      ).rejects.toThrow(/Invalid expectedCheckout/i);
+
+      await expect(
+        runCheck(
+          { machine: { provider: spy.provider, from: "base" }, steps: { test: "echo ok" } },
+          makeCtx(repo),
+          [],
+          { expectedCheckout: {} },
+        ),
+      ).rejects.toThrow(/Invalid expectedCheckout/i);
     });
 
     expect(spy.calls).toEqual([]);
@@ -491,9 +547,159 @@ describe("MCP checkout identity & preflight assertions", () => {
     expect(() => assertCheckout(repo, { branch: "wrong" })).toThrow(CheckoutMismatchError);
     expect(checkCheckout(repo, { root: repo, branch: "main" }).ok).toBe(true);
   });
+
+  test("runRemote and runCheck honor explicit configFile for direct-call checkout assertions", async () => {
+    const repo = gitRepo({
+      "agenthaul.config.mjs": "export default {};\n",
+      "alternate.config.mjs": "export default { usage: { warnAt: 0.75 } };\n",
+      "hello.txt": "alt-ok\n",
+    });
+    const remoteHome = tempDir();
+    const provider = localProvider(remoteHome);
+    const loaded = await loadConfig("alternate.config.mjs", repo);
+    const altInfo = inspectCheckout(repo, { configFile: loaded.file });
+    const defaultInfo = inspectCheckout(repo);
+    expect(loaded.configHash).toBe(altInfo.configHash);
+    expect(altInfo.configHash).not.toBe(defaultInfo.configHash);
+
+    const exitCode = await runRemote(
+      { provider, persistent: { name: "local" }, queue: false },
+      makeCtx(repo),
+      {
+        command: "cat hello.txt",
+        configFile: loaded.file,
+        configHash: loaded.configHash,
+        expectedCheckout: { configPath: altInfo.configPath!, configHash: altInfo.configHash! },
+      },
+    );
+    expect(exitCode).toBe(0);
+
+    const checkRes = await runCheck(
+      { machine: { provider, persistent: { name: "local" }, queue: false }, steps: { smoke: "cat hello.txt" } },
+      makeCtx(repo),
+      ["smoke"],
+      {
+        configFile: loaded.file,
+        configHash: loaded.configHash,
+        expectedCheckout: { configPath: altInfo.configPath!, configHash: altInfo.configHash! },
+      },
+    );
+    expect(checkRes.ok).toBe(true);
+
+    // Passing the default config's hash when explicitly running with alternate.config.mjs must fail.
+    const spy = spyProvider();
+    await expect(
+      runCheck(
+        { machine: { provider: spy.provider, from: "base" }, steps: { smoke: "echo ok" } },
+        makeCtx(repo),
+        ["smoke"],
+        {
+          configFile: loaded.file,
+          expectedCheckout: { configHash: defaultInfo.configHash! },
+        },
+      ),
+    ).rejects.toThrow(CheckoutMismatchError);
+    expect(spy.calls).toEqual([]);
+  });
 });
 
-describe("checkout identity across global stdio gateway and shared HTTP server", () => {
+describe("checkout identity across local stdio, global stdio gateway, and shared HTTP server", () => {
+  test("local stdio MCP binds configHash assertions to the config bytes loaded at worker startup", async () => {
+    const spyMarker = join(tempDir(), "stdio-provider-invoked");
+    const repo = gitRepo({
+      "agenthaul.config.mjs": `
+        import { writeFileSync } from "node:fs";
+        const fail = (m) => { writeFileSync(${JSON.stringify(spyMarker)}, m); throw new Error("unexpected " + m); };
+        const provider = {
+          name: "spy-a",
+          maxExecMs: 60000,
+          create: async () => fail("create"),
+          lookup: async () => fail("lookup"),
+          wake: async () => fail("wake"),
+          exec: async () => fail("exec"),
+          write: async () => fail("write"),
+          read: async () => fail("read"),
+          destroy: async () => fail("destroy"),
+        };
+        export default {
+          check: { machine: { provider, from: "base-a" }, steps: { test: "echo a" } },
+        };
+      `,
+    });
+    const hashA = computeConfigDigest(repo, join(repo, "agenthaul.config.mjs")).hash;
+
+    const child = spawn(process.execPath, [cli, "mcp"], {
+      cwd: repo,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+    const closed = new Promise((resolve) => child.on("close", resolve));
+    const send = (packet: object) => child.stdin.write(JSON.stringify({ jsonrpc: "2.0", ...packet }) + "\n");
+    async function next() {
+      const line = await lines.next();
+      if (line.done) throw new Error("Unexpected end of stdio MCP session");
+      return JSON.parse(line.value) as {
+        jsonrpc: string;
+        id?: number | string;
+        result?: { content?: Array<{ type: string; text: string }>; isError?: boolean };
+      };
+    }
+
+    try {
+      send({
+        id: 1,
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-06-18",
+          clientInfo: { name: "test", version: "1" },
+          capabilities: {},
+        },
+      });
+      await next();
+      send({ method: "notifications/initialized" });
+
+      send({ id: 2, method: "tools/call", params: { name: "agenthaul_checkout", arguments: {} } });
+      const beforeEdit = await next();
+      const bodyBefore = JSON.parse(beforeEdit.result!.content![0]!.text) as Record<string, unknown>;
+      expect(bodyBefore.ok).toBe(true);
+      expect(bodyBefore.configHash).toBe(hashA);
+
+      // Edit config on disk to B while the worker still holds A in memory.
+      writeFileSync(
+        join(repo, "agenthaul.config.mjs"),
+        `export default { check: { machine: { provider: { name: "spy-b", maxExecMs: 60000, create: async () => {}, lookup: async () => {}, wake: async () => {}, exec: async () => {}, write: async () => {}, read: async () => {}, destroy: async () => {} }, from: "base-b" }, steps: { test: "echo b" } } };\n`,
+      );
+      const hashB = computeConfigDigest(repo, join(repo, "agenthaul.config.mjs")).hash;
+      expect(hashB).not.toBe(hashA);
+
+      // Worker still reports the loaded digest (hashA), not the un-reloaded disk edit (hashB).
+      send({ id: 3, method: "tools/call", params: { name: "agenthaul_checkout", arguments: {} } });
+      const afterEdit = await next();
+      const bodyAfter = JSON.parse(afterEdit.result!.content![0]!.text) as Record<string, unknown>;
+      expect(bodyAfter.ok).toBe(true);
+      expect(bodyAfter.configHash).toBe(hashA);
+
+      // Asserting hashB against the still-running worker holding config A MUST fail before any machine acquisition.
+      send({
+        id: 4,
+        method: "tools/call",
+        params: {
+          name: "agenthaul_run",
+          arguments: { command: "echo b", expectedCheckout: { configHash: hashB } },
+        },
+      });
+      const mismatchRes = await next();
+      expect(mismatchRes.result?.isError).toBe(true);
+      const mismatchBody = JSON.parse(mismatchRes.result!.content![0]!.text) as Record<string, unknown>;
+      expect(mismatchBody.ok).toBe(false);
+      expect(String(mismatchBody.error)).toContain("Checkout mismatch before agenthaul_run");
+      expect(mismatchBody.mismatches).toEqual([{ field: "configHash", expected: hashB, actual: hashA }]);
+      expect(existsSync(spyMarker)).toBe(false);
+    } finally {
+      child.stdin.end();
+      expect(await closed).toBe(0);
+    }
+  }, 15000);
   test("global stdio gateway exposes active worktree identity and switches cleanly on roots change", async () => {
     const home = tempDir();
     const env = { ...process.env, HOME: home };

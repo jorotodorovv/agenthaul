@@ -35,6 +35,10 @@ export interface RunOptions {
   onMachine?: (machine: Machine) => void;
   /** Optional preflight assertion verified before acquiring a machine or uploading files. */
   expectedCheckout?: CheckoutExpectation;
+  /** Optional explicit config file path used when verifying `expectedCheckout`. */
+  configFile?: string;
+  /** Optional SHA-256 digest of the loaded config used when verifying `expectedCheckout`. */
+  configHash?: string | null;
 }
 
 /** `agenthaul run -- <cmd>`: upload the tree, run any command remotely, stream it, pull artifacts back. */
@@ -42,7 +46,11 @@ export async function runRemote(spec: MachineSpecInput, ctx: Ctx, options: RunOp
   const { signal, onMachine, onProgress } = options;
   throwIfAborted(signal);
   if (options.expectedCheckout) {
-    assertCheckout(ctx.root, options.expectedCheckout, { action: "run" });
+    assertCheckout(ctx.root, options.expectedCheckout, {
+      ...(options.configFile !== undefined ? { configFile: options.configFile } : {}),
+      ...(options.configHash !== undefined ? { configHash: options.configHash } : {}),
+      action: "run",
+    });
   }
   const started = Date.now();
   const timeoutMinutes = options.timeoutMinutes ?? 30;

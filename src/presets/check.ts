@@ -79,12 +79,18 @@ export async function runCheck(
     signal?: AbortSignal;
     onMachine?: (machine: Machine) => void;
     expectedCheckout?: CheckoutExpectation;
+    configFile?: string;
+    configHash?: string | null;
   } = {},
 ): Promise<CheckResult> {
   const { signal, onMachine, onProgress } = options;
   throwIfAborted(signal);
   if (options.expectedCheckout) {
-    assertCheckout(ctx.root, options.expectedCheckout, { action: "check" });
+    assertCheckout(ctx.root, options.expectedCheckout, {
+      ...(options.configFile !== undefined ? { configFile: options.configFile } : {}),
+      ...(options.configHash !== undefined ? { configHash: options.configHash } : {}),
+      action: "check",
+    });
   }
   const writeOut = options.onOutput ?? ((text: string) => process.stdout.write(text));
   const steps = pickSteps(config, requested);
