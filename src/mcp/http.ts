@@ -26,7 +26,8 @@ import {
 import { createMcpHandler } from "@modelcontextprotocol/server";
 import { log } from "../core/log.js";
 import { gateway, worker } from "./gateway.js";
-import { checkoutMismatchResult } from "./tools.js";
+import { PROGRESS_STATE_TOOL_NAME } from "./progress-card.js";
+import { checkoutMismatchResult, type McpToolResult } from "./tools.js";
 import { trustedConfig } from "./workspace.js";
 
 const DEFAULT_REAP_INTERVAL_MS = 10 * 60_000;
@@ -136,6 +137,59 @@ export async function listen(options: ServeOptions) {
           () => connect(project),
           false,
           async (name, args) => {
+            if (name === PROGRESS_STATE_TOOL_NAME) {
+              const targetId =
+                typeof args.jobId === "string"
+                  ? args.jobId
+                  : typeof args.runId === "string"
+                    ? args.runId
+                    : undefined;
+              if (!targetId) return;
+              const ownerRoot = db.get<{ root: string }>(
+                "SELECT root FROM job_owners WHERE daemon=? AND id=?",
+                slots,
+                targetId,
+              )?.root;
+              if (ownerRoot) {
+                const owner = workers.has(ownerRoot) ? trustedConfig(ownerRoot) : undefined;
+                if (owner?.key === project.key) return connect(owner);
+                if (trustedConfig(ownerRoot)?.key !== project.key) {
+                  return {
+                    content: [{ type: "text", text: JSON.stringify({ ok: false, error: "No matching run found." }) }],
+                  };
+                }
+              }
+              const defaultClient = await connect(project);
+              const defaultResult = (await defaultClient.callTool({ name, arguments: args })) as McpToolResult;
+              const parseOk = (res: McpToolResult | undefined): boolean => {
+                if (!res || res.isError) return false;
+                const block = res.content[0];
+                if (block?.type !== "text") return false;
+                try {
+                  return (JSON.parse(block.text) as { ok?: boolean }).ok === true;
+                } catch {
+                  return false;
+                }
+              };
+              if (parseOk(defaultResult)) return defaultResult;
+
+              const peers = [...workers.keys()]
+                .map((root) => trustedConfig(root))
+                .filter((peer): peer is Project => Boolean(peer && peer.key === project.key && peer.root !== project.root));
+              if (!peers.length) return defaultResult;
+
+              const peerResults = await Promise.all(
+                peers.map(async (peer) => {
+                  try {
+                    const client = await connect(peer);
+                    return (await client.callTool({ name, arguments: args })) as McpToolResult;
+                  } catch {
+                    return undefined;
+                  }
+                }),
+              );
+              return peerResults.find(parseOk) ?? defaultResult;
+            }
             const job = name === "agenthaul_job";
             if (!job && !PHONE_TOOLS.has(name))
               return;

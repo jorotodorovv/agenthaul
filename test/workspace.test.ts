@@ -88,7 +88,7 @@ test("global MCP uses cwd without roots support and serves bundled resources", a
   try {
     await c.initialize(false);
     c.send({ id: 2, method: "tools/list" });
-    expect(await c.next()).toMatchObject({ id: 2, result: { tools: [{ name: "agenthaul_checkout" }, { name: "agenthaul_tool_local" }] } });
+    expect(await c.next()).toMatchObject({ id: 2, result: { tools: [{ name: "agenthaul_checkout" }, { name: "agenthaul_tool_local" }, { name: "agenthaul_progress_state" }] } });
     c.send({ id: 3, method: "resources/read", params: { uri: "agenthaul://skill/references/pr-comment.md" } });
     expect(JSON.stringify(await c.next())).toContain("Ingredients");
     c.send({ id: 4, method: "resources/read", params: { uri: "agenthaul://skill/../../.env.local" } });
@@ -109,7 +109,7 @@ test("roots take priority over cwd, switch workers, and fail closed for multiple
     expect(request.method).toBe("roots/list");
     c.send({ id: 2, method: "tools/list" });
     c.send({ id: request.id, result: { roots: [root(b)] } });
-    expect(await c.next()).toMatchObject({ id: 2, result: { tools: [{ name: "agenthaul_checkout" }, { name: "agenthaul_tool_second" }] } });
+    expect(await c.next()).toMatchObject({ id: 2, result: { tools: [{ name: "agenthaul_checkout" }, { name: "agenthaul_tool_second" }, { name: "agenthaul_progress_state" }] } });
     c.send({ id: 3, method: "tools/call", params: { name: "agenthaul_tool_second" } });
     expect(await c.next()).toMatchObject({ id: 3, result: { content: [{ text: JSON.stringify({ root: b, cwd: b, label: "project-b" }, null, 2) }] } });
     c.send({ method: "notifications/roots/list_changed" });
@@ -119,7 +119,7 @@ test("roots take priority over cwd, switch workers, and fail closed for multiple
     c.send({ id: refresh.id, result: { roots: [root(a)] } });
     expect((await c.next()).method).toBe("notifications/tools/list_changed");
     c.send({ id: 5, method: "tools/list" });
-    expect(await c.next()).toMatchObject({ id: 5, result: { tools: [{ name: "agenthaul_checkout" }, { name: "agenthaul_tool_first" }] } });
+    expect(await c.next()).toMatchObject({ id: 5, result: { tools: [{ name: "agenthaul_checkout" }, { name: "agenthaul_tool_first" }, { name: "agenthaul_progress_state" }] } });
     c.send({ method: "notifications/roots/list_changed" });
     c.send({ id: (await c.next()).id, result: { roots: [root(a), root(b)] } });
     expect((await c.next()).method).toBe("notifications/tools/list_changed");
@@ -141,7 +141,7 @@ test("linked worktrees inherit trust from the main repository, while spoofed .gi
     await c.initialize(true);
     c.send({ id: (await c.next()).id, result: { roots: [{ uri: pathToFileURL(linked).href }] } });
     c.send({ id: 2, method: "tools/list" });
-    expect(await c.next()).toMatchObject({ id: 2, result: { tools: [{ name: "agenthaul_checkout" }, { name: "agenthaul_tool_project" }] } });
+    expect(await c.next()).toMatchObject({ id: 2, result: { tools: [{ name: "agenthaul_checkout" }, { name: "agenthaul_tool_project" }, { name: "agenthaul_progress_state" }] } });
     c.send({ id: 3, method: "tools/call", params: { name: "agenthaul_tool_project" } });
     expect(await c.next()).toMatchObject({ id: 3, result: { content: [{ text: JSON.stringify({ root: linked, cwd: linked }, null, 2) }] } });
 

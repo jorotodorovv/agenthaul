@@ -1,11 +1,13 @@
 import { z } from "zod";
 import { CheckoutExpectationSchema, type CheckoutMismatchError } from "../checkout.js";
 import type { Machine } from "../core/machine.js";
+import type { ProgressStructuredEvent } from "./progress-card.js";
 
 export type McpToolResult = import("@modelcontextprotocol/server").CallToolResult;
 export interface ProgressReporter {
   emit(message: string): void;
   detail(line: string): void;
+  event?: (event: ProgressStructuredEvent) => void;
 }
 
 export interface ToolCallContext {
@@ -48,6 +50,7 @@ export type RegisterTool = <T>(
   schema: z.ZodType<T>,
   handler: (args: T, callCtx: ToolCallContext) => Promise<McpToolResult>,
   supportsAsync?: boolean,
+  ui?: boolean,
 ) => void;
 
 export const MAX_JOB_WAIT_SECONDS = 120;

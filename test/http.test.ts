@@ -93,7 +93,7 @@ test("HTTP requires a secret and trusted checkouts, and rejects unauthenticated 
       expect((await fetch(new URL(path, url), { headers })).status).toBe(404);
     }
     expect((await fetch(url)).status).toBe(401);
-    expect((await (await daemon.connect()).listTools()).tools.map((t) => t.name)).toEqual(["agenthaul_checkout"]);
+    expect((await (await daemon.connect()).listTools()).tools.map((t) => t.name)).toEqual(["agenthaul_checkout", "agenthaul_progress_state"]);
     expect((await fetch(url, { headers: { ...headers, Origin: "https://example.org" } })).status).toBe(403);
     expect((await fetch(url + "/other", { headers })).status).toBe(404);
     expect((await fetch(url, { headers, method: "POST", body: "{" })).status).toBe(400);
@@ -658,7 +658,7 @@ test("listen periodic reaper runs when enabled, protects persistent machines, an
         return [
           { id: "vm-exp", state: "running", labels: { agenthaul: "check" }, expiresAt: "2020-01-01T00:00:00.000Z" },
           { id: "vm-persist", state: "running", labels: { agenthaul: "check" }, expiresAt: "2020-01-01T00:00:00.000Z" },
-        ];
+        ].filter((m) => !s.destroyed.includes(m.id));
       },
       async destroy(id) {
         const s = read();
@@ -778,3 +778,47 @@ test("HTTP warn mode still enforces a shared check/run cap across project worker
     await daemon.close();
   }
 }, 15000);
+
+test("HTTP daemon routes agenthaul_progress_state to the owning worker and isolates cross-project queries", async () => {
+  const home = tempDir();
+  const config = `
+    import { localProvider } from "${new URL("./helpers.ts", import.meta.url).href}";
+    const provider = localProvider(${JSON.stringify(home)});
+    provider.create = () => new Promise(() => {});
+    export default { check: { machine: { provider }, steps: { ok: "true" } } };`;
+  const repoA = gitRepo({ "agenthaul.config.mjs": config });
+  const repoB = gitRepo({ "agenthaul.config.mjs": config });
+  const worktreeA = join(tempDir(), "wt-a");
+  expect(spawnSync("git", ["worktree", "add", "-b", "wt-progress-card", worktreeA], { cwd: repoA }).status).toBe(0);
+  const daemon = await start([repoA, repoB], home);
+  try {
+    expect(spawnSync(process.execPath, [cli, "mcp", "trust"], {
+      cwd: worktreeA,
+      env: { ...process.env, HOME: home, AGENTHAUL_USAGE_LEDGER: join(home, "usage.jsonl") },
+    }).status).toBe(0);
+    const [mainA, wtA, clientB] = await Promise.all([
+      daemon.connect(0),
+      daemon.connect(0, worktreeA),
+      daemon.connect(1),
+    ]);
+
+    const started = await tool(wtA, "agenthaul_check", { async: true });
+    const jobId = started.jobId as string;
+    expect(jobId).toBeTruthy();
+
+    // Another checkout of the same project can query the owning worktree worker's live progress state
+    const sameProjectState = await tool(mainA, "agenthaul_progress_state", { jobId });
+    expect(sameProjectState.ok).toBe(true);
+    expect((sameProjectState.state as { jobId?: string; status?: string })?.jobId).toBe(jobId);
+    expect((sameProjectState.state as { status?: string })?.status).toBe("running");
+
+    // A different project must never see project A's progress card state
+    const crossProjectState = await tool(clientB, "agenthaul_progress_state", { jobId });
+    expect(crossProjectState.ok).toBe(false);
+    expect(crossProjectState.state).toBeUndefined();
+
+    await tool(mainA, "agenthaul_job", { action: "cancel", id: jobId });
+  } finally {
+    await daemon.close();
+  }
+}, 20000);
