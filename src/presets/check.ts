@@ -152,8 +152,15 @@ function utf8TailSlice(buf: Buffer, maxBytes: number): Buffer {
   return buf.subarray(start);
 }
 
+function copySlice(buf: Buffer, start: number): Buffer {
+  const len = buf.byteLength - start;
+  const copy = Buffer.allocUnsafeSlow(len);
+  buf.copy(copy, 0, start);
+  return copy;
+}
+
 /** Rolling UTF-8 byte-bounded line tail so large step output never accumulates unboundedly in memory. */
-function createRollingTail(maxBytes = MAX_RUN_OUTPUT_BYTES) {
+export function createRollingTail(maxBytes = MAX_RUN_OUTPUT_BYTES) {
   const chunks: Buffer[] = [];
   let totalBytes = 0;
   let hasLines = false;
@@ -166,9 +173,10 @@ function createRollingTail(maxBytes = MAX_RUN_OUTPUT_BYTES) {
       const buf = Buffer.from(text, "utf8");
       if (buf.byteLength > maxBytes) {
         chunks.length = 0;
-        const sliced = buf.subarray(buf.byteLength - maxBytes);
-        chunks.push(sliced);
-        totalBytes = sliced.byteLength;
+        // Copy only the retained tail into a fresh backing buffer so the oversized line can be GC'd.
+        const copied = copySlice(buf, buf.byteLength - maxBytes);
+        chunks.push(copied);
+        totalBytes = copied.byteLength;
         truncated = true;
         return;
       }
@@ -183,7 +191,8 @@ function createRollingTail(maxBytes = MAX_RUN_OUTPUT_BYTES) {
           chunks.shift();
           totalBytes -= head.byteLength;
         } else {
-          chunks[0] = head.subarray(overflow);
+          // Copy the retained tail of the trimmed chunk so its larger backing buffer is not pinned.
+          chunks[0] = copySlice(head, overflow);
           totalBytes -= overflow;
         }
       }
@@ -204,6 +213,14 @@ function createRollingTail(maxBytes = MAX_RUN_OUTPUT_BYTES) {
     },
     isTruncated(): boolean {
       return truncated;
+    },
+    /** Distinct backing ArrayBuffer bytes currently retained by the rolling tail (for diagnostics/tests). */
+    retainedBufferBytes(): number {
+      const buffers = new Set<ArrayBufferLike>();
+      for (const c of chunks) buffers.add(c.buffer);
+      let sum = 0;
+      for (const b of buffers) sum += b.byteLength;
+      return sum;
     },
   };
 }

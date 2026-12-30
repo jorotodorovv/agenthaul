@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { makeCtx, type CheckConfig } from "../src/config.js";
 import { createMcpServer } from "../src/mcp/server.js";
 import {
+  createRollingTail,
   formatCheckSummary,
   runCheck,
   summarizeCheckRuns,
@@ -116,6 +117,20 @@ describe("check flake summary helpers", () => {
     expect(table).toContain("100%");
     expect(table).toContain("test");
     expect(table).toContain("66.7%");
+  });
+
+  test("createRollingTail copies retained slices into fresh backing buffers so oversized lines are not pinned", () => {
+    const bound = 16_384;
+    const rolling = createRollingTail(bound);
+    rolling.pushLine(`${"X".repeat(256 * 1024)}TAIL_MARKER`);
+    expect(rolling.isTruncated()).toBe(true);
+    expect(rolling.retainedBufferBytes()).toBeLessThanOrEqual(bound);
+    expect(rolling.toString().endsWith("TAIL_MARKER")).toBe(true);
+
+    // Partial head trim after pushing a smaller trailing line also copies into a bounded backing buffer.
+    rolling.pushLine("END_LINE");
+    expect(rolling.retainedBufferBytes()).toBeLessThanOrEqual(bound + 64);
+    expect(rolling.toString().endsWith("TAIL_MARKER\nEND_LINE")).toBe(true);
   });
 });
 
