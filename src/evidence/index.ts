@@ -6,6 +6,8 @@ import type { AgenthaulConfig, Ctx } from "../config.js";
 import type { GitHubOptions } from "../core/github.js";
 import { log } from "../core/log.js";
 import { git, runLocal } from "../core/proc.js";
+import { assertNoSecretsInText } from "../core/secrets.js";
+import type { SyncOptions } from "../core/sync.js";
 import {
   jobSummary,
   publishPrReport,
@@ -15,10 +17,50 @@ import {
 } from "../reporters/index.js";
 import { localSink } from "../sinks/index.js";
 import { contentTypeOf, type Sink } from "../sinks/types.js";
+import {
+  appendPairedCaptureSection,
+  createEvidenceManifest,
+  formatEvidenceManifestMarkdown,
+  writeEvidenceManifest,
+  type EvidenceCostEstimate,
+  type EvidenceManifest,
+  type EvidenceManifestCaptureInput,
+  type EvidenceViewport,
+  type PublishedEvidenceCapture,
+  type PublishedEvidencePair,
+} from "./manifest.js";
+
+export {
+  EVIDENCE_MANIFEST_SCHEMA_VERSION,
+  EvidenceArtifactSchema,
+  EvidenceCostEstimateSchema,
+  EvidenceManifestCaptureSchema,
+  EvidenceManifestSchema,
+  EvidenceViewportInputSchema,
+  EvidenceViewportSchema,
+  PublishedEvidencePairSchema,
+  createEvidenceManifest,
+  formatEvidenceManifestMarkdown,
+  parseEvidenceManifest,
+  serializeEvidenceManifest,
+  writeEvidenceManifest,
+  type CreateEvidenceManifestInput,
+  type EvidenceArtifact,
+  type EvidenceCostEstimate,
+  type EvidenceManifest,
+  type EvidenceManifestCapture,
+  type EvidenceManifestCaptureInput,
+  type EvidenceManifestMarkdownOptions,
+  type EvidenceViewport,
+  type MultiCaptureManifestInput,
+  type PublishedEvidenceCapture,
+  type PublishedEvidencePair,
+  type SingleCaptureManifestInput,
+} from "./manifest.js";
 
 /** An opaque capture unit defined by the consumer. */
 export interface EvidenceCapture {
-  /** Unique capture name (e.g. `"basket-bg"`). */
+  /** Unique capture name (e.g. `"home-screen"`). */
   name: string;
   /** Opaque shell command executed for each ref (base and head). */
   run: string;
@@ -30,6 +72,10 @@ export interface EvidenceCapture {
   outDir?: string;
   /** Optional extra environment variables passed to `run`. */
   env?: Record<string, string>;
+  /** Optional device label recorded in the evidence manifest. */
+  device?: string;
+  /** Optional viewport specification recorded in the evidence manifest. */
+  viewport?: string | EvidenceViewport;
 }
 
 /** Generic paired-evidence configuration in `agenthaul.config.*`. */
@@ -58,22 +104,6 @@ export interface EvidencePair {
   base?: string;
   /** Absolute path to the head ref file, if present. */
   head?: string;
-}
-
-/** A single paired artifact after uploading to a sink. */
-export interface PublishedEvidencePair {
-  /** Relative filename. */
-  name: string;
-  /** Uploaded URL for the base ref file, if present. */
-  baseUrl?: string;
-  /** Uploaded URL for the head ref file, if present. */
-  headUrl?: string;
-}
-
-/** Published result for one capture unit. */
-export interface PublishedEvidenceCapture {
-  name: string;
-  pairs: PublishedEvidencePair[];
 }
 
 export interface EvidenceCommandInput {
@@ -108,6 +138,18 @@ export interface RunEvidenceOptions {
   prefix?: string;
   /** Upload artifacts and return paired URLs without posting/updating a PR comment. */
   uploadOnly?: boolean;
+  /** Optional default/override device label recorded in the evidence manifest. */
+  device?: string;
+  /** Optional default/override viewport recorded in the evidence manifest. */
+  viewport?: string | EvidenceViewport;
+  /** Optional cost estimate recorded in the evidence manifest. */
+  costEstimate?: EvidenceCostEstimate;
+  /** Consumer-supplied notes listing what was not checked in this run. */
+  notChecked?: string[];
+  /** Optional path (relative to repo root or absolute) where the JSON manifest is written. */
+  manifestOut?: string;
+  /** Secret-scan / allowlist sync options applied to uploaded artifacts and PR markdown. */
+  sync?: SyncOptions;
   /** Optional GitHub options forwarded to PR comment/artifact publishing. */
   github?: GitHubOptions;
   /** Optional command runner override (primarily for tests). */
@@ -124,6 +166,8 @@ export interface EvidenceResult {
   sink: string;
   prefix: string;
   captures: PublishedEvidenceCapture[];
+  manifest: EvidenceManifest;
+  manifestPath?: string;
   markdown: string;
   prCommentUrl?: string;
   prArtifactUrl?: string;
@@ -172,61 +216,24 @@ export function pairByFilename(baseDir: string, headDir: string): EvidencePair[]
   }));
 }
 
-const escapeCell = (text: string) => text.replace(/\|/g, "\\|").replace(/\r?\n/g, "<br>");
-const escapeLinkLabel = (text: string) => escapeCell(text).replace(/[[\]\\]/g, "\\$&");
-
-function inlineCode(text: string): string {
-  const escaped = escapeCell(text);
-  const runs = escaped.match(/`+/g);
-  const maxRun = runs ? Math.max(...runs.map((r) => r.length)) : 0;
-  const fence = "`".repeat(maxRun + 1);
-  const pad = escaped.startsWith("`") || escaped.endsWith("`") ? " " : "";
-  return `${fence}${pad}${escaped}${pad}${fence}`;
-}
-
-function renderMediaCell(name: string, url: string | undefined): string {
-  if (!url) return "_missing_";
-  const ct = contentTypeOf(name);
-  if (ct.startsWith("image/")) {
-    return `<img src="${url}" width="260">`;
-  }
-  return `[${escapeLinkLabel(name)}](${url})`;
-}
-
 /** Render paired base/head captures as a generic Markdown report. */
 export function pairedMarkdownTable(
   captures: readonly PublishedEvidenceCapture[],
   options: { title?: string; baseRef?: string; headRef?: string } = {},
 ): string {
   const title = options.title ?? "Evidence";
-  const baseHeader = options.baseRef ? `Base (\`${escapeCell(options.baseRef)}\`)` : "Base";
-  const headHeader = options.headRef ? `Head (\`${escapeCell(options.headRef)}\`)` : "Head";
   const lines: string[] = [`### ${title}`, ""];
 
   for (const capture of captures) {
-    lines.push(`#### ${capture.name}`, "");
-    if (!capture.pairs.length) {
-      lines.push("_No media files collected._", "");
-      continue;
-    }
-    lines.push(`| File | ${baseHeader} | ${headHeader} |`, "| :--- | :--- | :--- |");
-    const videos: Array<{ label: string; url: string }> = [];
-    for (const pair of capture.pairs) {
-      lines.push(
-        `| ${inlineCode(pair.name)} | ${renderMediaCell(pair.name, pair.baseUrl)} | ${renderMediaCell(pair.name, pair.headUrl)} |`,
-      );
-      if (contentTypeOf(pair.name).startsWith("video/")) {
-        if (pair.baseUrl) videos.push({ label: `${pair.name} (base)`, url: pair.baseUrl });
-        if (pair.headUrl) videos.push({ label: `${pair.name} (head)`, url: pair.headUrl });
-      }
-    }
-    lines.push("");
-    for (const video of videos) {
-      lines.push(`**${escapeCell(video.label)}**`, "", video.url, "");
-    }
+    appendPairedCaptureSection(lines, capture, options);
   }
 
   return lines.join("\n");
+}
+
+function resolveOptionalCommitSha(root: string, ref: string): string | undefined {
+  const sha = git(root, ["rev-parse", "--verify", "--quiet", ref], { allowFail: true });
+  return sha || undefined;
 }
 
 function defaultBaseRef(root: string): string {
@@ -446,10 +453,14 @@ export async function runEvidence(
       }
     }
 
+    const headCommitSha = resolveOptionalCommitSha(headCwd, headRef) ?? headRef;
+    const baseCommitSha = resolveOptionalCommitSha(ctx.root, baseRef);
     const publishedCaptures: PublishedEvidenceCapture[] = [];
+    const manifestCaptures: EvidenceManifestCaptureInput[] = [];
 
     for (const [captureIndex, capture] of selected.entries()) {
       checkAborted();
+      const captureStart = Date.now();
       const configuredOutDir = capture.outDir ?? evidence.outDir;
       const stagedBaseDir = join(scratchRoot, String(captureIndex), "base");
       const stagedHeadDir = join(scratchRoot, String(captureIndex), "head");
@@ -493,12 +504,37 @@ export async function runEvidence(
 
       checkAborted();
       const pairs = pairByFilename(stagedBaseDir, stagedHeadDir);
-      const publishedPairs = await uploadPairs(sink, pairs, `${prefix}/${capture.name}`, options.pr);
+      const publishedPairs = await uploadPairs(sink, pairs, `${prefix}/${capture.name}`, options.pr, options.sync);
+      const durationMs = Math.max(0, Date.now() - captureStart);
+      const device = options.device ?? capture.device;
+      const viewport = options.viewport ?? capture.viewport;
       publishedCaptures.push({ name: capture.name, pairs: publishedPairs });
+      manifestCaptures.push({
+        captureName: capture.name,
+        commitSha: headCommitSha,
+        ...(device !== undefined ? { device } : {}),
+        ...(viewport !== undefined ? { viewport } : {}),
+        command: capture.run,
+        durationMs,
+        pairs: publishedPairs,
+      });
     }
 
     checkAborted();
-    const markdown = pairedMarkdownTable(publishedCaptures, { title, baseRef, headRef });
+    const manifest = createEvidenceManifest({
+      commitSha: headCommitSha,
+      baseRef,
+      ...(baseCommitSha !== undefined ? { baseCommitSha } : {}),
+      headRef,
+      ...(options.costEstimate !== undefined ? { costEstimate: options.costEstimate } : {}),
+      ...(options.notChecked !== undefined ? { notChecked: options.notChecked } : {}),
+      captures: manifestCaptures,
+    });
+    const manifestPath =
+      options.manifestOut !== undefined
+        ? writeEvidenceManifest(resolve(ctx.root, options.manifestOut), manifest)
+        : undefined;
+    const markdown = formatEvidenceManifestMarkdown(manifest, { title });
     let prCommentUrl: string | undefined;
     let prArtifactUrl: string | undefined;
     let artifactNumber: number | undefined;
@@ -506,6 +542,7 @@ export async function runEvidence(
     let created: boolean | undefined;
 
     if (options.pr !== undefined && !options.uploadOnly) {
+      assertNoSecretsInText("evidence markdown", markdown, options.sync);
       emit(
         sink.publishPr
           ? `Publishing evidence PR artifact on PR #${options.pr}...`
@@ -539,6 +576,8 @@ export async function runEvidence(
       sink: sinkName,
       prefix,
       captures: publishedCaptures,
+      manifest,
+      ...(manifestPath !== undefined ? { manifestPath } : {}),
       markdown,
       ...(prCommentUrl !== undefined ? { prCommentUrl } : {}),
       ...(prArtifactUrl !== undefined ? { prArtifactUrl } : {}),
@@ -573,6 +612,7 @@ async function uploadPairs(
   pairs: readonly EvidencePair[],
   prefix: string,
   pr?: number,
+  sync?: SyncOptions,
 ): Promise<PublishedEvidencePair[]> {
   const baseArtifacts: Array<{ idx: number; artifact: Artifact }> = [];
   const headArtifacts: Array<{ idx: number; artifact: Artifact }> = [];
@@ -582,12 +622,14 @@ async function uploadPairs(
   }
 
   const context = pr !== undefined ? { pr } : undefined;
+  const uploadOptions = sync !== undefined ? { sync } : undefined;
   const basePublished: Published[] = baseArtifacts.length
     ? await upload(
         sink,
         baseArtifacts.map((b) => b.artifact),
         `${prefix}/base`,
         context,
+        uploadOptions,
       )
     : [];
   const headPublished: Published[] = headArtifacts.length
@@ -596,6 +638,7 @@ async function uploadPairs(
         headArtifacts.map((h) => h.artifact),
         `${prefix}/head`,
         context,
+        uploadOptions,
       )
     : [];
 

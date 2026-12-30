@@ -13,7 +13,7 @@ import type { SecretScanConfig } from "./core/secrets.js";
 import type { SyncOptions } from "./core/sync.js";
 import { phoneConfigSchema, type PhoneConfig } from "./phone/index.js";
 export type { PhoneConfig } from "./phone/index.js";
-import type { EvidenceConfig } from "./evidence/index.js";
+import { EvidenceViewportInputSchema, type EvidenceConfig } from "./evidence/index.js";
 export type { EvidenceCapture, EvidenceConfig } from "./evidence/index.js";
 import { safePath, type Sink } from "./sinks/types.js";
 import { normalizeCacheUrl, type TurboCacheConfig } from "./core/cache.js";
@@ -943,6 +943,8 @@ const AgenthaulConfigSchema = z.strictObject({
             run: z.string().min(1),
             outDir: z.string().min(1).optional(),
             env: z.record(z.string(), z.string()).optional(),
+            device: z.string().min(1).optional(),
+            viewport: EvidenceViewportInputSchema.optional(),
           }),
         )
         .min(1)

@@ -100,8 +100,8 @@ Usage: agenthaul [--config <file>] <command> [args]
                                    upload files to a sink; with --pr, post a PR comment or PR artifact (unless --upload-only)
   publish [--skip-secret-scan] --pr <n> [--sink <name>] [--title <text>] [--update] [--marker <text>] --markdown-file <path>
                                    post a finished Markdown (or HTML) report using already uploaded URLs
-  evidence [--pr <n>] [--capture <name>]... [--base <ref>] [--head <ref>] [--sink <name>] [--title <text>] [--marker <text>] [--prefix <path>] [--upload-only] [--json]
-                                   run configured captures on base and head refs, pair by filename, upload via sink, and upsert one PR comment
+  evidence [--skip-secret-scan] [--pr <n>] [--capture <name>]... [--base <ref>] [--head <ref>] [--sink <name>] [--title <text>] [--marker <text>] [--prefix <path>] [--device <name>] [--viewport <WxH>] [--not-checked <note>]... [--manifest-out <path>] [--upload-only] [--json]
+                                   run configured captures on base and head refs, pair by filename, build a structured manifest, upload via sink, and upsert one PR comment
 
   cache deploy [--name <worker>] [--bucket <r2-bucket>] [--team <slug[,slug2]>] [--expire-days <n>] [--token <token>] [--read-only] [--account-id <id>] [--write-env] [--no-probe] [--json]
                                    provision R2 bucket + lifecycle rule and deploy the bundled Cloudflare Worker
@@ -156,7 +156,10 @@ const commandFlags: Record<string, FlagSpec> = {
   usage: { values: ["ledger", "month", "provider"], booleans: ["all", "json"] },
   reap: { booleans: ["dry-run", "list", "all", "json"] },
   publish: { values: ["pr", "sink", "title", "prefix", "markdown-file", "marker"], booleans: ["upload-only", "skip-secret-scan", "update"] },
-  evidence: { values: ["pr", "capture", "base", "head", "sink", "title", "marker", "prefix"], booleans: ["upload-only", "json"] },
+  evidence: {
+    values: ["pr", "capture", "base", "head", "sink", "title", "marker", "prefix", "device", "viewport", "not-checked", "manifest-out"],
+    booleans: ["upload-only", "json", "skip-secret-scan"],
+  },
   tool: { values: ["json"] },
 
   "phone up": { values: ["snapshot", "arg"], booleans: ["no-prepare"] },
@@ -1453,19 +1456,32 @@ export async function main(argv: readonly string[]): Promise<number> {
       const title = one(args, "title");
       const marker = one(args, "marker");
       const prefix = one(args, "prefix");
+      const device = one(args, "device");
+      const viewport = one(args, "viewport");
+      const notChecked = args.flags.get("not-checked") ?? [];
+      const manifestOut = one(args, "manifest-out");
       const uploadOnly = one(args, "upload-only") === "true";
       const asJson = one(args, "json") === "true";
-      const result = await runEvidence(config, ctx, {
-        ...(captures.length ? { captures } : {}),
-        ...(prNumber !== undefined ? { pr: prNumber } : {}),
-        ...(baseRef !== undefined ? { baseRef } : {}),
-        ...(headRef !== undefined ? { headRef } : {}),
-        ...(sink !== undefined ? { sink } : {}),
-        ...(title !== undefined ? { title } : {}),
-        ...(marker !== undefined ? { marker } : {}),
-        ...(prefix !== undefined ? { prefix } : {}),
-        ...(uploadOnly ? { uploadOnly: true } : {}),
-      });
+      const sync = effectivePublishSync(config, sub);
+      const result = await withCliSignal((signal) =>
+        runEvidence(config, ctx, {
+          ...(captures.length ? { captures } : {}),
+          ...(prNumber !== undefined ? { pr: prNumber } : {}),
+          ...(baseRef !== undefined ? { baseRef } : {}),
+          ...(headRef !== undefined ? { headRef } : {}),
+          ...(sink !== undefined ? { sink } : {}),
+          ...(title !== undefined ? { title } : {}),
+          ...(marker !== undefined ? { marker } : {}),
+          ...(prefix !== undefined ? { prefix } : {}),
+          ...(device !== undefined ? { device } : {}),
+          ...(viewport !== undefined ? { viewport } : {}),
+          ...(notChecked.length ? { notChecked } : {}),
+          ...(manifestOut !== undefined ? { manifestOut } : {}),
+          ...(sync !== undefined ? { sync } : {}),
+          ...(uploadOnly ? { uploadOnly: true } : {}),
+          signal,
+        }),
+      );
       if (asJson) {
         process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
       } else if (result.prCommentUrl) {

@@ -32,7 +32,11 @@ import {
 } from "./tools.js";
 import { runRemote } from "../presets/run.js";
 import { collectPublishArtifacts, jobSummary, markdownTable, publishPrReport, upload } from "../reporters/index.js";
-import { runEvidence } from "../evidence/index.js";
+import {
+  EvidenceCostEstimateSchema,
+  EvidenceViewportInputSchema,
+  runEvidence,
+} from "../evidence/index.js";
 import { localSink } from "../sinks/index.js";
 
 const DEFAULT_JOB_WAIT_SECONDS = 60;
@@ -680,13 +684,21 @@ export class McpServer extends SdkServer {
         headRef: text.exactOptional().describe("Head git ref (defaults to current working tree HEAD)."),
         ...publishFields,
         marker: text.exactOptional().describe("HTML comment marker used for PR comment upsert."),
-        uploadOnly: z.boolean().optional().describe("Upload paired artifacts and return URLs without posting a PR comment."),
+        device: text.exactOptional().describe("Optional device label recorded in the evidence manifest."),
+        viewport: EvidenceViewportInputSchema.optional().describe("Optional viewport specification recorded in the evidence manifest."),
+        costEstimate: EvidenceCostEstimateSchema.optional().describe("Optional cost estimate recorded in the evidence manifest."),
+        notChecked: strings.exactOptional().describe("Consumer-supplied notes listing what was not checked in this run."),
+        uploadOnly: z.boolean().optional().describe("Upload paired artifacts and return manifest + URLs without posting a PR comment."),
       });
       this.#register(
         "agenthaul_evidence",
-        "Run configured opaque evidence captures on base and head refs, pair collected media by filename, upload via sink, and optionally upsert one tagged PR comment.",
+        "Run configured opaque evidence captures on base and head refs, pair collected media by filename, build a structured evidence manifest, upload via sink, and optionally upsert one tagged PR comment.",
         evidenceSchema,
         async (args, { progress, signal }) => {
+          const evidenceSync: SyncOptions | undefined =
+            config.publish?.secretScan !== undefined
+              ? { ...config.sync, secretScan: config.publish.secretScan }
+              : config.sync;
           const result = await runEvidence(config, ctx, {
             ...(args.captures !== undefined ? { captures: args.captures } : {}),
             ...(args.baseRef !== undefined ? { baseRef: args.baseRef } : {}),
@@ -696,6 +708,11 @@ export class McpServer extends SdkServer {
             ...(args.title !== undefined ? { title: args.title } : {}),
             ...(args.marker !== undefined ? { marker: args.marker } : {}),
             ...(args.prefix !== undefined ? { prefix: args.prefix } : {}),
+            ...(args.device !== undefined ? { device: args.device } : {}),
+            ...(args.viewport !== undefined ? { viewport: args.viewport } : {}),
+            ...(args.costEstimate !== undefined ? { costEstimate: args.costEstimate } : {}),
+            ...(args.notChecked !== undefined ? { notChecked: args.notChecked } : {}),
+            ...(evidenceSync !== undefined ? { sync: evidenceSync } : {}),
             ...(args.uploadOnly ? { uploadOnly: true } : {}),
             ...(this.#options.github !== undefined ? { github: this.#options.github } : {}),
             signal,

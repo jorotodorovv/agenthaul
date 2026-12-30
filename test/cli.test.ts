@@ -26,8 +26,10 @@ describe("cli args", () => {
       "check --skip-secret-scan test", "probe check --require git --require sudo",
       "run --timeout 5 --artifact file --out dir --skip-secret-scan -- true",
       "usage --ledger path --month 2026-12 --provider custom --all --json", "reap --list --all --dry-run --json",
-      "publish --sink default --pr 1 --prefix path --title title --skip-secret-scan --upload-only file",
-      "publish --pr 1 --markdown-file report.md", "tool greet --json {}",
+      "publish --sink default --pr 1 --prefix path --title title --marker <!--m--> --update --skip-secret-scan --upload-only file",
+      "publish --pr 1 --update --marker <!--m--> --markdown-file report.md",
+      "evidence --pr 1 --capture a --capture b --base main --head HEAD --sink default --title t --marker m --prefix p --device dev --viewport 1280x720 --not-checked note1 --not-checked note2 --manifest-out m.json --skip-secret-scan --upload-only --json",
+      "tool greet --json {}",
       "workspace up", "workspace status", "workspace suspend", "workspace watch",
       "phone up --snapshot snap --arg a=b --no-prepare", "phone down vm", "phone ui vm", "phone shot vm file",
       "phone verify --snapshot a --arg a=b --pr 1 --sink s --title t --prefix p --fail-on fail --out dir --phone vm --reuse-scope scope --no-prepare --keep-on-failure --reuse-phone --keep-phone",
@@ -62,7 +64,7 @@ describe("cli args", () => {
 
   test("rejects unknown long and short flags before config loading or command side effects", async () => {
     for (const command of [
-      "", "version", "help", "init", "check", "run", "probe", "usage", "reap", "publish", "tool",
+      "", "version", "help", "init", "check", "run", "probe", "usage", "reap", "publish", "evidence", "tool",
       "workspace status", "workspace up", "workspace suspend", "workspace watch",
       "phone up", "phone verify", "phone shard", "phone tap", "phone type", "phone adb", "phone down", "phone image",
       "phone pool clear", "phone snapshot create", "phone snapshot restore", "phone snapshot list", "phone snapshot delete",

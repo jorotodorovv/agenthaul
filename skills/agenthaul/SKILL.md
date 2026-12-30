@@ -86,14 +86,14 @@ agenthaul phone logcat "$vm" --fail-on "Font loading failed"
 
 ## Evidence
 
-Define opaque capture units in `agenthaul.config.*` under `evidence.captures` (each `{ name, run, outDir?, env? }`). Agenthaul runs each command on the base ref and head ref (setting `AGENTHAUL_EVIDENCE_OUT`, `AGENTHAUL_EVIDENCE_REF`, `AGENTHAUL_EVIDENCE_GIT_REF`, and `AGENTHAUL_EVIDENCE_CAPTURE`), collects media from each output folder, pairs files by filename, uploads via the configured sink, and upserts one tagged PR comment (`<!-- agenthaul:evidence -->`):
+Define opaque capture units in `agenthaul.config.*` under `evidence.captures` (each `{ name, run, outDir?, env?, device?, viewport? }`). Agenthaul runs each command on the base ref and head ref (setting `AGENTHAUL_EVIDENCE_OUT`, `AGENTHAUL_EVIDENCE_REF`, `AGENTHAUL_EVIDENCE_GIT_REF`, and `AGENTHAUL_EVIDENCE_CAPTURE`), collects media from each output folder, pairs files by filename, builds a generic structured evidence manifest (`commitSha`, `captureName`, `device`, `viewport`, `command`, `durationMs`, `costEstimate`, `notChecked`, `artifacts`/`pairs`), uploads via the configured sink, and upserts one tagged PR comment (`<!-- agenthaul:evidence -->`):
 
 ```sh
-agenthaul evidence --pr 123 --capture basket-bg
+agenthaul evidence --pr 123 --capture home-screen --not-checked "Offline mode skipped" --manifest-out evidence-manifest.json
 ```
 
-- MCP equivalent: `agenthaul_evidence({ pr: 123, captures: ["basket-bg"] })`.
-- To compose a custom PR comment layout, pass `--upload-only --json` (MCP: `uploadOnly: true`) to get the paired URLs, write your own Markdown, and upsert with `agenthaul publish --pr 123 --update --marker "<!-- my-evidence -->" --markdown-file report.md` (MCP: `agenthaul_publish({ pr: 123, markdown, updateComment: true, marker: "<!-- my-evidence -->" })`).
+- MCP equivalent: `agenthaul_evidence({ pr: 123, captures: ["home-screen"], notChecked: ["Offline mode skipped"] })`.
+- To compose a custom PR comment layout, pass `--upload-only --json` (MCP: `uploadOnly: true`) to get the structured JSON manifest and paired URLs, write your own Markdown, and upsert with `agenthaul publish --pr 123 --update --marker "<!-- my-evidence -->" --markdown-file report.md` (MCP: `agenthaul_publish({ pr: 123, markdown, updateComment: true, marker: "<!-- my-evidence -->" })`).
 
 ## Publishing
 
