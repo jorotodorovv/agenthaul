@@ -41,8 +41,8 @@ Usage: agenthaul [--config <file>] <command> [args]
 
   init [--provider <name>] [--preset <preset>] [--mode <keep|extend|overwrite>] [--non-interactive] [--no-run] [--json]
                                    interactive (or flag-driven) setup from zero to first successful run
-  check [--skip-secret-scan] [step...]
-                                   run the configured checks on the check machine
+  check [--skip-secret-scan] [--json] [step...]
+                                   run the configured checks on the check machine (--json for structured output)
   run [--skip-secret-scan] [--artifact <glob>]... [--out <dir>] [--timeout <min>] -- <command...>
                                    run any command in your working tree on a remote machine
   workspace <status|up|suspend|watch>  manage a persistent workspace (watch requires idleCheck)
@@ -55,9 +55,9 @@ Usage: agenthaul [--config <file>] <command> [args]
 
   phone up [--snapshot <name[@version]>] [--no-prepare] [--arg key=value]...
                                    boot a cloud phone (running phone.prepare unless --no-prepare); prints its id
-  phone verify [flow] [--snapshot <name[@version]>] [--pr <n>] [--sink <name>] [--title <text>] [--prefix <path>] [--fail-on <text>]... [--out <dir>] [--no-prepare] [--keep-on-failure] [--reuse-phone] [--phone <id>] [--reuse-scope <scope>] [--keep-phone] [--arg key=value]...
+  phone verify [flow] [--snapshot <name[@version]>] [--pr <n>] [--sink <name>] [--title <text>] [--prefix <path>] [--fail-on <text>]... [--logcat-filter <spec>] [--out <dir>] [--no-prepare] [--keep-on-failure] [--reuse-phone] [--phone <id>] [--reuse-scope <scope>] [--keep-phone] [--arg key=value]...
                                    atomic flow: boot (or opt-in reuse), prepare, Maestro, logcat, publish, and cleanup
-  phone shard [flow|dir] [--flows <a,b,...>] [--concurrency <n>] [--snapshot <name[@version]>] [--leg-timeout <sec>] [--pr <n>] [--sink <name>] [--title <text>] [--prefix <path>] [--fail-on <text>]... [--out <dir>] [--no-prepare] [--arg key=value]... [--json]
+  phone shard [flow|dir] [--flows <a,b,...>] [--concurrency <n>] [--snapshot <name[@version]>] [--leg-timeout <sec>] [--pr <n>] [--sink <name>] [--title <text>] [--prefix <path>] [--fail-on <text>]... [--logcat-filter <spec>] [--out <dir>] [--no-prepare] [--arg key=value]... [--json]
                                    shard Maestro flows across parallel cloud phones (one flow per phone) with a merged report
   phone pool [list] [--scope <scope>] [--json]
   phone pool clear [--scope <scope>] [--all] [--json]
@@ -70,7 +70,9 @@ Usage: agenthaul [--config <file>] <command> [args]
                                    restore a named snapshot onto a fresh phone; prints its id
   phone snapshot delete <name[@version]> [--json]
                                    delete one snapshot version or all versions of a name
-  phone open <id> <url>            open an exp:// or https:// URL in Expo Go (--browser: default handler)
+  phone install <id> <file.apk>    upload and install an APK onto the phone
+  phone open <id> <url|package> [--app <pkg>] [--browser]
+                                   open a URL (in --app, Expo Go, or --browser) or launch a package[/activity]
   phone ui <id>                    on-screen labels with tap points ("x y label")
   phone tap <id> <label> [n] [--retries <n>] [--retry-delay-ms <ms>]
                                    tap the nth element with that exact label
@@ -79,14 +81,14 @@ Usage: agenthaul [--config <file>] <command> [args]
   phone shot <id> <file.png>       save a screenshot here
   phone maestro <id> [flow|dir] [artifacts-dir]
                                    run Maestro flows and copy screenshots and reports back
-  phone logcat <id> [--fail-on <text>]...
-                                   print the React Native log; exit 1 when a --fail-on text shows up
+  phone logcat <id> [--filter <spec>] [--fail-on <text>]...
+                                   print logcat (default ReactNativeJS:V, --filter "" for all); exit 1 on --fail-on match
   phone adb <id> <args...>         run adb on the phone
   phone expo-go <id>               install the Expo Go that matches the app's Expo SDK
   phone down <id>                  delete the phone
   phone image [--full]             (re)build the phone image (Freestyle snapshot)
 
-  ios run [--runner <name>] [--ref <branch>] [--machine <label>] [--workflow <id>] [--skip-secret-scan] [--device <name>] [--url <url>] [--flow <path>] [--out <dir>] [--timeout <min>]
+  ios run [--runner <name>] [--ref <branch>] [--machine <label>] [--workflow <id>] [--skip-secret-scan] [--device <name>] [--url <url>] [--command <cmd>] [--flow <path>] [--out <dir>] [--timeout <min>]
                                    boot an iOS Simulator on a CI runner, run Maestro/URL, download screenshots
   ios check [--runner <name>] [--ref <branch>] [--machine <label>] [--workflow <id>] [--skip-secret-scan] [--out <dir>] [--timeout <min>] [step...]
                                    run configured ios.checks (build, lint, test) on a CI runner
@@ -130,7 +132,7 @@ interface FlagSpec {
   config?: false;
 }
 
-const phoneFlow = ["snapshot", "arg", "pr", "sink", "title", "prefix", "fail-on", "out"];
+const phoneFlow = ["snapshot", "arg", "pr", "sink", "title", "prefix", "fail-on", "logcat-filter", "out"];
 const iosJob = ["runner", "ref", "machine", "workflow", "out", "timeout"];
 const cacheNames = ["name", "bucket", "team"];
 const daemon = {
@@ -147,7 +149,7 @@ const commandFlags: Record<string, FlagSpec> = {
     ],
     booleans: ["non-interactive", "yes", "force", "write-env", "no-write-env", "run", "no-run", "no-gitignore", "json"],
   },
-  check: { booleans: ["skip-secret-scan"] },
+  check: { booleans: ["skip-secret-scan", "json"] },
   run: { values: ["artifact", "out", "timeout"], booleans: ["skip-secret-scan"] },
   probe: { values: ["require"] },
   usage: { values: ["ledger", "month", "provider"], booleans: ["all", "json"] },
@@ -168,11 +170,11 @@ const commandFlags: Record<string, FlagSpec> = {
   "phone snapshot restore": { values: ["arg"], booleans: ["prepare"] },
   "phone snapshot delete": { booleans: ["json"] },
   "phone image": { booleans: ["full"] },
-  "phone open": { booleans: ["browser"] },
+  "phone open": { values: ["app"], booleans: ["browser"] },
   "phone tap": { values: ["retries", "retry-delay-ms"] },
-  "phone logcat": { values: ["fail-on"] },
+  "phone logcat": { values: ["fail-on", "filter"] },
 
-  "ios run": { values: [...iosJob, "device", "url", "flow"], booleans: ["skip-secret-scan"] },
+  "ios run": { values: [...iosJob, "device", "url", "flow", "command"], booleans: ["skip-secret-scan"] },
   "ios check": { values: iosJob, booleans: ["skip-secret-scan"] },
   "ios exec": { values: [...iosJob, "artifact"], booleans: ["skip-secret-scan"] },
   "ios init": { values: ["runner"], booleans: ["force"] },
@@ -338,98 +340,62 @@ async function phone(config: AgenthaulConfig, ctx: Ctx, args: Parsed): Promise<n
     process.stdout.write(`${p.machine.id}\n`);
     return 0;
   }
-  if (sub === "verify") {
-    const flow = id;
-    const snapshot = one(args, "snapshot");
+  if (sub === "verify" || sub === "shard") {
     const prRaw = one(args, "pr");
     const pr = prRaw !== undefined ? parsePositiveInt(prRaw, "--pr") : undefined;
-    const sink = one(args, "sink");
-    const title = one(args, "title");
-    const prefix = one(args, "prefix");
+    const [snapshot, sink, title, prefix, logcatFilter, out, phoneId, reuseScope] =
+      ["snapshot", "sink", "title", "prefix", "logcat-filter", "out", "phone", "reuse-scope"].map((k) => one(args, k));
     const failOn = args.flags.get("fail-on");
-    const out = one(args, "out");
-    const skipPrepare = one(args, "no-prepare") === "true";
-    const keepOnFailure = one(args, "keep-on-failure") === "true";
-    const reusePhone = one(args, "reuse-phone") === "true";
-    const phoneId = one(args, "phone");
-    const reuseScope = one(args, "reuse-scope");
-    const keepPhone = one(args, "keep-phone") === "true";
-    const prepArgs = parseKeyValueArgs(args.flags.get("arg"));
-    const r = await withCliSignal((signal) =>
-      phoneVerify(config, ctx, {
-        ...(flow !== undefined ? { flow } : {}),
-        ...(snapshot !== undefined ? { snapshot } : {}),
-        ...(pr !== undefined ? { pr } : {}),
-        ...(sink !== undefined ? { sink } : {}),
-        ...(title !== undefined ? { title } : {}),
-        ...(prefix !== undefined ? { prefix } : {}),
-        ...(failOn !== undefined ? { failOn } : {}),
-        ...(out !== undefined ? { out } : {}),
-        ...(skipPrepare ? { skipPrepare: true } : {}),
-        ...(keepOnFailure ? { keepOnFailure: true } : {}),
-        ...(reusePhone ? { reusePhone: true } : {}),
-        ...(phoneId !== undefined ? { phoneId } : {}),
-        ...(reuseScope !== undefined ? { reuseScope } : {}),
-        ...(keepPhone ? { keepPhone: true } : {}),
-        ...(prepArgs !== undefined ? { args: prepArgs } : {}),
-        signal,
-      }),
-    );
-    if (r.published?.length) {
-      for (const pub of r.published) process.stdout.write(`${pub.url}\n`);
-    } else {
-      for (const s of r.shots) process.stdout.write(`${s.path}\n`);
+    const kv = parseKeyValueArgs(args.flags.get("arg"));
+    const shared = {
+      ...(id !== undefined ? { flow: id } : {}),
+      ...(snapshot !== undefined ? { snapshot } : {}),
+      ...(pr !== undefined ? { pr } : {}),
+      ...(sink !== undefined ? { sink } : {}),
+      ...(title !== undefined ? { title } : {}),
+      ...(prefix !== undefined ? { prefix } : {}),
+      ...(failOn !== undefined ? { failOn } : {}),
+      ...(logcatFilter !== undefined ? { logcatFilter } : {}),
+      ...(out !== undefined ? { out } : {}),
+      ...(one(args, "no-prepare") === "true" ? { skipPrepare: true } : {}),
+      ...(kv !== undefined ? { args: kv } : {}),
+    };
+    if (sub === "verify") {
+      const r = await withCliSignal((signal) =>
+        phoneVerify(config, ctx, {
+          ...shared,
+          ...(one(args, "keep-on-failure") === "true" ? { keepOnFailure: true } : {}),
+          ...(one(args, "reuse-phone") === "true" ? { reusePhone: true } : {}),
+          ...(phoneId !== undefined ? { phoneId } : {}),
+          ...(reuseScope !== undefined ? { reuseScope } : {}),
+          ...(one(args, "keep-phone") === "true" ? { keepPhone: true } : {}),
+          signal,
+        }),
+      );
+      for (const line of r.published?.length ? r.published.map((p) => p.url) : r.shots.map((s) => s.path)) {
+        process.stdout.write(`${line}\n`);
+      }
+      if (!r.ok && r.error) log(r.error);
+      return r.ok ? 0 : 1;
     }
-    if (!r.ok && r.error) log(r.error);
-    return r.ok ? 0 : 1;
-  }
-  if (sub === "shard") {
-    const flow = id;
     const rawFlows = args.flags.get("flows");
     const flows = rawFlows?.flatMap((entry) => entry.split(",").map((s) => s.trim()).filter(Boolean));
-    if (rawFlows !== undefined && flows?.length === 0) {
-      throw new Error("Invalid --flows: no flow names given.");
-    }
+    if (rawFlows !== undefined && flows?.length === 0) throw new Error("Invalid --flows: no flow names given.");
     const concurrencyRaw = one(args, "concurrency");
-    const concurrency = concurrencyRaw !== undefined ? parsePositiveInt(concurrencyRaw, "--concurrency") : undefined;
-    const snapshot = one(args, "snapshot");
     const legTimeoutRaw = one(args, "leg-timeout");
-    const legTimeoutMs = legTimeoutRaw !== undefined ? parsePositiveInt(legTimeoutRaw, "--leg-timeout") * 1000 : undefined;
-    const prRaw = one(args, "pr");
-    const pr = prRaw !== undefined ? parsePositiveInt(prRaw, "--pr") : undefined;
-    const sink = one(args, "sink");
-    const title = one(args, "title");
-    const prefix = one(args, "prefix");
-    const failOn = args.flags.get("fail-on");
-    const out = one(args, "out");
-    const skipPrepare = one(args, "no-prepare") === "true";
-    const prepArgs = parseKeyValueArgs(args.flags.get("arg"));
-    const asJson = one(args, "json") === "true";
     const r = await withCliSignal((signal) =>
       phoneShard(config, ctx, {
-        ...(flow !== undefined ? { flow } : {}),
+        ...shared,
         ...(flows !== undefined ? { flows } : {}),
-        ...(concurrency !== undefined ? { concurrency } : {}),
-        ...(snapshot !== undefined ? { snapshot } : {}),
-        ...(legTimeoutMs !== undefined ? { legTimeoutMs } : {}),
-        ...(pr !== undefined ? { pr } : {}),
-        ...(sink !== undefined ? { sink } : {}),
-        ...(title !== undefined ? { title } : {}),
-        ...(prefix !== undefined ? { prefix } : {}),
-        ...(failOn !== undefined ? { failOn } : {}),
-        ...(out !== undefined ? { out } : {}),
-        ...(skipPrepare ? { skipPrepare: true } : {}),
-        ...(prepArgs !== undefined ? { args: prepArgs } : {}),
+        ...(concurrencyRaw !== undefined ? { concurrency: parsePositiveInt(concurrencyRaw, "--concurrency") } : {}),
+        ...(legTimeoutRaw !== undefined ? { legTimeoutMs: parsePositiveInt(legTimeoutRaw, "--leg-timeout") * 1000 } : {}),
         signal,
       }),
     );
-    if (asJson) {
+    if (one(args, "json") === "true") {
       const jsonPayload = {
         ...r,
-        legs: r.legs.map(({ shots, ...leg }) => ({
-          ...leg,
-          shots: shots.map(({ path, caption }) => ({ path, caption })),
-        })),
+        legs: r.legs.map(({ shots, ...leg }) => ({ ...leg, shots: shots.map(({ path, caption }) => ({ path, caption })) })),
       };
       process.stdout.write(`${JSON.stringify(jsonPayload, null, 2)}\n`);
     } else {
@@ -582,8 +548,11 @@ async function phone(config: AgenthaulConfig, ctx: Ctx, args: Parsed): Promise<n
         await p.machine.destroy();
         removePooledPhone(p.machine.id);
         return 0;
+      case "install":
+        await p.install(need(more[0], "apk path"));
+        return 0;
       case "open":
-        await p.open(need(more[0], "url"), one(args, "browser") === "true" ? "" : undefined);
+        await p.open(need(more[0], "url or package"), one(args, "browser") === "true" ? "" : one(args, "app"));
         return 0;
       case "ui":
         process.stdout.write(`${await p.ui()}\n`);
@@ -613,7 +582,7 @@ async function phone(config: AgenthaulConfig, ctx: Ctx, args: Parsed): Promise<n
         return r.code ?? 1;
       }
       case "logcat": {
-        const r = await p.readLogs(args.flags.get("fail-on") ?? []);
+        const r = await p.readLogs(args.flags.get("fail-on") ?? [], one(args, "filter"));
         process.stdout.write(r.text);
         if (r.hits.length) {
           log(`Found ${r.hits.length} line(s) matching --fail-on.`);
@@ -654,6 +623,7 @@ async function ios(config: AgenthaulConfig, ctx: Ctx, args: Parsed): Promise<num
     case "run": {
       const device = one(args, "device");
       const url = one(args, "url");
+      const command = one(args, "command");
       const flow = one(args, "flow");
       const r = await iosRun(iosConfig, ctx, {
         ...(runner !== undefined ? { runner } : {}),
@@ -662,6 +632,7 @@ async function ios(config: AgenthaulConfig, ctx: Ctx, args: Parsed): Promise<num
         ...(machine !== undefined ? { machine } : {}),
         ...(workflow !== undefined ? { workflow } : {}),
         ...(url !== undefined ? { url } : {}),
+        ...(command !== undefined ? { command } : {}),
         ...(flow !== undefined ? { flow } : {}),
         ...(out !== undefined ? { out } : {}),
         ...(timeoutMinutes !== undefined ? { timeoutMinutes } : {}),
@@ -1225,6 +1196,11 @@ export async function main(argv: readonly string[]): Promise<number> {
   const sub: Parsed = { ...args, positional };
   const configuredLedger = resolveConfiguredLedger(config, root);
 
+  const sharedEnv =
+    config.env !== undefined || config.forwardEnv !== undefined
+      ? { ...(config.env !== undefined ? { env: config.env } : {}), ...(config.forwardEnv !== undefined ? { forwardEnv: config.forwardEnv } : {}) }
+      : undefined;
+
   return withUsagePolicy({
     ...(!process.env.AGENTHAUL_RUN_SCOPE && config.usage),
     ...(configuredLedger ? { ledgerPath: configuredLedger } : {}),
@@ -1235,23 +1211,22 @@ export async function main(argv: readonly string[]): Promise<number> {
     case "check": {
       await autoReapIfNeeded(config, root, configuredLedger);
       const sync = effectiveSync(config, sub);
+      const asJson = one(sub, "json") === "true";
       const r = await withCliSignal((signal) =>
         runCheck(need(config.check, "check config"), ctx, positional, {
           ...(sync !== undefined ? { sync } : {}),
           ...(config.cache !== undefined ? { cache: config.cache } : {}),
+          ...(sharedEnv !== undefined ? { sharedEnv } : {}),
+          ...(asJson ? { onOutput: () => {} } : {}),
           signal,
         }),
       );
+      if (asJson) process.stdout.write(`${JSON.stringify(r, null, 2)}\n`);
       return r.ok ? 0 : 1;
     }
     case "run": {
       await autoReapIfNeeded(config, root, configuredLedger);
       const spec = config.run?.machine ?? need(config.check, "run or check config").machine;
-      const env: Record<string, string> = {};
-      for (const name of config.run?.forwardEnv ?? []) {
-        const v = ctx.env(name);
-        if (v !== undefined) env[name] = v;
-      }
       const timeoutRaw = one(args, "timeout");
       const out = one(args, "out");
       const artifacts = args.flags.get("artifact");
@@ -1262,7 +1237,9 @@ export async function main(argv: readonly string[]): Promise<number> {
           ...(artifacts !== undefined ? { artifacts } : {}),
           ...(out !== undefined ? { out } : {}),
           timeoutMinutes: timeoutRaw !== undefined ? parsePositiveInt(timeoutRaw, "--timeout") : (config.run?.timeoutMinutes ?? 30),
-          env,
+          ...(config.run?.env !== undefined ? { env: config.run.env } : {}),
+          ...(config.run?.forwardEnv !== undefined ? { forwardEnv: config.run.forwardEnv } : {}),
+          ...(sharedEnv !== undefined ? { sharedEnv } : {}),
           ...(sync !== undefined ? { sync } : {}),
           ...(config.cache !== undefined ? { cache: config.cache } : {}),
           signal,

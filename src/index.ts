@@ -199,7 +199,7 @@ export {
 } from "./core/secrets.js";
 export type { SecretFinding, SecretScanOptions, SecretScanConfig } from "./core/secrets.js";
 export { uploadTree } from "./core/workspace.js";
-export { localEnv, fromEnv } from "./core/env.js";
+export { localEnv, fromEnv, expandHome, resolveJobEnv, type EnvConfig, type EnvSource } from "./core/env.js";
 export { quote } from "./core/shell.js";
 export { normalizeCacheUrl, resolveCacheConfig, resolveCacheEnv, probeCache, scaffoldCloudflareCache } from "./core/cache.js";
 export type {
@@ -226,7 +226,7 @@ export type {
   WranglerRunner,
 } from "./core/cache-deploy.js";
 
-export { runCheck, type CheckResult } from "./presets/check.js";
+export { runCheck, type CheckResult, type CheckStepResult } from "./presets/check.js";
 export { runRemote, type RunOptions } from "./presets/run.js";
 export { iosRun, iosCheck, iosExec, iosInit, pickRunner, type IosRunOptions, type IosExecOptions, type IosBatchResult } from "./presets/ios.js";
 export {

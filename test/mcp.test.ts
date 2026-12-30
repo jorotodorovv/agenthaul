@@ -2594,3 +2594,67 @@ test("a detached stdio check holds its slot against run until cancellation", asy
     await client.close();
   }
 });
+
+test("agenthaul_check returns per-step log paths and failure tails", async () => {
+  const root = gitRepo({ "README.md": "hello" });
+  const provider = localProvider(tempDir());
+  const { responses } = await runStdioSession(
+    { check: { machine: { provider, persistent: { name: "local" }, queue: false }, steps: { pass: "echo ok", fail: "echo boom-1 && exit 3" } } },
+    root,
+    [JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "agenthaul_check", arguments: {} } })],
+  );
+  const res = responseById(responses, 1).result as McpToolResult & { content: [{ text: string }] };
+  const payload = JSON.parse(res.content[0].text) as { ok: boolean; logsDir: string; steps: Array<{ name: string; ok: boolean; log?: string; tail?: string[] }> };
+  expect(payload.ok).toBe(false);
+  expect(payload.steps[0]).toMatchObject({ name: "pass", ok: true });
+  expect(payload.steps[0]?.log).toContain("pass.log");
+  expect(payload.steps[1]).toMatchObject({ name: "fail", ok: false, tail: ["boom-1"] });
+});
+
+test("agenthaul_phone_act blocks install paths outside workspace and returns adb outputs", async () => {
+  const root = tempDir();
+  const fake = fakePhoneProvider({
+    uiXml: '<hierarchy><node text="Ready" bounds="[0,0][100,100]" /></hierarchy>',
+    onExec: (_id, script) => {
+      if (script.includes("adb shell getprop ro.build.version.release")) return { code: 0, stdout: "15\n", stderr: "", timedOut: false };
+      return undefined;
+    },
+  });
+  const client = startStdioClient({ phone: { machine: { provider: fake.provider, from: "snap", lifetimeMinutes: 15 } } }, root);
+  try {
+    client.send({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "agenthaul_phone_session", arguments: { action: "up" } } });
+    const up = JSON.parse(((await client.waitResponse(1)).result as McpToolResult & { content: [{ text: string }] }).content[0].text) as { id: string };
+
+    client.send({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: { name: "agenthaul_phone_act", arguments: { id: up.id, steps: [{ action: "install", path: "/etc/passwd" }] } },
+    });
+    const blocked = (await client.waitResponse(2)).result as McpToolResult;
+    expect(blocked.isError).toBe(true);
+    expect(JSON.stringify(blocked)).toContain("outside workspace");
+
+    client.send({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: {
+        name: "agenthaul_phone_act",
+        arguments: {
+          id: up.id,
+          steps: [{ action: "adb", args: ["shell", "getprop", "ro.build.version.release"] }],
+          logcatFilter: "",
+          logcatFailOn: ["FATAL"],
+        },
+      },
+    });
+    const actRes = (await client.waitResponse(3)).result as McpToolResult & { content: [{ text: string }] };
+    expect(actRes.isError).toBeUndefined();
+    const actJson = JSON.parse(actRes.content[0].text) as { ok: boolean; outputs?: string[] };
+    expect(actJson.ok).toBe(true);
+    expect(actJson.outputs).toEqual(["15\n"]);
+  } finally {
+    await client.close();
+  }
+});

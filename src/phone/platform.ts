@@ -11,6 +11,7 @@ export interface MobileDevice {
   healthCheck(): Promise<PhoneHealthResult>;
   resetState(): Promise<void>;
   installConfiguredApp(): Promise<void>;
+  install?(apkPath: string): Promise<void>;
   open(url: string, appId?: string): Promise<void>;
   ui(): Promise<string>;
   tap(label: string, nth?: number, options?: { retries?: number; delayMs?: number }): Promise<{ x: number; y: number; label: string }>;
@@ -18,7 +19,7 @@ export interface MobileDevice {
   shot(file: string): Promise<string>;
   act(steps: readonly PhoneActStep[], options?: PhoneActOptions): Promise<PhoneActResult>;
   maestro(target?: string, artifacts?: string): Promise<{ code: number | null; files: string[] }>;
-  readLogs(failOn?: readonly string[]): Promise<{ text: string; hits: string[] }>;
+  readLogs(failOn?: readonly string[], filter?: string): Promise<{ text: string; hits: string[] }>;
 }
 
 /** Platform-specific image, compatibility and preparation hooks for the shared VM lifecycle. */

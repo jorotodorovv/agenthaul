@@ -1,48 +1,34 @@
 import type { Machine } from "./host.js";
 import { z } from "zod";
 
-export const PhoneActStepSchema = z.discriminatedUnion("action", [
-  z.object({
-    action: z.literal("open"),
-    url: z.string().min(1),
-    browser: z.boolean().optional(),
-  }),
-  z.object({
-    action: z.literal("tap"),
-    label: z.string().min(1),
-    nth: z.number().int().positive().optional(),
-    retries: z.number().int().positive().optional(),
-    delayMs: z.number().int().positive().optional(),
-  }),
-  z.object({
-    action: z.literal("type"),
-    text: z.string(),
-  }),
-  z.object({
-    action: z.literal("typeEnv"),
-    name: z.string().min(1).describe("Exact variable name listed in phone.typeEnvAllowlist."),
-  }),
-  z.object({
-    action: z.literal("wait"),
-    ms: z.number().int().min(0).max(300_000),
-  }),
-  z.object({
-    action: z.literal("adb"),
-    args: z.array(z.string()).min(1),
-    timeoutMs: z.number().int().positive().optional(),
-  }),
-  z.object({
-    action: z.literal("ui"),
-  }),
-  z.object({
-    action: z.literal("shot"),
-    path: z.string().min(1).optional(),
-    caption: z.string().optional(),
-  }),
-]);
+export const PhoneActStepSchema = z
+  .discriminatedUnion("action", [
+    z.object({ action: z.literal("install"), path: z.string().min(1).describe("Local path to an APK file (relative to repo root or absolute).") }),
+    z.object({
+      action: z.literal("open"),
+      url: z.string().min(1).optional().describe("URL (deep link, https://, exp://), package name, or package/activity component."),
+      app: z.string().min(1).optional().describe("Android package name to launch or open the URL in."),
+      browser: z.boolean().optional(),
+    }),
+    z.object({
+      action: z.literal("tap"),
+      label: z.string().min(1),
+      nth: z.number().int().positive().optional(),
+      retries: z.number().int().positive().optional(),
+      delayMs: z.number().int().positive().optional(),
+    }),
+    z.object({ action: z.literal("type"), text: z.string() }),
+    z.object({ action: z.literal("typeEnv"), name: z.string().min(1).describe("Exact variable name listed in phone.typeEnvAllowlist.") }),
+    z.object({ action: z.literal("wait"), ms: z.number().int().min(0).max(300_000) }),
+    z.object({ action: z.literal("adb"), args: z.array(z.string()).min(1), timeoutMs: z.number().int().positive().optional() }),
+    z.object({ action: z.literal("ui") }),
+    z.object({ action: z.literal("shot"), path: z.string().min(1).optional(), caption: z.string().optional() }),
+  ])
+  .refine((step) => step.action !== "open" || Boolean(step.url || step.app), { message: 'open step requires "url" or "app".' });
 
 export type PhoneActStep =
-  | { action: "open"; url: string; browser?: boolean | undefined }
+  | { action: "install"; path: string }
+  | { action: "open"; url?: string | undefined; app?: string | undefined; browser?: boolean | undefined }
   | { action: "tap"; label: string; nth?: number | undefined; retries?: number | undefined; delayMs?: number | undefined }
   | { action: "type"; text: string }
   | { action: "typeEnv"; name: string }
@@ -66,6 +52,7 @@ export interface PhoneActResult {
   ok: boolean;
   completed: number;
   ui?: string;
+  outputs?: string[];
   shots: PhoneShot[];
   error?: string;
 }

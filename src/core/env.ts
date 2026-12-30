@@ -60,6 +60,39 @@ export function localEnv(name: string, root: string, env: NodeJS.ProcessEnv = pr
   return undefined;
 }
 
+export type EnvConfig =
+  | Record<string, string>
+  | ((ctx: { root: string; env(name: string): string | undefined }) => Record<string, string> | undefined);
+
+export interface EnvSource {
+  env?: EnvConfig;
+  forwardEnv?: readonly string[];
+}
+
+/** `~/x` → `<home>/x`, for paths in env values. */
+export function expandHome(env: Record<string, string>, home: string): Record<string, string> {
+  return Object.fromEntries(Object.entries(env).map(([k, v]) => [k, v.startsWith("~/") ? `${home}/${v.slice(2)}` : v]));
+}
+
+/** Resolve ordered env/forwardEnv layers into one map (expanding `~/` only on non-forwarded env entries). */
+export function resolveJobEnv(
+  ctx: { root: string; env(name: string): string | undefined },
+  sources: readonly (EnvSource | undefined)[],
+  options: { base?: Record<string, string>; home?: string } = {},
+): Record<string, string> {
+  const out: Record<string, string> = { ...options.base };
+  for (const src of sources) {
+    if (!src) continue;
+    const resolved = typeof src.env === "function" ? src.env(ctx) : src.env;
+    if (resolved) Object.assign(out, options.home ? expandHome(resolved, options.home) : resolved);
+    for (const name of src.forwardEnv ?? []) {
+      const value = ctx.env(name);
+      if (value !== undefined) out[name] = value;
+    }
+  }
+  return out;
+}
+
 /**
  * For config files: read a variable from the environment or the current checkout's .env.local
  * (falling back to the main checkout's), e.g. `freestyle({ apiKey: fromEnv("FREESTYLE_API_KEY") })`.

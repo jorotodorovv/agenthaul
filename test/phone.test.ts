@@ -370,3 +370,89 @@ describe("Phone.boot and Quick Boot", () => {
     expect(secondTapIdx).toBeLessThan(jobStartIdx);
   });
 });
+
+describe("Phone generic primitives (install, open, logcat, act outputs)", () => {
+  test("install uploads APK, runs adb install -r, cleans up, and fails on adb Failure output", async () => {
+    const root = tempDir();
+    const apk = join(root, "app.apk");
+    writeFileSync(apk, "fake-apk-bytes");
+    const fake = fakePhoneProvider({
+      onExec: (_id, script) => {
+        if (script.includes("adb install -r")) return { code: 0, stdout: "Performing Streamed Install\nSuccess\n", stderr: "", timedOut: false };
+        return undefined;
+      },
+    });
+    const phone = new Phone(new Machine(fake.provider, "phone-vm-1", true), { machine: { provider: fake.provider, from: "snap", lifetimeMinutes: 15 } }, makeCtx(root));
+    await phone.install(apk);
+    expect(fake.scripts.some((s) => s.includes("adb install -r /tmp/agenthaul-install.apk"))).toBe(true);
+    expect(fake.scripts.some((s) => s.includes("rm -f /tmp/agenthaul-install.apk"))).toBe(true);
+
+    const failFake = fakePhoneProvider({
+      onExec: (_id, script) => {
+        if (script.includes("adb install -r")) return { code: 0, stdout: "Failure [INSTALL_FAILED_INVALID_APK]\n", stderr: "", timedOut: false };
+        return undefined;
+      },
+    });
+    const failPhone = new Phone(new Machine(failFake.provider, "phone-vm-2", true), { machine: { provider: failFake.provider, from: "snap", lifetimeMinutes: 15 } }, makeCtx(root));
+    await expect(failPhone.install(apk)).rejects.toThrow(/INSTALL_FAILED_INVALID_APK/);
+    expect(failFake.scripts.some((s) => s.includes("rm -f /tmp/agenthaul-install.apk"))).toBe(true);
+  });
+
+  test("open launches packages/components directly and avoids Expo Go for generic URLs", async () => {
+    const root = tempDir();
+    const home = tempDir();
+    const machine = new Machine(localProvider(home), "local", false);
+    const phone = new Phone(machine, { machine: { provider: localProvider(home), from: "x", lifetimeMinutes: 10 } }, makeCtx(root));
+    const calls: (readonly string[])[] = [];
+    phone.adbRun = async (args) => {
+      calls.push(args);
+      return { ok: true, code: 0, stdout: "ok\n", stderr: "", output: "ok\n" };
+    };
+
+    await phone.open("com.example.app");
+    await phone.open("com.example.app/.MainActivity");
+    await phone.open("https://example.com/item");
+    await phone.open("exp://u.expo.dev/test");
+    await phone.open("myapp://screen", "com.custom.pkg");
+
+    expect(calls).toEqual([
+      ["shell", "am", "force-stop", "com.example.app"],
+      ["shell", "monkey", "-p", "com.example.app", "-c", "android.intent.category.LAUNCHER", "1"],
+      ["shell", "am", "force-stop", "com.example.app"],
+      ["shell", "am", "start", "-n", "com.example.app/.MainActivity"],
+      ["shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", "https://example.com/item"],
+      ["shell", "am", "force-stop", "host.exp.exponent"],
+      ["shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", "exp://u.expo.dev/test", "host.exp.exponent"],
+      ["shell", "am", "force-stop", "com.custom.pkg"],
+      ["shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", "myapp://screen", "com.custom.pkg"],
+    ]);
+  });
+
+  test("logcat respects config logcatFilter, per-call filter, and empty unfiltered mode; act returns adb outputs", async () => {
+    const root = tempDir();
+    const home = tempDir();
+    const machine = new Machine(localProvider(home), "local", false);
+    const phone = new Phone(
+      machine,
+      { machine: { provider: localProvider(home), from: "x", lifetimeMinutes: 10 }, logcatFilter: "Flutter:V" },
+      makeCtx(root),
+    );
+    const calls: (readonly string[])[] = [];
+    phone.adbRun = async (args) => {
+      calls.push(args);
+      if (args[0] === "logcat") return { ok: true, code: 0, stdout: "E/Flutter: clean\n", stderr: "", output: "E/Flutter: clean\n" };
+      if (args[0] === "shell" && args[1] === "pm") return { ok: true, code: 0, stdout: "package:com.example.app\n", stderr: "", output: "package:com.example.app\n" };
+      return { ok: true, code: 0, stdout: "<hierarchy></hierarchy>", stderr: "", output: "<hierarchy></hierarchy>" };
+    };
+
+    await phone.logcat([]);
+    await phone.logcat([], "CustomTag:E");
+    await phone.logcat([], "");
+    expect(calls[0]).toEqual(["logcat", "-d", "-s", "Flutter:V"]);
+    expect(calls[1]).toEqual(["logcat", "-d", "-s", "CustomTag:E"]);
+    expect(calls[2]).toEqual(["logcat", "-d"]);
+
+    const actResult = await phone.act([{ action: "open", app: "com.example.app" }, { action: "adb", args: ["shell", "pm", "list", "packages"] }]);
+    expect(actResult.outputs).toEqual(["package:com.example.app\n"]);
+  });
+});

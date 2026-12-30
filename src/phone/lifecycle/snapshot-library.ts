@@ -328,7 +328,7 @@ export async function createNamedSnapshot(
   const retention = Math.max(1, options.retention ?? config.snapshots?.maxVersions ?? DEFAULT_SNAPSHOT_RETENTION);
   const shouldValidate = options.validate ?? config.snapshots?.validate ?? true;
   const expo = normalizeExpoSdk(config.expoGo?.sdk(ctx));
-  const appPackage = options.appPackage ?? config.maestro?.appId ?? "host.exp.exponent";
+  const appPackage = options.appPackage ?? config.maestro?.appId ?? (config.expoGo ? "host.exp.exponent" : undefined);
 
   const attachedHere = typeof phoneOrId === "string";
   const phone = attachedHere

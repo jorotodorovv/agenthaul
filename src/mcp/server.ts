@@ -342,9 +342,13 @@ export class McpServer extends SdkServer {
   #registerTools(config: AgenthaulConfig, ctx: Ctx): void {
     const fields = toolFields(Math.round(this.#syncWaitMs / 1000));
     const { text, strings, publishFields, waitSeconds, asyncFields } = fields;
+    const sharedEnv =
+      config.env !== undefined || config.forwardEnv !== undefined
+        ? { ...(config.env !== undefined ? { env: config.env } : {}), ...(config.forwardEnv !== undefined ? { forwardEnv: config.forwardEnv } : {}) }
+        : undefined;
     const syncOptions = (skipSecretScan?: boolean) => {
       const sync = skipSecretScan ? { ...config.sync, secretScan: false } : config.sync;
-      return { ...(sync && { sync }), ...(config.cache && { cache: config.cache }) };
+      return { ...(sync && { sync }), ...(config.cache && { cache: config.cache }), ...(sharedEnv && { sharedEnv }) };
     };
 
     const ws = config.workspace;
@@ -425,17 +429,13 @@ export class McpServer extends SdkServer {
         runSchema,
         async (args, { progress, ...job }) => {
           progress.emit("Starting remote command...");
-          const env: Record<string, string> = {};
-          for (const name of config.run?.forwardEnv ?? []) {
-            const v = ctx.env(name);
-            if (v !== undefined) env[name] = v;
-          }
           const lines: string[] = [];
           const code = await runRemote(runMachine, ctx, {
             ...syncOptions(args.skipSecretScan),
             ...args,
             timeoutMinutes: args.timeoutMinutes ?? config.run?.timeoutMinutes ?? 30,
-            env,
+            ...(config.run?.env !== undefined ? { env: config.run.env } : {}),
+            ...(config.run?.forwardEnv !== undefined ? { forwardEnv: config.run.forwardEnv } : {}),
             ...job,
             onProgress: progress.emit,
             onLine: (line) => {
@@ -462,6 +462,7 @@ export class McpServer extends SdkServer {
         device: text.exactOptional(),
         machine: text.exactOptional(),
         url: text.exactOptional(),
+        command: text.exactOptional(),
         flow: z.string().exactOptional(),
         out: text.exactOptional(),
         timeoutMinutes: z.number().positive().exactOptional(),

@@ -1,8 +1,9 @@
 import { mkdirSync } from "node:fs";
 import { resolve } from "node:path";
 import type { Ctx } from "../config.js";
-import { raceAbort, raceResource, throwIfAborted } from "../core/abort.js";
+import { raceResource, raceSettled, throwIfAborted } from "../core/abort.js";
 import { resolveCacheEnv, type TurboCacheConfig } from "../core/cache.js";
+import { resolveJobEnv, type EnvConfig, type EnvSource } from "../core/env.js";
 import { acquire, destroyEphemeral, isPersistent, type Machine } from "../core/machine.js";
 import { normalizeMachineSpecs, type MachineSpecInput } from "../core/routing.js";
 import { takeLease } from "../core/lease.js";
@@ -20,7 +21,9 @@ export interface RunOptions {
   artifacts?: string[];
   /** Local directory for artifacts. Default `./agenthaul-artifacts`. */
   out?: string;
-  env?: Record<string, string>;
+  env?: EnvConfig;
+  forwardEnv?: readonly string[];
+  sharedEnv?: EnvSource;
   timeoutMinutes?: number;
   sync?: SyncOptions;
   cache?: TurboCacheConfig;
@@ -59,21 +62,8 @@ export async function runRemote(spec: MachineSpecInput, ctx: Ctx, options: RunOp
   let remoteWorkUnclean = false;
   let destroyError: Error | undefined;
   let exitCode = 1;
-  const runSettled = async <T>(promise: Promise<T>, activeSignal: AbortSignal | undefined): Promise<T> => {
-    try {
-      return await raceAbort(promise, activeSignal);
-    } catch (error) {
-      if (activeSignal?.aborted) {
-        let settled = false;
-        await raceAbort(
-          promise.then(() => { settled = true; }, () => { settled = true; }),
-          AbortSignal.timeout(5_000),
-        ).catch(() => undefined);
-        if (!settled) remoteWorkUnclean = true;
-      }
-      throw error;
-    }
-  };
+  const runSettled = <T>(promise: Promise<T>, activeSignal: AbortSignal | undefined) =>
+    raceSettled(promise, activeSignal, () => { remoteWorkUnclean = true; });
   try {
     const selectedSpec = machine.spec ?? normalizeMachineSpecs(spec)[0];
     if (selectedSpec && isPersistent(selectedSpec) && selectedSpec.queue !== false) {
@@ -93,7 +83,8 @@ export async function runRemote(spec: MachineSpecInput, ctx: Ctx, options: RunOp
     log(readyMsg);
     onProgress?.(readyMsg);
     const onLine = options.onLine ?? ((line: string) => process.stdout.write(`${line}\n`));
-    const r = await machine.job(`${exportsFor({ CI: "1", ...cacheEnv, ...options.env })} cd ${quote(ws.dir)} && { ${options.command}\n}`, {
+    const env = resolveJobEnv(ctx, [options.sharedEnv, options], { base: { CI: "1", ...cacheEnv }, home: ws.home });
+    const r = await machine.job(`${exportsFor(env)} cd ${quote(ws.dir)} && { ${options.command}\n}`, {
       name: "run",
       timeoutMs: timeoutMinutes * 60_000,
       onLine,

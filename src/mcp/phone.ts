@@ -1,18 +1,19 @@
-import { mkdirSync, mkdtempSync, readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { z } from "zod";
 import type { AgenthaulConfig, Ctx } from "../config.js";
 import { raceAbort, raceResource } from "../core/abort.js";
 import { errorMessage } from "../core/json.js";
 import type { Machine } from "../core/machine.js";
 import { isNotFound } from "../core/provider.js";
+import { isExcludedSecretPath } from "../core/sync.js";
 import { observer } from "../core/telemetry.js";
 import {
   DEFAULT_SHARD_CONCURRENCY, MAX_SHARD_CONCURRENCY,
   discoverMaestroFlows, normalizeConcurrency,
   assertPhoneOwnership,
-  type Phone, PhoneActStepSchema, phoneAt, phoneShard, phoneUp, type PhoneShot, phoneVerify,
+  type Phone, type PhoneActStep, PhoneActStepSchema, phoneAt, phoneShard, phoneUp, type PhoneShot, phoneVerify,
   createNamedSnapshot, deleteNamedSnapshot, formatSnapshotSize, listNamedSnapshots, restoreNamedSnapshot,
   claimExplicitPhone, listPooledPhones, projectIsolationKey, releasePooledPhone,
   removePooledPhone, wasPooledPhoneDeleted,
@@ -24,6 +25,23 @@ const PHONE_LIMIT_ERROR =
   "Phone limit reached. List open phones with agenthaul_phone_session (action: list), reuse one or wait.";
 
 class PhoneLimitReachedError extends Error {}
+
+function validateInstallSteps(root: string, steps: readonly PhoneActStep[] | undefined, allow?: readonly string[]): void {
+  if (!steps?.length) return;
+  const canonicalRoot = realpathSync(root);
+  for (const step of steps) {
+    if (step.action !== "install") continue;
+    const target = resolve(root, step.path);
+    const real = realpathSync(target);
+    const rel = relative(canonicalRoot, real);
+    if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+      throw new Error(`Refusing to install APK outside workspace: ${step.path}`);
+    }
+    if (isExcludedSecretPath(target, allow) || isExcludedSecretPath(real, allow)) {
+      throw new Error(`Refusing to install excluded secret file: ${step.path}`);
+    }
+  }
+}
 
 function phoneResult(
   summary: { ok: boolean; [key: string]: unknown },
@@ -173,12 +191,14 @@ export class PhoneTools {
       id: text,
       includeImages: z.boolean().optional(),
       logcatFailOn: strings.exactOptional(),
+      logcatFilter: z.string().exactOptional().describe("Override `adb logcat -s` filter spec (empty string for all logs)."),
     });
     const phoneVerifySchema = z.object({
       flow: text.exactOptional(),
       steps: z.array(PhoneActStepSchema).exactOptional(),
       ...publishFields,
       failOn: strings.exactOptional(),
+      logcatFilter: z.string().exactOptional().describe("Override `adb logcat -s` filter spec (empty string for all logs)."),
       out: text.exactOptional(),
       keepOnFailure: z.boolean().exactOptional(),
       reusePhone: z
@@ -216,6 +236,7 @@ export class PhoneTools {
       "Atomically boot a cloud Android phone (or opt in to reuse a healthy running phone via `reusePhone`/`phoneId` with state reset), run prepare/act/Maestro/logcat checks, optionally publish screenshots, and clean up. Disposable VMs are the default. Prefer `async: true` on slower providers, image rebuilds, or multi-flow suites.",
       phoneVerifySchema,
       async (args, { progress, ...job }) => {
+        validateInstallSteps(ctx.root, args.steps, config.sync?.allow);
         const runVerify = async (keep?: (id: string) => void, allowDynamicSlot = false) => {
           const seenMachines = new Map<string, Machine>();
           let dynamicSlot: { keep: (id: string) => void; release: () => void } | undefined;
@@ -257,7 +278,7 @@ export class PhoneTools {
             return phoneResult(
               {
                 ...summary,
-                act: act && { ok: act.ok, completed: act.completed, ui: act.ui, error: act.error },
+                act: act && { ok: act.ok, completed: act.completed, ui: act.ui, outputs: act.outputs, error: act.error },
               },
               shots,
               args.includeImages,
@@ -523,8 +544,8 @@ export class PhoneTools {
     ) => usePhone(args.id, signal, async phone => {
       const { shots, ...result } = await run(phone);
       if (!args.logcatFailOn?.length) return phoneResult(result, shots, args.includeImages, field);
-      progress.emit("Checking React Native logcat...");
-      const logcat = await raceAbort(phone.readLogs(args.logcatFailOn), signal);
+      progress.emit("Checking logcat...");
+      const logcat = await raceAbort(phone.readLogs(args.logcatFailOn, args.logcatFilter), signal);
       const hits = logcat.hits.length;
       const errors = [result.error, hits ? `Found ${hits} logcat line(s) matching logcatFailOn.` : undefined];
       return phoneResult({
@@ -537,6 +558,7 @@ export class PhoneTools {
       "Run a batch of UI/adb/screenshot steps on an open cloud Android phone, returning the latest UI tree and inline PNG screenshots.",
       interactiveSchema.extend({ steps: z.array(PhoneActStepSchema).min(1) }),
       async (args, call) => runInteractive(args, call, "shots", async phone => {
+        validateInstallSteps(ctx.root, args.steps, config.sync?.allow);
         call.progress.emit(`Running ${args.steps.length} step(s) on phone ${args.id}...`);
         const shotSteps = args.steps.filter((step) => step.action === "shot");
         const res = await phone.act(args.steps);
@@ -594,6 +616,7 @@ export class PhoneTools {
       title: text.exactOptional(),
       prefix: text.exactOptional(),
       failOn: z.array(text).exactOptional(),
+      logcatFilter: z.string().exactOptional().describe("Override `adb logcat -s` filter spec (empty string for all logs)."),
       out: text.exactOptional(),
       includeImages: z.boolean().optional(),
       ...prepareFields,

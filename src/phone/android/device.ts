@@ -204,8 +204,20 @@ sudo -n rm -f "$avd_dir"/*.lock >/dev/null 2>&1 || rm -f "$avd_dir"/*.lock >/dev
     return this.ensureExpoGo();
   }
 
-  readLogs(failOn?: readonly string[]) {
-    return this.logcat(failOn);
+  /** Upload and install a local APK onto the phone (`adb install -r`). */
+  async install(apkPath: string): Promise<void> {
+    const local = resolve(this.ctx.root, apkPath);
+    await this.machine.write("/tmp/agenthaul-install.apk", readFileSync(local));
+    try {
+      const r = await this.adbRun(["install", "-r", "/tmp/agenthaul-install.apk"], 300_000);
+      if (!r.ok || /Failure\s*\[/.test(r.output)) throw new Error(`Could not install ${apkPath}: ${r.output.trim()}`);
+    } finally {
+      await this.machine.sh("rm -f /tmp/agenthaul-install.apk").catch(() => {});
+    }
+  }
+
+  readLogs(failOn?: readonly string[], filter?: string) {
+    return this.logcat(failOn, filter);
   }
 
   /** Verify a running phone is healthy (emulator alive, ADB + Android + pm + network ready, and Expo Go valid when configured). */
@@ -223,14 +235,25 @@ sudo -n rm -f "$avd_dir"/*.lock >/dev/null 2>&1 || rm -f "$avd_dir"/*.lock >/dev
     return resetState(this, options);
   }
 
-  /** Open a URL (exp://, https://, deep link) in Expo Go, or in the default handler when `pkg` is empty. */
-  async open(url: string, pkg: string = EXPO_GO): Promise<void> {
-    if (pkg) await this.adbRun(["shell", "am", "force-stop", pkg]);
+  /** Open a URL (deep link, https://, exp://) or launch an Android package / package/activity component. */
+  async open(target: string, pkg?: string): Promise<void> {
+    if (!target.includes("://")) {
+      const appPkg = target.split("/")[0] ?? target;
+      await this.adbRun(["shell", "am", "force-stop", appPkg]);
+      const args = target.includes("/")
+        ? ["shell", "am", "start", "-n", target]
+        : ["shell", "monkey", "-p", target, "-c", "android.intent.category.LAUNCHER", "1"];
+      const r = await this.adbRun(args);
+      if (!r.ok || /Error|No activities found/.test(r.output)) throw new Error(`Could not open ${target}: ${r.output.trim()}`);
+      return;
+    }
+    const app = pkg ?? (this.config.expoGo || target.startsWith("exp://") ? EXPO_GO : (this.config.maestro?.appId ?? ""));
+    if (app) await this.adbRun(["shell", "am", "force-stop", app]);
     // adb joins shell arguments into one command line on the phone, so quote the URL for that shell too.
-    const args = ["shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", quote(url)];
-    if (pkg) args.push(pkg);
+    const args = ["shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", quote(target)];
+    if (app) args.push(app);
     const r = await this.adbRun(args);
-    if (!r.ok || /Error/.test(r.output)) throw new Error(`Could not open ${url.split("?")[0]}: ${r.output.trim()}`);
+    if (!r.ok || /Error/.test(r.output)) throw new Error(`Could not open ${target.split("?")[0]}: ${r.output.trim()}`);
   }
 
   async nodes(): Promise<UiNode[]> {
@@ -302,9 +325,11 @@ sudo -n rm -f "$avd_dir"/*.lock >/dev/null 2>&1 || rm -f "$avd_dir"/*.lock >/dev
     return out;
   }
 
-  /** The React Native log, and the lines that match any of `failOn`. */
-  async logcat(failOn: readonly string[] = []): Promise<{ text: string; hits: string[] }> {
-    const r = await this.adbRun(["logcat", "-d", "-s", "ReactNativeJS:V"]);
+  /** Read Android logcat (filtered by `filter`, `phone.logcatFilter`, or `ReactNativeJS:V`; pass `""` for all logs) and lines matching `failOn`. */
+  async logcat(failOn: readonly string[] = [], filter?: string): Promise<{ text: string; hits: string[] }> {
+    const spec = (filter ?? this.config.logcatFilter ?? "ReactNativeJS:V").trim();
+    const args = spec ? ["logcat", "-d", "-s", ...spec.split(/\s+/)] : ["logcat", "-d"];
+    const r = await this.adbRun(args);
     const hits = r.stdout.split("\n").filter((line) => failOn.some((p) => line.includes(p)));
     return { text: r.stdout, hits };
   }
@@ -316,6 +341,7 @@ sudo -n rm -f "$avd_dir"/*.lock >/dev/null 2>&1 || rm -f "$avd_dir"/*.lock >/dev
   async act(steps: readonly PhoneActStep[], options: PhoneActOptions = {}): Promise<PhoneActResult> {
     let completed = 0;
     let ui: string | undefined;
+    const outputs: string[] = [];
     const shots: PhoneShot[] = [];
     let shotCount = 0;
     let tempShotDir: string | undefined;
@@ -325,9 +351,15 @@ sudo -n rm -f "$avd_dir"/*.lock >/dev/null 2>&1 || rm -f "$avd_dir"/*.lock >/dev
       if (!step) continue;
       try {
         switch (step.action) {
-          case "open":
-            await this.open(step.url, step.browser ? "" : undefined);
+          case "install":
+            await this.install(step.path);
             break;
+          case "open": {
+            const target = step.url ?? step.app;
+            if (!target) throw new Error('open step requires "url" or "app".');
+            await this.open(target, step.browser ? "" : step.url ? step.app : undefined);
+            break;
+          }
           case "tap":
             await this.tap(step.label, step.nth ?? 1, {
               ...(step.retries !== undefined ? { retries: step.retries } : {}),
@@ -348,6 +380,7 @@ sudo -n rm -f "$avd_dir"/*.lock >/dev/null 2>&1 || rm -f "$avd_dir"/*.lock >/dev
             if (!r.ok) {
               throw new Error(`adb ${step.args[0] ?? ""} failed (exit ${r.code ?? "null"}): ${r.output.trim()}`);
             }
+            if (r.stdout) outputs.push(r.stdout);
             break;
           }
           case "ui":
@@ -379,6 +412,7 @@ sudo -n rm -f "$avd_dir"/*.lock >/dev/null 2>&1 || rm -f "$avd_dir"/*.lock >/dev
           ok: false,
           completed,
           ...(ui !== undefined ? { ui } : {}),
+          ...(outputs.length ? { outputs } : {}),
           shots,
           error: `Step ${i + 1} (${step.action}) failed: ${errorMessage(error)}`,
         };
@@ -389,6 +423,7 @@ sudo -n rm -f "$avd_dir"/*.lock >/dev/null 2>&1 || rm -f "$avd_dir"/*.lock >/dev
       ok: true,
       completed,
       ...(ui !== undefined ? { ui } : {}),
+      ...(outputs.length ? { outputs } : {}),
       shots,
     };
   }
