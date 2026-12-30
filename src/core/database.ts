@@ -99,6 +99,8 @@ CREATE INDEX budget_reservations_expiry ON budget_reservations(expires_at);
 CREATE INDEX budget_reservations_provider ON budget_reservations(provider);
 PRAGMA user_version=4;`;
 
+const LATEST_USER_VERSION = 5;
+
 export class Database {
   private readonly connection: Connection;
   private readonly statements = new Map<string, ReturnType<Connection["prepare"]>>();
@@ -119,11 +121,21 @@ export class Database {
           throw new Error("The selected file is not an Agenthaul database.");
         }
         const version = this.get<{ user_version: number }>("PRAGMA user_version")?.user_version;
-        if (version === undefined || version < 0 || version > 4) throw new Error("Unsupported Agenthaul database version.");
+        if (version === undefined || version < 0 || version > LATEST_USER_VERSION) throw new Error("Unsupported Agenthaul database version.");
         if (version < 1) this.connection.exec(schema);
         if (version < 2) this.connection.exec(scopeMarkers);
         if (version < 3) this.connection.exec(jobStoreSchema);
         if (version < 4) this.connection.exec(budgetSchema);
+        if (version < 5) {
+          const cols = new Set(this.all<{ name: string }>("PRAGMA table_xinfo(usage)").map((c) => c.name));
+          if (!cols.has("estimated_minutes")) {
+            this.connection.exec("ALTER TABLE usage ADD COLUMN estimated_minutes REAL GENERATED ALWAYS AS (json_extract(record,'$.estimatedMinutes'));");
+          }
+          if (!cols.has("estimated_cost_usd")) {
+            this.connection.exec("ALTER TABLE usage ADD COLUMN estimated_cost_usd REAL GENERATED ALWAYS AS (json_extract(record,'$.estimatedCostUsd'));");
+          }
+          this.connection.exec("PRAGMA user_version=5;");
+        }
       });
       if (this.get<{ journal_mode: string }>("PRAGMA journal_mode")?.journal_mode !== "wal") {
         this.connection.exec("PRAGMA journal_mode=WAL;");

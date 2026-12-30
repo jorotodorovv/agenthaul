@@ -3,22 +3,27 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
   type AgenthaulConfig,
+  type CostPreflightEstimate,
   type Ctx,
+  DEFAULT_ESTIMATED_MINUTES,
   raceAbort,
   raceResource,
   throwIfAborted,
   errorMessage,
   log,
   type Machine,
+  type MachinePreflightEstimate,
   isNotFound,
   jobSummary,
   markdownTable,
+  preflightCost,
   publishPrReport,
   upload,
   type Artifact,
   type Published,
   localSink,
   type Sink,
+  type UsageConfig,
 } from "../host.js";
 import type { PhoneConfig } from "../config.js";
 import {
@@ -76,6 +81,10 @@ export interface PhoneVerifyOptions<D extends MobileDevice = Phone> {
   args?: Record<string, string>;
   /** Sinks map used when `config` is a `PhoneConfig` instead of an `AgenthaulConfig`. */
   sinks?: Record<string, Sink>;
+  /** Usage/cost preflight policy override (defaults to `config.usage` or active scoped policy). */
+  usage?: UsageConfig;
+  /** Explicit approval when estimated cost exceeds `usage.confirmAboveUsd` (`--yes` / `--approve-cost`). */
+  approveCost?: boolean;
   /** Optional stage progress callback (used by MCP `notifications/progress`). */
   onProgress?: (message: string) => void;
   /** Abort verification early and destroy the VM (ignoring `keepOnFailure`). */
@@ -110,20 +119,22 @@ export interface PhoneVerifyResult {
   published?: Published[];
   prCommentUrl?: string;
   prArtifactUrl?: string;
+  preflight?: CostPreflightEstimate;
   error?: string;
 }
 
 function resolvePhoneAndSinks(
   config: PhoneConfig | AgenthaulConfig,
   optionsSinks?: Record<string, Sink>,
-): { phoneConfig: PhoneConfig; sinks: Record<string, Sink> | undefined } {
+  optionsUsage?: UsageConfig,
+): { phoneConfig: PhoneConfig; sinks: Record<string, Sink> | undefined; usage: UsageConfig | undefined } {
   if ("machine" in config) {
-    return { phoneConfig: config, sinks: optionsSinks };
+    return { phoneConfig: config, sinks: optionsSinks, usage: optionsUsage };
   }
   if (!config.phone) {
     throw new Error("Missing phone config (phone: {...} in agenthaul.config.ts).");
   }
-  return { phoneConfig: config.phone, sinks: optionsSinks ?? config.sinks };
+  return { phoneConfig: config.phone, sinks: optionsSinks ?? config.sinks, usage: optionsUsage ?? config.usage };
 }
 
 interface AcquiredPhone<D extends MobileDevice> {
@@ -141,6 +152,7 @@ async function acquireForVerify<D extends MobileDevice>(
   phoneConfig: PhoneConfig,
   ctx: Ctx,
   options: PhoneVerifyOptions<D>,
+  preflight?: MachinePreflightEstimate,
 ): Promise<AcquiredPhone<D>> {
   const { signal, onMachine, phoneId, reusePhone, keepPhone, reuseScope, resolveTrackedPhone } = options;
   const wantPool = Boolean(reusePhone || keepPhone);
@@ -161,6 +173,8 @@ async function acquireForVerify<D extends MobileDevice>(
       ...(options.skipPrepare !== undefined ? { skipPrepare: options.skipPrepare } : {}),
       ...(options.args !== undefined ? { args: options.args } : {}),
       ...(resolvedNamed ? { snapshot: `${resolvedNamed.name}@${resolvedNamed.version}` } : {}),
+      ...(preflight !== undefined ? { preflight } : {}),
+      ...(options.approveCost !== undefined ? { approveCost: options.approveCost } : {}),
       ...(signal !== undefined ? { signal } : {}),
       ...(onMachine !== undefined ? { onMachine } : {}),
     });
@@ -372,6 +386,8 @@ async function acquireForVerify<D extends MobileDevice>(
       [PROJECT_LABEL]: criteria.projectKey,
       [REUSABLE_LABEL]: "1",
     },
+    ...(preflight !== undefined ? { preflight } : {}),
+    ...(options.approveCost !== undefined ? { approveCost: options.approveCost } : {}),
     ...(signal !== undefined ? { signal } : {}),
     ...(onMachine !== undefined ? { onMachine } : {}),
   });
@@ -410,7 +426,7 @@ export async function verifyDevice<D extends MobileDevice>(
 ): Promise<PhoneVerifyResult> {
   const { signal } = options;
   throwIfAborted(signal);
-  const { phoneConfig, sinks } = resolvePhoneAndSinks(config, options.sinks);
+  const { phoneConfig, sinks, usage } = resolvePhoneAndSinks(config, options.sinks, options.usage);
 
   const wantPublish = options.pr !== undefined || options.sink !== undefined;
   let sink: Sink | undefined;
@@ -420,10 +436,26 @@ export async function verifyDevice<D extends MobileDevice>(
     if (!sink) throw new Error(`No sink named ${sinkName} in the config.`);
   }
 
+  const lifetimeMinutes = "lifetimeMinutes" in phoneConfig.machine && phoneConfig.machine.lifetimeMinutes
+    ? phoneConfig.machine.lifetimeMinutes
+    : 60;
+  const preflight = preflightCost({
+    provider: phoneConfig.machine.provider.name,
+    purpose: "phone",
+    fallbackMinutes: Math.min(lifetimeMinutes, DEFAULT_ESTIMATED_MINUTES.phone ?? 8),
+    ...(options.approveCost !== undefined ? { approved: options.approveCost } : {}),
+    ...(usage !== undefined ? { config: usage } : {}),
+  });
+  const machinePreflight: MachinePreflightEstimate = {
+    provider: preflight.provider,
+    estimatedMinutes: preflight.estimatedMinutes,
+    ...(preflight.estimatedCostUsd !== undefined ? { estimatedCostUsd: preflight.estimatedCostUsd } : {}),
+  };
+
   const outDir = options.out ? resolve(options.out) : mkdtempSync(join(tmpdir(), "agenthaul-phone-verify-"));
   mkdirSync(outDir, { recursive: true });
 
-  const acquired = await acquireForVerify(platform, phoneConfig, ctx, options);
+  const acquired = await acquireForVerify(platform, phoneConfig, ctx, options, machinePreflight);
   const { phone, reused, explicit, tracked } = acquired;
   phoneProgress(`Phone ready (${phone.machine.id}${reused ? ", reused" : ""})`);
 
@@ -550,6 +582,7 @@ export async function verifyDevice<D extends MobileDevice>(
       ...(published !== undefined ? { published } : {}),
       ...(prCommentUrl !== undefined ? { prCommentUrl } : {}),
       ...(prArtifactUrl !== undefined ? { prArtifactUrl } : {}),
+      preflight,
       ...(errors.length ? { error: errors.join(" ") } : {}),
     };
   } finally {

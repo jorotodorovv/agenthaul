@@ -291,6 +291,8 @@ export async function reapSpecs(specs: readonly MachineSpec[], options: ReapOpti
           startedAt,
           endedAt,
           ...(marker?.billingMultiplier !== undefined ? { billingMultiplier: marker.billingMultiplier } : {}),
+          ...(marker?.preflightMinutes !== undefined ? { estimatedMinutes: marker.preflightMinutes } : {}),
+          ...(marker?.preflightCostUsd !== undefined ? { estimatedCostUsd: marker.preflightCostUsd } : {}),
           ...(options.ledgerPath !== undefined ? { ledgerPath: options.ledgerPath } : {}),
         });
       } catch (error) {
@@ -344,6 +346,8 @@ export async function reapSpecs(specs: readonly MachineSpec[], options: ReapOpti
           startedAt: consumed.startedAt,
           endedAt: new Date(endMs),
           ...(consumed.billingMultiplier !== undefined ? { billingMultiplier: consumed.billingMultiplier } : {}),
+          ...(consumed.preflightMinutes !== undefined ? { estimatedMinutes: consumed.preflightMinutes } : {}),
+          ...(consumed.preflightCostUsd !== undefined ? { estimatedCostUsd: consumed.preflightCostUsd } : {}),
           ...(options.ledgerPath !== undefined ? { ledgerPath: options.ledgerPath } : {}),
         });
         terminalSessionIds.add(consumed.sessionId);

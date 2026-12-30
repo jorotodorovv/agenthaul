@@ -8,6 +8,12 @@ import { resolveCacheEnv, type TurboCacheConfig } from "../core/cache.js";
 import { acquire, destroyEphemeral, isPersistent, type Machine } from "../core/machine.js";
 import { normalizeMachineSpecs } from "../core/routing.js";
 import { MACHINE_QUEUE, takeLease, type Lease } from "../core/lease.js";
+import {
+  DEFAULT_ESTIMATED_MINUTES,
+  preflightCost,
+  type CostPreflightEstimate,
+  type UsageConfig,
+} from "../core/usage.js";
 import { repoName, uploadTree } from "../core/workspace.js";
 import type { SyncOptions } from "../core/sync.js";
 import { exportsFor, quote } from "../core/shell.js";
@@ -21,6 +27,7 @@ export interface CheckResult {
   ok: boolean;
   steps: { name: string; ok: boolean; ms: number }[];
   logs: string;
+  preflight?: CostPreflightEstimate;
 }
 
 /** `~/x` → `<home>/x`, for paths in env values. */
@@ -73,6 +80,9 @@ export async function runCheck(
     sync?: SyncOptions;
     logsDir?: string;
     cache?: TurboCacheConfig;
+    usage?: UsageConfig;
+    /** Explicit approval when estimated cost exceeds `usage.confirmAboveUsd` (`--yes` / `--approve-cost`). */
+    approveCost?: boolean;
     onOutput?: (text: string) => void;
     onProgress?: (message: string) => void;
     signal?: AbortSignal;
@@ -84,6 +94,19 @@ export async function runCheck(
   const writeOut = options.onOutput ?? ((text: string) => process.stdout.write(text));
   const steps = pickSteps(config, requested);
   const timeoutMinutes = config.timeoutMinutes ?? 30;
+  const defaultLifetime = Math.max(timeoutMinutes + 15, 30);
+  const machineSpecs = normalizeMachineSpecs(config.machine).map((s) =>
+    isPersistent(s) ? s : { ...s, lifetimeMinutes: s.lifetimeMinutes ?? defaultLifetime },
+  );
+  const primarySpec = machineSpecs[0];
+  if (!primarySpec) throw new Error("Missing check machine spec.");
+  const preflight = preflightCost({
+    provider: primarySpec.provider.name,
+    purpose: "check",
+    fallbackMinutes: Math.min(timeoutMinutes, DEFAULT_ESTIMATED_MINUTES.check ?? 5),
+    ...(options.approveCost !== undefined ? { approved: options.approveCost } : {}),
+    ...(options.usage !== undefined ? { config: options.usage } : {}),
+  });
   const logs = options.logsDir ?? mkdtempSync(join(tmpdir(), "agenthaul-check-"));
   mkdirSync(logs, { recursive: true });
   const started = Date.now();
@@ -94,16 +117,12 @@ export async function runCheck(
     if (value !== undefined) forwarded[name] = value;
   }
 
-  const defaultLifetime = Math.max(timeoutMinutes + 15, 30);
-  const machineSpecs = normalizeMachineSpecs(config.machine).map((s) =>
-    isPersistent(s) ? s : { ...s, lifetimeMinutes: s.lifetimeMinutes ?? defaultLifetime },
-  );
   let machine: Machine | undefined;
   let lease: Lease | undefined;
   let remoteWorkUnclean = false;
   let destroyError: Error | undefined;
   const results: CheckResult["steps"] = [];
-  let result: CheckResult = { ok: false, steps: results, logs };
+  let result: CheckResult = { ok: false, steps: results, logs, preflight };
   const runSettled = async <T>(promise: Promise<T>, activeSignal: AbortSignal | undefined): Promise<T> => {
     try {
       return await raceAbort(promise, activeSignal);
@@ -124,6 +143,12 @@ export async function runCheck(
       acquire(machineSpecs, "check", {
         queueName: MACHINE_QUEUE,
         estimatedMinutes: timeoutMinutes,
+        preflight: {
+          provider: preflight.provider,
+          estimatedMinutes: preflight.estimatedMinutes,
+          ...(preflight.estimatedCostUsd !== undefined ? { estimatedCostUsd: preflight.estimatedCostUsd } : {}),
+        },
+        ...(options.approveCost !== undefined ? { approveCost: options.approveCost } : {}),
         ...(signal !== undefined ? { signal } : {}),
       }),
       signal,
@@ -212,7 +237,7 @@ export async function runCheck(
         if (!outcome.ok) {
           await activeMachine.sh(`rm -f ${quote(setupMarker)}`).catch(() => undefined);
           setupFailed = true;
-          result = { ok: false, steps: results, logs };
+          result = { ok: false, steps: results, logs, preflight };
         } else {
           await activeMachine.write(setupMarker, hash);
         }
@@ -234,7 +259,7 @@ export async function runCheck(
           if (script !== undefined) reportStep(await executeStep(step, script));
         }
       }
-      result = { ok: results.every((s) => s.ok), steps: results, logs };
+      result = { ok: results.every((s) => s.ok), steps: results, logs, preflight };
     }
   } finally {
     if (remoteWorkUnclean) lease?.abandon();

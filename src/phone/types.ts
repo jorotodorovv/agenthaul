@@ -1,4 +1,4 @@
-import type { Machine } from "./host.js";
+import type { Machine, MachinePreflightEstimate } from "./host.js";
 import { z } from "zod";
 
 export const PhoneActStepSchema = z.discriminatedUnion("action", [
@@ -85,6 +85,10 @@ export interface PhoneUpOptions {
   lifetimeMinutes?: number;
   /** Optional named snapshot to restore (`<name>` or `<name>@<version>`, e.g. `logged-in` or `logged-in@2`). */
   snapshot?: string;
+  /** Optional preflight cost estimate to persist alongside actuals in the usage ledger. */
+  preflight?: MachinePreflightEstimate;
+  /** Explicit cost approval (`--yes` / `--approve-cost`). */
+  approveCost?: boolean;
 }
 
 export interface PhoneBootOptions {

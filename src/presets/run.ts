@@ -6,6 +6,7 @@ import { resolveCacheEnv, type TurboCacheConfig } from "../core/cache.js";
 import { acquire, destroyEphemeral, isPersistent, type Machine } from "../core/machine.js";
 import { normalizeMachineSpecs, type MachineSpecInput } from "../core/routing.js";
 import { takeLease } from "../core/lease.js";
+import { DEFAULT_ESTIMATED_MINUTES, preflightCost, type UsageConfig } from "../core/usage.js";
 import { uploadTree } from "../core/workspace.js";
 import { runLocal } from "../core/proc.js";
 import { exportsFor, quote } from "../core/shell.js";
@@ -24,6 +25,9 @@ export interface RunOptions {
   timeoutMinutes?: number;
   sync?: SyncOptions;
   cache?: TurboCacheConfig;
+  usage?: UsageConfig;
+  /** Explicit approval when estimated cost exceeds `usage.confirmAboveUsd` (`--yes` / `--approve-cost`). */
+  approveCost?: boolean;
   /** Line sink for streamed command output. Defaults to writing lines to stdout. */
   onLine?: (line: string) => void;
   /** Optional stage/progress callback (used by MCP `agenthaul_job` to surface queue status). */
@@ -44,11 +48,26 @@ export async function runRemote(spec: MachineSpecInput, ctx: Ctx, options: RunOp
   const machineSpecs = normalizeMachineSpecs(spec).map((s) =>
     isPersistent(s) ? s : { ...s, lifetimeMinutes: s.lifetimeMinutes ?? defaultLifetime },
   );
+  const primarySpec = machineSpecs[0];
+  if (!primarySpec) throw new Error("Missing run machine spec.");
+  const preflight = preflightCost({
+    provider: primarySpec.provider.name,
+    purpose: "run",
+    fallbackMinutes: Math.min(timeoutMinutes, DEFAULT_ESTIMATED_MINUTES.run ?? 10),
+    ...(options.approveCost !== undefined ? { approved: options.approveCost } : {}),
+    ...(options.usage !== undefined ? { config: options.usage } : {}),
+  });
   const cacheEnv = resolveCacheEnv(options.cache, { env: ctx.env });
   const machine = await raceResource(
     acquire(machineSpecs, "run", {
       queueName: MACHINE_QUEUE,
       estimatedMinutes: timeoutMinutes,
+      preflight: {
+        provider: preflight.provider,
+        estimatedMinutes: preflight.estimatedMinutes,
+        ...(preflight.estimatedCostUsd !== undefined ? { estimatedCostUsd: preflight.estimatedCostUsd } : {}),
+      },
+      ...(options.approveCost !== undefined ? { approveCost: options.approveCost } : {}),
       ...(signal !== undefined ? { signal } : {}),
     }),
     signal,

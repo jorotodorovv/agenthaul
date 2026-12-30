@@ -23,14 +23,14 @@ describe("cli args", () => {
   test("accepts command flags, aliases, and config before or after a command", () => {
     const commands = [
       "init --provider ssh --preset checks --section check --mode keep --format ts --env-file .env.local --machine vm --template t3os --repo repo --machine-type ubuntu --image image --gpu A100 --host host --user user --port 22 --identity-file file --snapshot snap --setup setup --step lint=true --non-interactive --yes --force --write-env --no-write-env --run --no-run --no-gitignore --json",
-      "check --skip-secret-scan test", "probe check --require git --require sudo",
-      "run --timeout 5 --artifact file --out dir --skip-secret-scan -- true",
+      "check --skip-secret-scan --yes --approve-cost test", "probe check --require git --require sudo",
+      "run --timeout 5 --artifact file --out dir --skip-secret-scan --yes --approve-cost -- true",
       "usage --ledger path --month 2026-12 --provider custom --all --json", "reap --list --all --dry-run --json",
       "publish --sink default --pr 1 --prefix path --title title --skip-secret-scan --upload-only file",
       "publish --pr 1 --markdown-file report.md", "tool greet --json {}",
       "workspace up", "workspace status", "workspace suspend", "workspace watch",
       "phone up --snapshot snap --arg a=b --no-prepare", "phone down vm", "phone ui vm", "phone shot vm file",
-      "phone verify --snapshot a --arg a=b --pr 1 --sink s --title t --prefix p --fail-on fail --out dir --phone vm --reuse-scope scope --no-prepare --keep-on-failure --reuse-phone --keep-phone",
+      "phone verify --snapshot a --arg a=b --pr 1 --sink s --title t --prefix p --fail-on fail --out dir --phone vm --reuse-scope scope --no-prepare --keep-on-failure --reuse-phone --keep-phone --yes --approve-cost",
       "phone shard --flows a,b --concurrency 2 --leg-timeout 60 --snapshot a --arg a=b --pr 1 --sink s --title t --prefix p --fail-on fail --out dir --no-prepare --json",
       "phone pool --json", "phone pool list --scope s", "phone pool clear --scope s --all --json",
       "phone snapshot --json", "phone snapshot create vm a --app app --description d --retention 3 --no-validate --json",

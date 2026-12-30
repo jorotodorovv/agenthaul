@@ -381,6 +381,7 @@ export class McpServer extends SdkServer {
       const checkSchema = z.object({
         steps: strings.exactOptional(),
         skipSecretScan: z.boolean().optional(),
+        approveCost: z.boolean().exactOptional(),
         ...asyncFields,
       });
       this.#register(
@@ -392,6 +393,7 @@ export class McpServer extends SdkServer {
           progress.emit(`Starting remote check (${stepList})...`);
           const r = await runCheck(checkConfig, ctx, args.steps ?? [], {
             ...syncOptions(args.skipSecretScan),
+            ...(args.approveCost !== undefined ? { approveCost: args.approveCost } : {}),
             ...job,
             onProgress: progress.emit,
             onOutput: (output) => {
@@ -417,6 +419,7 @@ export class McpServer extends SdkServer {
         out: text.exactOptional(),
         timeoutMinutes: z.number().int().positive().optional(),
         skipSecretScan: z.boolean().optional(),
+        approveCost: z.boolean().exactOptional(),
         ...asyncFields,
       });
       this.#register(

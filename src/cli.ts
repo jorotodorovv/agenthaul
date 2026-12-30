@@ -41,9 +41,9 @@ Usage: agenthaul [--config <file>] <command> [args]
 
   init [--provider <name>] [--preset <preset>] [--mode <keep|extend|overwrite>] [--non-interactive] [--no-run] [--json]
                                    interactive (or flag-driven) setup from zero to first successful run
-  check [--skip-secret-scan] [step...]
+  check [--skip-secret-scan] [--yes|--approve-cost] [step...]
                                    run the configured checks on the check machine
-  run [--skip-secret-scan] [--artifact <glob>]... [--out <dir>] [--timeout <min>] -- <command...>
+  run [--skip-secret-scan] [--yes|--approve-cost] [--artifact <glob>]... [--out <dir>] [--timeout <min>] -- <command...>
                                    run any command in your working tree on a remote machine
   workspace <status|up|suspend|watch>  manage a persistent workspace (watch requires idleCheck)
   probe <check|run|phone> [--require <cap>]...
@@ -55,7 +55,7 @@ Usage: agenthaul [--config <file>] <command> [args]
 
   phone up [--snapshot <name[@version]>] [--no-prepare] [--arg key=value]...
                                    boot a cloud phone (running phone.prepare unless --no-prepare); prints its id
-  phone verify [flow] [--snapshot <name[@version]>] [--pr <n>] [--sink <name>] [--title <text>] [--prefix <path>] [--fail-on <text>]... [--out <dir>] [--no-prepare] [--keep-on-failure] [--reuse-phone] [--phone <id>] [--reuse-scope <scope>] [--keep-phone] [--arg key=value]...
+  phone verify [flow] [--snapshot <name[@version]>] [--pr <n>] [--sink <name>] [--title <text>] [--prefix <path>] [--fail-on <text>]... [--out <dir>] [--no-prepare] [--keep-on-failure] [--reuse-phone] [--phone <id>] [--reuse-scope <scope>] [--keep-phone] [--yes|--approve-cost] [--arg key=value]...
                                    atomic flow: boot (or opt-in reuse), prepare, Maestro, logcat, publish, and cleanup
   phone shard [flow|dir] [--flows <a,b,...>] [--concurrency <n>] [--snapshot <name[@version]>] [--leg-timeout <sec>] [--pr <n>] [--sink <name>] [--title <text>] [--prefix <path>] [--fail-on <text>]... [--out <dir>] [--no-prepare] [--arg key=value]... [--json]
                                    shard Maestro flows across parallel cloud phones (one flow per phone) with a merged report
@@ -147,8 +147,8 @@ const commandFlags: Record<string, FlagSpec> = {
     ],
     booleans: ["non-interactive", "yes", "force", "write-env", "no-write-env", "run", "no-run", "no-gitignore", "json"],
   },
-  check: { booleans: ["skip-secret-scan"] },
-  run: { values: ["artifact", "out", "timeout"], booleans: ["skip-secret-scan"] },
+  check: { booleans: ["skip-secret-scan", "yes", "approve-cost"] },
+  run: { values: ["artifact", "out", "timeout"], booleans: ["skip-secret-scan", "yes", "approve-cost"] },
   probe: { values: ["require"] },
   usage: { values: ["ledger", "month", "provider"], booleans: ["all", "json"] },
   reap: { booleans: ["dry-run", "list", "all", "json"] },
@@ -158,7 +158,7 @@ const commandFlags: Record<string, FlagSpec> = {
   "phone up": { values: ["snapshot", "arg"], booleans: ["no-prepare"] },
   "phone verify": {
     values: [...phoneFlow, "phone", "reuse-scope"],
-    booleans: ["no-prepare", "keep-on-failure", "reuse-phone", "keep-phone"],
+    booleans: ["no-prepare", "keep-on-failure", "reuse-phone", "keep-phone", "yes", "approve-cost"],
   },
   "phone shard": { values: [...phoneFlow, "flows", "concurrency", "leg-timeout"], booleans: ["no-prepare", "json"] },
   "phone pool list": { values: ["scope"], booleans: ["json"] },
@@ -354,6 +354,7 @@ async function phone(config: AgenthaulConfig, ctx: Ctx, args: Parsed): Promise<n
     const phoneId = one(args, "phone");
     const reuseScope = one(args, "reuse-scope");
     const keepPhone = one(args, "keep-phone") === "true";
+    const approveCost = one(args, "yes") === "true" || one(args, "approve-cost") === "true";
     const prepArgs = parseKeyValueArgs(args.flags.get("arg"));
     const r = await withCliSignal((signal) =>
       phoneVerify(config, ctx, {
@@ -371,6 +372,7 @@ async function phone(config: AgenthaulConfig, ctx: Ctx, args: Parsed): Promise<n
         ...(phoneId !== undefined ? { phoneId } : {}),
         ...(reuseScope !== undefined ? { reuseScope } : {}),
         ...(keepPhone ? { keepPhone: true } : {}),
+        ...(approveCost ? { approveCost: true } : {}),
         ...(prepArgs !== undefined ? { args: prepArgs } : {}),
         signal,
       }),
@@ -1235,10 +1237,12 @@ export async function main(argv: readonly string[]): Promise<number> {
     case "check": {
       await autoReapIfNeeded(config, root, configuredLedger);
       const sync = effectiveSync(config, sub);
+      const approveCost = one(args, "yes") === "true" || one(args, "approve-cost") === "true";
       const r = await withCliSignal((signal) =>
         runCheck(need(config.check, "check config"), ctx, positional, {
           ...(sync !== undefined ? { sync } : {}),
           ...(config.cache !== undefined ? { cache: config.cache } : {}),
+          ...(approveCost ? { approveCost: true } : {}),
           signal,
         }),
       );
@@ -1256,6 +1260,7 @@ export async function main(argv: readonly string[]): Promise<number> {
       const out = one(args, "out");
       const artifacts = args.flags.get("artifact");
       const sync = effectiveSync(config, sub);
+      const approveCost = one(args, "yes") === "true" || one(args, "approve-cost") === "true";
       return withCliSignal((signal) =>
         runRemote(spec, ctx, {
           command: need(args.rest.length ? args.rest.join(" ") : undefined, "command after --"),
@@ -1265,6 +1270,7 @@ export async function main(argv: readonly string[]): Promise<number> {
           env,
           ...(sync !== undefined ? { sync } : {}),
           ...(config.cache !== undefined ? { cache: config.cache } : {}),
+          ...(approveCost ? { approveCost: true } : {}),
           signal,
         }),
       );

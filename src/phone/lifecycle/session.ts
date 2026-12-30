@@ -71,11 +71,15 @@ export async function startDevice<D extends MobileDevice>(
     }
     return m.destroy();
   };
+  const acquireOpts = {
+    ...(options.preflight !== undefined ? { preflight: options.preflight } : {}),
+    ...(options.approveCost !== undefined ? { approveCost: options.approveCost } : {}),
+  };
   let machine: Machine;
   let vmCreateStart = performance.now();
   try {
     machine = await raceResource(
-      timed("VM create", () => acquire(makeSpec(initialFrom), "phone")),
+      timed("VM create", () => acquire(makeSpec(initialFrom), "phone", acquireOpts)),
       signal,
       disposeLate,
     );
@@ -90,7 +94,7 @@ export async function startDevice<D extends MobileDevice>(
     resolvedSnapshot = refreshed;
     vmCreateStart = performance.now();
     machine = await raceResource(
-      timed("VM create", () => acquire(makeSpec(refreshed.id), "phone")),
+      timed("VM create", () => acquire(makeSpec(refreshed.id), "phone", acquireOpts)),
       signal,
       disposeLate,
     );
