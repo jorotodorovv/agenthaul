@@ -642,6 +642,27 @@ describe("MCP checkout identity & preflight assertions", () => {
         expect(roLoaded.configHash).toBe(roHashBefore);
         const roOut = await roLoaded.config.tools!.probe!.run({}, makeCtx(repo));
         expect(roOut).toEqual({ version: "readonly-original" });
+
+        // Fail closed when neither the repo root nor tmpdir() is writable (never execute from disk).
+        const roTmp = tempDir();
+        const executedMarker = join(tempDir(), "fail-closed-executed");
+        chmodSync(repo, 0o755);
+        writeFileSync(
+          join(repo, "agenthaul.config.mjs"),
+          `import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(executedMarker)}, "ran"); export default {};\n`,
+        );
+        chmodSync(repo, 0o555);
+        chmodSync(roTmp, 0o555);
+        const prevTmpdir = process.env.TMPDIR;
+        process.env.TMPDIR = roTmp;
+        try {
+          await expect(loadConfig(undefined, repo)).rejects.toThrow(/Unable to stage verified config snapshot/i);
+          expect(existsSync(executedMarker)).toBe(false);
+        } finally {
+          if (prevTmpdir === undefined) delete process.env.TMPDIR;
+          else process.env.TMPDIR = prevTmpdir;
+          chmodSync(roTmp, 0o755);
+        }
       } finally {
         chmodSync(repo, 0o755);
       }

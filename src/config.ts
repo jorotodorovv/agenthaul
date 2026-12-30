@@ -1095,7 +1095,6 @@ async function loadConfigFileInternal(
   let tempDir: string | undefined;
   let queryFallback = false;
   let configHash: string | null = null;
-  let unverifiedFallbackHash: string | undefined;
 
   const isReadOnlyFsError = (error: unknown): boolean => {
     const code = (error as { code?: unknown } | null)?.code;
@@ -1132,13 +1131,11 @@ async function loadConfigFileInternal(
         tempDir = undefined;
       }
       if (!isReadOnlyFsError(error)) throw error;
+      throw new Error(
+        `Unable to stage verified config snapshot for ${sourceName}: neither the repository root nor temporary directory is writable.`,
+        { cause: error },
+      );
     }
-
-    // Last-resort fallback if even tmpdir() is unwritable: import directly and verify the
-    // digest did not change during loading before accepting the config.
-    importTarget = digest.canonicalFile;
-    queryFallback = Boolean(options?.fresh);
-    unverifiedFallbackHash = digest.hash;
   };
 
   if (options?.expectedHash !== undefined) {
@@ -1191,12 +1188,6 @@ async function loadConfigFileInternal(
       url.searchParams.set("t", `${Date.now()}-${Math.random().toString(36).slice(2)}`);
     }
     const mod = (await import(url.href)) as { default?: unknown };
-    if (unverifiedFallbackHash !== undefined) {
-      const after = computeConfigDigestWithBytes(root, file);
-      if (after.hash !== unverifiedFallbackHash) {
-        throw new Error(`Config changed while loading ${sourceName}. Retry once edits finish.`);
-      }
-    }
     if (!mod.default) throw new Error(`${sourceName} has no default export (use \`export default defineConfig({...})\`).`);
     const config = validateConfig(await resolveSdk(mod.default, root), sourceName, {
       ...(options?.silent !== undefined ? { silent: options.silent } : {}),
