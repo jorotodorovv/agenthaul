@@ -361,15 +361,18 @@ describe("MCP screenshot non-bloat, inline caps, deduplication, and logcat cappi
         logcat: { text: string; hits: string[]; logFile: string; truncated?: boolean; hitsTruncated?: boolean; totalHits?: number };
       }>(defaultRes);
       expect(defaultBody.shots).toHaveLength(1);
+      const firstShotPath = defaultBody.shots[0]!.path;
+      expect(typeof firstShotPath).toBe("string");
+      expect(existsSync(firstShotPath)).toBe(true);
+      expect(readFileSync(firstShotPath)).toEqual(Buffer.from(pngA));
       expect(defaultBody.shots[0]).toMatchObject({
-        path: expect.any(String),
+        path: firstShotPath,
         caption: "First",
         mimeType: "image/png",
         bytes: pngA.byteLength,
         width: 320,
         height: 640,
       });
-      expect(existsSync(defaultBody.shots[0]!.path)).toBe(true);
       expect(defaultBody.logcat.truncated).toBe(true);
       expect(defaultBody.logcat.hits).toHaveLength(5);
       expect(defaultBody.logcat.hitsTruncated).toBe(true);
@@ -407,6 +410,7 @@ describe("MCP screenshot non-bloat, inline caps, deduplication, and logcat cappi
         width: 1080,
         height: 2400,
       });
+      expect(readFileSync(optInBody.shots[2]!.path)).toEqual(Buffer.from(pngBig));
 
       // 3. Subsequent call capturing pngA again with includeImages: true deduplicates across tool calls!
       const repeatRes = await client.callTool({
@@ -423,6 +427,7 @@ describe("MCP screenshot non-bloat, inline caps, deduplication, and logcat cappi
         inline: false,
         inlineOmittedReason: "duplicate",
       });
+      expect(readFileSync(repeatBody.shots[0]!.path)).toEqual(Buffer.from(pngA));
     } finally {
       await client.close();
     }
