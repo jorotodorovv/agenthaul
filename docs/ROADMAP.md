@@ -70,7 +70,7 @@ Status: **v0.1** / **v0.2** / **v0.4** shipped, **next** (linked to a live open 
 | Image builds with a staleness label, incremental refresh, staged validation, quarantine and bounded auto-recovery | v0.1 (`v0.4` hardening, Freestyle) | Freestyle snapshots |
 | `phone verify`: atomic up (with optional `phone.prepare`) → `act` / Maestro → `logcat --fail-on` → `publish` → `down`, cleaning up on every path, with opt-in pooled reuse | v0.2 (`v0.4` pool) | Expo's `eas simulator:start` skill flow |
 | Named, versioned emulator snapshot library (`phone snapshot create`/`list`/`delete`, `--snapshot <name[@version]>`, retention, health quarantine) | v0.4 | Provider snapshot storage + SQLite ledger |
-| Parallel flow sharding (`phone shard`: one cloud phone per Maestro flow, bounded concurrency, per-leg timeout, crash-resume) | v0.4 | Maestro Cloud sharding |
+| Parallel flow sharding (`phone shard`: one cloud phone per Maestro flow, bounded concurrency, per-leg timeout; opt-in crash-resume via `phoneShard` API `runId`) | v0.4 | Maestro Cloud sharding |
 | Property-based leak tests for the phone lifecycle (`fast-check` event sequences asserting zero leaks, zero double-destroys, mutual exclusion) | v0.4 | `fast-check` |
 | Phone subsystem modularization (`src/phone/` domain boundary, platform seam, isolated stores; Phase 4 workspace package extraction deferred until triggered) | v0.4 (Phases 1–3); later (Phase 4, [#56](https://github.com/jorotodorovv/agenthaul/issues/56)) | Internal package architecture |
 | Screen recordings (adb screenrecord → GIF/MP4) in PRs | next ([#1](https://github.com/jorotodorovv/agenthaul/issues/1)) | Expo Simulators, Cursor artifacts, Devin |

@@ -7,7 +7,8 @@ The full roadmap and landscape analysis lives in the repo: [`docs/ROADMAP.md`](h
 
 ## Shipped
 
-- Remote `check`, `run`, and persistent `workspace` lifecycles on five machine providers (Freestyle, Instabox, Codespaces, Modal, SSH), with guided setup (`agenthaul init`), fair on-machine queuing, and a durable SQLite job store / FIFO lease queue with crash-resume
+- Remote `check` and `run` on five machine providers (Freestyle, Instabox, Codespaces, Modal, SSH), with guided setup (`agenthaul init`), fair on-machine queuing, and a durable SQLite job store / FIFO lease queue (plus opt-in crash-resume via `phoneShard`'s `runId` option)
+- Persistent `workspace` lifecycle (`status`, `up`, `suspend`, `watch`) with provider-dependent lifecycle support (suspension requires `provider.suspend`, and Modal cannot restart a terminated sandbox)
 - Capability routing and ordered provider fallback (on quota, unavailability, or `maxQueueDepth`), pre-boot capability config validation, `probe --require`, and a static/conformance-backed capability matrix
 - Cloud Android `phone` on any KVM host: adaptive Quick Boot, named versioned snapshot library (`phone snapshot`), parallel flow sharding (`phone shard`), Expo Go, Maestro, tap by label, opt-in pooled reuse, hard lifetimes, atomic `phone verify`, and property-tested lifecycle leak guarantees
 - iOS Simulator via batch CI runners (`ios init` / `run` / `check` / `exec` on GitHub Actions and Codemagic)
