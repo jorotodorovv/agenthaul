@@ -93,7 +93,7 @@ test("HTTP requires a secret and trusted checkouts, and rejects unauthenticated 
       expect((await fetch(new URL(path, url), { headers })).status).toBe(404);
     }
     expect((await fetch(url)).status).toBe(401);
-    expect((await (await daemon.connect()).listTools()).tools).toEqual([]);
+    expect((await (await daemon.connect()).listTools()).tools.map((t) => t.name)).toEqual(["agenthaul_checkout"]);
     expect((await fetch(url, { headers: { ...headers, Origin: "https://example.org" } })).status).toBe(403);
     expect((await fetch(url + "/other", { headers })).status).toBe(404);
     expect((await fetch(url, { headers, method: "POST", body: "{" })).status).toBe(400);

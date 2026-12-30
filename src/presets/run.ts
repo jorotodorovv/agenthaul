@@ -1,5 +1,6 @@
 import { mkdirSync } from "node:fs";
 import { resolve } from "node:path";
+import { assertCheckout, type CheckoutExpectation } from "../checkout.js";
 import type { Ctx } from "../config.js";
 import { raceAbort, raceResource, throwIfAborted } from "../core/abort.js";
 import { resolveCacheEnv, type TurboCacheConfig } from "../core/cache.js";
@@ -32,12 +33,17 @@ export interface RunOptions {
   signal?: AbortSignal;
   /** Called once the machine is acquired so callers can track ephemeral machines for shutdown cleanup. */
   onMachine?: (machine: Machine) => void;
+  /** Optional preflight assertion verified before acquiring a machine or uploading files. */
+  expectedCheckout?: CheckoutExpectation;
 }
 
 /** `agenthaul run -- <cmd>`: upload the tree, run any command remotely, stream it, pull artifacts back. */
 export async function runRemote(spec: MachineSpecInput, ctx: Ctx, options: RunOptions): Promise<number> {
   const { signal, onMachine, onProgress } = options;
   throwIfAborted(signal);
+  if (options.expectedCheckout) {
+    assertCheckout(ctx.root, options.expectedCheckout, { action: "run" });
+  }
   const started = Date.now();
   const timeoutMinutes = options.timeoutMinutes ?? 30;
   const defaultLifetime = Math.max(timeoutMinutes + 15, 30);

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { CheckoutExpectationSchema, type CheckoutMismatchError } from "../checkout.js";
 import type { Machine } from "../core/machine.js";
 
 export type McpToolResult = import("@modelcontextprotocol/server").CallToolResult;
@@ -28,6 +29,19 @@ export function jsonText(value: unknown, isError = false): McpToolResult {
   };
 }
 
+export function checkoutMismatchResult(error: CheckoutMismatchError): McpToolResult {
+  return jsonText(
+    {
+      ok: false,
+      error: error.message,
+      mismatches: error.mismatches,
+      expected: error.expected,
+      actual: error.actual,
+    },
+    true,
+  );
+}
+
 export type RegisterTool = <T>(
   name: string,
   description: string,
@@ -47,10 +61,15 @@ export function toolFields(defaultSyncWaitSeconds: number) {
     title: text.exactOptional(),
     prefix: text.exactOptional(),
   };
+  const checkoutFields = {
+    expectedCheckout: CheckoutExpectationSchema.optional().describe(
+      "Optional preflight assertion against the server's selected checkout (root, mainRoot, repo, remote, worktree, branch, commit, dirty, configPath, configHash). Fails immediately before acquiring a machine, taking a lease, or uploading files if any field mismatches.",
+    ),
+  };
   const waitSeconds = z.number().min(0).max(MAX_JOB_WAIT_SECONDS).optional();
   const asyncFields = {
     async: z.boolean().optional().describe("Return a jobId immediately and poll with agenthaul_job instead of waiting."),
     waitSeconds: waitSeconds.describe(`Soft wait budget in seconds before detaching into a background job (default ${defaultSyncWaitSeconds}, max ${MAX_JOB_WAIT_SECONDS}).`),
   };
-  return { text, strings, publishFields, waitSeconds, asyncFields };
+  return { text, strings, publishFields, checkoutFields, waitSeconds, asyncFields };
 }

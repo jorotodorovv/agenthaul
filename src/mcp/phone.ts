@@ -161,7 +161,7 @@ export class PhoneTools {
   }
 
   register(register: RegisterTool, config: AgenthaulConfig, ctx: Ctx, fields: ReturnType<typeof toolFields>): void {
-    const { text, strings, publishFields, asyncFields } = fields;
+    const { text, strings, publishFields, checkoutFields, asyncFields } = fields;
     const phoneConfig = config.phone;
     if (!phoneConfig) return;
 
@@ -198,6 +198,7 @@ export class PhoneTools {
         .describe("Optional named snapshot to restore (`<name>` or `<name>@<version>`, e.g. `logged-in` or `logged-in@2`)."),
       includeImages: z.boolean().optional(),
       ...prepareFields,
+      ...checkoutFields,
       ...asyncFields,
     });
     const projectKey = projectIsolationKey(ctx.root);
@@ -224,8 +225,9 @@ export class PhoneTools {
             else dynamicSlot?.keep(id);
           };
           try {
+            const { expectedCheckout: _expectedCheckout, ...verifyArgs } = args;
             const { shots, act, ...summary } = await phoneVerify(config, ctx, {
-              ...args,
+              ...verifyArgs,
               onProgress: progress.emit,
               ...job,
               onMachine: (m) => {
@@ -321,6 +323,7 @@ export class PhoneTools {
         .exactOptional()
         .describe("Optional named snapshot to restore on `up` (`<name>` or `<name>@<version>`)."),
       ...prepareFields,
+      ...checkoutFields,
       ...asyncFields,
     });
     register(
@@ -334,7 +337,8 @@ export class PhoneTools {
         if (args.action === "up") {
           return this.#withPhoneSlot(async keep => {
             progress.emit("Booting cloud phone...");
-            const phone = await phoneUp(phoneConfig, ctx, { ...args, ...job });
+            const { expectedCheckout: _expectedCheckout, ...upArgs } = args;
+            const phone = await phoneUp(phoneConfig, ctx, { ...upArgs, ...job });
             if (this.shuttingDown || job.signal.aborted) {
               await phone.machine.destroy().catch(() => undefined);
               return jsonText({ ok: false, action: "up", error: "MCP server is shutting down." }, true);
@@ -380,6 +384,7 @@ export class PhoneTools {
       validate: z.boolean().exactOptional().describe("Validate newly captured snapshot on a fresh VM before marking healthy (default true)."),
       includeQuarantined: z.boolean().exactOptional().describe("Include quarantined snapshots in `list` output (default true)."),
       ...prepareFields,
+      ...checkoutFields,
       ...asyncFields,
     });
     register(
@@ -552,7 +557,7 @@ export class PhoneTools {
     register(
       "agenthaul_phone_maestro",
       "Run a Maestro flow or suite on an open cloud Android phone session, returning captured screenshots inline and optional logcat checks. Prefer `async: true` for multi-flow suites.",
-      interactiveSchema.extend({ flow: text.exactOptional(), out: text.exactOptional(), ...asyncFields }),
+      interactiveSchema.extend({ flow: text.exactOptional(), out: text.exactOptional(), ...checkoutFields, ...asyncFields }),
       async (args, call) => runInteractive(args, call, "screenshots", async phone => {
         call.progress.emit(`Running Maestro flows${args.flow ? ` (${args.flow})` : ""} on phone ${args.id}...`);
         const outDir = args.out ? resolve(ctx.root, args.out) : mkdtempSync(join(tmpdir(), "agenthaul-phone-maestro-"));
@@ -597,6 +602,7 @@ export class PhoneTools {
       out: text.exactOptional(),
       includeImages: z.boolean().optional(),
       ...prepareFields,
+      ...checkoutFields,
       ...asyncFields,
     });
 
@@ -621,7 +627,7 @@ export class PhoneTools {
           return jsonText({ ok: false, error: PHONE_LIMIT_ERROR }, true);
         }
         try {
-          const { legTimeoutSeconds, includeImages, ...rest } = args;
+          const { expectedCheckout: _expectedCheckout, legTimeoutSeconds, includeImages, ...rest } = args;
           const result = await phoneShard(config, ctx, {
             ...rest,
             flows: discoveredFlows,

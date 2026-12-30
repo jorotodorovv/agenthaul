@@ -51,7 +51,7 @@ export async function track(
   fn: () => Promise<McpToolResult>,
 ) {
   const scope = process.env.AGENTHAUL_RUN_SCOPE;
-  if (!scope || ["agenthaul_job", "agenthaul_usage"].includes(tool)) return fn();
+  if (!scope || ["agenthaul_checkout", "agenthaul_job", "agenthaul_usage"].includes(tool)) return fn();
   const ledger = resolveLedgerPath();
   if (!ledger) throw new Error("Missing daemon database.");
   const db = openLedger(ledger);

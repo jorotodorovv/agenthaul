@@ -292,6 +292,7 @@ describe("MCP protocol & dynamic tool registration", () => {
       { handleSignals: false },
     );
     expect((await listTools(checkOnly)).map((t) => t.name)).toEqual([
+      "agenthaul_checkout",
       "agenthaul_check",
       "agenthaul_run",
       "agenthaul_job",
@@ -307,6 +308,7 @@ describe("MCP protocol & dynamic tool registration", () => {
       { handleSignals: false },
     );
     expect((await listTools(phoneOnly)).map((t) => t.name)).toEqual([
+      "agenthaul_checkout",
       "agenthaul_phone_verify",
       "agenthaul_phone_session",
       "agenthaul_phone_snapshot",
@@ -326,7 +328,7 @@ describe("MCP protocol & dynamic tool registration", () => {
       makeCtx(root),
       { handleSignals: false },
     );
-    expect((await listTools(sinksOnly)).map((t) => t.name)).toEqual(["agenthaul_publish"]);
+    expect((await listTools(sinksOnly)).map((t) => t.name)).toEqual(["agenthaul_checkout", "agenthaul_publish"]);
 
     // 4. Cache-only config
     const cacheOnly = createMcpServer(
@@ -334,7 +336,7 @@ describe("MCP protocol & dynamic tool registration", () => {
       makeCtx(root),
       { handleSignals: false },
     );
-    expect((await listTools(cacheOnly)).map((t) => t.name)).toEqual(["agenthaul_cache_status"]);
+    expect((await listTools(cacheOnly)).map((t) => t.name)).toEqual(["agenthaul_checkout", "agenthaul_cache_status"]);
 
     // 5. Usage-only config
     const usageOnly = createMcpServer(
@@ -342,7 +344,7 @@ describe("MCP protocol & dynamic tool registration", () => {
       makeCtx(root),
       { handleSignals: false },
     );
-    expect((await listTools(usageOnly)).map((t) => t.name)).toEqual(["agenthaul_usage"]);
+    expect((await listTools(usageOnly)).map((t) => t.name)).toEqual(["agenthaul_checkout", "agenthaul_usage"]);
 
     // 6. Custom-tools-only config (no machines/sinks/cache/usage)
     const customOnly = createMcpServer(
@@ -359,8 +361,8 @@ describe("MCP protocol & dynamic tool registration", () => {
       { handleSignals: false },
     );
     const tools = await listTools(customOnly);
-    expect(tools.map((t) => t.name)).toEqual(["agenthaul_tool_ping_custom"]);
-    expect(tools[0]!.inputSchema).toMatchObject({
+    expect(tools.map((t) => t.name)).toEqual(["agenthaul_checkout", "agenthaul_tool_ping_custom"]);
+    expect(tools.find((t) => t.name === "agenthaul_tool_ping_custom")!.inputSchema).toMatchObject({
       type: "object",
       properties: { target: { type: "string" } },
       required: ["target"],
@@ -408,7 +410,7 @@ describe("MCP concurrency, progress streaming, and cancellation", () => {
       ]);
 
       expect(pingRes).toEqual({ jsonrpc: "2.0", id: 2, result: {} });
-      expect((listRes.result as { tools: unknown[] }).tools).toHaveLength(2);
+      expect((listRes.result as { tools: unknown[] }).tools).toHaveLength(3);
       expect(JSON.parse(((fastRes.result as McpToolResult).content[0] as { text: string }).text)).toEqual({ done: "fast" });
       // Slow tool must still be in-flight at this point!
       expect(client.responses.some((r) => r.id === 1)).toBe(false);

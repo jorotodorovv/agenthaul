@@ -1,3 +1,4 @@
+import { checkCheckout, CheckoutExpectationSchema } from "../checkout.js";
 import { loadConfigFile, type AgenthaulConfig } from "../config.js";
 import { isDatabase } from "../core/database.js";
 import { isPersistent, type MachineSpec, type PersistentSpec } from "../core/machine.js";
@@ -25,6 +26,7 @@ import {
 import { createMcpHandler } from "@modelcontextprotocol/server";
 import { log } from "../core/log.js";
 import { gateway, worker } from "./gateway.js";
+import { checkoutMismatchResult } from "./tools.js";
 import { trustedConfig } from "./workspace.js";
 
 const DEFAULT_REAP_INTERVAL_MS = 10 * 60_000;
@@ -138,6 +140,12 @@ export async function listen(options: ServeOptions) {
             if (!job && !PHONE_TOOLS.has(name))
               return;
             if (args.action === "list" && name === "agenthaul_phone_session") {
+              if (args.expectedCheckout !== undefined) {
+                const parsed = CheckoutExpectationSchema.safeParse(args.expectedCheckout);
+                if (!parsed.success) return;
+                const check = checkCheckout(project.root, parsed.data, { configFile: project.file, action: name });
+                if (!check.ok) return checkoutMismatchResult(check.error);
+              }
               const owned = phones(db, slots).filter((p) => trustedConfig(p.root)?.key === project.key);
               const ids = owned.flatMap((p) => (p.id ? [p.id] : []));
               const pooled = listPooledPhones({ projectKey: projectIsolationKey(project.root) }, { ledgerPath: ledger }).map((p) => ({

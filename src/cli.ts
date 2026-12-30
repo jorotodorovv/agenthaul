@@ -1216,7 +1216,7 @@ export async function main(argv: readonly string[]): Promise<number> {
     return result.firstRun.status === "failed" ? 1 : 0;
   }
   const expectedHash = command === "mcp" ? process.env.AGENTHAUL_TRUSTED_CONFIG_HASH : undefined;
-  const { config, root } = await loadConfig(
+  const { config, root, file } = await loadConfig(
     one(args, "config"),
     process.cwd(),
     expectedHash !== undefined ? { expectedHash } : undefined,
@@ -1343,7 +1343,10 @@ export async function main(argv: readonly string[]): Promise<number> {
       }
       const { createMcpServer } = await import("./mcp/server.js");
       const limit = one(args, "max-phones");
-      const server = createMcpServer(config, ctx, limit === undefined ? {} : { maxPhones: parsePositiveInt(limit, "--max-phones") });
+      const server = createMcpServer(config, ctx, {
+        configFile: file,
+        ...(limit === undefined ? {} : { maxPhones: parsePositiveInt(limit, "--max-phones") }),
+      });
       await server.start();
       return 0;
     }
