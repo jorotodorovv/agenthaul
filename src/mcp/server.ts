@@ -3,8 +3,8 @@ import { jobOwner, releasePhones } from "./slots.js";
 import { iosRun } from "../presets/ios.js";
 import { observer } from "../core/telemetry.js";
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { basename, resolve } from "node:path";
+import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readFileSync, realpathSync } from "node:fs";
+import { basename, isAbsolute, relative, resolve, sep } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { McpServer as SdkServer, type Server, type ServerContext } from "@modelcontextprotocol/server";
 import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
@@ -127,6 +127,35 @@ function reportProgress(req: ServerContext["mcpReq"], name: string, { progressHe
   };
 }
 
+function readContainedRegularFile(file: string, rootDir: string): Buffer | undefined {
+  let stat;
+  try {
+    stat = lstatSync(file);
+  } catch {
+    return undefined;
+  }
+  if (!stat.isFile()) return undefined;
+  let realFile: string;
+  try {
+    realFile = realpathSync(file);
+  } catch {
+    return undefined;
+  }
+  const rel = relative(rootDir, realFile);
+  if (!rel || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return undefined;
+  let fd: number | undefined;
+  try {
+    const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+    fd = openSync(realFile, flags);
+    if (!fstatSync(fd).isFile()) return undefined;
+    return readFileSync(fd);
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
 function resolveConfiguredPath(value: string, base: string): string {
   return value === "~" || value.startsWith("~/") ? value : resolve(base, value);
 }
@@ -159,6 +188,8 @@ export interface McpServerOptions {
   github?: GitHubOptions;
   /** Optional `fetch` implementation forwarded to `probeCache` in `agenthaul_cache_status`. */
   cacheFetch?: typeof fetch;
+  /** Optional progress card tracker instance (primarily for tests). */
+  progressCards?: ProgressCardTracker;
 }
 
 export async function runStdio(server: Server, { input, output, handleSignals = true }: McpServerOptions = {}) {
@@ -182,7 +213,7 @@ export class McpServer extends SdkServer {
   readonly #usage: UsageConfig;
   readonly #syncWaitMs: number;
   readonly #phones: PhoneTools;
-  readonly #progressCards = new ProgressCardTracker();
+  readonly #progressCards: ProgressCardTracker;
   #hasUiTools = false;
   // Foreground calls also own machines, but only detached jobs belong in the client-visible history.
   readonly #running = new Set<BackgroundJob>();
@@ -192,6 +223,7 @@ export class McpServer extends SdkServer {
   constructor(config: AgenthaulConfig, ctx: Ctx, options: McpServerOptions = {}) {
     super({ name: "agenthaul", version: options.version ?? packageVersion() });
     this.#options = options;
+    this.#progressCards = options.progressCards ?? new ProgressCardTracker();
     // HTTP workers all use the daemon's ledger and policy. A checkout must not
     // be able to weaken the shared limits or redirect its own accounting.
     this.#usage = process.env.AGENTHAUL_RUN_SCOPE
@@ -550,9 +582,16 @@ export class McpServer extends SdkServer {
               job.progress.event?.({ type: "machine", machineId: id, provider: runner, stage: `Triggered ${runner} run ${id}` });
             },
           });
-          for (const file of result.screenshots) {
-            try {
-              const bytes = readFileSync(file);
+          let outDirRoot: string | undefined;
+          try {
+            outDirRoot = realpathSync(result.outDir);
+          } catch {
+            outDirRoot = undefined;
+          }
+          if (outDirRoot) {
+            for (const file of result.screenshots) {
+              const bytes = readContainedRegularFile(file, outDirRoot);
+              if (!bytes) continue;
               const mimeType = contentTypeOf(file);
               job.progress.event?.({
                 type: "capture",
@@ -561,8 +600,6 @@ export class McpServer extends SdkServer {
                 dataUrl: `data:${mimeType};base64,${bytes.toString("base64")}`,
                 mimeType,
               });
-            } catch {
-              // Skip unreadable screenshot files without failing the tool response.
             }
           }
           if (remote && result.status === "cancelled") remote.status = result.status;

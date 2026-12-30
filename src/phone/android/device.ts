@@ -19,7 +19,7 @@ import {
 } from "./expo.js";
 import { phoneProgress, timed } from "../timing/stages.js";
 import { phoneDefaults } from "../defaults.js";
-import type { PhoneBootOptions, PhoneHealthResult, PhoneActResult, PhoneActOptions, PhoneActStep, PhoneMaestroOptions, PhoneShot } from "../types.js";
+import type { PhoneBootOptions, PhoneHealthResult, PhoneActResult, PhoneActOptions, PhoneActStep, PhoneActStepEvent, PhoneMaestroOptions, PhoneShot } from "../types.js";
 import { bootEmulator } from "./emulator.js";
 import { healthCheck } from "./health.js";
 import { resetState } from "./reset.js";
@@ -350,6 +350,21 @@ sudo -n rm -f "$avd_dir"/*.lock >/dev/null 2>&1 || rm -f "$avd_dir"/*.lock >/dev
     let shotCount = 0;
     let tempShotDir: string | undefined;
 
+    const emitStep = (event: PhoneActStepEvent): void => {
+      try {
+        options.onStep?.(event);
+      } catch {
+        // Losing a progress listener must never alter device actions or mask errors.
+      }
+    };
+    const emitShot = (shot: PhoneShot, index: number, stepTotal: number): void => {
+      try {
+        options.onShot?.(shot, index, stepTotal);
+      } catch {
+        // Losing a progress listener must never alter device actions or mask errors.
+      }
+    };
+
     const total = steps.length;
     for (let i = 0; i < total; i++) {
       const step = steps[i];
@@ -358,7 +373,7 @@ sudo -n rm -f "$avd_dir"/*.lock >/dev/null 2>&1 || rm -f "$avd_dir"/*.lock >/dev
       const label = describeActStep(step);
       const stepStart = performance.now();
       phoneProgress(`Step ${stepIndex} of ${total}: ${label}`);
-      options.onStep?.({ index: stepIndex, total, step, label, status: "running" });
+      emitStep({ index: stepIndex, total, step, label, status: "running" });
       try {
         switch (step.action) {
           case "open":
@@ -407,12 +422,12 @@ sudo -n rm -f "$avd_dir"/*.lock >/dev/null 2>&1 || rm -f "$avd_dir"/*.lock >/dev
               ...(step.caption !== undefined ? { caption: step.caption } : {}),
             };
             shots.push(captured);
-            options.onShot?.(captured, stepIndex, total);
+            emitShot(captured, stepIndex, total);
             break;
           }
         }
         completed += 1;
-        options.onStep?.({
+        emitStep({
           index: stepIndex,
           total,
           step,
@@ -422,7 +437,7 @@ sudo -n rm -f "$avd_dir"/*.lock >/dev/null 2>&1 || rm -f "$avd_dir"/*.lock >/dev
         });
       } catch (error) {
         const msg = `Step ${stepIndex} (${step.action}) failed: ${errorMessage(error)}`;
-        options.onStep?.({
+        emitStep({
           index: stepIndex,
           total,
           step,

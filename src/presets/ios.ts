@@ -265,10 +265,17 @@ async function runBatchWorkflow(
       reservation.release();
       throw error;
     }
+    const emitPostDispatchProgress = (message: string) => {
+      try {
+        options.onProgress?.(message);
+      } catch {
+        // Losing a progress listener after dispatch must not orphan the running workflow.
+      }
+    };
     log(
       `Triggered ${runner.name} run ${triggered.id} on ${ref}${triggered.url ? ` (${triggered.url})` : ""}`,
     );
-    options.onProgress?.(`Triggered ${runner.name} run ${triggered.id}`);
+    emitPostDispatchProgress(`Triggered ${runner.name} run ${triggered.id}`);
     options.onTriggered?.(runner.name, triggered.id);
     run?.machine(runner.name, triggered.id, false);
     const finish = () => recordUsageSession({
@@ -282,7 +289,7 @@ async function runBatchWorkflow(
         ...(effectiveSignal ? { signal: effectiveSignal, handleSignals: false, confirmCancellation: true } : {}),
         timeoutMs: options.timeoutMinutes * 60_000,
         ...(options.pollMs !== undefined ? { pollMs: options.pollMs } : {}),
-        ...(options.onProgress ? { onStatus: (s) => options.onProgress?.(`${runner.name} run ${triggered.id}: ${s.status}`) } : {}),
+        ...(options.onProgress ? { onStatus: (s) => emitPostDispatchProgress(`${runner.name} run ${triggered.id}: ${s.status}`) } : {}),
       });
     } catch (error) {
       if (error instanceof RunnerError && error.code === "not_found") finish();
@@ -296,7 +303,7 @@ async function runBatchWorkflow(
       return [];
     });
     if (artifacts.length > 0) {
-      options.onProgress?.(`Downloading ${artifacts.length} artifact(s)...`);
+      emitPostDispatchProgress(`Downloading ${artifacts.length} artifact(s)...`);
     }
     for (const art of artifacts) {
       try {

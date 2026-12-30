@@ -178,6 +178,14 @@ function parseTerminalStageMessage(
   };
 }
 
+function hasDirectoryComponent(filePath: string): boolean {
+  return /[\\/]/.test(filePath);
+}
+
+function isVerifyWrapperStage(label: string): boolean {
+  return /^verify\s+[0-9a-f-]{8,}$/i.test(label);
+}
+
 function basenameFromPath(filePath: string): string {
   const normalized = filePath.replace(/\\/g, "/");
   const idx = normalized.lastIndexOf("/");
@@ -187,6 +195,7 @@ function basenameFromPath(filePath: string): string {
 export class ProgressCardTracker {
   readonly #runs = new Map<string, ProgressCardState>();
   readonly #byJobId = new Map<string, string>();
+  readonly #lastFailure = new Map<string, { stage: string; detail?: string; specific: boolean }>();
   readonly #order: string[] = [];
 
   startRun(opts: { runId: string; jobId?: string; tool: string; title?: string; provider?: string }): ProgressCardState {
@@ -271,8 +280,16 @@ export class ProgressCardTracker {
           });
         }
         if (terminal.status === "failed") {
-          state.failedStage ??= terminal.label;
-          if (terminal.detail) state.error ??= terminal.detail;
+          const prevFailure = this.#lastFailure.get(runId);
+          const skipOuterVerify = isVerifyWrapperStage(terminal.label) && prevFailure !== undefined;
+          const skipGenericActions = terminal.label === "actions" && prevFailure?.specific === true;
+          if (!skipOuterVerify && !skipGenericActions) {
+            this.#lastFailure.set(runId, {
+              stage: terminal.label,
+              ...(terminal.detail ? { detail: terminal.detail } : {}),
+              specific: false,
+            });
+          }
         }
         return;
       }
@@ -344,8 +361,11 @@ export class ProgressCardTracker {
           });
         }
         if (event.status === "failed") {
-          state.failedStage ??= event.label;
-          if (event.detail) state.error ??= event.detail;
+          this.#lastFailure.set(runId, {
+            stage: event.label,
+            ...(event.detail ? { detail: event.detail } : {}),
+            specific: true,
+          });
         }
         break;
       }
@@ -403,9 +423,12 @@ export class ProgressCardTracker {
       }
     }
 
-    if (effectiveStatus === "failed" && !state.failedStage) {
-      state.failedStage = state.stage;
+    if (effectiveStatus === "failed") {
+      const lastFailure = this.#lastFailure.get(runId);
+      if (!state.failedStage) state.failedStage = lastFailure?.stage ?? state.stage;
+      if (!state.error && lastFailure?.detail) state.error = lastFailure.detail;
     }
+    this.#lastFailure.delete(runId);
 
     const snapshot = this.#snapshot(state);
     this.#prune();
@@ -598,6 +621,15 @@ export class ProgressCardTracker {
         publishedByName.set(name, publishedByName.has(name) ? "ambiguous" : entry);
       }
 
+      const shotBasenameCounts = new Map<string, number>();
+      for (const item of rawShots) {
+        if (!isRecord(item)) continue;
+        const p = typeof item.path === "string" ? item.path : typeof item.file === "string" ? item.file : undefined;
+        if (!p) continue;
+        const base = basenameFromPath(p);
+        shotBasenameCounts.set(base, (shotBasenameCounts.get(base) ?? 0) + 1);
+      }
+
       if (imageBlocks.length > 0 || rawShots.length > 0) {
         const count = Math.max(imageBlocks.length, rawShots.length);
         for (let i = 0; i < count; i++) {
@@ -612,7 +644,21 @@ export class ProgressCardTracker {
           const name = pathOrFile ? basenameFromPath(pathOrFile) : `capture-${i + 1}.png`;
           const byPath = pathOrFile ? publishedByPath.get(pathOrFile) : undefined;
           const byNameCandidate = publishedByName.get(name);
-          const pub = byPath ?? (byNameCandidate && byNameCandidate !== "ambiguous" ? byNameCandidate : undefined);
+          const conflictingFullPaths = Boolean(
+            pathOrFile &&
+            byNameCandidate &&
+            byNameCandidate !== "ambiguous" &&
+            hasDirectoryComponent(pathOrFile) &&
+            hasDirectoryComponent(byNameCandidate.file) &&
+            pathOrFile !== byNameCandidate.file,
+          );
+          const canMatchByName =
+            byNameCandidate !== undefined &&
+            byNameCandidate !== "ambiguous" &&
+            !byNameCandidate.matched &&
+            (shotBasenameCounts.get(name) ?? 0) <= 1 &&
+            !conflictingFullPaths;
+          const pub = byPath ?? (canMatchByName ? byNameCandidate : undefined);
           if (pub) pub.matched = true;
           const caption =
             (typeof meta?.caption === "string" ? meta.caption : undefined) ??
@@ -639,7 +685,7 @@ export class ProgressCardTracker {
 
       for (const pub of publishedEntries) {
         if (pub.matched || !pub.url) continue;
-        // Enrich an existing capture by exact key, or unambiguous basename if it lacks a URL
+        // Enrich an existing capture by exact key, or unambiguous non-conflicting basename if it lacks a URL
         const exact = state.captures.find((c) => c.key === pub.file);
         if (exact) {
           exact.url = pub.url;
@@ -647,9 +693,16 @@ export class ProgressCardTracker {
           continue;
         }
         const sameName = state.captures.filter((c) => c.name === pub.name);
-        if (sameName.length === 1 && sameName[0] && !sameName[0].url) {
-          sameName[0].url = pub.url;
-          if (!sameName[0].caption && pub.caption) sameName[0].caption = pub.caption;
+        const existingCandidate = sameName.length === 1 ? sameName[0] : undefined;
+        const conflictingFullPaths = Boolean(
+          existingCandidate?.key &&
+          hasDirectoryComponent(existingCandidate.key) &&
+          hasDirectoryComponent(pub.file) &&
+          existingCandidate.key !== pub.file,
+        );
+        if (existingCandidate && !existingCandidate.url && !conflictingFullPaths) {
+          existingCandidate.url = pub.url;
+          if (!existingCandidate.caption && pub.caption) existingCandidate.caption = pub.caption;
           continue;
         }
         this.#upsertCapture(
@@ -726,28 +779,27 @@ export class ProgressCardTracker {
   }
 
   #prune(): void {
-    let terminalCount = 0;
-    for (const id of this.#order) {
-      const state = this.#runs.get(id);
-      if (state && state.status !== "running") terminalCount++;
-    }
-    if (terminalCount <= MAX_RETAINED_RUNS) return;
-    let toRemove = terminalCount - MAX_RETAINED_RUNS;
-    for (let i = 0; i < this.#order.length && toRemove > 0; ) {
+    const terminal: Array<{ id: string; finishedAt: number; seq: number }> = [];
+    for (let i = 0; i < this.#order.length; i++) {
       const id = this.#order[i];
-      if (!id) {
-        this.#order.splice(i, 1);
-        continue;
-      }
+      if (!id) continue;
       const state = this.#runs.get(id);
       if (!state || state.status !== "running") {
-        this.#order.splice(i, 1);
-        if (state?.jobId) this.#byJobId.delete(state.jobId);
-        this.#runs.delete(id);
-        toRemove--;
-      } else {
-        i++;
+        terminal.push({ id, finishedAt: state?.finishedAt ?? 0, seq: i });
       }
+    }
+    if (terminal.length <= MAX_RETAINED_RUNS) return;
+    terminal.sort((a, b) => a.finishedAt - b.finishedAt || a.seq - b.seq);
+    const evict = new Set(terminal.slice(0, terminal.length - MAX_RETAINED_RUNS).map((t) => t.id));
+    for (const id of evict) {
+      const state = this.#runs.get(id);
+      if (state?.jobId) this.#byJobId.delete(state.jobId);
+      this.#runs.delete(id);
+      this.#lastFailure.delete(id);
+    }
+    for (let i = this.#order.length - 1; i >= 0; i--) {
+      const id = this.#order[i];
+      if (!id || evict.has(id)) this.#order.splice(i, 1);
     }
   }
 }

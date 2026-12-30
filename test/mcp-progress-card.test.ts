@@ -1,11 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import { PassThrough } from "node:stream";
 import { createInterface } from "node:readline";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
-import { McpServer } from "../src/mcp/server.js";
+import { McpServer, type McpServerOptions } from "../src/mcp/server.js";
 import {
   MCP_APP_MIME_TYPE,
   PROGRESS_CARD_URI,
@@ -18,6 +19,7 @@ import { startStage } from "../src/phone/timing/stages.js";
 import { defineTool, type AgenthaulConfig, type Ctx } from "../src/config.js";
 import type { Provider } from "../src/core/provider.js";
 import { Machine } from "../src/core/machine.js";
+import { openLedger, withUsagePolicy } from "../src/core/usage.js";
 import { localSink } from "../src/sinks/index.js";
 import { iosRun } from "../src/presets/ios.js";
 import type { BatchRunner } from "../src/core/runner.js";
@@ -55,10 +57,10 @@ function fakeProvider(): Provider {
   };
 }
 
-async function rpcSession(root: string, config: AgenthaulConfig) {
+async function rpcSession(root: string, config: AgenthaulConfig, extraOptions: McpServerOptions = {}) {
   const input = new PassThrough();
   const output = new PassThrough();
-  const server = new McpServer(config, makeCtx(root), { input, output, handleSignals: false });
+  const server = new McpServer(config, makeCtx(root), { input, output, handleSignals: false, ...extraOptions });
   const rl = createInterface({ input: output });
   const pending = new Map<number, (msg: Record<string, unknown>) => void>();
   rl.on("line", (line) => {
@@ -324,7 +326,7 @@ describe("ProgressCardTracker", () => {
     });
   });
 
-  test("preserves active running runs when pruning finished runs past retention cap", () => {
+  test("preserves active running runs and prunes terminal runs by completion time", async () => {
     const tracker = new ProgressCardTracker();
     tracker.startRun({ runId: "long-running", jobId: "long-running", tool: "agenthaul_phone_verify" });
     for (let i = 0; i < 60; i++) {
@@ -335,6 +337,91 @@ describe("ProgressCardTracker", () => {
     expect(tracker.getState({ runId: "long-running" })?.status).toBe("running");
     expect(tracker.getState({ runId: "short-0" })).toBeUndefined();
     expect(tracker.getState({ runId: "short-59" })?.status).toBe("done");
+
+    // Completing the long-running run after 50+ short runs finished must NOT evict it immediately
+    await new Promise((r) => setTimeout(r, 5));
+    const finished = tracker.finishRun("long-running", "done");
+    expect(finished?.status).toBe("done");
+    expect(tracker.getState({ runId: "long-running" })?.status).toBe("done");
+    expect(tracker.getState({ runId: "short-10" })).toBeUndefined();
+  });
+
+  test("does not mark a recovered run as failed and reports the actual stopping stage on unrecovered failure", () => {
+    const tracker = new ProgressCardTracker();
+    // Case 1: Quick Boot fails, cold boot recovers, run succeeds
+    tracker.startRun({ runId: "run-recovered", tool: "agenthaul_phone_verify" });
+    tracker.recordStageMessage("run-recovered", "Quick Boot...");
+    tracker.recordStageMessage("run-recovered", "Quick Boot failed 1.2s (snapshot load failed)");
+    tracker.recordStageMessage("run-recovered", "cold boot...");
+    tracker.recordStageMessage("run-recovered", "cold boot ok 3.0s");
+    tracker.recordStageMessage("run-recovered", "cleanup...");
+    tracker.recordStageMessage("run-recovered", "cleanup ok 0.1s");
+    const recovered = tracker.finishRun("run-recovered", "done", {
+      content: [{ type: "text", text: JSON.stringify({ ok: true }) }],
+    });
+    expect(recovered?.status).toBe("done");
+    expect(recovered?.error).toBeUndefined();
+    expect(recovered?.failedStage).toBeUndefined();
+    expect(recovered?.steps.find((s) => s.label === "Quick Boot")).toMatchObject({
+      status: "failed",
+      detail: "snapshot load failed",
+    });
+
+    // Case 2: Quick Boot fails and recovers, then a later step fails before cleanup
+    tracker.startRun({ runId: "run-later-fail", tool: "agenthaul_phone_verify" });
+    tracker.recordStageMessage("run-later-fail", "verify 12345678-1234-1234-1234-1234567890ab...");
+    tracker.recordStageMessage("run-later-fail", "Quick Boot...");
+    tracker.recordStageMessage("run-later-fail", "Quick Boot failed 1.2s (snapshot load failed)");
+    tracker.recordStageMessage("run-later-fail", "cold boot...");
+    tracker.recordStageMessage("run-later-fail", "cold boot ok 3.0s");
+    tracker.recordStageMessage("run-later-fail", "actions...");
+    tracker.recordEvent("run-later-fail", {
+      type: "step",
+      id: "act-2",
+      label: 'tap "Pay"',
+      status: "failed",
+      detail: 'Element "Pay" not found',
+    });
+    tracker.recordStageMessage("run-later-fail", "actions failed 2.1s");
+    tracker.recordStageMessage("run-later-fail", "cleanup...");
+    tracker.recordStageMessage("run-later-fail", "cleanup ok 0.1s");
+    tracker.recordStageMessage("run-later-fail", "verify 12345678-1234-1234-1234-1234567890ab failed 6.5s");
+    const failed = tracker.finishRun("run-later-fail", "failed", {
+      content: [{ type: "text", text: JSON.stringify({ ok: false, error: 'Element "Pay" not found' }) }],
+      isError: true,
+    });
+    expect(failed?.status).toBe("failed");
+    expect(failed?.failedStage).toBe('tap "Pay"');
+    expect(failed?.error).toBe('Element "Pay" not found');
+    expect(failed?.steps.find((s) => s.label === "cleanup")?.status).toBe("done");
+  });
+
+  test("does not assign a published URL from one shard leg to another leg's conflicting path", () => {
+    const tracker = new ProgressCardTracker();
+    tracker.startRun({ runId: "run-partial-pub", tool: "agenthaul_phone_shard" });
+    const enriched = tracker.attachToResult("run-partial-pub", {
+      content: [
+        {
+          type: "text",
+          text: JSON.stringify({
+            ok: true,
+            screenshots: [
+              { path: "/tmp/shard/leg-a/home.png", caption: "Leg A" },
+              { path: "/tmp/shard/leg-b/home.png", caption: "Leg B" },
+            ],
+            published: [
+              { file: "/tmp/shard/leg-a/home.png", url: "https://cdn.example.test/leg-a/home.png" },
+            ],
+          }),
+        },
+        { type: "image", data: "AAAA", mimeType: "image/png" },
+        { type: "image", data: "BBBB", mimeType: "image/png" },
+      ],
+    });
+    const captures = (enriched["_meta"] as { progressCard: { captures: Array<{ key?: string; url?: string }> } }).progressCard.captures;
+    expect(captures).toHaveLength(2);
+    expect(captures.find((c) => c.key === "/tmp/shard/leg-a/home.png")?.url).toBe("https://cdn.example.test/leg-a/home.png");
+    expect(captures.find((c) => c.key === "/tmp/shard/leg-b/home.png")?.url).toBeUndefined();
   });
 });
 
@@ -404,6 +491,40 @@ describe("Phone live progress & per-step streaming", () => {
     );
     expect(messages.some((m) => m.startsWith("VM create..."))).toBe(true);
     expect(messages.some((m) => m.startsWith("VM create ok"))).toBe(true);
+  });
+
+  test("Phone.act isolates throwing onStep and onShot callbacks without disrupting actions", async () => {
+    const root = mkdtempSync(join(tmpdir(), "agenthaul-act-callback-iso-"));
+    try {
+      const provider = fakeProvider();
+      const machine = new Machine(provider, "phone-iso-1", true);
+      const phone = new Phone(
+        machine,
+        { machine: { provider, from: "snap", lifetimeMinutes: 10 } },
+        makeCtx(root),
+      );
+      const res = await phone.act(
+        [
+          { action: "wait", ms: 1 },
+          { action: "shot", caption: "Screen" },
+          { action: "wait", ms: 1 },
+        ],
+        {
+          outDir: root,
+          onStep: () => {
+            throw new Error("onStep callback exploded");
+          },
+          onShot: () => {
+            throw new Error("onShot callback exploded");
+          },
+        },
+      );
+      expect(res.ok).toBe(true);
+      expect(res.completed).toBe(3);
+      expect(res.shots).toHaveLength(1);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });
 
@@ -539,10 +660,21 @@ describe("MCP Apps progress card integration", () => {
     }
   });
 
-  test("finalizes progress card when a foreground tool throws and ingests downloaded iOS screenshots", async () => {
+  test("finalizes progress card when a foreground tool throws, releases iOS reservations, isolates post-dispatch progress, and rejects symlinked iOS screenshots", async () => {
     const root = mkdtempSync(join(tmpdir(), "agenthaul-ios-card-test-"));
     try {
       const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
+      const secretFile = join(root, "secret.txt");
+      writeFileSync(secretFile, "TOP_SECRET_LOCAL_DATA");
+
+      // Build a .tgz containing a real PNG and a symlink pointing outside outDir
+      const tarFile = join(root, "bundle.tgz");
+      const stageDir = mkdtempSync(join(root, "stage-"));
+      writeFileSync(join(stageDir, "sim-home.png"), pngBytes);
+      symlinkSync(secretFile, join(stageDir, "leak.png"));
+      expect(spawnSync("tar", ["-czf", tarFile, "-C", stageDir, "sim-home.png", "leak.png"]).status).toBe(0);
+      const tgzBytes = new Uint8Array(readFileSync(tarFile));
+
       const runner: BatchRunner = {
         name: "fake-ios",
         async trigger() {
@@ -553,14 +685,15 @@ describe("MCP Apps progress card integration", () => {
         },
         async cancel() {},
         async artifacts() {
-          return [{ id: "art-1", name: "sim-home.png" }];
+          return [{ id: "art-1", name: "bundle.tgz" }];
         },
         async downloadArtifact() {
-          return pngBytes;
+          return tgzBytes;
         },
       };
 
-      // Verify throwing onProgress before trigger still releases usage reservation without triggering runner
+      // 1. Pre-trigger throwing onProgress releases the usage reservation without triggering runner
+      const ledgerPath = join(root, "usage.db");
       let triggered = false;
       const throwingRunner: BatchRunner = {
         ...runner,
@@ -570,29 +703,66 @@ describe("MCP Apps progress card integration", () => {
         },
       };
       await expect(
-        iosRun({ runner: throwingRunner }, makeCtx(root), {
-          ref: "main",
-          out: join(root, "out-throw"),
-          onProgress: () => {
-            throw new Error("progress sink exploded");
-          },
-        }),
-      ).rejects.toThrow("progress sink exploded");
-      expect(triggered).toBe(false);
-
-      // Verify agenthaul_ios_run attaches downloaded simulator PNGs as inline captures and foreground throws finalize cleanly
-      const session = await rpcSession(root, {
-        ios: { runner },
-        tools: {
-          boom: defineTool({
-            description: "Explode",
-            input: z.object({}),
-            run: () => {
-              throw new Error("boom failed");
+        withUsagePolicy({ ledgerPath, enforce: "hard", budgets: { "fake-ios": { limit: 100, unit: "machineMinutes" } } }, () =>
+          iosRun({ runner: throwingRunner }, makeCtx(root), {
+            ref: "main",
+            out: join(root, "out-throw"),
+            onProgress: () => {
+              throw new Error("progress sink exploded");
             },
           }),
+        ),
+      ).rejects.toThrow("progress sink exploded");
+      expect(triggered).toBe(false);
+      expect(openLedger(ledgerPath).all("SELECT * FROM budget_reservations")).toEqual([]);
+
+      // 2. Post-dispatch throwing onProgress does not abort onTriggered, waitForRun, or usage finalization
+      let progressCalls = 0;
+      let triggeredCallbackSeen = false;
+      const postThrowRes = await withUsagePolicy(
+        { ledgerPath, enforce: "hard", budgets: { "fake-ios": { limit: 100, unit: "machineMinutes" } } },
+        () =>
+          iosRun({ runner }, makeCtx(root), {
+            ref: "main",
+            out: join(root, "out-post-throw"),
+            onTriggered: () => {
+              triggeredCallbackSeen = true;
+            },
+            onProgress: () => {
+              progressCalls += 1;
+              if (progressCalls >= 2) throw new Error("post-dispatch progress exploded");
+            },
+          }),
+      );
+      expect(postThrowRes.ok).toBe(true);
+      expect(triggeredCallbackSeen).toBe(true);
+      expect(openLedger(ledgerPath).all("SELECT * FROM budget_reservations")).toEqual([]);
+
+      // 3. agenthaul_ios_run reads regular PNGs inside outDir, rejects symlinks, and foreground throws finalize stored cards
+      const tracker = new ProgressCardTracker();
+      const startedRunIds: Array<{ runId: string; tool: string }> = [];
+      const origStart = tracker.startRun.bind(tracker);
+      tracker.startRun = (opts) => {
+        startedRunIds.push({ runId: opts.runId, tool: opts.tool });
+        return origStart(opts);
+      };
+
+      const session = await rpcSession(
+        root,
+        {
+          ios: { runner },
+          tools: {
+            boom: defineTool({
+              description: "Explode",
+              input: z.object({}),
+              run: () => {
+                throw new Error("boom failed");
+              },
+            }),
+          },
         },
-      });
+        { progressCards: tracker },
+      );
       try {
         const iosRes = await session.call("tools/call", {
           name: "agenthaul_ios_run",
@@ -602,15 +772,24 @@ describe("MCP Apps progress card integration", () => {
           _meta?: { progressCard?: { status: string; captures: Array<{ name: string; dataUrl?: string; mimeType?: string }> } };
         })["_meta"]?.progressCard;
         expect(iosCard?.status).toBe("done");
+        // Only regular sim-home.png is included; symlinked leak.png pointing to secretFile is rejected
         expect(iosCard?.captures).toHaveLength(1);
         expect(iosCard?.captures[0]).toMatchObject({
           name: "sim-home.png",
           mimeType: "image/png",
           dataUrl: `data:image/png;base64,${Buffer.from(pngBytes).toString("base64")}`,
         });
+        expect(JSON.stringify(iosCard)).not.toContain(Buffer.from("TOP_SECRET_LOCAL_DATA").toString("base64"));
 
         const boomRes = await session.call("tools/call", { name: "agenthaul_tool_boom", arguments: {} });
         expect((boomRes.result as { isError?: boolean })?.isError || boomRes.error).toBeTruthy();
+
+        const boomEntry = startedRunIds.find((r) => r.tool === "agenthaul_tool_boom");
+        expect(boomEntry).toBeDefined();
+        const boomState = boomEntry ? tracker.getState({ runId: boomEntry.runId }) : undefined;
+        expect(boomState?.status).toBe("failed");
+        expect(boomState?.error).toContain("boom failed");
+        expect(typeof boomState?.finishedAt).toBe("number");
       } finally {
         await session.close();
       }
