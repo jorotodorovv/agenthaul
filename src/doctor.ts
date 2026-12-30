@@ -9,7 +9,7 @@ import { localEnv } from "./core/env.js";
 import { errorMessage, tryParseJson } from "./core/json.js";
 import { isPersistent, type MachineSpec, type PersistentSpec } from "./core/machine.js";
 import { repoRoot } from "./core/proc.js";
-import { getCredentialPresence, isNotFound, ProviderError, type Provider } from "./core/provider.js";
+import { getCredentialPresence, isNotFound, ProviderError, redactTargetSecrets, type Provider } from "./core/provider.js";
 import { normalizeMachineSpecs } from "./core/routing.js";
 import { RunnerError, type BatchRunner } from "./core/runner.js";
 import { projectUsagePolicy, readUsageLedger, resolveLedgerPath } from "./core/usage.js";
@@ -470,16 +470,18 @@ async function checkReachability(
   const probeFn = options.probeProvider ?? defaultProbeTarget;
   const results = await Promise.all(targets.map(async (target) => {
     const started = Date.now();
+    const targetObj = target.provider ?? target.runner;
+    const scrub = (text: string) => redactSecrets(redactTargetSecrets(targetObj, text), secrets);
     try {
       const res = await withTimeout(() => probeFn(target, timeoutMs), timeoutMs, target.name);
       return {
         name: target.name, kind: target.kind, ok: res.ok, latencyMs: res.latencyMs,
         ...(res.method ? { method: res.method } : {}),
-        ...(res.message ? { message: redactSecrets(res.message, secrets) } : {}),
-        ...(res.error ? { error: redactSecrets(res.error, secrets) } : {}),
+        ...(res.message ? { message: scrub(res.message) } : {}),
+        ...(res.error ? { error: scrub(res.error) } : {}),
       };
     } catch (error) {
-      return { name: target.name, kind: target.kind, ok: false, latencyMs: Math.max(0, Date.now() - started), error: redactSecrets(errorMessage(error), secrets) };
+      return { name: target.name, kind: target.kind, ok: false, latencyMs: Math.max(0, Date.now() - started), error: scrub(errorMessage(error)) };
     }
   }));
 

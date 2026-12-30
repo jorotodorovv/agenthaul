@@ -386,8 +386,12 @@ export function freestyle(options: FreestyleOptions = {}): Provider & { images: 
 
     list,
   };
-  return recordCredentialPresence(provider, {
-    explicit: { FREESTYLE_API_KEY: Boolean(options.apiKey?.trim()) },
-    ...(options.client ? { customClient: true } : {}),
-  });
+  return recordCredentialPresence(
+    provider,
+    {
+      explicit: { FREESTYLE_API_KEY: Boolean(options.apiKey?.trim()) },
+      ...(options.client ? { customClient: true } : {}),
+    },
+    [options.apiKey],
+  );
 }

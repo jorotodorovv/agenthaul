@@ -723,6 +723,54 @@ describe("runDoctor checks", () => {
     expect(partialCred?.summary).toContain("CODEMAGIC_API_TOKEN missing");
   });
 
+  test("recognizes explicit credentials across dual-loaded installations and redacts echoed non-pattern explicit secrets", async () => {
+    const repo = gitRepo({
+      ".mcp.json": JSON.stringify({ mcpServers: { agenthaul: { command: "agenthaul", args: ["mcp"] } } }),
+    });
+    const home = tempDir();
+    const dbPath = join(home, "agenthaul.db");
+    openLedger(dbPath);
+
+    // Load a separate module copy via query string to simulate a global CLI loading a repo-local install.
+    const separateUrl = new URL("../src/providers/instabox.ts?cross-install=1", import.meta.url).href;
+    const separateMod = (await import(separateUrl)) as {
+      instabox: typeof instabox;
+    };
+    const unusualSecret = "unpatterned-canary-secret-value-998877";
+    const crossInstallProvider = separateMod.instabox({
+      apiKey: unusualSecret,
+      fetch: (async () => new Response(
+        JSON.stringify({ error: { code: "unauthorized", message: `upstream rejected ${unusualSecret}` } }),
+        { status: 401, headers: { "content-type": "application/json" } },
+      )) as unknown as typeof fetch,
+    });
+
+    // Metadata and scrubber must be non-enumerable and never serialize the secret.
+    expect(JSON.stringify(crossInstallProvider)).not.toContain(unusualSecret);
+
+    const report = await runDoctor({
+      cwd: repo,
+      homeDir: home,
+      ledgerPath: dbPath,
+      config: {
+        check: { machine: { provider: crossInstallProvider }, steps: { test: "true" } },
+      },
+      env: () => undefined,
+    });
+
+    // Credentials check passes across separate module instances without env vars.
+    expect(report.checks.find((c) => c.id === "credentials")?.status).toBe("pass");
+    // Reachability fails (401), and the echoed non-pattern explicit secret is redacted everywhere.
+    const reach = report.checks.find((c) => c.id === "reachability");
+    expect(reach?.status).toBe("fail");
+    expect(reach?.summary).toContain("[redacted]");
+
+    const formatted = formatDoctorReport(report);
+    const json = JSON.stringify(report);
+    expect(formatted).not.toContain(unusualSecret);
+    expect(json).not.toContain(unusualSecret);
+  });
+
   test("preserves provider receiver (this) when calling provider.list during reachability", async () => {
     const repo = gitRepo({
       ".mcp.json": JSON.stringify({ mcpServers: { agenthaul: { command: "agenthaul", args: ["mcp"] } } }),

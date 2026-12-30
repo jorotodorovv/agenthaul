@@ -466,7 +466,9 @@ export function instabox(options: InstaboxOptions = {}): Provider {
 
     list,
   };
-  return recordCredentialPresence(provider, {
-    explicit: { INSTABOX_API_KEY: Boolean(options.apiKey?.trim()) },
-  });
+  return recordCredentialPresence(
+    provider,
+    { explicit: { INSTABOX_API_KEY: Boolean(options.apiKey?.trim()) } },
+    [options.apiKey],
+  );
 }

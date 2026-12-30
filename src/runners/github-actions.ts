@@ -638,7 +638,9 @@ export function githubActions(options: GitHubActionsOptions = {}): BatchRunner {
       return { path, content: renderWorkflowYaml(machine, secretNames) };
     },
   };
-  return recordCredentialPresence(runner, {
-    explicit: { GITHUB_TOKEN: Boolean(options.token?.trim()) },
-  });
+  return recordCredentialPresence(
+    runner,
+    { explicit: { GITHUB_TOKEN: Boolean(options.token?.trim()) } },
+    [options.token],
+  );
 }

@@ -510,10 +510,14 @@ export function codemagic(options: CodemagicOptions = {}): BatchRunner {
       return renderWorkflowTemplate(opts?.workflow ?? defaultWorkflow, opts?.machine ?? instanceType);
     },
   };
-  return recordCredentialPresence(runner, {
-    explicit: {
-      CODEMAGIC_APP_ID: Boolean(options.appId?.trim()),
-      CODEMAGIC_API_TOKEN: Boolean(options.apiToken?.trim()),
+  return recordCredentialPresence(
+    runner,
+    {
+      explicit: {
+        CODEMAGIC_APP_ID: Boolean(options.appId?.trim()),
+        CODEMAGIC_API_TOKEN: Boolean(options.apiToken?.trim()),
+      },
     },
-  });
+    [options.apiToken],
+  );
 }

@@ -613,11 +613,15 @@ export function modal(options: ModalOptions = {}): Provider {
     },
   };
 
-  return recordCredentialPresence(provider, {
-    explicit: {
-      MODAL_TOKEN_ID: Boolean(options.tokenId?.trim()),
-      MODAL_TOKEN_SECRET: Boolean(options.tokenSecret?.trim()),
+  return recordCredentialPresence(
+    provider,
+    {
+      explicit: {
+        MODAL_TOKEN_ID: Boolean(options.tokenId?.trim()),
+        MODAL_TOKEN_SECRET: Boolean(options.tokenSecret?.trim()),
+      },
+      ...(options.client ? { customClient: true } : {}),
     },
-    ...(options.client ? { customClient: true } : {}),
-  });
+    [options.tokenId, options.tokenSecret],
+  );
 }
