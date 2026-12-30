@@ -1,10 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { isAbsolute, join, relative } from "node:path";
 import { spawnSync } from "node:child_process";
 import { Machine } from "../src/core/machine.js";
 import { bash, exportsFor, join as joinArgv, quote } from "../src/core/shell.js";
 import { localEnv, parseEnvFile } from "../src/core/env.js";
+import { findGitRootFast, gitCommonDir, repoRoot } from "../src/core/proc.js";
 import { globToRegExp, listFiles, matches, tarball } from "../src/core/sync.js";
 import { uploadTree } from "../src/core/workspace.js";
 import { PROBE_SCRIPT, parseProbe } from "../src/core/probe.js";
@@ -147,5 +148,44 @@ describe("incremental workspace sync", () => {
     const machine = new Machine(localProvider(home), "local", false);
     const ws = await uploadTree(machine, root);
     expect(existsSync(join(ws.dir, ".env.local"))).toBe(false);
+  });
+});
+
+describe("git discovery fast path", () => {
+  test("respects GIT_CEILING_DIRECTORIES, symlinks across repos, stray .git dirs, and relative roots", () => {
+    const repoA = realpathSync(gitRepo({ "a.txt": "a" }));
+    const repoB = realpathSync(gitRepo({ "b.txt": "b" }));
+    const childA = join(repoA, "sub");
+    const childB = join(repoB, "nested");
+    mkdirSync(childA, { recursive: true });
+    mkdirSync(childB, { recursive: true });
+
+    // Symlink inside repoA pointing to repoB's subdirectory resolves to repoB.
+    const linkInA = join(repoA, "link-to-b");
+    symlinkSync(childB, linkInA);
+    expect(repoRoot(linkInA)).toBe(repoB);
+
+    // Stray empty .git directory below repoA falls back to git and still finds repoA.
+    const strayParent = join(childA, "stray");
+    mkdirSync(join(strayParent, ".git"), { recursive: true });
+    expect(findGitRootFast(strayParent)).toBeUndefined();
+    expect(repoRoot(strayParent)).toBe(repoA);
+
+    // Relative root returns an absolute git common dir (never double-resolved).
+    const relA = relative(process.cwd(), repoA);
+    const common = gitCommonDir(relA);
+    expect(isAbsolute(common)).toBe(true);
+    expect(common).toBe(join(repoA, ".git"));
+
+    // GIT_CEILING_DIRECTORIES disables the fast path and matches git's rejection.
+    const prevCeiling = process.env.GIT_CEILING_DIRECTORIES;
+    process.env.GIT_CEILING_DIRECTORIES = repoA;
+    try {
+      expect(findGitRootFast(childA)).toBeUndefined();
+      expect(() => repoRoot(childA)).toThrow(/not inside a git repository/);
+    } finally {
+      if (prevCeiling === undefined) delete process.env.GIT_CEILING_DIRECTORIES;
+      else process.env.GIT_CEILING_DIRECTORIES = prevCeiling;
+    }
   });
 });

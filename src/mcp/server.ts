@@ -381,6 +381,7 @@ export class McpServer extends SdkServer {
           process.env.AGENTHAUL_RUN_SCOPE && !historyMod ? import("./history.js").then(m => { historyMod = m; }) : undefined,
           process.env.AGENTHAUL_DAEMON_ID && !this.#slots ? import("./slots.js").then(m => { this.#slots = m; }) : undefined,
         ]);
+        signal.throwIfAborted();
         const invoke = (ctx: ToolCallContext) => withUsagePolicy(this.#usage, () => handler(args, ctx));
         if (!supportsAsync) {
           const runId = `job-${randomUUID()}`;
@@ -968,7 +969,11 @@ export class McpServer extends SdkServer {
     const { phones, pooledMachines } = this.#phones.drain();
     if (!phones.length && !pooledMachines.length && !runningJobs.length) return;
     this.#cleanupPromise = (async () => {
-      const { claimIdleForRetirement, releaseRetirementClaim, removePooledPhone } = await import("../phone/index.js");
+      const [{ claimIdleForRetirement, releaseRetirementClaim, removePooledPhone }, { withUsagePolicy }] = await Promise.all([
+        import("../phone/index.js"),
+        import("../core/usage.js"),
+      ]);
+      await withUsagePolicy(this.#usage, async () => {
       const destroyMachine = async (machine: Machine, mode: "active" | "pooled" | "in-flight"): Promise<void> => {
         let retiringOwnerId: string | undefined;
         if (mode !== "active") {
@@ -1019,6 +1024,7 @@ export class McpServer extends SdkServer {
         log(`Cleaning up ${remaining.length} in-flight ephemeral machine(s)...`);
         await Promise.allSettled(remaining.map((machine) => destroyMachine(machine, "in-flight")));
       }
+      });
       this.#cleanupPromise = undefined;
     })();
     return this.#cleanupPromise;

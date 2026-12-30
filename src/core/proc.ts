@@ -36,16 +36,29 @@ export function git(cwd: string, args: readonly string[], options: { allowFail?:
 
 /** Fast filesystem walk for the enclosing git worktree root (returns undefined to fall back to `git`). */
 export function findGitRootFast(start: string): string | undefined {
-  if (process.env.GIT_DIR || process.env.GIT_WORK_TREE || !existsSync(start)) return undefined;
-  let dir = resolve(start);
+  if (process.env.GIT_DIR || process.env.GIT_WORK_TREE || process.env.GIT_CEILING_DIRECTORIES || !existsSync(start)) {
+    return undefined;
+  }
+  let dir: string;
+  try {
+    dir = realpathSync(start);
+  } catch {
+    return undefined;
+  }
   if (dir.split(sep).includes(".git")) return undefined;
   while (true) {
-    if (lstatSync(join(dir, ".git"), { throwIfNoEntry: false })) {
-      try {
-        return realpathSync(dir);
-      } catch {
-        return dir;
+    const dotGit = join(dir, ".git");
+    const st = lstatSync(dotGit, { throwIfNoEntry: false });
+    if (st) {
+      if (st.isDirectory()) return existsSync(join(dotGit, "HEAD")) ? dir : undefined;
+      if (st.isFile()) {
+        try {
+          if (/^gitdir:\s*\S+/m.test(readFileSync(dotGit, "utf8"))) return dir;
+        } catch {
+          return undefined;
+        }
       }
+      return undefined;
     }
     const parent = dirname(dir);
     if (parent === dir) return undefined;
@@ -56,14 +69,15 @@ export function findGitRootFast(start: string): string | undefined {
 /** Resolve a repo's git common dir without spawning `git` in the common case. */
 export function gitCommonDir(root: string): string {
   if (!process.env.GIT_DIR && !process.env.GIT_COMMON_DIR) {
-    const dotGit = join(root, ".git");
+    const absRoot = resolve(root);
+    const dotGit = join(absRoot, ".git");
     const st = lstatSync(dotGit, { throwIfNoEntry: false });
-    if (st?.isDirectory()) return dotGit;
+    if (st?.isDirectory() && existsSync(join(dotGit, "HEAD"))) return dotGit;
     if (st?.isFile()) {
       try {
         const rawDir = readFileSync(dotGit, "utf8").match(/^gitdir:\s*(.+)$/m)?.[1]?.trim();
         if (rawDir) {
-          const gitDir = isAbsolute(rawDir) ? rawDir : resolve(root, rawDir);
+          const gitDir = isAbsolute(rawDir) ? rawDir : resolve(absRoot, rawDir);
           const commonFile = join(gitDir, "commondir");
           const relCommon = existsSync(commonFile) ? readFileSync(commonFile, "utf8").trim() : "";
           return relCommon ? (isAbsolute(relCommon) ? relCommon : resolve(gitDir, relCommon)) : gitDir;
