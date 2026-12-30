@@ -25,6 +25,7 @@ import {
 import { createMcpHandler } from "@modelcontextprotocol/server";
 import { log } from "../core/log.js";
 import { gateway, worker } from "./gateway.js";
+import { resolveToolsetProfile, type McpToolsetProfile } from "./output.js";
 import { trustedConfig } from "./workspace.js";
 
 const DEFAULT_REAP_INTERVAL_MS = 10 * 60_000;
@@ -49,6 +50,7 @@ export interface ServeOptions {
   token: string;
   projects: string[];
   maxPhones: number;
+  toolset?: McpToolsetProfile;
 }
 
 const PHONE_TOOLS = new Set([
@@ -127,6 +129,7 @@ export async function listen(options: ServeOptions) {
     return child.connect();
   }
 
+  const toolset = resolveToolsetProfile(options.toolset);
   function exchange(project: Project) {
     return toNodeHandler(
       createMcpHandler(() =>
@@ -198,6 +201,7 @@ export async function listen(options: ServeOptions) {
             }
             return;
           },
+          toolset,
         ),
       ),
     );
