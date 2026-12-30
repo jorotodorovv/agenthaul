@@ -14,18 +14,18 @@ Agenthaul exposes composable CLI commands and MCP tools backed by `agenthaul.con
 - Pass provider keys only via environment variables or `.env.local` (never on CLI argv; never echo values). Use `--write-env` to save them to `.env.local` (`0600`) with `.gitignore` protection.
 
 ### Remote execution (`check`, `run`, `env`, `cache`)
-- `agenthaul check [--json] [step...]` / `agenthaul_check`: runs configured steps (all or named) on the check machine. Human output is default; `--json` and `agenthaul_check` return structured per-step status, duration (`ms`), `log` path, and failing `tail`. Parallel runs queue cleanly on shared machines.
+- `agenthaul check [--json] [step...]` / `agenthaul_check`: runs named steps, or `check.defaultSteps` when set (otherwise all configured steps). Human output is default; `--json` and `agenthaul_check` return structured `{ ok, logsDir, steps }` with per-step status, duration (`ms`), `log` path, and failing `tail`. Parallel runs queue cleanly on shared machines.
 - `agenthaul run [--artifact <glob>]... [--out <dir>] -- <command>` / `agenthaul_run`: uploads the tree, runs any command remotely, and copies matching artifacts back.
 - Shared `env` (static map or `(ctx) => map`) and `forwardEnv` on `agenthaul.config.*` (plus per-job `check`/`run` `env` & `forwardEnv`) inject configuration and secrets for any cache or tool (Nx, sccache, Bazel, custom).
 - Turborepo convenience: configuring `cache` injects `TURBO_API`/`TURBO_TEAM`/`TURBO_TOKEN` into `check` and `run` (skipping cleanly when the token is unset). Inspect or provision with `agenthaul cache status [--probe] [--json]` (`agenthaul_cache_status`), `agenthaul cache deploy`, or `agenthaul cache init`.
 
 ### Persistent workspaces
-- `agenthaul workspace <status|up|suspend|watch>` / `agenthaul_workspace`: `status` inspects without waking; `up` resumes; `suspend` checks agenthaul's queue and any configured `idleCheck`; `watch` (requires `idleCheck`) suspends after sustained idle.
+- `agenthaul workspace <status|up|suspend|watch>` / `agenthaul_workspace`: `status` inspects without waking; `up` resumes; `suspend` checks agenthaul's queue and any configured `idleCheck` — wait for delegated and background work to finish first and leave the workspace running when another session may need it; `watch` requires an `idleCheck` that covers all work and suspends after sustained idle.
 
 ### Android phone
 - Lifecycle: `phone up [--snapshot <name[@ver]>] [--no-prepare] [--arg k=v]` / `agenthaul_phone_session({ action: "up"|"list"|"down" })`, `phone down <id>`, `phone image [--full]`, `phone pool list|clear`, `phone snapshot create|list|restore|delete` (`agenthaul_phone_snapshot`). Always destroy sessions when done.
 - Device actions (CLI or batched via `agenthaul_phone_act` / `phone.act(steps)`):
-  - `phone install <id> <file.apk>` (`install` step): upload and install any local APK.
+  - `phone install <id> <file.apk>` (`install` step): upload and install a local APK (CLI accepts any local path; MCP `agenthaul_phone_act` restricts paths to allowed files inside the workspace).
   - `phone open <id> <url|package[/activity]> [--app <pkg>] [--browser]` (`open` step): launch a package/activity or open a URL/deep link.
   - `phone ui <id>`, `phone tap <id> <label> [n]`, `phone type <id> <text>`, `phone type-env <id> <VAR>` (allowlisted via `phone.typeEnvAllowlist`; never print or screenshot revealed secrets), `phone shot <id> <file.png>`.
   - `phone adb <id> <args...>` (`adb` step returns stdout in `outputs`): run arbitrary `adb` or on-device test commands (e.g. `adb shell am instrument ...`).
@@ -39,12 +39,13 @@ Agenthaul exposes composable CLI commands and MCP tools backed by `agenthaul.con
 ### Publishing, maintenance & MCP
 - `agenthaul publish [--sink <name>] [--pr <n>] [--title <text>] [--prefix <path>] [--upload-only] [--markdown-file <path>] [file[::caption]...]` / `agenthaul_publish`: upload files to a sink, post/update (`updateComment: true`) custom Markdown, or generate a table.
 - `agenthaul probe <check|run|phone> [--require <cap>]` (`agenthaul_probe`), `agenthaul reap [--list|--all] [--json]` (`agenthaul_reap`), `agenthaul usage [--month YYYY-MM] [--json]` (`agenthaul_usage`), `agenthaul tool <name> [--json '{}']`, `agenthaul mcp init`.
-- Long-running MCP tools (`agenthaul_check`, `agenthaul_run`, `agenthaul_phone_*`, `agenthaul_ios_run`, `agenthaul_workspace`) accept `async: true` and auto-detach after `waitSeconds` (max `120`), returning a `jobId` for `agenthaul_job({ action: "wait"|"cancel"|"list", id })`.
+- Long-running MCP tools (`agenthaul_check`, `agenthaul_run`, `agenthaul_phone_verify`, `agenthaul_phone_session`, `agenthaul_phone_snapshot`, `agenthaul_phone_maestro`, `agenthaul_phone_shard`, `agenthaul_ios_run`, `agenthaul_workspace`; not `agenthaul_phone_act`) accept `async: true` and auto-detach after `waitSeconds` (max `120`), returning a `jobId` for `agenthaul_job({ action: "wait"|"cancel"|"list", id })`.
 
 ## Worked examples
 
 Native APK verification from primitives:
 ```sh
+set -e
 vm=$(agenthaul phone up --no-prepare)
 trap 'agenthaul phone down "$vm"' EXIT
 agenthaul phone install "$vm" app/build/outputs/apk/debug/app-debug.apk

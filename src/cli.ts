@@ -1221,7 +1221,7 @@ export async function main(argv: readonly string[]): Promise<number> {
           signal,
         }),
       );
-      if (asJson) process.stdout.write(`${JSON.stringify(r, null, 2)}\n`);
+      if (asJson) process.stdout.write(`${JSON.stringify({ ok: r.ok, logsDir: r.logs, steps: r.steps }, null, 2)}\n`);
       return r.ok ? 0 : 1;
     }
     case "run": {

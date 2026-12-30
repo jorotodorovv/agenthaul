@@ -249,11 +249,13 @@ describe("runCheck", () => {
     expect(proc.status).toBe(1);
     const parsed = JSON.parse(proc.stdout) as { ok: boolean; logsDir: string; steps: Array<{ name: string; ok: boolean; log?: string; tail?: string[] }> };
     expect(parsed.ok).toBe(false);
+    expect(typeof parsed.logsDir).toBe("string");
+    expect(parsed.logsDir.length).toBeGreaterThan(0);
     expect(parsed.steps.map((s) => ({ name: s.name, ok: s.ok }))).toEqual([
       { name: "ok", ok: true },
       { name: "bad", ok: false },
     ]);
-    expect(parsed.steps[0]?.log).toEndWith("ok.log");
+    expect(parsed.steps[0]?.log).toBe(join(parsed.logsDir, "ok.log"));
     expect(parsed.steps[1]?.tail).toContain("fail-line");
   });
 });

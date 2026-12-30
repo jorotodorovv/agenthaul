@@ -235,13 +235,13 @@ sudo -n rm -f "$avd_dir"/*.lock >/dev/null 2>&1 || rm -f "$avd_dir"/*.lock >/dev
     return resetState(this, options);
   }
 
-  /** Open a URL (deep link, https://, exp://) or launch an Android package / package/activity component. */
+  /** Open a URI (https://, exp://, tel:, mailto:, custom scheme) or launch an Android package / package/activity component. */
   async open(target: string, pkg?: string): Promise<void> {
-    if (!target.includes("://")) {
+    if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(target)) {
       const appPkg = target.split("/")[0] ?? target;
       await this.adbRun(["shell", "am", "force-stop", appPkg]);
       const args = target.includes("/")
-        ? ["shell", "am", "start", "-n", target]
+        ? ["shell", "am", "start", "-n", quote(target)]
         : ["shell", "monkey", "-p", target, "-c", "android.intent.category.LAUNCHER", "1"];
       const r = await this.adbRun(args);
       if (!r.ok || /Error|No activities found/.test(r.output)) throw new Error(`Could not open ${target}: ${r.output.trim()}`);
@@ -330,6 +330,7 @@ sudo -n rm -f "$avd_dir"/*.lock >/dev/null 2>&1 || rm -f "$avd_dir"/*.lock >/dev
     const spec = (filter ?? this.config.logcatFilter ?? "ReactNativeJS:V").trim();
     const args = spec ? ["logcat", "-d", "-s", ...spec.split(/\s+/)] : ["logcat", "-d"];
     const r = await this.adbRun(args);
+    if (!r.ok) throw new Error(`Could not read logcat: ${r.output.trim()}`);
     const hits = r.stdout.split("\n").filter((line) => failOn.some((p) => line.includes(p)));
     return { text: r.stdout, hits };
   }

@@ -411,7 +411,9 @@ describe("Phone generic primitives (install, open, logcat, act outputs)", () => 
 
     await phone.open("com.example.app");
     await phone.open("com.example.app/.MainActivity");
+    await phone.open("com.example.app/.Outer$Inner");
     await phone.open("https://example.com/item");
+    await phone.open("tel:+15550100", "");
     await phone.open("exp://u.expo.dev/test");
     await phone.open("myapp://screen", "com.custom.pkg");
 
@@ -420,7 +422,10 @@ describe("Phone generic primitives (install, open, logcat, act outputs)", () => 
       ["shell", "monkey", "-p", "com.example.app", "-c", "android.intent.category.LAUNCHER", "1"],
       ["shell", "am", "force-stop", "com.example.app"],
       ["shell", "am", "start", "-n", "com.example.app/.MainActivity"],
+      ["shell", "am", "force-stop", "com.example.app"],
+      ["shell", "am", "start", "-n", "'com.example.app/.Outer$Inner'"],
       ["shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", "https://example.com/item"],
+      ["shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", "tel:+15550100"],
       ["shell", "am", "force-stop", "host.exp.exponent"],
       ["shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", "exp://u.expo.dev/test", "host.exp.exponent"],
       ["shell", "am", "force-stop", "com.custom.pkg"],
@@ -454,5 +459,8 @@ describe("Phone generic primitives (install, open, logcat, act outputs)", () => 
 
     const actResult = await phone.act([{ action: "open", app: "com.example.app" }, { action: "adb", args: ["shell", "pm", "list", "packages"] }]);
     expect(actResult.outputs).toEqual(["package:com.example.app\n"]);
+
+    phone.adbRun = async () => ({ ok: false, code: 1, stdout: "", stderr: "Invalid filter expression 'MyApp:Q'\n", output: "Invalid filter expression 'MyApp:Q'\n" });
+    await expect(phone.logcat(["FATAL"], "MyApp:Q")).rejects.toThrow(/Could not read logcat: Invalid filter expression/);
   });
 });
