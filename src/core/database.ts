@@ -102,14 +102,16 @@ CREATE INDEX budget_reservations_expiry ON budget_reservations(expires_at);
 CREATE INDEX budget_reservations_provider ON budget_reservations(provider);
 PRAGMA user_version=4;`;
 
+function loadSqliteDriver(): new (path: string) => Connection {
+  const load = createRequire(import.meta.url);
+  return process.versions.bun ? load("bun:sqlite").Database : load("node:sqlite").DatabaseSync;
+}
+
 export class Database {
   private readonly connection: Connection;
   private readonly statements = new Map<string, ReturnType<Connection["prepare"]>>();
   constructor(path: string) {
-    const load = createRequire(import.meta.url);
-    const Driver: new (path: string) => Connection = process.versions.bun
-      ? load("bun:sqlite").Database
-      : load("node:sqlite").DatabaseSync;
+    const Driver = loadSqliteDriver();
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     // Pre-create with private permissions before SQLite creates the WAL and shared memory files.
     closeSync(openSync(path, "a", 0o600));
@@ -218,73 +220,42 @@ export interface DatabaseInspection {
  */
 export function inspectDatabase(path: string): DatabaseInspection {
   const resolved = resolve(path);
-  if (!existsSync(resolved)) {
-    return {
-      exists: false,
-      readable: false,
-      validApplicationId: false,
-      expectedSchemaVersion: CURRENT_SCHEMA_VERSION,
-      tables: [],
-      integrityOk: false,
-      integrityMessages: [],
-    };
-  }
+  const empty = (exists: boolean, error?: string): DatabaseInspection => ({
+    exists,
+    readable: false,
+    validApplicationId: false,
+    expectedSchemaVersion: CURRENT_SCHEMA_VERSION,
+    tables: [],
+    integrityOk: false,
+    integrityMessages: [],
+    ...(error !== undefined ? { error } : {}),
+  });
 
-  let st;
-  try {
-    st = statSync(resolved);
-  } catch (error) {
-    return {
-      exists: true,
-      readable: false,
-      validApplicationId: false,
-      expectedSchemaVersion: CURRENT_SCHEMA_VERSION,
-      tables: [],
-      integrityOk: false,
-      integrityMessages: [],
-      error: error instanceof Error ? error.message : String(error),
-    };
-  }
-  if (!st.isFile()) {
-    return {
-      exists: true,
-      readable: false,
-      validApplicationId: false,
-      expectedSchemaVersion: CURRENT_SCHEMA_VERSION,
-      tables: [],
-      integrityOk: false,
-      integrityMessages: [],
-      error: `Expected a SQLite file, found a non-file entry at ${resolved}.`,
-    };
-  }
+  if (!existsSync(resolved)) return empty(false);
 
   let connection: Connection | undefined;
   try {
-    const load = createRequire(import.meta.url);
-    const Driver: new (filePath: string) => Connection = process.versions.bun
-      ? load("bun:sqlite").Database
-      : load("node:sqlite").DatabaseSync;
+    if (!statSync(resolved).isFile()) {
+      return empty(true, `Expected a SQLite file, found a non-file entry at ${resolved}.`);
+    }
+    const Driver = loadSqliteDriver();
     connection = new Driver(resolved);
     connection.exec("PRAGMA busy_timeout=5000;");
-    const appRow = connection.prepare("PRAGMA application_id").get() as { application_id?: number } | undefined;
-    const versionRow = connection.prepare("PRAGMA user_version").get() as { user_version?: number } | undefined;
-    const journalRow = connection.prepare("PRAGMA journal_mode").get() as { journal_mode?: string } | undefined;
-    const tableRows = connection
-      .prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
-      .all() as { name?: string }[];
-    const integrityRows = connection.prepare("PRAGMA integrity_check(5)").all() as Record<string, unknown>[];
-
-    const applicationId = typeof appRow?.application_id === "number" ? appRow.application_id : undefined;
-    const schemaVersion = typeof versionRow?.user_version === "number" ? versionRow.user_version : undefined;
+    const pragmaNum = (name: string) => {
+      const row = connection?.prepare(`PRAGMA ${name}`).get() as Record<string, unknown> | undefined;
+      const val = row?.[name];
+      return typeof val === "number" ? val : undefined;
+    };
+    const applicationId = pragmaNum("application_id");
+    const schemaVersion = pragmaNum("user_version");
+    const journalRow = connection.prepare("PRAGMA journal_mode").get() as { journal_mode?: unknown } | undefined;
     const journalMode = typeof journalRow?.journal_mode === "string" ? journalRow.journal_mode : undefined;
-    const tables = tableRows.map((r) => r.name).filter((name): name is string => typeof name === "string");
-    const integrityMessages = integrityRows
-      .map((row) => {
-        const val = row.integrity_check ?? Object.values(row)[0];
-        return typeof val === "string" ? val : String(val ?? "");
-      })
-      .filter((msg) => msg.length > 0);
-    const integrityOk = integrityMessages.length === 1 && integrityMessages[0]?.toLowerCase() === "ok";
+    const tables = (connection.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").all() as { name?: unknown }[])
+      .map((r) => r.name)
+      .filter((name): name is string => typeof name === "string");
+    const integrityMessages = (connection.prepare("PRAGMA integrity_check(5)").all() as Record<string, unknown>[])
+      .map((row) => String(row.integrity_check ?? Object.values(row)[0] ?? ""))
+      .filter(Boolean);
 
     return {
       exists: true,
@@ -295,20 +266,11 @@ export function inspectDatabase(path: string): DatabaseInspection {
       expectedSchemaVersion: CURRENT_SCHEMA_VERSION,
       ...(journalMode !== undefined ? { journalMode } : {}),
       tables,
-      integrityOk,
+      integrityOk: integrityMessages.length === 1 && integrityMessages[0]?.toLowerCase() === "ok",
       integrityMessages,
     };
   } catch (error) {
-    return {
-      exists: true,
-      readable: false,
-      validApplicationId: false,
-      expectedSchemaVersion: CURRENT_SCHEMA_VERSION,
-      tables: [],
-      integrityOk: false,
-      integrityMessages: [],
-      error: error instanceof Error ? error.message : String(error),
-    };
+    return empty(true, error instanceof Error ? error.message : String(error));
   } finally {
     try {
       connection?.close();
