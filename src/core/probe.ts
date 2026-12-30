@@ -1,4 +1,5 @@
-import type { Machine } from "./machine.js";
+import { acquire, DEFAULT_PROBE_LIFETIME_MINUTES, destroyEphemeral, isPersistent, type Machine } from "./machine.js";
+import { normalizeMachineSpecs, type MachineSpecInput } from "./routing.js";
 
 /** What a machine actually offers, measured rather than taken from a provider's docs. */
 export interface Capabilities {
@@ -124,4 +125,45 @@ export function checkProbeRequirements(caps: Capabilities, requirements: readonl
 
 export async function probe(machine: Machine): Promise<Capabilities> {
   return parseProbe(await machine.must(PROBE_SCRIPT));
+}
+
+export interface ProbeMachineResult extends Capabilities {
+  provider: string;
+  id: string;
+  requirements?: ProbeRequirementResult;
+}
+
+/** Acquire a machine for probing, inspect its capabilities, check optional requirements, and clean up. */
+export async function probeMachine(
+  spec: MachineSpecInput,
+  requirements: readonly string[] = [],
+  options: { signal?: AbortSignal } = {},
+): Promise<ProbeMachineResult> {
+  const probeSpec = normalizeMachineSpecs(spec).map((s) =>
+    isPersistent(s) ? s : { ...s, lifetimeMinutes: s.lifetimeMinutes ?? DEFAULT_PROBE_LIFETIME_MINUTES },
+  );
+  const machine = await acquire(probeSpec, "probe", options.signal ? { signal: options.signal } : undefined);
+  let result: ProbeMachineResult | undefined;
+  let destroyError: Error | undefined;
+  try {
+    const caps = await probe(machine);
+    const check = requirements.length > 0 ? checkProbeRequirements(caps, requirements) : undefined;
+    result = {
+      provider: machine.provider.name,
+      id: machine.id,
+      ...caps,
+      ...(check ? { requirements: check } : {}),
+    };
+  } finally {
+    if (machine.owned) {
+      const cleanup = await destroyEphemeral(machine, "probe");
+      if (!cleanup.ok) {
+        destroyError = cleanup.error instanceof Error ? cleanup.error : new Error(String(cleanup.error));
+      }
+    } else {
+      await machine.close();
+    }
+  }
+  if (destroyError) throw destroyError;
+  return result;
 }

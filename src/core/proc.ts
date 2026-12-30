@@ -1,4 +1,6 @@
 import { spawnSync } from "node:child_process";
+import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
+import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 
 export interface LocalResult {
   code: number;
@@ -32,9 +34,62 @@ export function git(cwd: string, args: readonly string[], options: { allowFail?:
   return r.stdout.toString();
 }
 
+/** Fast filesystem walk for the enclosing git worktree root (returns undefined to fall back to `git`). */
+export function findGitRootFast(start: string): string | undefined {
+  if (process.env.GIT_DIR || process.env.GIT_WORK_TREE || !existsSync(start)) return undefined;
+  let dir = resolve(start);
+  if (dir.split(sep).includes(".git")) return undefined;
+  while (true) {
+    if (lstatSync(join(dir, ".git"), { throwIfNoEntry: false })) {
+      try {
+        return realpathSync(dir);
+      } catch {
+        return dir;
+      }
+    }
+    const parent = dirname(dir);
+    if (parent === dir) return undefined;
+    dir = parent;
+  }
+}
+
+/** Resolve a repo's git common dir without spawning `git` in the common case. */
+export function gitCommonDir(root: string): string {
+  if (!process.env.GIT_DIR && !process.env.GIT_COMMON_DIR) {
+    const dotGit = join(root, ".git");
+    const st = lstatSync(dotGit, { throwIfNoEntry: false });
+    if (st?.isDirectory()) return dotGit;
+    if (st?.isFile()) {
+      try {
+        const rawDir = readFileSync(dotGit, "utf8").match(/^gitdir:\s*(.+)$/m)?.[1]?.trim();
+        if (rawDir) {
+          const gitDir = isAbsolute(rawDir) ? rawDir : resolve(root, rawDir);
+          const commonFile = join(gitDir, "commondir");
+          const relCommon = existsSync(commonFile) ? readFileSync(commonFile, "utf8").trim() : "";
+          return relCommon ? (isAbsolute(relCommon) ? relCommon : resolve(gitDir, relCommon)) : gitDir;
+        }
+      } catch {
+        // Fall through to git rev-parse.
+      }
+    }
+  }
+  return git(root, ["rev-parse", "--git-common-dir"], { allowFail: true }).trim();
+}
+
 /** The repository root containing `cwd`. */
 export function repoRoot(cwd: string = process.cwd()): string {
-  const root = git(cwd, ["rev-parse", "--show-toplevel"], { allowFail: true }).trim();
+  const root = findGitRootFast(cwd) ?? git(cwd, ["rev-parse", "--show-toplevel"], { allowFail: true }).trim();
   if (!root) throw new Error(`${cwd} is not inside a git repository.`);
   return root;
+}
+
+/** True when a local OS process with `pid` exists (treats EPERM as alive). */
+export function isProcessAlive(pid: number | undefined): boolean {
+  if (!pid || !Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
 }

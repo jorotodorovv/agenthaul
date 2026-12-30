@@ -22,8 +22,8 @@
           {
             "patterns": [
               {
-                "group": ["**/phone/**", "!**/phone/index.js"],
-                "message": "Import phone functionality through phone/index.js."
+                "group": ["**/phone/**", "!**/phone/index.js", "!**/phone/config.js", "!**/phone/types.js"],
+                "message": "Import phone functionality through phone/index.js (or phone/config.js, phone/types.js for schemas/types)."
               }
             ]
           }

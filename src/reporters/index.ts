@@ -1,7 +1,7 @@
 import { appendFileSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { homedir } from "node:os";
 import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { z } from "zod";
+import { resolveWithHome } from "../core/env.js";
 import { GitHub, type GitHubOptions } from "../core/github.js";
 import { assertNoSecretsInFiles } from "../core/secrets.js";
 import { isExcludedSecretPath, type SyncOptions } from "../core/sync.js";
@@ -53,12 +53,6 @@ function tryRealpath(target: string): string | undefined {
   }
 }
 
-function resolvePathWithHome(value: string, base: string): string {
-  if (value === "~") return homedir();
-  if (value.startsWith("~/")) return join(homedir(), value.slice(2));
-  return resolve(base, value);
-}
-
 function isWithinDir(candidate: string, allowedRoot: string): boolean {
   const rel = relative(allowedRoot, candidate);
   return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
@@ -80,7 +74,7 @@ export function collectPublishArtifacts(
   const allowedRoots: string[] = [canonicalRoot];
   for (const p of options?.allowOutsidePaths ?? []) {
     if (!p.trim()) continue;
-    const canonical = tryRealpath(resolvePathWithHome(p, root));
+    const canonical = tryRealpath(resolveWithHome(p, root));
     if (canonical) allowedRoots.push(canonical);
   }
   for (const d of options?.allowedTempDirs ?? []) {
