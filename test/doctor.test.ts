@@ -4,6 +4,7 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, writeFile
 import { createServer } from "node:net";
 import { createRequire } from "node:module";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import type { AgenthaulConfig } from "../src/config.js";
 import { inspectDatabase } from "../src/core/database.js";
 import { ProviderError, recordCredentialPresence, type Provider } from "../src/core/provider.js";
@@ -731,10 +732,11 @@ describe("runDoctor checks", () => {
     const dbPath = join(home, "agenthaul.db");
     openLedger(dbPath);
 
-    // Load a genuinely separate copy of src/core/provider.ts (distinct module scope, simulating
-    // a global CLI loading a config that imports a repo-local agenthaul installation).
-    const separateProviderUrl = new URL("../src/core/provider.ts?cross-install=1", import.meta.url).href;
-    const separateProviderMod = (await import(separateProviderUrl)) as {
+    // Copy src/core/provider.ts to an isolated temp file and import it so every runtime loads a
+    // genuinely separate module instance (simulating a global CLI loading a repo-local install).
+    const separateProviderPath = join(tempDir(), "provider-copy.ts");
+    copyFileSync(join(import.meta.dir, "../src/core/provider.ts"), separateProviderPath);
+    const separateProviderMod = (await import(pathToFileURL(separateProviderPath).href)) as {
       recordCredentialPresence: typeof recordCredentialPresence;
     };
     expect(separateProviderMod.recordCredentialPresence).not.toBe(recordCredentialPresence);
