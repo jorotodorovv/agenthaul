@@ -25,6 +25,8 @@ const MAX_INLINE_FLOWS_BYTES = 512 * 1024;
 
 export interface IosRunOptions {
   onTriggered?: (runner: string, id: string) => void;
+  /** Optional stage progress callback (used by MCP progress & progress card). */
+  onProgress?: (message: string) => void;
   /** Select a runner by name when `ios.runners` is configured. */
   runner?: string;
   /** Existing Git branch/ref to run on (skips temporary working-tree snapshot). */
@@ -213,6 +215,7 @@ async function runBatchWorkflow(
     out: string;
     timeoutMinutes: number;
     onTriggered?: (runner: string, id: string) => void;
+    onProgress?: (message: string) => void;
     pollMs?: number;
     signal?: AbortSignal;
     sync?: SyncOptions;
@@ -245,6 +248,7 @@ async function runBatchWorkflow(
     }, late ? undefined : reservation);
     let triggered: Awaited<ReturnType<BatchRunner["trigger"]>>;
     try {
+      options.onProgress?.(`Triggering ${runner.name} workflow (${workflow})...`);
       triggered = await raceResource(runner.trigger({
         ref, workflow, env,
         ...(options.secretEnv && Object.keys(options.secretEnv).length ? { secretEnv: options.secretEnv } : {}),
@@ -263,9 +267,17 @@ async function runBatchWorkflow(
       reservation.release();
       throw error;
     }
+    const emitPostDispatchProgress = (message: string) => {
+      try {
+        options.onProgress?.(message);
+      } catch {
+        // Losing a progress listener after dispatch must not orphan the running workflow.
+      }
+    };
     log(
       `Triggered ${runner.name} run ${triggered.id} on ${ref}${triggered.url ? ` (${triggered.url})` : ""}`,
     );
+    emitPostDispatchProgress(`Triggered ${runner.name} run ${triggered.id}`);
     options.onTriggered?.(runner.name, triggered.id);
     run?.machine(runner.name, triggered.id, false);
     const finish = () => recordUsageSession({
@@ -279,6 +291,7 @@ async function runBatchWorkflow(
         ...(effectiveSignal ? { signal: effectiveSignal, handleSignals: false, confirmCancellation: true } : {}),
         timeoutMs: options.timeoutMinutes * 60_000,
         ...(options.pollMs !== undefined ? { pollMs: options.pollMs } : {}),
+        ...(options.onProgress ? { onStatus: (s) => emitPostDispatchProgress(`${runner.name} run ${triggered.id}: ${s.status}`) } : {}),
       });
     } catch (error) {
       if (error instanceof RunnerError && error.code === "not_found") finish();
@@ -291,6 +304,9 @@ async function runBatchWorkflow(
       log(`Warning: could not list artifacts for ${triggered.id}: ${err instanceof Error ? err.message : String(err)}`);
       return [];
     });
+    if (artifacts.length > 0) {
+      emitPostDispatchProgress(`Downloading ${artifacts.length} artifact(s)...`);
+    }
     for (const art of artifacts) {
       try {
         const bytes = await runner.downloadArtifact(triggered.id, art);
@@ -412,6 +428,7 @@ export async function iosRun(config: IosConfig, ctx: Ctx, options: IosRunOptions
     ...(effectiveMachine ? { machine: effectiveMachine } : {}),
     out: options.out ?? "agenthaul-ios-artifacts",
     ...(options.onTriggered && { onTriggered: options.onTriggered }),
+    ...(options.onProgress && { onProgress: options.onProgress }),
     timeoutMinutes: options.timeoutMinutes ?? config.timeoutMinutes ?? 45,
     ...(options.pollMs !== undefined ? { pollMs: options.pollMs } : {}),
     ...(options.signal !== undefined ? { signal: options.signal } : {}),

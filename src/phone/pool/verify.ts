@@ -39,7 +39,7 @@ import type { DevicePlatform, MobileDevice } from "../platform.js";
 import { attachDevice, prepareDevice, startDevice } from "../lifecycle/session.js";
 import { resolveNamedSnapshot } from "../lifecycle/snapshot-library.js";
 import type { Phone } from "../android/device.js";
-import type { PhoneActResult, PhoneActStep, PhoneShot } from "../types.js";
+import type { PhoneActResult, PhoneActStep, PhoneActStepEvent, PhoneShot } from "../types.js";
 
 export interface PhoneVerifyOptions<D extends MobileDevice = Phone> {
   /** Maestro flow file or directory (relative to repo root). */
@@ -80,6 +80,10 @@ export interface PhoneVerifyOptions<D extends MobileDevice = Phone> {
   sinks?: Record<string, Sink>;
   /** Optional stage progress callback (used by MCP `notifications/progress`). */
   onProgress?: (message: string) => void;
+  /** Optional per-step callback for `steps` executed via `phone.act`. */
+  onStep?: (event: PhoneActStepEvent) => void;
+  /** Optional live screenshot callback invoked as screenshots are captured. */
+  onShot?: (shot: PhoneShot) => void;
   /** Abort verification early and destroy the VM (ignoring `keepOnFailure`). */
   signal?: AbortSignal;
   /** Called as soon as an ephemeral machine is acquired so callers can track it for shutdown cleanup. */
@@ -381,7 +385,19 @@ export async function verifyDevice<D extends MobileDevice>(
     if (steps?.length) {
       throwIfAborted(signal);
       phoneProgress(`Running ${steps.length} phone act step(s)...`);
-      act = await raceAbort(timed("actions", () => phone.act(steps, { outDir }), (r) => ({ failed: !r.ok })), signal);
+      act = await raceAbort(
+        timed(
+          "actions",
+          () =>
+            phone.act(steps, {
+              outDir,
+              ...(options.onStep ? { onStep: options.onStep } : {}),
+              ...(options.onShot ? { onShot: (shot) => options.onShot?.(shot) } : {}),
+            }),
+          (r) => ({ failed: !r.ok }),
+        ),
+        signal,
+      );
       for (const shot of act.shots) {
         if (!seenPaths.has(shot.path)) {
           seenPaths.add(shot.path);
@@ -407,7 +423,9 @@ export async function verifyDevice<D extends MobileDevice>(
       for (const file of maestro.files) {
         if (!seenPaths.has(file)) {
           seenPaths.add(file);
-          shots.push({ path: file, bytes: new Uint8Array(readFileSync(file)) });
+          const shot: PhoneShot = { path: file, bytes: new Uint8Array(readFileSync(file)) };
+          shots.push(shot);
+          options.onShot?.(shot);
         }
       }
       if (maestro.code !== 0) {

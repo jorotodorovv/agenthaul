@@ -121,7 +121,7 @@ test("config edit invalidates trust until mcp trust is re-run", async () => {
     reTrustedSession.send({ id: 2, method: "tools/list" });
     expect(await reTrustedSession.next()).toMatchObject({
       id: 2,
-      result: { tools: [{ name: "agenthaul_tool_pong" }] },
+      result: { tools: [{ name: "agenthaul_tool_pong" }, { name: "agenthaul_progress_state" }] },
     });
   } finally {
     await reTrustedSession.close();
