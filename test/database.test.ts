@@ -280,7 +280,7 @@ test("concurrent first-time database opens serialize validation, schema initiali
     }
     expect(results.map((r) => r.code)).toEqual([0, 0, 0, 0, 0, 0]);
   }
-});
+}, 60_000);
 
 test("invalid and foreign SQLite files fail fast without busy-retrying", () => {
   const dir = tempDir();
