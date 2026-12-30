@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { CheckConfig, Ctx } from "../config.js";
@@ -140,18 +140,8 @@ function formatPassRate(passRatePercent: number): string {
   return Number.isInteger(passRatePercent) ? `${passRatePercent}%` : `${passRatePercent.toFixed(1)}%`;
 }
 
-function combineStepOutputs(entries: readonly { name: string; text: string }[], maxBytes = MAX_RUN_OUTPUT_BYTES): string {
-  const nonEmpty = entries
-    .map(({ name, text }) => ({ name, text: text.trimEnd() }))
-    .filter((e) => e.text.length > 0);
-  const first = nonEmpty[0];
-  if (!first) return "";
-  const combined =
-    entries.length === 1
-      ? first.text
-      : nonEmpty.map((e) => `[${e.name}]\n${e.text}`).join("\n\n");
-  const buf = Buffer.from(combined, "utf8");
-  if (buf.byteLength <= maxBytes) return combined;
+function utf8TailSlice(buf: Buffer, maxBytes: number): Buffer {
+  if (buf.byteLength <= maxBytes) return buf;
   let start = buf.byteLength - maxBytes;
   // Avoid splitting a multi-byte UTF-8 sequence.
   while (start < buf.byteLength) {
@@ -159,7 +149,135 @@ function combineStepOutputs(entries: readonly { name: string; text: string }[], 
     if (byte === undefined || (byte & 0xc0) !== 0x80) break;
     start++;
   }
-  return `... (truncated)\n${buf.subarray(start).toString("utf8")}`;
+  return buf.subarray(start);
+}
+
+/** Rolling UTF-8 byte-bounded line tail so large step output never accumulates unboundedly in memory. */
+function createRollingTail(maxBytes = MAX_RUN_OUTPUT_BYTES) {
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+  let hasLines = false;
+  let truncated = false;
+
+  return {
+    pushLine(line: string): void {
+      const text = hasLines ? `\n${line}` : line;
+      hasLines = true;
+      const buf = Buffer.from(text, "utf8");
+      if (buf.byteLength > maxBytes) {
+        chunks.length = 0;
+        const sliced = buf.subarray(buf.byteLength - maxBytes);
+        chunks.push(sliced);
+        totalBytes = sliced.byteLength;
+        truncated = true;
+        return;
+      }
+      chunks.push(buf);
+      totalBytes += buf.byteLength;
+      while (totalBytes > maxBytes && chunks.length > 0) {
+        truncated = true;
+        const overflow = totalBytes - maxBytes;
+        const head = chunks[0];
+        if (!head) break;
+        if (head.byteLength <= overflow) {
+          chunks.shift();
+          totalBytes -= head.byteLength;
+        } else {
+          chunks[0] = head.subarray(overflow);
+          totalBytes -= overflow;
+        }
+      }
+    },
+    toString(): string {
+      if (chunks.length === 0) return "";
+      const firstChunk = chunks[0];
+      const combined = chunks.length === 1 && firstChunk ? firstChunk : Buffer.concat(chunks, totalBytes);
+      let start = 0;
+      if (truncated) {
+        while (start < combined.byteLength) {
+          const byte = combined[start];
+          if (byte === undefined || (byte & 0xc0) !== 0x80) break;
+          start++;
+        }
+      }
+      return combined.subarray(start).toString("utf8");
+    },
+    isTruncated(): boolean {
+      return truncated;
+    },
+  };
+}
+
+/** Read the last `lineCount` lines from a log file on disk without reading the whole file into memory. */
+function readLastLines(filePath: string, lineCount: number): string[] {
+  if (lineCount <= 0) return [];
+  const fd = openSync(filePath, "r");
+  try {
+    const { size } = fstatSync(fd);
+    if (size === 0) return [""];
+    const chunkSize = 64 * 1024;
+    const parts: Buffer[] = [];
+    let pos = size;
+    let newlines = 0;
+    let trailingTrimmed = false;
+
+    while (pos > 0 && newlines <= lineCount) {
+      const len = Math.min(chunkSize, pos);
+      pos -= len;
+      const chunk = Buffer.allocUnsafe(len);
+      const read = readSync(fd, chunk, 0, len, pos);
+      const slice = read === len ? chunk : chunk.subarray(0, read);
+      parts.unshift(slice);
+      let scanEnd = slice.byteLength;
+      if (!trailingTrimmed) {
+        while (scanEnd > 0) {
+          const b = slice[scanEnd - 1];
+          if (b === 0x0a || b === 0x0d || b === 0x20 || b === 0x09) scanEnd--;
+          else {
+            trailingTrimmed = true;
+            break;
+          }
+        }
+      }
+      for (let i = scanEnd - 1; i >= 0; i--) {
+        if (slice[i] === 0x0a) newlines++;
+      }
+    }
+
+    const raw = Buffer.concat(parts);
+    let start = 0;
+    if (pos > 0) {
+      while (start < raw.byteLength) {
+        const byte = raw[start];
+        if (byte === undefined || (byte & 0xc0) !== 0x80) break;
+        start++;
+      }
+    }
+    return tail(raw.subarray(start).toString("utf8"), lineCount);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function combineStepOutputs(
+  entries: readonly { name: string; text: string; truncated?: boolean }[],
+  maxBytes = MAX_RUN_OUTPUT_BYTES,
+): string {
+  const nonEmpty = entries
+    .map(({ name, text, truncated }) => ({ name, text: text.trimEnd(), truncated: Boolean(truncated) }))
+    .filter((e) => e.text.length > 0);
+  const first = nonEmpty[0];
+  if (!first) return "";
+  const anyTruncated = nonEmpty.some((e) => e.truncated);
+  const combined =
+    entries.length === 1
+      ? first.text
+      : nonEmpty.map((e) => `[${e.name}]\n${e.text}`).join("\n\n");
+  const buf = Buffer.from(combined, "utf8");
+  if (buf.byteLength <= maxBytes) {
+    return anyTruncated ? `... (truncated)\n${combined}` : combined;
+  }
+  return `... (truncated)\n${utf8TailSlice(buf, maxBytes).toString("utf8")}`;
 }
 
 export function summarizeCheckRuns(
@@ -220,7 +338,7 @@ export function summarizeCheckRuns(
 }
 
 function isCheckOk(summary: CheckSummary): boolean {
-  if (summary.total === 0 || summary.passed === 0) return false;
+  if (summary.total === 0 || summary.total < summary.repeat || summary.passed === 0) return false;
   if (summary.flaky) return !summary.failOnFlaky;
   return true;
 }
@@ -298,6 +416,9 @@ export async function runCheck(
   const writeOut = options.onOutput ?? ((text: string) => process.stdout.write(text));
   const steps = pickSteps(config, requested);
   const timeoutMinutes = config.timeoutMinutes ?? 30;
+  const perRunBudgetMs = timeoutMinutes * 60_000;
+  const minStepTimeoutMs = Math.min(60_000, Math.max(1_000, perRunBudgetMs));
+  const batchTimeoutMinutes = timeoutMinutes * repeat + (repeat > 1 && config.setup ? timeoutMinutes : 0);
   const logs = options.logsDir ?? mkdtempSync(join(tmpdir(), "agenthaul-check-"));
   mkdirSync(logs, { recursive: true });
   const started = Date.now();
@@ -308,9 +429,16 @@ export async function runCheck(
     if (value !== undefined) forwarded[name] = value;
   }
 
-  const defaultLifetime = Math.max(timeoutMinutes + 15, 30);
+  const defaultLifetime = Math.max(batchTimeoutMinutes + 15, 30);
   const machineSpecs = normalizeMachineSpecs(config.machine).map((s) =>
-    isPersistent(s) ? s : { ...s, lifetimeMinutes: s.lifetimeMinutes ?? defaultLifetime },
+    isPersistent(s)
+      ? s
+      : {
+          ...s,
+          lifetimeMinutes: repeat > 1
+            ? Math.max(s.lifetimeMinutes ?? 0, defaultLifetime)
+            : (s.lifetimeMinutes ?? defaultLifetime),
+        },
   );
   let machine: Machine | undefined;
   let lease: Lease | undefined;
@@ -343,7 +471,7 @@ export async function runCheck(
     machine = await raceResource(
       acquire(machineSpecs, "check", {
         queueName: MACHINE_QUEUE,
-        estimatedMinutes: timeoutMinutes,
+        estimatedMinutes: batchTimeoutMinutes,
         ...(signal !== undefined ? { signal } : {}),
       }),
       signal,
@@ -353,7 +481,7 @@ export async function runCheck(
     const selectedSpec = machine.spec ?? normalizeMachineSpecs(config.machine)[0];
     if (selectedSpec && isPersistent(selectedSpec) && selectedSpec.queue !== false) {
       lease = await takeLease(machine, MACHINE_QUEUE, {
-        leaseMinutes: timeoutMinutes + 5,
+        leaseMinutes: batchTimeoutMinutes + 5,
         ...(signal !== undefined ? { signal } : {}),
         ...(onProgress !== undefined ? { onProgress } : {}),
       });
@@ -370,7 +498,6 @@ export async function runCheck(
 
     const activeMachine = machine;
     const baseEnv = { CI: "1", ...cacheEnv, ...expandHome(config.env ?? {}, ws.home), ...forwarded };
-    const deadline = started + timeoutMinutes * 60_000;
 
     interface StepOutcome {
       name: string;
@@ -379,12 +506,14 @@ export async function runCheck(
       timedOut: boolean;
       file: string;
       text: string;
+      truncated: boolean;
     }
 
     const executeStep = async (
       name: string,
       script: string,
       stepLogsDir: string,
+      runDeadline: number,
       runIndex?: number,
     ): Promise<StepOutcome> => {
       throwIfAborted(workSignal);
@@ -392,7 +521,7 @@ export async function runCheck(
       onProgress?.(label);
       const file = join(stepLogsDir, `${name}.log`);
       appendFileSync(file, "");
-      const lines: string[] = [];
+      const tailBuffer = createRollingTail(MAX_RUN_OUTPUT_BYTES);
       const env =
         runIndex !== undefined && repeat > 1
           ? { ...baseEnv, AGENTHAUL_CHECK_RUN: String(runIndex), AGENTHAUL_CHECK_REPEAT: String(repeat) }
@@ -401,9 +530,9 @@ export async function runCheck(
       const t = Date.now();
       const r = await activeMachine.job(`${exportsFor(env)} cd ${quote(ws.dir)} && { ${script}\n} 2>&1`, {
         name: `${jobPrefix}-${Date.now()}`,
-        timeoutMs: Math.max(60_000, deadline - Date.now()),
+        timeoutMs: Math.max(minStepTimeoutMs, runDeadline - Date.now()),
         onLine: (line) => {
-          lines.push(line);
+          tailBuffer.pushLine(line);
           appendFileSync(file, `${line}\n`);
         },
         ...(workSignal !== undefined ? { signal: workSignal } : {}),
@@ -418,7 +547,8 @@ export async function runCheck(
         ms: Date.now() - t,
         timedOut: r.timedOut,
         file,
-        text: lines.join("\n"),
+        text: tailBuffer.toString(),
+        truncated: tailBuffer.isTruncated(),
       };
     };
 
@@ -426,7 +556,9 @@ export async function runCheck(
       target.push({ name: o.name, ok: o.ok, ms: o.ms });
       writeOut(`${statusLine(o.name, o.ok, o.ms)}${o.timedOut ? " (timed out)" : ""}\n`);
       if (!o.ok) {
-        for (const line of tail(o.text, config.tailLines ?? 30)) {
+        const tailCount = config.tailLines ?? 30;
+        const failureLines = o.truncated ? readLastLines(o.file, tailCount) : tail(o.text, tailCount);
+        for (const line of failureLines) {
           writeOut(`    ${line}\n`);
         }
       }
@@ -444,7 +576,7 @@ export async function runCheck(
         setupStep = { name: "setup", ok: true, ms: 0 };
         writeOut(`${statusLine("setup", true, 0)} (cached)\n`);
       } else {
-        const outcome = await executeStep("setup", config.setup, logs);
+        const outcome = await executeStep("setup", config.setup, logs, Date.now() + perRunBudgetMs);
         const setupSteps: CheckStepResult[] = [];
         reportStep(outcome, setupSteps);
         setupStep = setupSteps[0];
@@ -456,7 +588,7 @@ export async function runCheck(
             ok: false,
             ms: outcome.ms,
             steps: setupSteps,
-            output: combineStepOutputs([{ name: "setup", text: outcome.text }]),
+            output: combineStepOutputs([{ name: "setup", text: outcome.text, truncated: outcome.truncated }]),
             logsDir: logs,
           });
         } else {
@@ -474,27 +606,28 @@ export async function runCheck(
           writeOut(`${runIndex > 1 || setupStep ? "\n" : ""}Run ${runIndex}/${repeat}\n`);
         }
         const runStarted = Date.now();
+        const runDeadline = runStarted + perRunBudgetMs;
         const runSteps: CheckStepResult[] = [];
-        const stepOutputs: { name: string; text: string }[] = [];
+        const stepOutputs: { name: string; text: string; truncated: boolean }[] = [];
 
         if (config.parallel && steps.length > 1) {
           const outcomes = await Promise.all(
             steps.flatMap((step) => {
               const script = config.steps[step];
-              return script !== undefined ? [executeStep(step, script, runLogsDir, runIndex)] : [];
+              return script !== undefined ? [executeStep(step, script, runLogsDir, runDeadline, runIndex)] : [];
             }),
           );
           for (const o of outcomes) {
             reportStep(o, runSteps);
-            stepOutputs.push({ name: o.name, text: o.text });
+            stepOutputs.push({ name: o.name, text: o.text, truncated: o.truncated });
           }
         } else {
           for (const step of steps) {
             const script = config.steps[step];
             if (script === undefined) continue;
-            const o = await executeStep(step, script, runLogsDir, runIndex);
+            const o = await executeStep(step, script, runLogsDir, runDeadline, runIndex);
             reportStep(o, runSteps);
-            stepOutputs.push({ name: o.name, text: o.text });
+            stepOutputs.push({ name: o.name, text: o.text, truncated: o.truncated });
           }
         }
 

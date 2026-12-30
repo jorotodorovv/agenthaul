@@ -304,6 +304,129 @@ describe("runCheck flake mode", () => {
     expect(failed.summary.status).toBe("failed");
     expect(failed.summary.runs[0]!.output).toContain("setup boom");
   });
+
+  test("bounds in-memory summary output while preserving complete disk logs and full tailLines on failure", async () => {
+    const root = gitRepo({ "a.txt": "1" });
+    const home = tempDir();
+    const provider = localProvider(home);
+    const logsDir = tempDir();
+    let captured = "";
+
+    // Emit a single >20 KiB line followed by 250 numbered lines (~25 KiB, > 16 KiB rolling cap) and fail so tailLines=200 reads from disk.
+    const script = [
+      `${JSON.stringify(process.execPath)} -e 'process.stdout.write("A".repeat(20000) + "\\n"); for (let i = 1; i <= 250; i++) console.log("line-" + i + "-" + "x".repeat(80));'`,
+      `exit 1`,
+    ].join("; ");
+
+    const res = await runCheck(
+      {
+        machine: { provider, persistent: { name: "local" }, queue: false },
+        steps: { test: script },
+        tailLines: 200,
+      },
+      makeCtx(root),
+      [],
+      {
+        logsDir,
+        repeat: 1,
+        onOutput: (chunk) => {
+          captured += chunk;
+        },
+      },
+    );
+
+    expect(res.ok).toBe(false);
+    const run = res.summary.runs[0]!;
+    // Summary output is bounded and marked truncated, ending with the tail.
+    expect(run.output.startsWith("... (truncated)\n")).toBe(true);
+    expect(Buffer.byteLength(run.output, "utf8")).toBeLessThanOrEqual(16_384 + 32);
+    expect(run.output).toContain("line-250-");
+    expect(run.output).not.toContain("line-1-");
+
+    // Complete log file on disk retains the initial huge line and all 250 numbered lines.
+    const diskLog = readFileSync(join(run.logsDir, "test.log"), "utf8");
+    expect(diskLog).toContain("A".repeat(20_000));
+    expect(diskLog).toContain("line-1-");
+    expect(diskLog).toContain("line-250-");
+
+    // Failure tail printed to output honors tailLines=200 from disk even though >16 KiB!
+    expect(captured).toContain("    line-51-");
+    expect(captured).toContain("    line-250-");
+    expect(captured).not.toContain("    line-50-");
+  });
+
+  test("gives each repeated run a fresh per-run timeout budget and scales ephemeral lifetimeMinutes to cover all runs", async () => {
+    const root = gitRepo({ "a.txt": "1" });
+    const home = tempDir();
+    const base = localProvider(home);
+    const seenLifetimes: (number | undefined)[] = [];
+    const ephemeralProvider = {
+      ...base,
+      async create(input: Parameters<typeof base.create>[0]) {
+        seenLifetimes.push(input.lifetimeMinutes);
+        return base.create(input);
+      },
+    };
+
+    // With timeoutMinutes = 0.03 (1.8s) and repeat = 3, each run sleeps 0.9s (total ~2.7s > 1.8s).
+    // A shared deadline would time out run 3, whereas a per-run budget gives every run a fresh 1.8s!
+    const seenJobTimeouts: number[] = [];
+    const res = await runCheck(
+      {
+        machine: { provider: ephemeralProvider, lifetimeMinutes: 10 },
+        timeoutMinutes: 0.03,
+        steps: { test: 'sleep 0.9; echo "ok-$AGENTHAUL_CHECK_RUN"' },
+      },
+      makeCtx(root),
+      [],
+      {
+        logsDir: tempDir(),
+        repeat: 3,
+        onOutput: () => {},
+        onMachine: (m) => {
+          const origJob = m.job.bind(m);
+          m.job = ((script, opts) => {
+            if (opts?.name?.startsWith("check-r") && opts.timeoutMs !== undefined) {
+              seenJobTimeouts.push(opts.timeoutMs);
+            }
+            return origJob(script, opts);
+          }) as typeof m.job;
+        },
+      },
+    );
+
+    expect(res.ok).toBe(true);
+    expect(res.summary.passed).toBe(3);
+    expect(res.summary.failed).toBe(0);
+    expect(res.summary.flaky).toBe(false);
+    expect(seenJobTimeouts).toHaveLength(3);
+    // Every run gets a fresh ~1800ms budget rather than decaying toward 0 after earlier runs.
+    for (const t of seenJobTimeouts) {
+      expect(t).toBeGreaterThanOrEqual(1_700);
+    }
+    // Ephemeral lifetime must cover the full repeated batch (at least defaultLifetime >= 30).
+    expect(seenLifetimes[0]).toBeGreaterThanOrEqual(30);
+
+    // Also verify large repeat scales explicit single-run lifetimeMinutes above batch budget.
+    seenLifetimes.length = 0;
+    const scaled = await runCheck(
+      {
+        machine: { provider: ephemeralProvider, lifetimeMinutes: 30 },
+        timeoutMinutes: 20,
+        steps: { test: "echo ok" },
+      },
+      makeCtx(root),
+      [],
+      {
+        logsDir: tempDir(),
+        repeat: 4,
+        onOutput: () => {},
+      },
+    );
+    expect(scaled.ok).toBe(true);
+    // 20 * 4 + 15 = 95 minutes >= 30 explicit single-run lifetime.
+    expect(seenLifetimes[0]).toBe(95);
+  }, 15_000);
 });
 
 describe("CLI check --repeat, --fail-on-flaky, and --json", () => {
