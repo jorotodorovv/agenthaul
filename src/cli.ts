@@ -41,8 +41,8 @@ Usage: agenthaul [--config <file>] <command> [args]
 
   init [--provider <name>] [--preset <preset>] [--mode <keep|extend|overwrite>] [--non-interactive] [--no-run] [--json]
                                    interactive (or flag-driven) setup from zero to first successful run
-  check [--skip-secret-scan] [step...]
-                                   run the configured checks on the check machine
+  check [--repeat <n>] [--fail-on-flaky] [--json] [--skip-secret-scan] [step...]
+                                   run the configured checks on the check machine (--repeat N runs flake mode with pass-rate summary)
   run [--skip-secret-scan] [--artifact <glob>]... [--out <dir>] [--timeout <min>] -- <command...>
                                    run any command in your working tree on a remote machine
   workspace <status|up|suspend|watch>  manage a persistent workspace (watch requires idleCheck)
@@ -147,7 +147,7 @@ const commandFlags: Record<string, FlagSpec> = {
     ],
     booleans: ["non-interactive", "yes", "force", "write-env", "no-write-env", "run", "no-run", "no-gitignore", "json"],
   },
-  check: { booleans: ["skip-secret-scan"] },
+  check: { values: ["repeat"], booleans: ["skip-secret-scan", "fail-on-flaky", "json"] },
   run: { values: ["artifact", "out", "timeout"], booleans: ["skip-secret-scan"] },
   probe: { values: ["require"] },
   usage: { values: ["ledger", "month", "provider"], booleans: ["all", "json"] },
@@ -1233,15 +1233,37 @@ export async function main(argv: readonly string[]): Promise<number> {
     case "cache":
       return cacheStatus(config, ctx, sub);
     case "check": {
+      const repeatRaw = one(sub, "repeat");
+      const repeat = repeatRaw !== undefined ? parsePositiveInt(repeatRaw, "--repeat") : 1;
+      const failOnFlakyRaw = one(sub, "fail-on-flaky");
+      const failOnFlaky = failOnFlakyRaw === undefined ? true : failOnFlakyRaw === "true";
+      const asJson = one(sub, "json") === "true";
       await autoReapIfNeeded(config, root, configuredLedger);
       const sync = effectiveSync(config, sub);
       const r = await withCliSignal((signal) =>
         runCheck(need(config.check, "check config"), ctx, positional, {
           ...(sync !== undefined ? { sync } : {}),
           ...(config.cache !== undefined ? { cache: config.cache } : {}),
+          repeat,
+          failOnFlaky,
+          ...(asJson ? { onOutput: (text) => process.stderr.write(text) } : {}),
           signal,
         }),
       );
+      if (asJson) {
+        process.stdout.write(
+          `${JSON.stringify(
+            {
+              ok: r.ok,
+              logsDir: r.logs,
+              steps: r.steps,
+              summary: r.summary,
+            },
+            null,
+            2,
+          )}\n`,
+        );
+      }
       return r.ok ? 0 : 1;
     }
     case "run": {

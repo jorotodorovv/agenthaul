@@ -23,7 +23,7 @@ describe("cli args", () => {
   test("accepts command flags, aliases, and config before or after a command", () => {
     const commands = [
       "init --provider ssh --preset checks --section check --mode keep --format ts --env-file .env.local --machine vm --template t3os --repo repo --machine-type ubuntu --image image --gpu A100 --host host --user user --port 22 --identity-file file --snapshot snap --setup setup --step lint=true --non-interactive --yes --force --write-env --no-write-env --run --no-run --no-gitignore --json",
-      "check --skip-secret-scan test", "probe check --require git --require sudo",
+      "check --skip-secret-scan --repeat 3 --fail-on-flaky --json test", "probe check --require git --require sudo",
       "run --timeout 5 --artifact file --out dir --skip-secret-scan -- true",
       "usage --ledger path --month 2026-12 --provider custom --all --json", "reap --list --all --dry-run --json",
       "publish --sink default --pr 1 --prefix path --title title --skip-secret-scan --upload-only file",
@@ -54,6 +54,7 @@ describe("cli args", () => {
       "mcp serve --dashboard --port 0 --project a=. --project b=.. --max-phones 1 --max-runs 2 --budgets b --budget-mode warn --retention-days 2",
     ]) expect(() => parseArgs(args.split(" "))).not.toThrow();
     expect(parseArgs(["check", "--config=file.ts"]).flags.get("config")).toEqual(["file.ts"]);
+    expect(parseArgs(["check", "--repeat=3", "--fail-on-flaky=false"]).flags.get("fail-on-flaky")).toEqual(["false"]);
     expect(parseArgs(["-h"]).flags.get("help")).toEqual(["true"]);
     expect(parseArgs(["-v"]).flags.get("version")).toEqual(["true"]);
     expect(parseArgs(["tool", "echo", "--json", "{}"]).flags.get("json")).toEqual(["{}"]);
@@ -85,13 +86,14 @@ describe("cli args", () => {
 
   test("rejects flags from other commands, bad booleans and missing values", () => {
     for (const args of [
-      "check --json", "run --full", "phone pool list --all", "phone snapshot restore --json",
+      "check --full", "run --full", "phone pool list --all", "phone snapshot restore --json",
       "phone verify --concurrency 2", "ios check --device dev", "cache init --probe", "mcp status --global",
       "mcp install --service", "mcp trust --config config.ts", "mcp serve --config config.ts", "reap --typo=true",
     ]) expect(() => parseArgs(args.split(" "))).toThrow(/Unknown flag .*agenthaul help/);
     expect(() => parseArgs(["usage", "--json=maybe"])).toThrow(/--json.*true or false/);
     expect(() => parseArgs(["tool", "echo", "--json"])).toThrow(/--json needs a value/);
     expect(() => parseArgs(["run", "--out", "--", "cmd"])).toThrow(/--out needs a value/);
+    expect(() => parseArgs(["check", "--repeat"])).toThrow(/--repeat needs a value/);
     expect(() => parseArgs(["usage", "--provider", "--all"])).toThrow(/--provider needs a value/);
   });
 

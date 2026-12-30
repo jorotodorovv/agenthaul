@@ -1,0 +1,432 @@
+import { describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { makeCtx, type CheckConfig } from "../src/config.js";
+import { createMcpServer } from "../src/mcp/server.js";
+import {
+  formatCheckSummary,
+  runCheck,
+  summarizeCheckRuns,
+  type CheckRunResult,
+  type CheckSummary,
+} from "../src/presets/check.js";
+import { connectMcp, gitRepo, localProvider, tempDir } from "./helpers.js";
+
+const CLI_PATH = join(import.meta.dir, "../src/cli.ts");
+const HELPERS_URL = new URL("./helpers.ts", import.meta.url).href;
+
+function flakyScript(counterFile: string, failRuns: readonly number[]): string {
+  const checks = failRuns.map((n) => `[ "$c" -eq ${n} ]`).join(" || ");
+  return [
+    `c=0`,
+    `if [ -f ${JSON.stringify(counterFile)} ]; then c=$(cat ${JSON.stringify(counterFile)}); fi`,
+    `c=$((c + 1))`,
+    `echo "$c" > ${JSON.stringify(counterFile)}`,
+    `if ${checks}; then echo "attempt-$c-failed"; exit 1; fi`,
+    `echo "attempt-$c-passed"`,
+  ].join("; ");
+}
+
+function makeCliRepo(steps: Record<string, string>, home: string): string {
+  const config = `
+    import { localProvider } from ${JSON.stringify(HELPERS_URL)};
+    const provider = localProvider(${JSON.stringify(home)});
+    export default {
+      check: {
+        machine: { provider, persistent: { name: "local" }, queue: false },
+        steps: ${JSON.stringify(steps)},
+      },
+    };
+  `;
+  return gitRepo({ "README.md": "hello\n", "agenthaul.config.mjs": config });
+}
+
+function runCliCheck(cwd: string, args: string[]): { status: number | null; stdout: string; stderr: string } {
+  const res = spawnSync(process.execPath, [CLI_PATH, "check", ...args], {
+    cwd,
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      AGENTHAUL_AUTO_REAP: "0",
+      AGENTHAUL_USAGE_LEDGER: join(tempDir("agenthaul-flake-ledger-"), "usage.jsonl"),
+    },
+  });
+  return { status: res.status, stdout: res.stdout, stderr: res.stderr };
+}
+
+describe("check flake summary helpers", () => {
+  test("computes pass rate, flaky classification, and formats human table", () => {
+    const runs: CheckRunResult[] = [
+      {
+        run: 1,
+        ok: false,
+        ms: 1200,
+        steps: [
+          { name: "lint", ok: true, ms: 200 },
+          { name: "test", ok: false, ms: 1000 },
+        ],
+        output: "[lint]\nlint ok\n\n[test]\nboom",
+        logsDir: "/tmp/run-1",
+      },
+      {
+        run: 2,
+        ok: true,
+        ms: 1400,
+        steps: [
+          { name: "lint", ok: true, ms: 200 },
+          { name: "test", ok: true, ms: 1200 },
+        ],
+        output: "[lint]\nlint ok\n\n[test]\npass",
+        logsDir: "/tmp/run-2",
+      },
+      {
+        run: 3,
+        ok: true,
+        ms: 1300,
+        steps: [
+          { name: "lint", ok: true, ms: 200 },
+          { name: "test", ok: true, ms: 1100 },
+        ],
+        output: "[lint]\nlint ok\n\n[test]\npass",
+        logsDir: "/tmp/run-3",
+      },
+    ];
+
+    const summary = summarizeCheckRuns(runs, { repeat: 3, failOnFlaky: true, ms: 3900 });
+    expect(summary.total).toBe(3);
+    expect(summary.passed).toBe(2);
+    expect(summary.failed).toBe(1);
+    expect(summary.passRate).toBeCloseTo(2 / 3);
+    expect(summary.passRatePercent).toBe(66.7);
+    expect(summary.flaky).toBe(true);
+    expect(summary.status).toBe("flaky");
+    expect(summary.steps).toEqual([
+      { name: "lint", passed: 3, failed: 0, total: 3, passRate: 1, passRatePercent: 100, flaky: false, avgMs: 200 },
+      { name: "test", passed: 2, failed: 1, total: 3, passRate: 2 / 3, passRatePercent: 66.7, flaky: true, avgMs: 1100 },
+    ]);
+
+    const table = formatCheckSummary(summary);
+    expect(table).toContain("Flake summary (3 runs)");
+    expect(table).toContain("FLAKY (2/3 passed, 66.7% pass rate)");
+    expect(table).toContain("Run   Result  Duration");
+    expect(table).toContain("Step");
+    expect(table).toContain("Pass Rate");
+    expect(table).toContain("lint");
+    expect(table).toContain("100%");
+    expect(table).toContain("test");
+    expect(table).toContain("66.7%");
+  });
+});
+
+describe("runCheck flake mode", () => {
+  test("repeat N all-pass reports 100% pass rate, non-flaky, and per-run evidence", async () => {
+    const root = gitRepo({ "a.txt": "1" });
+    const home = tempDir();
+    const provider = localProvider(home);
+    const logsDir = tempDir();
+    let captured = "";
+
+    const config: CheckConfig = {
+      machine: { provider, persistent: { name: "local" }, queue: false },
+      steps: { test: 'echo "run-$AGENTHAUL_CHECK_RUN-of-$AGENTHAUL_CHECK_REPEAT-ok"' },
+    };
+
+    const res = await runCheck(config, makeCtx(root), [], {
+      logsDir,
+      repeat: 3,
+      onOutput: (chunk) => {
+        captured += chunk;
+      },
+    });
+
+    expect(res.ok).toBe(true);
+    expect(res.summary.repeat).toBe(3);
+    expect(res.summary.total).toBe(3);
+    expect(res.summary.passed).toBe(3);
+    expect(res.summary.failed).toBe(0);
+    expect(res.summary.passRate).toBe(1);
+    expect(res.summary.passRatePercent).toBe(100);
+    expect(res.summary.flaky).toBe(false);
+    expect(res.summary.status).toBe("passed");
+    expect(res.summary.failOnFlaky).toBe(true);
+    expect(res.summary.runs).toHaveLength(3);
+
+    for (let i = 0; i < 3; i++) {
+      const run = res.summary.runs[i]!;
+      expect(run.run).toBe(i + 1);
+      expect(run.ok).toBe(true);
+      expect(run.ms).toBeGreaterThanOrEqual(0);
+      expect(run.output).toBe(`run-${i + 1}-of-3-ok`);
+      expect(existsSync(join(run.logsDir, "test.log"))).toBe(true);
+      expect(readFileSync(join(run.logsDir, "test.log"), "utf8")).toContain(`run-${i + 1}-of-3-ok`);
+    }
+
+    expect(captured).toContain("Run 1/3");
+    expect(captured).toContain("Run 2/3");
+    expect(captured).toContain("Run 3/3");
+    expect(captured).toContain("Flake summary (3 runs)");
+    expect(captured).toContain("PASSED (3/3 passed, 100% pass rate)");
+  });
+
+  test("repeat N all-fail reports 0% pass rate, non-flaky, and fails regardless of failOnFlaky", async () => {
+    const root = gitRepo({ "a.txt": "1" });
+    const home = tempDir();
+    const provider = localProvider(home);
+
+    const config: CheckConfig = {
+      machine: { provider, persistent: { name: "local" }, queue: false },
+      steps: { test: 'echo "always-fails-$AGENTHAUL_CHECK_RUN"; exit 1' },
+    };
+
+    for (const failOnFlaky of [true, false]) {
+      let captured = "";
+      const res = await runCheck(config, makeCtx(root), [], {
+        logsDir: tempDir(),
+        repeat: 3,
+        failOnFlaky,
+        onOutput: (chunk) => {
+          captured += chunk;
+        },
+      });
+
+      expect(res.ok).toBe(false);
+      expect(res.summary.total).toBe(3);
+      expect(res.summary.passed).toBe(0);
+      expect(res.summary.failed).toBe(3);
+      expect(res.summary.passRate).toBe(0);
+      expect(res.summary.passRatePercent).toBe(0);
+      expect(res.summary.flaky).toBe(false);
+      expect(res.summary.status).toBe("failed");
+      expect(res.summary.runs.map((r) => r.ok)).toEqual([false, false, false]);
+      expect(res.summary.runs[0]!.output).toContain("always-fails-1");
+      expect(res.summary.runs[2]!.output).toContain("always-fails-3");
+      expect(captured).toContain("FAILED (0/3 passed, 0% pass rate)");
+    }
+  });
+
+  test("repeat N flaky run fails with failOnFlaky=true even when later runs pass, and passes when failOnFlaky=false", async () => {
+    const root = gitRepo({ "a.txt": "1" });
+    const home = tempDir();
+    const provider = localProvider(home);
+
+    const runScenario = async (failOnFlaky: boolean) => {
+      const counter = join(tempDir(), "counter.txt");
+      const config: CheckConfig = {
+        machine: { provider, persistent: { name: "local" }, queue: false },
+        steps: {
+          lint: "echo lint-ok",
+          test: flakyScript(counter, [1]),
+        },
+      };
+      let captured = "";
+      const res = await runCheck(config, makeCtx(root), [], {
+        logsDir: tempDir(),
+        repeat: 3,
+        failOnFlaky,
+        onOutput: (chunk) => {
+          captured += chunk;
+        },
+      });
+      return { res, captured };
+    };
+
+    const strict = await runScenario(true);
+    expect(strict.res.ok).toBe(false);
+    expect(strict.res.summary.flaky).toBe(true);
+    expect(strict.res.summary.status).toBe("flaky");
+    expect(strict.res.summary.failOnFlaky).toBe(true);
+    expect(strict.res.summary.passed).toBe(2);
+    expect(strict.res.summary.failed).toBe(1);
+    expect(strict.res.summary.passRate).toBeCloseTo(2 / 3);
+    expect(strict.res.summary.passRatePercent).toBe(66.7);
+    expect(strict.res.summary.runs.map((r) => r.ok)).toEqual([false, true, true]);
+    expect(strict.res.summary.runs[0]!.output).toContain("attempt-1-failed");
+    expect(strict.res.summary.runs[1]!.output).toContain("attempt-2-passed");
+    expect(strict.res.summary.runs[2]!.output).toContain("attempt-3-passed");
+    expect(strict.res.summary.steps.find((s) => s.name === "lint")).toMatchObject({
+      passed: 3,
+      failed: 0,
+      passRate: 1,
+      passRatePercent: 100,
+      flaky: false,
+    });
+    expect(strict.res.summary.steps.find((s) => s.name === "test")).toMatchObject({
+      passed: 2,
+      failed: 1,
+      passRatePercent: 66.7,
+      flaky: true,
+    });
+    expect(strict.captured).toContain("FLAKY (2/3 passed, 66.7% pass rate)");
+
+    const lenient = await runScenario(false);
+    expect(lenient.res.ok).toBe(true);
+    expect(lenient.res.summary.flaky).toBe(true);
+    expect(lenient.res.summary.status).toBe("flaky");
+    expect(lenient.res.summary.failOnFlaky).toBe(false);
+    expect(lenient.res.summary.passed).toBe(2);
+    expect(lenient.res.summary.failed).toBe(1);
+    expect(lenient.captured).toContain("allowed by --fail-on-flaky=false");
+  });
+
+  test("validates repeat before acquiring a machine and stops cleanly when setup fails", async () => {
+    const root = gitRepo({ "a.txt": "1" });
+    let acquired = 0;
+    const provider = {
+      ...localProvider(tempDir()),
+      async lookup(input: { id?: string; name?: string }) {
+        acquired += 1;
+        return { id: input.id ?? input.name ?? "local", state: "running" as const };
+      },
+    };
+    const config: CheckConfig = {
+      machine: { provider, persistent: { name: "local" }, queue: false },
+      steps: { test: "true" },
+    };
+
+    for (const bad of [0, -1, 1.5, Number.NaN]) {
+      await expect(runCheck(config, makeCtx(root), [], { repeat: bad })).rejects.toThrow(/positive integer/);
+    }
+    expect(acquired).toBe(0);
+
+    const setupFailConfig: CheckConfig = {
+      machine: { provider: localProvider(tempDir()), persistent: { name: "local" }, queue: false },
+      setup: 'echo "setup boom"; exit 1',
+      steps: { test: "echo should-not-run" },
+    };
+    const failed = await runCheck(setupFailConfig, makeCtx(root), [], { logsDir: tempDir(), repeat: 3, onOutput: () => {} });
+    expect(failed.ok).toBe(false);
+    expect(failed.summary.repeat).toBe(3);
+    expect(failed.summary.total).toBe(1);
+    expect(failed.summary.passed).toBe(0);
+    expect(failed.summary.failed).toBe(1);
+    expect(failed.summary.flaky).toBe(false);
+    expect(failed.summary.status).toBe("failed");
+    expect(failed.summary.runs[0]!.output).toContain("setup boom");
+  });
+});
+
+describe("CLI check --repeat, --fail-on-flaky, and --json", () => {
+  test("emits valid structured JSON summary on stdout for all-pass, flaky strict, and flaky allowed", () => {
+    const home = tempDir();
+    const passRepo = makeCliRepo({ test: 'echo "ok-$AGENTHAUL_CHECK_RUN"' }, home);
+    const passRun = runCliCheck(passRepo, ["--repeat", "3", "--json"]);
+    expect(passRun.status).toBe(0);
+    const passJson = JSON.parse(passRun.stdout) as { ok: boolean; logsDir: string; summary: CheckSummary };
+    expect(passJson.ok).toBe(true);
+    expect(passJson.logsDir).toBeTruthy();
+    expect(passJson.summary.status).toBe("passed");
+    expect(passJson.summary.flaky).toBe(false);
+    expect(passJson.summary.passed).toBe(3);
+    expect(passJson.summary.failed).toBe(0);
+    expect(passJson.summary.passRate).toBe(1);
+    expect(passJson.summary.passRatePercent).toBe(100);
+    expect(passJson.summary.runs).toHaveLength(3);
+    expect(passJson.summary.runs[0]!.output).toBe("ok-1");
+
+    const counterStrict = join(tempDir(), "strict.count");
+    const flakyStrictRepo = makeCliRepo({ test: flakyScript(counterStrict, [1]) }, tempDir());
+    const strictRun = runCliCheck(flakyStrictRepo, ["--repeat", "3", "--fail-on-flaky", "--json"]);
+    expect(strictRun.status).toBe(1);
+    const strictJson = JSON.parse(strictRun.stdout) as { ok: boolean; summary: CheckSummary };
+    expect(strictJson.ok).toBe(false);
+    expect(strictJson.summary.flaky).toBe(true);
+    expect(strictJson.summary.status).toBe("flaky");
+    expect(strictJson.summary.failOnFlaky).toBe(true);
+    expect(strictJson.summary.passed).toBe(2);
+    expect(strictJson.summary.failed).toBe(1);
+    expect(strictJson.summary.passRatePercent).toBe(66.7);
+
+    const counterLenient = join(tempDir(), "lenient.count");
+    const flakyLenientRepo = makeCliRepo({ test: flakyScript(counterLenient, [2]) }, tempDir());
+    const lenientRun = runCliCheck(flakyLenientRepo, ["--repeat", "3", "--fail-on-flaky=false", "--json"]);
+    expect(lenientRun.status).toBe(0);
+    const lenientJson = JSON.parse(lenientRun.stdout) as { ok: boolean; summary: CheckSummary };
+    expect(lenientJson.ok).toBe(true);
+    expect(lenientJson.summary.flaky).toBe(true);
+    expect(lenientJson.summary.status).toBe("flaky");
+    expect(lenientJson.summary.failOnFlaky).toBe(false);
+    expect(lenientJson.summary.passed).toBe(2);
+    expect(lenientJson.summary.failed).toBe(1);
+  });
+
+  test("prints concise pass-rate summary table in human mode and rejects invalid --repeat values", () => {
+    const counter = join(tempDir(), "human.count");
+    const repo = makeCliRepo({ test: flakyScript(counter, [2]) }, tempDir());
+    const res = runCliCheck(repo, ["--repeat", "3"]);
+    expect(res.status).toBe(1);
+    expect(res.stdout).toContain("Run 1/3");
+    expect(res.stdout).toContain("Run 2/3");
+    expect(res.stdout).toContain("Run 3/3");
+    expect(res.stdout).toContain("Flake summary (3 runs)");
+    expect(res.stdout).toContain("FLAKY (2/3 passed, 66.7% pass rate)");
+    expect(res.stdout).toContain("Pass Rate");
+
+    for (const bad of ["0", "-2", "abc"]) {
+      const invalid = runCliCheck(repo, ["--repeat", bad]);
+      expect(invalid.status).toBe(1);
+      expect(invalid.stdout).toBe("");
+      expect(invalid.stderr).toContain("positive integer");
+    }
+  });
+});
+
+describe("MCP agenthaul_check flake mode", () => {
+  test("exposes repeat and failOnFlaky and returns structured summary evidence", async () => {
+    const root = gitRepo({ "README.md": "hello\n" });
+    const home = tempDir();
+    const provider = localProvider(home);
+    const counter = join(tempDir(), "mcp-flake.count");
+    writeFileSync(counter, "0");
+
+    const server = createMcpServer(
+      {
+        check: {
+          machine: { provider, persistent: { name: "local" }, queue: false },
+          steps: { test: flakyScript(counter, [1, 4]) },
+        },
+      },
+      makeCtx(root),
+      { handleSignals: false },
+    );
+
+    const client = await connectMcp(server);
+    try {
+      const strict = await client.callTool({
+        name: "agenthaul_check",
+        arguments: { repeat: 3, failOnFlaky: true },
+      });
+      expect(strict.isError).toBe(true);
+      const strictBody = JSON.parse((strict.content as { type: "text"; text: string }[])[0]!.text) as {
+        ok: boolean;
+        summary: CheckSummary;
+      };
+      expect(strictBody.ok).toBe(false);
+      expect(strictBody.summary.flaky).toBe(true);
+      expect(strictBody.summary.passed).toBe(2);
+      expect(strictBody.summary.failed).toBe(1);
+      expect(strictBody.summary.passRatePercent).toBe(66.7);
+
+      const lenient = await client.callTool({
+        name: "agenthaul_check",
+        arguments: { repeat: 3, failOnFlaky: false },
+      });
+      expect(lenient.isError).toBeUndefined();
+      const lenientBody = JSON.parse((lenient.content as { type: "text"; text: string }[])[0]!.text) as {
+        ok: boolean;
+        summary: CheckSummary;
+      };
+      expect(lenientBody.ok).toBe(true);
+      expect(lenientBody.summary.flaky).toBe(true);
+      expect(lenientBody.summary.failOnFlaky).toBe(false);
+
+      const invalid = await client.callTool({
+        name: "agenthaul_check",
+        arguments: { repeat: 0 },
+      });
+      expect(invalid.isError).toBe(true);
+    } finally {
+      await client.close();
+    }
+  });
+});

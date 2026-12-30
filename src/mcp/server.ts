@@ -381,17 +381,26 @@ export class McpServer extends SdkServer {
       const checkSchema = z.object({
         steps: strings.exactOptional(),
         skipSecretScan: z.boolean().optional(),
+        repeat: z.number().int().positive().optional().describe("Repeat the check N times to measure pass rate and detect flakes (default 1)."),
+        failOnFlaky: z.boolean().optional().describe("Fail when flaky (some runs pass and some fail). Default true; set false to allow eventual pass when at least one run passes."),
         ...asyncFields,
       });
       this.#register(
         "agenthaul_check",
-        `Run configured repository checks remotely (${Object.keys(checkConfig.steps).join(", ")}). Prefer \`async: true\` for multi-step or cold-cache runs.`,
+        `Run configured repository checks remotely (${Object.keys(checkConfig.steps).join(", ")}). Supports flake mode via \`repeat\` and \`failOnFlaky\`. Prefer \`async: true\` for multi-step or cold-cache runs.`,
         checkSchema,
         async (args, { progress, ...job }) => {
+          const repeat = args.repeat ?? 1;
           const stepList = (args.steps?.length ? args.steps : (checkConfig.defaultSteps ?? Object.keys(checkConfig.steps))).join(", ");
-          progress.emit(`Starting remote check (${stepList})...`);
+          progress.emit(
+            repeat > 1
+              ? `Starting remote check (${stepList}, repeat ${repeat}x)...`
+              : `Starting remote check (${stepList})...`,
+          );
           const r = await runCheck(checkConfig, ctx, args.steps ?? [], {
             ...syncOptions(args.skipSecretScan),
+            ...(args.repeat !== undefined ? { repeat: args.repeat } : {}),
+            ...(args.failOnFlaky !== undefined ? { failOnFlaky: args.failOnFlaky } : {}),
             ...job,
             onProgress: progress.emit,
             onOutput: (output) => {
@@ -403,7 +412,7 @@ export class McpServer extends SdkServer {
               }
             },
           });
-          return jsonText({ ok: r.ok, steps: r.steps, logsDir: r.logs }, !r.ok);
+          return jsonText({ ok: r.ok, steps: r.steps, logsDir: r.logs, summary: r.summary }, !r.ok);
         },
         true,
       );

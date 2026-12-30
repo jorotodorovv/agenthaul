@@ -226,7 +226,18 @@ export type {
   WranglerRunner,
 } from "./core/cache-deploy.js";
 
-export { runCheck, type CheckResult } from "./presets/check.js";
+export {
+  runCheck,
+  summarizeCheckRuns,
+  formatCheckSummary,
+  type CheckFlakeStatus,
+  type CheckOptions,
+  type CheckResult,
+  type CheckRunResult,
+  type CheckStepResult,
+  type CheckStepSummary,
+  type CheckSummary,
+} from "./presets/check.js";
 export { runRemote, type RunOptions } from "./presets/run.js";
 export { iosRun, iosCheck, iosExec, iosInit, pickRunner, type IosRunOptions, type IosExecOptions, type IosBatchResult } from "./presets/ios.js";
 export {
