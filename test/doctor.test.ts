@@ -6,7 +6,7 @@ import { createRequire } from "node:module";
 import { join } from "node:path";
 import type { AgenthaulConfig } from "../src/config.js";
 import { inspectDatabase } from "../src/core/database.js";
-import { ProviderError, type Provider } from "../src/core/provider.js";
+import { ProviderError, recordCredentialPresence, type Provider } from "../src/core/provider.js";
 import { RunnerError, type BatchRunner } from "../src/core/runner.js";
 import { openLedger } from "../src/core/usage.js";
 import { formatDoctorReport, maskSecret, redactSecrets, runDoctor } from "../src/doctor.js";
@@ -723,7 +723,7 @@ describe("runDoctor checks", () => {
     expect(partialCred?.summary).toContain("CODEMAGIC_API_TOKEN missing");
   });
 
-  test("recognizes explicit credentials across dual-loaded installations and redacts echoed non-pattern explicit secrets", async () => {
+  test("recognizes explicit credentials across independent provider.ts module copies and redacts echoed non-pattern explicit secrets", async () => {
     const repo = gitRepo({
       ".mcp.json": JSON.stringify({ mcpServers: { agenthaul: { command: "agenthaul", args: ["mcp"] } } }),
     });
@@ -731,22 +731,38 @@ describe("runDoctor checks", () => {
     const dbPath = join(home, "agenthaul.db");
     openLedger(dbPath);
 
-    // Load a separate module copy via query string to simulate a global CLI loading a repo-local install.
-    const separateUrl = new URL("../src/providers/instabox.ts?cross-install=1", import.meta.url).href;
-    const separateMod = (await import(separateUrl)) as {
-      instabox: typeof instabox;
+    // Load a genuinely separate copy of src/core/provider.ts (distinct module scope, simulating
+    // a global CLI loading a config that imports a repo-local agenthaul installation).
+    const separateProviderUrl = new URL("../src/core/provider.ts?cross-install=1", import.meta.url).href;
+    const separateProviderMod = (await import(separateProviderUrl)) as {
+      recordCredentialPresence: typeof recordCredentialPresence;
     };
+    expect(separateProviderMod.recordCredentialPresence).not.toBe(recordCredentialPresence);
+
     const unusualSecret = "unpatterned-canary-secret-value-998877";
-    const crossInstallProvider = separateMod.instabox({
-      apiKey: unusualSecret,
+    const crossInstallProvider = separateProviderMod.recordCredentialPresence(
+      makeMockProvider("instabox", {
+        async list() {
+          throw new ProviderError(`upstream rejected ${unusualSecret}`, "unavailable", "instabox");
+        },
+      }),
+      { explicit: { INSTABOX_API_KEY: true } },
+      [unusualSecret],
+    );
+
+    // Also verify a real instabox() factory instance redacts an echoed non-pattern explicit secret on 401.
+    const realFactorySecret = "factory-unpatterned-secret-554433";
+    const realFactoryProvider = instabox({
+      apiKey: realFactorySecret,
       fetch: (async () => new Response(
-        JSON.stringify({ error: { code: "unauthorized", message: `upstream rejected ${unusualSecret}` } }),
+        JSON.stringify({ error: { code: "unauthorized", message: `upstream rejected ${realFactorySecret}` } }),
         { status: 401, headers: { "content-type": "application/json" } },
       )) as unknown as typeof fetch,
     });
 
-    // Metadata and scrubber must be non-enumerable and never serialize the secret.
+    // Metadata and scrubber must be non-enumerable and never serialize either secret.
     expect(JSON.stringify(crossInstallProvider)).not.toContain(unusualSecret);
+    expect(JSON.stringify(realFactoryProvider)).not.toContain(realFactorySecret);
 
     const report = await runDoctor({
       cwd: repo,
@@ -754,21 +770,24 @@ describe("runDoctor checks", () => {
       ledgerPath: dbPath,
       config: {
         check: { machine: { provider: crossInstallProvider }, steps: { test: "true" } },
+        run: { machine: { provider: realFactoryProvider } },
       },
       env: () => undefined,
     });
 
-    // Credentials check passes across separate module instances without env vars.
+    // Credentials check passes across independent provider.ts copies without env vars.
     expect(report.checks.find((c) => c.id === "credentials")?.status).toBe("pass");
-    // Reachability fails (401), and the echoed non-pattern explicit secret is redacted everywhere.
+    // Reachability fails for both providers, and both echoed non-pattern explicit secrets are redacted.
     const reach = report.checks.find((c) => c.id === "reachability");
     expect(reach?.status).toBe("fail");
     expect(reach?.summary).toContain("[redacted]");
 
     const formatted = formatDoctorReport(report);
     const json = JSON.stringify(report);
-    expect(formatted).not.toContain(unusualSecret);
-    expect(json).not.toContain(unusualSecret);
+    for (const secret of [unusualSecret, realFactorySecret]) {
+      expect(formatted).not.toContain(secret);
+      expect(json).not.toContain(secret);
+    }
   });
 
   test("preserves provider receiver (this) when calling provider.list during reachability", async () => {
