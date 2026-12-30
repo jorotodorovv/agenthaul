@@ -7,26 +7,35 @@ The full roadmap and landscape analysis lives in the repo: [`docs/ROADMAP.md`](h
 
 ## Shipped
 
-- Remote `check` and `run` on five machine providers (Freestyle, Instabox, Codespaces, Modal, SSH), with a fair on-machine queue for parallel agents
-- Cloud Android `phone` on any KVM host: Quick Boot, Expo Go, Maestro, tap by label, hard lifetime, atomic `phone verify`
+- Remote `check`, `run`, and persistent `workspace` lifecycles on five machine providers (Freestyle, Instabox, Codespaces, Modal, SSH), with guided setup (`agenthaul init`), fair on-machine queuing, and a durable SQLite job store / FIFO lease queue with crash-resume
+- Capability routing and ordered provider fallback (on quota, unavailability, or `maxQueueDepth`), pre-boot capability config validation, `probe --require`, and a static/conformance-backed capability matrix
+- Cloud Android `phone` on any KVM host: adaptive Quick Boot, named versioned snapshot library (`phone snapshot`), parallel flow sharding (`phone shard`), Expo Go, Maestro, tap by label, opt-in pooled reuse, hard lifetimes, atomic `phone verify`, and property-tested lifecycle leak guarantees
 - iOS Simulator via batch CI runners (`ios init` / `run` / `check` / `exec` on GitHub Actions and Codemagic)
-- PR screenshot evidence (`publish`) to the GitHub PR Artifacts tab, a GitHub branch, S3-compatible, or local sinks
-- `probe` for measured machine capabilities, `usage` ledger against free-tier budgets, `reap` for expired machines
-- Built-in MCP server (`agenthaul mcp`) and an agent skill shipped in the package
+- PR screenshot evidence (`publish`) to the GitHub PR Artifacts tab, a GitHub branch, S3-compatible, or local sinks, with built-in secret scanning on uploads and publishes
+- Shared remote cache integration (`cache init` / `deploy` / `status --probe`), SQLite `usage` ledger with atomic budget reservations and active session metering, and manual + automatic all-provider `reap`
+- Built-in MCP server (`agenthaul mcp`, stdio and worktree-aware HTTP daemon with live dashboard) and agent skill published on skills.sh (`npx skills add jorotodorovv/agenthaul`)
 - GPU batch jobs through the Modal provider's `gpu` option
 
 ## Next
 
-- Screen recordings (adb screenrecord to GIF/MP4) in PRs
-- Remote adb bridge, so mobile-mcp, Maestro Studio, and Android Studio can drive the cloud phone
-- Visual diff against baselines from main
-- Publish the agent skill on skills.sh
+- Screen recordings (`adb screenrecord` to MP4/GIF) for phone and PR evidence ([#1](https://github.com/jorotodorovv/agenthaul/issues/1))
+- Remote adb bridge, so mobile-mcp, Maestro Studio, and Android Studio can drive the cloud phone ([#2](https://github.com/jorotodorovv/agenthaul/issues/2))
+- Evidence primitives: paired capture across consumer-supplied targets, comment upsert by marker, and callable visual diff ([#7](https://github.com/jorotodorovv/agenthaul/issues/7))
+- GitHub Release-asset sink (videos/APKs) and automatic PR artifact pruning ([#4](https://github.com/jorotodorovv/agenthaul/issues/4))
+- Device matrix runs: one flow across API levels, screen sizes, and locales ([#66](https://github.com/jorotodorovv/agenthaul/issues/66))
+- Generic primitive decoupling: non-Expo/non-Maestro phone primitives, generic env/secret injection, structured JSON `check` output, and primitives-first skill framing ([#8](https://github.com/jorotodorovv/agenthaul/issues/8))
+- MCP checkout identity inspection and assertion before uploading workspaces ([#86](https://github.com/jorotodorovv/agenthaul/issues/86))
+- Live progress card via MCP Apps (`ui://` resource for phone runs, leases, and evidence) ([#97](https://github.com/jorotodorovv/agenthaul/issues/97))
+- boat.dev provider: EU KVM VMs with `/dev/kvm`, snapshots, and SSH ([#84](https://github.com/jorotodorovv/agenthaul/issues/84))
 
 ## Later
 
-- Capability routing and provider fallback ("needs KVM", "needs GPU", "needs persistence"), with a published probe-backed capability matrix
+- Nightly live-probed public capability matrix across cloud providers
 - Interactive iOS phone at parity with Android `phone verify`
-- Phone images on other KVM hosts, Expo Simulators as an optional phone backend
+- Phone images on other KVM hosts and Expo Simulators as an optional phone backend
+- Free-tier provider adapters and recipes ([#13](https://github.com/jorotodorovv/agenthaul/issues/13))
+- Durable workflow composition examples ([#83](https://github.com/jorotodorovv/agenthaul/issues/83))
+- Workspace package extraction for the phone subsystem once mobile/iOS dependencies warrant a split ([#56](https://github.com/jorotodorovv/agenthaul/issues/56))
 
 ## iOS-capable machines (researched 2026-12-16)
 
