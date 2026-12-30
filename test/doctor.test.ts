@@ -1,12 +1,20 @@
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import type { AgenthaulConfig } from "../src/config.js";
+import { inspectDatabase } from "../src/core/database.js";
 import { ProviderError, type Provider } from "../src/core/provider.js";
+import { RunnerError, type BatchRunner } from "../src/core/runner.js";
 import { openLedger } from "../src/core/usage.js";
 import { formatDoctorReport, maskSecret, redactSecrets, runDoctor } from "../src/doctor.js";
+import { freestyle } from "../src/providers/freestyle.js";
+import { instabox } from "../src/providers/instabox.js";
+import { ssh } from "../src/providers/ssh.js";
+import { codemagic } from "../src/runners/codemagic.js";
+import { githubActions } from "../src/runners/github-actions.js";
 import { gitRepo, localProvider, tempDir } from "./helpers.js";
 
 function makeMockProvider(
@@ -35,6 +43,38 @@ function createSqliteDb(path: string, sql: string): void {
   } finally {
     conn.close();
   }
+}
+
+async function closedLocalPort(): Promise<number> {
+  const srv = createServer();
+  await new Promise<void>((resolve, reject) => {
+    srv.once("error", reject);
+    srv.listen(0, "127.0.0.1", () => resolve());
+  });
+  const addr = srv.address();
+  const port = typeof addr === "object" && addr ? addr.port : 1;
+  await new Promise<void>((resolve) => srv.close(() => resolve()));
+  return port;
+}
+
+function makeMockRunner(name: string, statusFn: BatchRunner["status"]): BatchRunner {
+  return {
+    name,
+    async trigger() {
+      return { id: "1" };
+    },
+    status: statusFn,
+    async cancel() {},
+    async logs() {
+      return "";
+    },
+    async artifacts() {
+      return [];
+    },
+    async downloadArtifact() {
+      return new Uint8Array();
+    },
+  };
 }
 
 describe("doctor secret masking and redaction", () => {
@@ -414,6 +454,356 @@ describe("runDoctor checks", () => {
     const mcpFail = failReport.checks.find((c) => c.id === "mcp");
     expect(mcpFail?.status).toBe("fail");
     expect(mcpFail?.fix).toContain("agenthaul mcp init --force");
+  });
+
+  test("omits .mcp.json args from doctor output so inline credentials never leak", async () => {
+    const canary = "CANARY_MCP_ARG_SECRET_991122";
+    const repo = gitRepo({
+      ".mcp.json": JSON.stringify({
+        mcpServers: {
+          agenthaul: {
+            command: "env",
+            args: [`INSTABOX_API_KEY=${canary}`, "agenthaul", "mcp"],
+          },
+        },
+      }),
+    });
+    const home = tempDir();
+    const dbPath = join(home, "agenthaul.db");
+    openLedger(dbPath);
+
+    const report = await runDoctor({
+      cwd: repo,
+      homeDir: home,
+      ledgerPath: dbPath,
+      config: {
+        check: {
+          machine: { provider: makeMockProvider("ssh") },
+          steps: { test: "true" },
+        },
+      },
+      env: () => undefined,
+      checkMcpTrust: () => false,
+    });
+
+    expect(report.ok).toBe(true);
+    const mcpCheck = report.checks.find((c) => c.id === "mcp");
+    expect(mcpCheck?.status).toBe("pass");
+    expect(mcpCheck?.details?.command).toBe("env");
+
+    const formatted = formatDoctorReport(report);
+    const json = JSON.stringify(report);
+    expect(formatted).not.toContain(canary);
+    expect(json).not.toContain(canary);
+    expect(formatted).not.toContain("INSTABOX_API_KEY=");
+    expect(json).not.toContain("INSTABOX_API_KEY=");
+  });
+
+  test("inspectDatabase opens read-only and leaves main DB and existing WAL bytes unchanged", () => {
+    const dir = tempDir();
+    const srcPath = join(dir, "source.db");
+    const db = openLedger(srcPath);
+    db.exec("PRAGMA wal_autocheckpoint=0;");
+    db.run("INSERT INTO imports(source, skipped) VALUES(?, ?)", "wal-test-source", 0);
+
+    const srcWal = `${srcPath}-wal`;
+    expect(existsSync(srcWal)).toBe(true);
+    expect(readFileSync(srcWal).length).toBeGreaterThan(0);
+
+    // Copy both main DB and uncheckpointed WAL to an isolated path with no open writer.
+    const snapDir = tempDir();
+    const snapPath = join(snapDir, "snapshot.db");
+    const snapWal = `${snapPath}-wal`;
+    copyFileSync(srcPath, snapPath);
+    copyFileSync(srcWal, snapWal);
+
+    const mainBefore = readFileSync(snapPath);
+    const walBefore = readFileSync(snapWal);
+
+    const info = inspectDatabase(snapPath);
+    expect(info.exists).toBe(true);
+    expect(info.readable).toBe(true);
+    expect(info.validApplicationId).toBe(true);
+    expect(info.integrityOk).toBe(true);
+
+    // Read-only close must not checkpoint WAL into the main DB or truncate/delete the WAL.
+    expect(Buffer.compare(readFileSync(snapPath), mainBefore)).toBe(0);
+    expect(existsSync(snapWal)).toBe(true);
+    expect(Buffer.compare(readFileSync(snapWal), walBefore)).toBe(0);
+  });
+
+  test("distinguishes locked and permission-denied SQLite ledgers from database corruption", async () => {
+    const repo = gitRepo({
+      ".mcp.json": JSON.stringify({ mcpServers: { agenthaul: { command: "agenthaul", args: ["mcp"] } } }),
+    });
+    const home = tempDir();
+    const baseOpts = {
+      cwd: repo,
+      homeDir: home,
+      config: {
+        check: {
+          machine: { provider: makeMockProvider("ssh") },
+          steps: { test: "true" },
+        },
+      } satisfies AgenthaulConfig,
+      env: () => undefined,
+    };
+
+    // 1. Locked DB held by BEGIN EXCLUSIVE in rollback-journal mode -> retry guidance, NOT corruption deletion advice.
+    const lockedPath = join(tempDir(), "locked.db");
+    const lockedDb = openLedger(lockedPath);
+    lockedDb.exec("PRAGMA journal_mode=DELETE;");
+    const load = createRequire(import.meta.url);
+    const Driver: new (file: string) => { exec(s: string): void; close(): void } = process.versions.bun
+      ? load("bun:sqlite").Database
+      : load("node:sqlite").DatabaseSync;
+    const holder = new Driver(lockedPath);
+    holder.exec("BEGIN EXCLUSIVE;");
+    try {
+      const lockedReport = await runDoctor({ ...baseOpts, ledgerPath: lockedPath });
+      expect(lockedReport.ok).toBe(false);
+      const ledger = lockedReport.checks.find((c) => c.id === "ledger");
+      expect(ledger?.status).toBe("fail");
+      expect(ledger?.details?.errorKind).toBe("locked");
+      expect(ledger?.summary).toMatch(/locked/i);
+      expect(ledger?.fix).toMatch(/wait|re-run/i);
+      expect(ledger?.fix).not.toMatch(/corrupt|remove/i);
+    } finally {
+      try { holder.exec("ROLLBACK;"); } catch { /* ignore */ }
+      holder.close();
+    }
+
+    // 2. Unreadable DB permissions (non-root) -> permission guidance, NOT corruption deletion advice.
+    if (process.getuid && process.getuid() !== 0) {
+      const permPath = join(tempDir(), "unreadable.db");
+      openLedger(permPath);
+      chmodSync(permPath, 0o000);
+      try {
+        const permReport = await runDoctor({ ...baseOpts, ledgerPath: permPath });
+        expect(permReport.ok).toBe(false);
+        const ledger = permReport.checks.find((c) => c.id === "ledger");
+        expect(ledger?.status).toBe("fail");
+        expect(ledger?.details?.errorKind).toBe("permission");
+        expect(ledger?.summary).toMatch(/permission/i);
+        expect(ledger?.fix).toMatch(/permission/i);
+        expect(ledger?.fix).not.toMatch(/corrupt|remove/i);
+      } finally {
+        chmodSync(permPath, 0o600);
+      }
+    }
+  });
+
+  test("preserves distinct provider and runner instances that share a name during reachability", async () => {
+    const repo = gitRepo({
+      ".mcp.json": JSON.stringify({ mcpServers: { agenthaul: { command: "agenthaul", args: ["mcp"] } } }),
+    });
+    const home = tempDir();
+    const dbPath = join(home, "agenthaul.db");
+    openLedger(dbPath);
+
+    const healthyProvider = makeMockProvider("instabox", {
+      async list() {
+        return [];
+      },
+    });
+    const failingProvider = makeMockProvider("instabox", {
+      async list() {
+        throw new ProviderError("second instabox account unreachable", "unavailable", "instabox");
+      },
+    });
+
+    const healthyRunner = makeMockRunner("github-actions", async () => {
+      throw new RunnerError("not found", "not_found", "github-actions");
+    });
+    const failingRunner = makeMockRunner("github-actions", async () => {
+      throw new RunnerError("second repo forbidden", "auth", "github-actions");
+    });
+
+    const report = await runDoctor({
+      cwd: repo,
+      homeDir: home,
+      ledgerPath: dbPath,
+      config: {
+        check: { machine: { provider: healthyProvider }, steps: { test: "true" } },
+        run: { machine: { provider: failingProvider } },
+        ios: {
+          runner: healthyRunner,
+          runners: { alt: failingRunner },
+          checks: { test: "true" },
+        },
+      },
+      env: (name) => (name === "INSTABOX_API_KEY" || name === "GITHUB_TOKEN" ? "tok_1234567890123456" : undefined),
+    });
+
+    expect(report.ok).toBe(false);
+    const reach = report.checks.find((c) => c.id === "reachability");
+    expect(reach?.status).toBe("fail");
+    const targets = reach?.details?.targets as { name: string; ok: boolean; error?: string }[];
+    expect(targets.filter((t) => t.name === "instabox")).toHaveLength(2);
+    expect(targets.filter((t) => t.name === "github-actions")).toHaveLength(2);
+    expect(targets.some((t) => t.error?.includes("second instabox account unreachable"))).toBe(true);
+    expect(targets.some((t) => t.error?.includes("second repo forbidden"))).toBe(true);
+  });
+
+  test("honors explicit credentials passed to provider/runner factories without exposing values", async () => {
+    const repo = gitRepo({
+      ".mcp.json": JSON.stringify({ mcpServers: { agenthaul: { command: "agenthaul", args: ["mcp"] } } }),
+    });
+    const home = tempDir();
+    const dbPath = join(home, "agenthaul.db");
+    openLedger(dbPath);
+
+    const ibSecret = "ib_explicit_CANARY_SECRET_1111";
+    const cmSecret = "cm_explicit_CANARY_SECRET_2222";
+    const ghSecret = "ghp_explicit_CANARY_SECRET_3333";
+
+    const explicitReport = await runDoctor({
+      cwd: repo,
+      homeDir: home,
+      ledgerPath: dbPath,
+      config: {
+        check: {
+          machine: { provider: instabox({ apiKey: ibSecret }) },
+          steps: { test: "true" },
+        },
+        run: {
+          machine: {
+            provider: freestyle({
+              client: {
+                vms: {
+                  create: async () => ({ vmId: "vm-1", vm: {} as never }),
+                  get: async () => ({ state: "running" }),
+                  delete: async () => {},
+                  start: async () => {},
+                  suspend: async () => {},
+                  list: async () => [],
+                },
+              } as never,
+            }),
+          },
+        },
+        ios: {
+          runner: codemagic({ appId: "configured-app-id", apiToken: cmSecret }),
+          runners: { gh: githubActions({ repo: "acme/app", token: ghSecret }) },
+          checks: { test: "true" },
+        },
+      },
+      env: () => undefined,
+      skipReachability: true,
+    });
+
+    expect(explicitReport.ok).toBe(true);
+    const credCheck = explicitReport.checks.find((c) => c.id === "credentials");
+    expect(credCheck?.status).toBe("pass");
+
+    const text = formatDoctorReport(explicitReport);
+    const json = JSON.stringify(explicitReport);
+    for (const secret of [ibSecret, cmSecret, ghSecret]) {
+      expect(text).not.toContain(secret);
+      expect(json).not.toContain(secret);
+    }
+
+    // Partial explicit credentials (appId without apiToken and no env) still fail as required.
+    const partialReport = await runDoctor({
+      cwd: repo,
+      homeDir: home,
+      ledgerPath: dbPath,
+      config: {
+        ios: {
+          runner: codemagic({ appId: "configured-app-id" }),
+          checks: { test: "true" },
+        },
+      },
+      env: () => undefined,
+      skipReachability: true,
+    });
+    expect(partialReport.ok).toBe(false);
+    const partialCred = partialReport.checks.find((c) => c.id === "credentials");
+    expect(partialCred?.status).toBe("fail");
+    expect(partialCred?.summary).toContain("CODEMAGIC_API_TOKEN missing");
+  });
+
+  test("preserves provider receiver (this) when calling provider.list during reachability", async () => {
+    const repo = gitRepo({
+      ".mcp.json": JSON.stringify({ mcpServers: { agenthaul: { command: "agenthaul", args: ["mcp"] } } }),
+    });
+    const home = tempDir();
+    const dbPath = join(home, "agenthaul.db");
+    openLedger(dbPath);
+
+    const base = localProvider(tempDir());
+    const statefulProvider = Object.assign(
+      {
+        ...base,
+        name: "custom-stateful",
+        values: [] as { id: string; state: "running" }[],
+        async list(this: { values: { id: string; state: "running" }[] }) {
+          return this.values;
+        },
+      },
+    );
+
+    const report = await runDoctor({
+      cwd: repo,
+      homeDir: home,
+      ledgerPath: dbPath,
+      config: {
+        check: { machine: { provider: statefulProvider }, steps: { test: "true" } },
+      },
+      env: () => undefined,
+    });
+
+    expect(report.ok).toBe(true);
+    expect(report.checks.find((c) => c.id === "reachability")?.status).toBe("pass");
+  });
+
+  test("fails reachability for an all-offline SSH pool (ephemeral and persistent) while keeping ssh.list best-effort", async () => {
+    const repo = gitRepo({
+      ".mcp.json": JSON.stringify({ mcpServers: { agenthaul: { command: "agenthaul", args: ["mcp"] } } }),
+    });
+    const home = tempDir();
+    const dbPath = join(home, "agenthaul.db");
+    openLedger(dbPath);
+
+    const port = await closedLocalPort();
+    const offlinePool = ssh({
+      hosts: [{ host: "127.0.0.1", port, user: "nobody" }],
+      hostKeyChecking: "no",
+      sshArgs: ["-o", "ConnectTimeout=1"],
+    });
+
+    // ssh.list() stays best-effort for other callers (like reap).
+    expect(await offlinePool.list?.()).toEqual([]);
+
+    // 1. Ephemeral SSH pool with NO persistent machine must fail reachability.
+    const ephemeralReport = await runDoctor({
+      cwd: repo,
+      homeDir: home,
+      ledgerPath: dbPath,
+      config: {
+        check: { machine: { provider: offlinePool }, steps: { test: "true" } },
+      },
+      reachabilityTimeoutMs: 3_000,
+      env: () => undefined,
+    });
+    expect(ephemeralReport.ok).toBe(false);
+    const ephemeralReach = ephemeralReport.checks.find((c) => c.id === "reachability");
+    expect(ephemeralReach?.status).toBe("fail");
+    expect(ephemeralReach?.summary).toContain("ssh failed");
+
+    // 2. Persistent SSH host must be probed directly and fail when unreachable.
+    const persistentReport = await runDoctor({
+      cwd: repo,
+      homeDir: home,
+      ledgerPath: dbPath,
+      config: {
+        workspace: { machine: { provider: offlinePool, persistent: { name: "nobody@127.0.0.1" } } },
+      },
+      reachabilityTimeoutMs: 3_000,
+      env: () => undefined,
+    });
+    expect(persistentReport.ok).toBe(false);
+    expect(persistentReport.checks.find((c) => c.id === "reachability")?.status).toBe("fail");
   });
 });
 

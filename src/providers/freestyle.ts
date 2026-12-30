@@ -7,7 +7,16 @@ import { getProviderCapabilities } from "../capabilities.js";
 import { errorMessage } from "../core/json.js";
 import { log, sleep } from "../core/log.js";
 import { CREATE_ID_LABEL, DEFAULT_EPHEMERAL_LIFETIME_MINUTES } from "../core/machine.js";
-import { ProviderError, type ExecResult, type ImageStore, type ListedMachine, type MachineInfo, type MachineState, type Provider } from "../core/provider.js";
+import {
+  ProviderError,
+  recordCredentialPresence,
+  type ExecResult,
+  type ImageStore,
+  type ListedMachine,
+  type MachineInfo,
+  type MachineState,
+  type Provider,
+} from "../core/provider.js";
 import { bash, quote } from "../core/shell.js";
 
 export interface FreestyleOptions {
@@ -377,5 +386,8 @@ export function freestyle(options: FreestyleOptions = {}): Provider & { images: 
 
     list,
   };
-  return provider;
+  return recordCredentialPresence(provider, {
+    explicit: { FREESTYLE_API_KEY: Boolean(options.apiKey?.trim()) },
+    ...(options.client ? { customClient: true } : {}),
+  });
 }

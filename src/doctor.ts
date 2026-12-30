@@ -9,7 +9,7 @@ import { localEnv } from "./core/env.js";
 import { errorMessage, tryParseJson } from "./core/json.js";
 import { isPersistent, type MachineSpec, type PersistentSpec } from "./core/machine.js";
 import { repoRoot } from "./core/proc.js";
-import { isNotFound, ProviderError, type Provider } from "./core/provider.js";
+import { getCredentialPresence, isNotFound, ProviderError, type Provider } from "./core/provider.js";
 import { normalizeMachineSpecs } from "./core/routing.js";
 import { RunnerError, type BatchRunner } from "./core/runner.js";
 import { projectUsagePolicy, readUsageLedger, resolveLedgerPath } from "./core/usage.js";
@@ -134,15 +134,19 @@ export function redactSecrets(text: string, secrets: readonly string[] = []): st
     .replace(/\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|AKIA[0-9A-Z]{16}|(?:sk|ak|as)-[A-Za-z0-9_-]{8,})\b/g, "[redacted]");
 }
 
-async function withTimeout<T>(fn: () => Promise<T>, timeoutMs: number, label: string): Promise<T> {
+async function withTimeout<T>(fn: (signal: AbortSignal) => Promise<T>, timeoutMs: number, label: string): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const work = Promise.resolve().then(fn);
+  const controller = new AbortController();
+  const work = Promise.resolve().then(() => fn(controller.signal));
   work.catch(() => undefined);
   try {
     return await Promise.race([
       work,
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error(`Timed out after ${timeoutMs}ms checking ${label}.`)), timeoutMs);
+        timer = setTimeout(() => {
+          controller.abort();
+          reject(new Error(`Timed out after ${timeoutMs}ms checking ${label}.`));
+        }, timeoutMs);
         timer.unref();
       }),
     ]);
@@ -170,30 +174,62 @@ function machineSections(config: AgenthaulConfig): [string, MachineSpec[]][] {
 }
 
 function collectRunners(config: AgenthaulConfig): BatchRunner[] {
-  const byName = new Map<string, BatchRunner>();
+  const seen = new Set<BatchRunner>();
   for (const r of [config.ios?.runner, ...Object.values(config.ios?.runners ?? {})]) {
-    if (r && !byName.has(r.name)) byName.set(r.name, r);
+    if (r) seen.add(r);
   }
-  return [...byName.values()];
+  return [...seen];
 }
 
-function collectTargets(config: AgenthaulConfig): ReachabilityTarget[] {
-  const targets = new Map<string, ReachabilityTarget>();
+function collectCredentialTargets(config: AgenthaulConfig): { name: string; instance: Provider | BatchRunner }[] {
+  const seen = new Set<object>();
+  const out: { name: string; instance: Provider | BatchRunner }[] = [];
   for (const [, specs] of machineSections(config)) {
     for (const spec of specs) {
-      const key = `provider:${spec.provider.name}`;
-      const existing = targets.get(key);
-      if (!existing) {
-        targets.set(key, { kind: "provider", name: spec.provider.name, provider: spec.provider, ...(isPersistent(spec) ? { persistentRef: spec.persistent } : {}) });
-      } else if (!existing.persistentRef && isPersistent(spec)) {
-        existing.persistentRef = spec.persistent;
+      if (!seen.has(spec.provider)) {
+        seen.add(spec.provider);
+        out.push({ name: spec.provider.name, instance: spec.provider });
       }
     }
   }
   for (const runner of collectRunners(config)) {
-    if (!targets.has(`runner:${runner.name}`)) targets.set(`runner:${runner.name}`, { kind: "runner", name: runner.name, runner });
+    if (!seen.has(runner)) {
+      seen.add(runner);
+      out.push({ name: runner.name, instance: runner });
+    }
   }
-  return [...targets.values()];
+  return out;
+}
+
+function collectTargets(config: AgenthaulConfig): ReachabilityTarget[] {
+  const providerTargets = new Map<Provider, { ephemeral?: ReachabilityTarget; persistent: Map<string, ReachabilityTarget> }>();
+  for (const [, specs] of machineSections(config)) {
+    for (const spec of specs) {
+      let bucket = providerTargets.get(spec.provider);
+      if (!bucket) {
+        bucket = { persistent: new Map() };
+        providerTargets.set(spec.provider, bucket);
+      }
+      if (isPersistent(spec)) {
+        const refKey = `${spec.persistent.id ?? ""}\0${spec.persistent.name ?? ""}`;
+        if (!bucket.persistent.has(refKey)) {
+          bucket.persistent.set(refKey, { kind: "provider", name: spec.provider.name, provider: spec.provider, persistentRef: spec.persistent });
+        }
+      } else if (!bucket.ephemeral) {
+        bucket.ephemeral = { kind: "provider", name: spec.provider.name, provider: spec.provider };
+      }
+    }
+  }
+
+  const targets: ReachabilityTarget[] = [];
+  for (const bucket of providerTargets.values()) {
+    if (bucket.ephemeral) targets.push(bucket.ephemeral);
+    for (const target of bucket.persistent.values()) targets.push(target);
+  }
+  for (const runner of collectRunners(config)) {
+    targets.push({ kind: "runner", name: runner.name, runner });
+  }
+  return targets;
 }
 
 async function checkConfig(
@@ -253,16 +289,29 @@ function checkCredentials(
   type Entry = { target: string; envVar?: string; present: boolean; required: boolean; masked?: string; source?: string; fix?: string };
   const entries: Entry[] = [];
 
-  for (const { name: target } of collectTargets(config)) {
+  for (const { name: target, instance } of collectCredentialTargets(config)) {
     const spec = PROVIDER_CREDS[target];
     if (!spec || spec.noKey) {
       entries.push({ target, present: true, required: false, source: spec?.noKey ?? "custom provider" });
       continue;
     }
+    const presence = getCredentialPresence(instance);
+    const explicit = presence?.explicit ?? {};
     const fallback = spec.fallback && existsSync(spec.fallback[1](env, homeDir)) ? spec.fallback[0] : undefined;
     const optFix = spec.fix ? { fix: spec.fix } : {};
+
     if (spec.anyEnv) {
-      const hit = spec.anyEnv.map((v) => [v, readEnv(v, true)] as const).find(([, val]) => Boolean(val));
+      const envHits = spec.anyEnv.map((v) => [v, readEnv(v, true)] as const);
+      if (presence?.customClient) {
+        entries.push({ target, present: true, required: true, source: "custom client" });
+        continue;
+      }
+      const explicitVar = spec.anyEnv.find((v) => explicit[v]);
+      if (explicitVar) {
+        entries.push({ target, envVar: explicitVar, present: true, required: true, source: "config" });
+        continue;
+      }
+      const hit = envHits.find(([, val]) => Boolean(val));
       entries.push(
         hit?.[1]
           ? { target, envVar: hit[0], present: true, required: true, masked: maskSecret(hit[1]), source: "env" }
@@ -272,18 +321,29 @@ function checkCredentials(
       );
       continue;
     }
-    const vars = (spec.vars ?? []).map(([name, secret]) => ({ name, secret, val: readEnv(name, secret) }));
-    const anySet = vars.some((v) => Boolean(v.val));
+
+    const vars = (spec.vars ?? []).map(([name, secret]) => ({
+      name, secret, val: readEnv(name, secret), explicit: Boolean(explicit[name]),
+    }));
+    if (presence?.customClient) {
+      entries.push({ target, present: true, required: true, source: "custom client" });
+      continue;
+    }
+    const anySet = vars.some((v) => Boolean(v.val) || v.explicit);
     if (!anySet && fallback) {
       entries.push({ target, present: true, required: true, source: fallback });
     } else if (!anySet && vars.length > 1 && spec.fallback) {
       entries.push({ target, envVar: vars.map((v) => v.name).join("/"), present: false, required: true, ...optFix });
     } else {
-      for (const { name, secret, val } of vars) {
-        entries.push({
-          target, envVar: name, present: Boolean(val), required: true,
-          ...(val ? { source: "env", ...(secret ? { masked: maskSecret(val) } : {}) } : optFix),
-        });
+      for (const { name, secret, val, explicit: fromConfig } of vars) {
+        if (fromConfig) {
+          entries.push({ target, envVar: name, present: true, required: true, source: "config" });
+        } else {
+          entries.push({
+            target, envVar: name, present: Boolean(val), required: true,
+            ...(val ? { source: "env", ...(secret ? { masked: maskSecret(val) } : {}) } : optFix),
+          });
+        }
       }
     }
   }
@@ -326,10 +386,43 @@ async function defaultProbeTarget(target: ReachabilityTarget, timeoutMs: number)
 
   if (target.kind === "provider" && target.provider) {
     const { provider } = target;
+    const reachabilityFn = provider.checkReachability;
+    if (typeof reachabilityFn === "function") {
+      try {
+        const res = await withTimeout(
+          (signal) => reachabilityFn.call(provider, target.persistentRef, { signal }),
+          timeoutMs,
+          provider.name,
+        );
+        return {
+          ok: res.ok,
+          latencyMs: elapsed(),
+          method: "checkReachability",
+          ...(res.message ? { message: res.message } : {}),
+          ...(res.error ? { error: res.error } : {}),
+        };
+      } catch (error) {
+        return { ok: false, latencyMs: elapsed(), method: "checkReachability", error: errorMessage(error) };
+      }
+    }
+    if (target.persistentRef) {
+      const ref = target.persistentRef;
+      try {
+        const info = await withTimeout(() => provider.lookup.call(provider, ref), timeoutMs, provider.name);
+        return { ok: true, latencyMs: elapsed(), method: "lookup", message: `reachable (${info.state})` };
+      } catch (error) {
+        if (isNotFound(error)) {
+          return { ok: true, latencyMs: elapsed(), method: "lookup", message: "reachable (persistent machine not created yet)" };
+        }
+        if (!(error instanceof ProviderError && error.code === "unsupported")) {
+          return { ok: false, latencyMs: elapsed(), method: "lookup", error: errorMessage(error) };
+        }
+      }
+    }
     const listFn = provider.list;
     if (typeof listFn === "function") {
       try {
-        const machines = await withTimeout(() => listFn(), timeoutMs, provider.name);
+        const machines = await withTimeout(() => listFn.call(provider), timeoutMs, provider.name);
         return { ok: true, latencyMs: elapsed(), method: "list", message: `reachable (${machines.length} machine${machines.length === 1 ? "" : "s"})` };
       } catch (error) {
         if (!(error instanceof ProviderError && error.code === "unsupported")) {
@@ -338,7 +431,7 @@ async function defaultProbeTarget(target: ReachabilityTarget, timeoutMs: number)
       }
     }
     try {
-      const info = await withTimeout(() => provider.lookup(target.persistentRef ?? { id: "__agenthaul_doctor_probe__" }), timeoutMs, provider.name);
+      const info = await withTimeout(() => provider.lookup.call(provider, target.persistentRef ?? { id: "__agenthaul_doctor_probe__" }), timeoutMs, provider.name);
       return { ok: true, latencyMs: elapsed(), method: "lookup", message: `reachable (${info.state})` };
     } catch (error) {
       if (isNotFound(error)) {
@@ -351,7 +444,7 @@ async function defaultProbeTarget(target: ReachabilityTarget, timeoutMs: number)
   if (target.kind === "runner" && target.runner) {
     const { runner } = target;
     try {
-      await withTimeout(() => runner.status("0"), timeoutMs, runner.name);
+      await withTimeout(() => runner.status.call(runner, "0"), timeoutMs, runner.name);
       return { ok: true, latencyMs: elapsed(), method: "status", message: "reachable" };
     } catch (error) {
       if (error instanceof RunnerError && (error.code === "not_found" || error.code === "invalid")) {
@@ -478,7 +571,37 @@ function checkLedger(config: AgenthaulConfig | undefined, root: string, options:
   const info = inspectDatabase(resolved);
   if (!info.exists) return checkMissingLedgerDir(resolved, "sqlite");
   const details = { path: resolved, kind: "sqlite", ...info };
-  if (!info.readable) return check("ledger", "fail", `SQLite ledger unreadable or invalid (${resolved}): ${info.error ?? "unknown error"}`, { details, fix: `Back up and remove the corrupted database at ${resolved} so Agenthaul can recreate it.` });
+  if (!info.readable) {
+    const errText = info.error ?? "unknown error";
+    if (info.errorKind === "corrupt") {
+      return check("ledger", "fail", `SQLite ledger appears corrupted (${resolved}): ${errText}`, {
+        details,
+        fix: `Back up and remove the corrupted database at ${resolved} so Agenthaul can recreate it.`,
+      });
+    }
+    if (info.errorKind === "locked") {
+      return check("ledger", "fail", `SQLite ledger is currently locked (${resolved}): ${errText}`, {
+        details,
+        fix: `Wait for active Agenthaul commands to finish and re-run \`agenthaul doctor\`.`,
+      });
+    }
+    if (info.errorKind === "permission") {
+      return check("ledger", "fail", `SQLite ledger is not readable due to file permissions (${resolved}): ${errText}`, {
+        details,
+        fix: `Fix read/write permissions on ${resolved} and its parent directory, then re-run \`agenthaul doctor\`.`,
+      });
+    }
+    if (info.errorKind === "invalid_path") {
+      return check("ledger", "fail", `Invalid SQLite ledger path (${resolved}): ${errText}`, {
+        details,
+        fix: `Point usage.ledgerPath to a SQLite .db file path (default: ~/.agenthaul/agenthaul.db).`,
+      });
+    }
+    return check("ledger", "fail", `Could not inspect SQLite ledger (${resolved}): ${errText}`, {
+      details,
+      fix: `Check permissions, disk space, and active processes using ${resolved}, then re-run \`agenthaul doctor\`.`,
+    });
+  }
   if (!info.integrityOk) return check("ledger", "fail", `SQLite integrity check failed (${resolved}): ${info.integrityMessages.join("; ") || "corrupt"}`, { details, fix: `Back up and remove the corrupted SQLite database at ${resolved}, then re-run \`agenthaul doctor\`.` });
   if (!info.validApplicationId) {
     return info.applicationId === 0 && !info.tables.length && (info.schemaVersion ?? 0) === 0
@@ -524,7 +647,7 @@ function checkMcp(root: string, homeDir: string, options: DoctorOptions): Doctor
     const entry = servers ? McpJsonSchema.safeParse(servers.agenthaul).data : undefined;
     if (entry && typeof entry.command === "string" && entry.command.trim()) {
       mcpJsonRegistered = true;
-      mcpCommand = [entry.command, ...(Array.isArray(entry.args) ? entry.args.filter((a): a is string => typeof a === "string") : [])].join(" ");
+      mcpCommand = entry.command.trim();
     }
   }
 

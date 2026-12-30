@@ -7,6 +7,7 @@ import { z } from "zod";
 import { GitHub, GitHubHttpError } from "../core/github.js";
 import { errorMessage } from "../core/json.js";
 import { log, sleep } from "../core/log.js";
+import { recordCredentialPresence } from "../core/provider.js";
 import { scanContent } from "../core/secrets.js";
 import {
   RunnerError,
@@ -440,7 +441,7 @@ export function githubActions(options: GitHubActionsOptions = {}): BatchRunner {
     }
   };
 
-  return {
+  const runner: BatchRunner = {
     name: NAME,
     defaultWorkflow,
 
@@ -637,4 +638,7 @@ export function githubActions(options: GitHubActionsOptions = {}): BatchRunner {
       return { path, content: renderWorkflowYaml(machine, secretNames) };
     },
   };
+  return recordCredentialPresence(runner, {
+    explicit: { GITHUB_TOKEN: Boolean(options.token?.trim()) },
+  });
 }

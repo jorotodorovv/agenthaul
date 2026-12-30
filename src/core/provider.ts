@@ -93,6 +93,32 @@ export interface ProviderCapabilities {
   os: "linux" | "macos" | "unknown";
 }
 
+export interface ProviderReachability {
+  ok: boolean;
+  message?: string;
+  error?: string;
+}
+
+export interface CredentialPresence {
+  /** Safe boolean presence map keyed by conventional env var names (never stores secret values). */
+  explicit?: Readonly<Record<string, boolean>>;
+  /** True when a custom SDK client was injected directly. */
+  customClient?: boolean;
+}
+
+const credentialPresenceMap = new WeakMap<object, CredentialPresence>();
+
+/** Record safe, value-free credential-presence metadata for diagnostics (`agenthaul doctor`). */
+export function recordCredentialPresence<T extends object>(target: T, presence: CredentialPresence): T {
+  credentialPresenceMap.set(target, presence);
+  return target;
+}
+
+/** Read value-free credential-presence metadata attached by built-in provider/runner factories. */
+export function getCredentialPresence(target: object): CredentialPresence | undefined {
+  return credentialPresenceMap.get(target);
+}
+
 export interface Provider {
   readonly name: string;
   /** Optional static capability declaration used to validate configs before booting a machine. */
@@ -119,5 +145,10 @@ export interface Provider {
   destroy(id: string): Promise<void>;
   /** List machines known to this provider (or active claims on a static pool). Optional. */
   list?(): Promise<ListedMachine[]>;
+  /** Optional read-only reachability check for diagnostics when `list()` is best-effort. */
+  checkReachability?(
+    ref?: { id?: string; name?: string },
+    options?: { signal?: AbortSignal },
+  ): Promise<ProviderReachability>;
   readonly images?: ImageStore;
 }

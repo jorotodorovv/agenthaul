@@ -1,4 +1,4 @@
-import { closeSync, existsSync, mkdirSync, openSync, statSync } from "node:fs";
+import { accessSync, closeSync, constants, existsSync, mkdirSync, openSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
 
@@ -102,7 +102,7 @@ CREATE INDEX budget_reservations_expiry ON budget_reservations(expires_at);
 CREATE INDEX budget_reservations_provider ON budget_reservations(provider);
 PRAGMA user_version=4;`;
 
-function loadSqliteDriver(): new (path: string) => Connection {
+function loadSqliteDriver(): new (path: string, options?: Record<string, unknown>) => Connection {
   const load = createRequire(import.meta.url);
   return process.versions.bun ? load("bun:sqlite").Database : load("node:sqlite").DatabaseSync;
 }
@@ -200,6 +200,8 @@ export function isDatabase(path: string) {
   return /\.(db|sqlite|sqlite3)$/i.test(path);
 }
 
+type DatabaseInspectionErrorKind = "corrupt" | "locked" | "permission" | "invalid_path" | "other";
+
 export interface DatabaseInspection {
   exists: boolean;
   readable: boolean;
@@ -212,15 +214,36 @@ export interface DatabaseInspection {
   integrityOk: boolean;
   integrityMessages: string[];
   error?: string;
+  errorKind?: DatabaseInspectionErrorKind;
+}
+
+export interface InspectDatabaseOptions {
+  busyTimeoutMs?: number;
+}
+
+function classifyInspectionError(error: unknown): DatabaseInspectionErrorKind {
+  const code = typeof error === "object" && error !== null && "code" in error && typeof error.code === "string"
+    ? error.code.toUpperCase()
+    : "";
+  if (code === "EACCES" || code === "EPERM" || code === "SQLITE_PERM" || code === "SQLITE_AUTH") return "permission";
+  if (code === "EISDIR" || code === "ENOTDIR") return "invalid_path";
+  if (code.startsWith("SQLITE_BUSY") || code.startsWith("SQLITE_LOCKED")) return "locked";
+  if (code === "SQLITE_CORRUPT" || code === "SQLITE_NOTADB" || code === "SQLITE_FORMAT") return "corrupt";
+
+  const msg = error instanceof Error ? error.message : String(error);
+  if (/database(?: table| schema)? is locked|sqlite_busy|sqlite_locked|\bbusy\b/i.test(msg)) return "locked";
+  if (/permission denied|access denied|eacces|eperm|not readable|sqlite_perm|sqlite_auth/i.test(msg)) return "permission";
+  if (/file is not a database|not a database|database disk image is malformed|malformed|corrupt|sqlite_corrupt|sqlite_notadb/i.test(msg)) return "corrupt";
+  return "other";
 }
 
 /**
- * Inspect an existing SQLite database file without running migrations or modifying its schema.
+ * Inspect an existing SQLite database file in read-only mode without running migrations or modifying its schema.
  * Always closes its short-lived connection before returning.
  */
-export function inspectDatabase(path: string): DatabaseInspection {
+export function inspectDatabase(path: string, options: InspectDatabaseOptions = {}): DatabaseInspection {
   const resolved = resolve(path);
-  const empty = (exists: boolean, error?: string): DatabaseInspection => ({
+  const empty = (exists: boolean, error?: string, errorKind?: DatabaseInspectionErrorKind): DatabaseInspection => ({
     exists,
     readable: false,
     validApplicationId: false,
@@ -229,6 +252,7 @@ export function inspectDatabase(path: string): DatabaseInspection {
     integrityOk: false,
     integrityMessages: [],
     ...(error !== undefined ? { error } : {}),
+    ...(errorKind !== undefined ? { errorKind } : {}),
   });
 
   if (!existsSync(resolved)) return empty(false);
@@ -236,11 +260,15 @@ export function inspectDatabase(path: string): DatabaseInspection {
   let connection: Connection | undefined;
   try {
     if (!statSync(resolved).isFile()) {
-      return empty(true, `Expected a SQLite file, found a non-file entry at ${resolved}.`);
+      return empty(true, `Expected a SQLite file, found a non-file entry at ${resolved}.`, "invalid_path");
     }
+    accessSync(resolved, constants.R_OK);
     const Driver = loadSqliteDriver();
-    connection = new Driver(resolved);
-    connection.exec("PRAGMA busy_timeout=5000;");
+    connection = process.versions.bun
+      ? new Driver(resolved, { readonly: true })
+      : new Driver(resolved, { readOnly: true });
+    const busyTimeoutMs = Math.max(0, Math.floor(options.busyTimeoutMs ?? 500));
+    connection.exec(`PRAGMA busy_timeout=${busyTimeoutMs};`);
     const pragmaNum = (name: string) => {
       const row = connection?.prepare(`PRAGMA ${name}`).get() as Record<string, unknown> | undefined;
       const val = row?.[name];
@@ -270,7 +298,7 @@ export function inspectDatabase(path: string): DatabaseInspection {
       integrityMessages,
     };
   } catch (error) {
-    return empty(true, error instanceof Error ? error.message : String(error));
+    return empty(true, error instanceof Error ? error.message : String(error), classifyInspectionError(error));
   } finally {
     try {
       connection?.close();
