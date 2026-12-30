@@ -1,6 +1,9 @@
-import { closeSync, mkdirSync, openSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
+
+const AGENTHAUL_APP_ID = 1095257164;
+const CURRENT_SCHEMA_VERSION = 4;
 
 // Both native drivers support these synchronous methods. Keep driver-specific APIs here.
 type Value = string | number | null;
@@ -115,11 +118,11 @@ export class Database {
       this.connection.exec("PRAGMA busy_timeout=10000; PRAGMA foreign_keys=ON;");
       this.transaction(() => {
         const app = this.get<{ application_id: number }>("PRAGMA application_id")?.application_id;
-        if (app !== 1095257164 && (app !== 0 || this.get("SELECT 1 FROM sqlite_schema LIMIT 1"))) {
+        if (app !== AGENTHAUL_APP_ID && (app !== 0 || this.get("SELECT 1 FROM sqlite_schema LIMIT 1"))) {
           throw new Error("The selected file is not an Agenthaul database.");
         }
         const version = this.get<{ user_version: number }>("PRAGMA user_version")?.user_version;
-        if (version === undefined || version < 0 || version > 4) throw new Error("Unsupported Agenthaul database version.");
+        if (version === undefined || version < 0 || version > CURRENT_SCHEMA_VERSION) throw new Error("Unsupported Agenthaul database version.");
         if (version < 1) this.connection.exec(schema);
         if (version < 2) this.connection.exec(scopeMarkers);
         if (version < 3) this.connection.exec(jobStoreSchema);
@@ -193,4 +196,124 @@ export function database(path: string) {
 
 export function isDatabase(path: string) {
   return /\.(db|sqlite|sqlite3)$/i.test(path);
+}
+
+export interface DatabaseInspection {
+  exists: boolean;
+  readable: boolean;
+  applicationId?: number;
+  validApplicationId: boolean;
+  schemaVersion?: number;
+  expectedSchemaVersion: number;
+  journalMode?: string;
+  tables: string[];
+  integrityOk: boolean;
+  integrityMessages: string[];
+  error?: string;
+}
+
+/**
+ * Inspect an existing SQLite database file without running migrations or modifying its schema.
+ * Always closes its short-lived connection before returning.
+ */
+export function inspectDatabase(path: string): DatabaseInspection {
+  const resolved = resolve(path);
+  if (!existsSync(resolved)) {
+    return {
+      exists: false,
+      readable: false,
+      validApplicationId: false,
+      expectedSchemaVersion: CURRENT_SCHEMA_VERSION,
+      tables: [],
+      integrityOk: false,
+      integrityMessages: [],
+    };
+  }
+
+  let st;
+  try {
+    st = statSync(resolved);
+  } catch (error) {
+    return {
+      exists: true,
+      readable: false,
+      validApplicationId: false,
+      expectedSchemaVersion: CURRENT_SCHEMA_VERSION,
+      tables: [],
+      integrityOk: false,
+      integrityMessages: [],
+      error: error instanceof Error ? error.message : String(error),
+    };
+  }
+  if (!st.isFile()) {
+    return {
+      exists: true,
+      readable: false,
+      validApplicationId: false,
+      expectedSchemaVersion: CURRENT_SCHEMA_VERSION,
+      tables: [],
+      integrityOk: false,
+      integrityMessages: [],
+      error: `Expected a SQLite file, found a non-file entry at ${resolved}.`,
+    };
+  }
+
+  let connection: Connection | undefined;
+  try {
+    const load = createRequire(import.meta.url);
+    const Driver: new (filePath: string) => Connection = process.versions.bun
+      ? load("bun:sqlite").Database
+      : load("node:sqlite").DatabaseSync;
+    connection = new Driver(resolved);
+    connection.exec("PRAGMA busy_timeout=5000;");
+    const appRow = connection.prepare("PRAGMA application_id").get() as { application_id?: number } | undefined;
+    const versionRow = connection.prepare("PRAGMA user_version").get() as { user_version?: number } | undefined;
+    const journalRow = connection.prepare("PRAGMA journal_mode").get() as { journal_mode?: string } | undefined;
+    const tableRows = connection
+      .prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
+      .all() as { name?: string }[];
+    const integrityRows = connection.prepare("PRAGMA integrity_check(5)").all() as Record<string, unknown>[];
+
+    const applicationId = typeof appRow?.application_id === "number" ? appRow.application_id : undefined;
+    const schemaVersion = typeof versionRow?.user_version === "number" ? versionRow.user_version : undefined;
+    const journalMode = typeof journalRow?.journal_mode === "string" ? journalRow.journal_mode : undefined;
+    const tables = tableRows.map((r) => r.name).filter((name): name is string => typeof name === "string");
+    const integrityMessages = integrityRows
+      .map((row) => {
+        const val = row.integrity_check ?? Object.values(row)[0];
+        return typeof val === "string" ? val : String(val ?? "");
+      })
+      .filter((msg) => msg.length > 0);
+    const integrityOk = integrityMessages.length === 1 && integrityMessages[0]?.toLowerCase() === "ok";
+
+    return {
+      exists: true,
+      readable: true,
+      ...(applicationId !== undefined ? { applicationId } : {}),
+      validApplicationId: applicationId === AGENTHAUL_APP_ID,
+      ...(schemaVersion !== undefined ? { schemaVersion } : {}),
+      expectedSchemaVersion: CURRENT_SCHEMA_VERSION,
+      ...(journalMode !== undefined ? { journalMode } : {}),
+      tables,
+      integrityOk,
+      integrityMessages,
+    };
+  } catch (error) {
+    return {
+      exists: true,
+      readable: false,
+      validApplicationId: false,
+      expectedSchemaVersion: CURRENT_SCHEMA_VERSION,
+      tables: [],
+      integrityOk: false,
+      integrityMessages: [],
+      error: error instanceof Error ? error.message : String(error),
+    };
+  } finally {
+    try {
+      connection?.close();
+    } catch {
+      // Ignore close failures during diagnostic inspection.
+    }
+  }
 }
