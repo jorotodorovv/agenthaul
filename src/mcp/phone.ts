@@ -1,6 +1,6 @@
 import { mkdirSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { z } from "zod";
 import type { AgenthaulConfig, Ctx } from "../config.js";
 import { raceAbort, raceResource } from "../core/abort.js";
@@ -9,8 +9,32 @@ import type { Machine } from "../core/machine.js";
 import { isNotFound } from "../core/provider.js";
 import { observer } from "../core/telemetry.js";
 import type { Phone } from "../phone/index.js";
-import { DEFAULT_SHARD_CONCURRENCY, MAX_SHARD_CONCURRENCY, PhoneActStepSchema, type PhoneShot } from "../phone/types.js";
-import { jsonText, type McpToolResult, type RegisterTool, type ToolCallContext, type toolFields } from "./tools.js";
+import { DEFAULT_SHARD_CONCURRENCY, MAX_SHARD_CONCURRENCY, PhoneActStepSchema, type PhoneActStepEvent, type PhoneShot } from "../phone/types.js";
+import { jsonText, type McpToolResult, type ProgressReporter, type RegisterTool, type ToolCallContext, type toolFields } from "./tools.js";
+
+function emitActStep(progress: ProgressReporter, ev: PhoneActStepEvent): void {
+  progress.event?.({
+    type: "step",
+    id: `act-${ev.index}`,
+    label: ev.label,
+    status: ev.status,
+    index: ev.index,
+    total: ev.total,
+    ...(ev.durationMs !== undefined ? { durationMs: ev.durationMs } : {}),
+    ...(ev.error !== undefined ? { detail: ev.error } : {}),
+  });
+}
+
+function emitShotCapture(progress: ProgressReporter, shot: PhoneShot): void {
+  progress.event?.({
+    type: "capture",
+    key: shot.path,
+    name: basename(shot.path),
+    ...(shot.caption !== undefined ? { caption: shot.caption } : {}),
+    dataUrl: `data:image/png;base64,${Buffer.from(shot.bytes).toString("base64")}`,
+    mimeType: "image/png",
+  });
+}
 
 const PHONE_LIMIT_ERROR =
   "Phone limit reached. List open phones with agenthaul_phone_session (action: list), reuse one or wait.";
@@ -234,6 +258,8 @@ export class PhoneTools {
             const { shots, act, ...summary } = await phoneMod.phoneVerify(config, ctx, {
               ...args,
               onProgress: progress.emit,
+              onStep: (ev) => emitActStep(progress, ev),
+              onShot: (shot) => emitShotCapture(progress, shot),
               ...job,
               onMachine: (m) => {
                 seenMachines.set(m.id, m);
@@ -299,6 +325,7 @@ export class PhoneTools {
         return this.#withPhoneSlot((keep) => runVerify(keep));
       },
       true,
+      true,
       () => this.#ensureRuntime(),
     );
 
@@ -344,7 +371,7 @@ export class PhoneTools {
         if (args.action === "up") {
           return this.#withPhoneSlot(async keep => {
             progress.emit("Booting cloud phone...");
-            const phone = await phoneMod.phoneUp(phoneConfig, ctx, { ...args, ...job });
+            const phone = await phoneMod.withPhoneProgress(progress.emit, () => phoneMod.phoneUp(phoneConfig, ctx, { ...args, ...job }));
             if (this.shuttingDown || job.signal.aborted) {
               await phone.machine.destroy().catch(() => undefined);
               return jsonText({ ok: false, action: "up", error: "MCP server is shutting down." }, true);
@@ -377,6 +404,7 @@ export class PhoneTools {
           throw error;
         }
       },
+      true,
       true,
       () => this.#ensureRuntime(),
     );
@@ -457,15 +485,17 @@ export class PhoneTools {
 
             try {
               progress.emit(`Creating snapshot "${snapName}" from phone ${phoneId}...`);
-              const result = await createNamedSnapshot(phoneConfig, ctx, tracked ?? phoneId, snapName, {
-                ...(args.appPackage !== undefined ? { appPackage: args.appPackage } : {}),
-                ...(args.description !== undefined ? { description: args.description } : {}),
-                ...(args.retention !== undefined ? { retention: args.retention } : {}),
-                ...(args.validate !== undefined ? { validate: args.validate } : {}),
-                restartAfterCapture: Boolean(tracked || pooledLease),
-                signal: job.signal,
-                ...(job.onMachine !== undefined ? { onMachine: job.onMachine } : {}),
-              });
+              const result = await phoneMod.withPhoneProgress(progress.emit, () =>
+                createNamedSnapshot(phoneConfig, ctx, tracked ?? phoneId, snapName, {
+                  ...(args.appPackage !== undefined ? { appPackage: args.appPackage } : {}),
+                  ...(args.description !== undefined ? { description: args.description } : {}),
+                  ...(args.retention !== undefined ? { retention: args.retention } : {}),
+                  ...(args.validate !== undefined ? { validate: args.validate } : {}),
+                  restartAfterCapture: Boolean(tracked || pooledLease),
+                  signal: job.signal,
+                  ...(job.onMachine !== undefined ? { onMachine: job.onMachine } : {}),
+                }),
+              );
               return jsonText({
                 ok: true,
                 action: "create",
@@ -493,12 +523,14 @@ export class PhoneTools {
           const ref = args.name;
           return this.#withPhoneSlot(async (keep) => {
             progress.emit(`Restoring snapshot "${ref}"...`);
-            const { phone, snapshot } = await phoneMod.restoreNamedSnapshot(phoneConfig, ctx, ref, {
-              skipPrepare: args.skipPrepare ?? true,
-              ...(args.args !== undefined ? { args: args.args } : {}),
-              signal: job.signal,
-              ...(job.onMachine !== undefined ? { onMachine: job.onMachine } : {}),
-            });
+            const { phone, snapshot } = await phoneMod.withPhoneProgress(progress.emit, () =>
+              phoneMod.restoreNamedSnapshot(phoneConfig, ctx, ref, {
+                skipPrepare: args.skipPrepare ?? true,
+                ...(args.args !== undefined ? { args: args.args } : {}),
+                signal: job.signal,
+                ...(job.onMachine !== undefined ? { onMachine: job.onMachine } : {}),
+              }),
+            );
             if (this.shuttingDown || job.signal.aborted) {
               await phone.machine.destroy().catch(() => undefined);
               return jsonText({ ok: false, action: "restore", error: "MCP server is shutting down." }, true);
@@ -526,6 +558,7 @@ export class PhoneTools {
         }, result.errors.length > 0);
       },
       true,
+      true,
       () => this.#ensureRuntime(),
     );
 
@@ -551,9 +584,16 @@ export class PhoneTools {
       "Run a batch of UI/adb/screenshot steps on an open cloud Android phone, returning the latest UI tree and inline PNG screenshots.",
       interactiveSchema.extend({ steps: z.array(PhoneActStepSchema).min(1) }),
       async (args, call) => runInteractive(args, call, "shots", async phone => {
+        call.progress.event?.({ type: "machine", machineId: phone.machine.id, provider: phone.machine.provider.name });
         call.progress.emit(`Running ${args.steps.length} step(s) on phone ${args.id}...`);
         const shotSteps = args.steps.filter((step) => step.action === "shot");
-        const res = await phone.act(args.steps);
+        const phoneMod = this.#phoneMod ?? await this.#ensureRuntime();
+        const res = await phoneMod.withPhoneProgress(call.progress.emit, () =>
+          phone.act(args.steps, {
+            onStep: (ev) => emitActStep(call.progress, ev),
+            onShot: (shot) => emitShotCapture(call.progress, shot),
+          }),
+        );
         for (let i = 0; i < res.shots.length; i++) {
           if (!shotSteps[i]?.path) {
             const shot = res.shots[i];
@@ -562,24 +602,38 @@ export class PhoneTools {
         }
         return res;
       }),
+      false,
+      true,
     );
     register(
       "agenthaul_phone_maestro",
       "Run a Maestro flow or suite on an open cloud Android phone session, returning captured screenshots inline and optional logcat checks. Prefer `async: true` for multi-flow suites.",
       interactiveSchema.extend({ flow: text.exactOptional(), out: text.exactOptional(), ...asyncFields }),
       async (args, call) => runInteractive(args, call, "screenshots", async phone => {
+        call.progress.event?.({ type: "machine", machineId: phone.machine.id, provider: phone.machine.provider.name });
         call.progress.emit(`Running Maestro flows${args.flow ? ` (${args.flow})` : ""} on phone ${args.id}...`);
         const outDir = args.out ? resolve(ctx.root, args.out) : mkdtempSync(join(tmpdir(), "agenthaul-phone-maestro-"));
         if (!args.out) this.#trackTempDir(outDir);
         mkdirSync(outDir, { recursive: true });
-        const maestro = await raceAbort(phone.maestro(args.flow, outDir), call.signal);
-        const shots = maestro.files.map(path => ({ path, bytes: readFileSync(path) }));
+        const phoneMod = this.#phoneMod ?? await this.#ensureRuntime();
+        const maestro = await raceAbort(
+          phoneMod.withPhoneProgress(call.progress.emit, () =>
+            phone.maestro(args.flow, outDir, { onProgress: call.progress.emit }),
+          ),
+          call.signal,
+        );
+        const shots = maestro.files.map(path => {
+          const shot: PhoneShot = { path, bytes: readFileSync(path) };
+          emitShotCapture(call.progress, shot);
+          return shot;
+        });
         const ok = maestro.code === 0;
         return {
           ok, id: args.id, outDir, maestro, shots,
           ...(!ok && { error: `Maestro exited with code ${maestro.code ?? "null"}.` }),
         };
       }),
+      true,
       true,
       () => this.#ensureRuntime(),
     );
@@ -669,6 +723,7 @@ export class PhoneTools {
           for (const lease of leases) lease.release();
         }
       },
+      true,
       true,
       () => this.#ensureRuntime(),
     );

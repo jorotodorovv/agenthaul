@@ -137,12 +137,13 @@ export interface ProbeMachineResult extends Capabilities {
 export async function probeMachine(
   spec: MachineSpecInput,
   requirements: readonly string[] = [],
-  options: { signal?: AbortSignal } = {},
+  options: { signal?: AbortSignal; onMachine?: (machine: Machine) => void } = {},
 ): Promise<ProbeMachineResult> {
   const probeSpec = normalizeMachineSpecs(spec).map((s) =>
     isPersistent(s) ? s : { ...s, lifetimeMinutes: s.lifetimeMinutes ?? DEFAULT_PROBE_LIFETIME_MINUTES },
   );
   const machine = await acquire(probeSpec, "probe", options.signal ? { signal: options.signal } : undefined);
+  options.onMachine?.(machine);
   let result: ProbeMachineResult | undefined;
   let destroyError: Error | undefined;
   try {
