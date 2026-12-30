@@ -16,8 +16,11 @@
   var stepsCollapsed = false;
   var pollTimer = null;
   var tickTimer = null;
+  var pollGeneration = 0;
   var rpcId = 1;
   var pendingRpc = Object.create(null);
+  var lastFocused = null;
+  var initialized = false;
 
   var $ = function (id) { return document.getElementById(id); };
   var elDot = $("dot");
@@ -40,13 +43,39 @@
   var elCapturesSection = $("capturesSection");
   var elCapturesHeading = $("capturesHeading");
   var elGallery = $("gallery");
+  var elRemoteCaptures = $("remoteCaptures");
   var elLinks = $("links");
   var elLightbox = $("lightbox");
+  var elLightboxClose = $("lightboxClose");
   var elLightboxImg = $("lightboxImg");
   var elLightboxCap = $("lightboxCap");
 
-  elLightbox.addEventListener("click", function () {
+  function openLightbox(src, caption, name, triggerEl) {
+    lastFocused = triggerEl || document.activeElement;
+    elLightboxImg.src = src;
+    elLightboxImg.alt = caption || name || "";
+    elLightboxCap.textContent = caption ? name + " — " + caption : (name || "");
+    elLightbox.classList.add("open");
+    if (elLightboxClose) elLightboxClose.focus();
+  }
+
+  function closeLightbox() {
+    if (!elLightbox.classList.contains("open")) return;
     elLightbox.classList.remove("open");
+    if (lastFocused && typeof lastFocused.focus === "function") {
+      lastFocused.focus();
+    }
+    lastFocused = null;
+  }
+
+  elLightbox.addEventListener("click", function (event) {
+    if (event.target === elLightbox) closeLightbox();
+  });
+  if (elLightboxClose) {
+    elLightboxClose.addEventListener("click", closeLightbox);
+  }
+  window.addEventListener("keydown", function (event) {
+    if (event.key === "Escape") closeLightbox();
   });
   elStepsToggle.addEventListener("click", function () {
     stepsCollapsed = !stepsCollapsed;
@@ -81,9 +110,15 @@
     return span;
   }
 
-  function safeImageSrc(capture) {
+  function inlineImageSrc(capture) {
     if (typeof capture.dataUrl === "string" && capture.dataUrl.indexOf("data:image/") === 0) return capture.dataUrl;
-    if (typeof capture.url === "string" && (capture.url.indexOf("https://") === 0 || capture.url.indexOf("http://") === 0)) return capture.url;
+    return "";
+  }
+
+  function remoteCaptureUrl(capture) {
+    if (typeof capture.url === "string" && (capture.url.indexOf("https://") === 0 || capture.url.indexOf("http://") === 0)) {
+      return capture.url;
+    }
     return "";
   }
 
@@ -121,10 +156,14 @@
       elProgressWrap.classList.add("hidden");
     }
 
-    if (status === "failed" && (state.error || state.failedStage)) {
+    if ((status === "failed" || status === "cancelled") && (state.error || state.failedStage)) {
       elErrorBox.classList.remove("hidden");
-      elErrorTitle.textContent = state.failedStage ? "Stopped at: " + state.failedStage : "Run failed";
-      elErrorMsg.textContent = state.error || "Unknown error";
+      elErrorTitle.textContent = status === "cancelled"
+        ? "Cancelled"
+        : state.failedStage
+          ? "Stopped at: " + state.failedStage
+          : "Run failed";
+      elErrorMsg.textContent = state.error || (status === "cancelled" ? "Run cancelled." : "Unknown error");
     } else {
       elErrorBox.classList.add("hidden");
     }
@@ -170,31 +209,64 @@
     }
 
     var captures = Array.isArray(state.captures) ? state.captures : [];
-    if (captures.length > 0) {
+    var inlineCaps = [];
+    var remoteCaps = [];
+    captures.forEach(function (cap, i) {
+      var src = inlineImageSrc(cap);
+      if (src) inlineCaps.push({ cap: cap, src: src, isLast: i === captures.length - 1 });
+      else {
+        var href = remoteCaptureUrl(cap);
+        if (href) remoteCaps.push({ cap: cap, href: href });
+      }
+    });
+
+    if (inlineCaps.length > 0 || remoteCaps.length > 0) {
       elCapturesSection.classList.remove("hidden");
-      elCapturesHeading.textContent = status === "failed" ? "Last capture & evidence (" + captures.length + ")" : "Evidence (" + captures.length + ")";
+      var totalCaps = inlineCaps.length + remoteCaps.length;
+      elCapturesHeading.textContent = status === "failed" ? "Last capture & evidence (" + totalCaps + ")" : "Evidence (" + totalCaps + ")";
       elGallery.textContent = "";
-      captures.forEach(function (cap, i) {
-        var src = safeImageSrc(cap);
-        if (!src) return;
-        var item = document.createElement("div");
-        item.className = "thumb" + (status === "failed" && i === captures.length - 1 ? " highlight" : "");
-        var img = document.createElement("img");
-        img.src = src;
-        img.alt = cap.caption || cap.name || "capture";
-        var capEl = document.createElement("div");
-        capEl.className = "thumb-cap";
-        capEl.textContent = cap.caption || cap.name || "capture";
-        item.appendChild(img);
-        item.appendChild(capEl);
-        item.addEventListener("click", function () {
-          elLightboxImg.src = src;
-          elLightboxImg.alt = cap.caption || cap.name || "";
-          elLightboxCap.textContent = cap.caption ? cap.name + " — " + cap.caption : (cap.name || "");
-          elLightbox.classList.add("open");
+      if (inlineCaps.length > 0) {
+        elGallery.classList.remove("hidden");
+        inlineCaps.forEach(function (entry) {
+          var cap = entry.cap;
+          var item = document.createElement("button");
+          item.type = "button";
+          item.className = "thumb" + (status === "failed" && entry.isLast ? " highlight" : "");
+          item.setAttribute("aria-label", "Inspect " + (cap.caption || cap.name || "capture"));
+          var img = document.createElement("img");
+          img.src = entry.src;
+          img.alt = cap.caption || cap.name || "capture";
+          var capEl = document.createElement("div");
+          capEl.className = "thumb-cap";
+          capEl.textContent = cap.caption || cap.name || "capture";
+          item.appendChild(img);
+          item.appendChild(capEl);
+          item.addEventListener("click", function () {
+            openLightbox(entry.src, cap.caption, cap.name, item);
+          });
+          elGallery.appendChild(item);
         });
-        elGallery.appendChild(item);
-      });
+      } else {
+        elGallery.classList.add("hidden");
+      }
+
+      if (elRemoteCaptures) {
+        elRemoteCaptures.textContent = "";
+        if (remoteCaps.length > 0) {
+          elRemoteCaptures.classList.remove("hidden");
+          remoteCaps.forEach(function (entry) {
+            var a = document.createElement("a");
+            a.className = "link-btn";
+            a.href = entry.href;
+            a.target = "_blank";
+            a.rel = "noopener noreferrer";
+            a.textContent = entry.cap.caption || entry.cap.name || entry.href;
+            elRemoteCaptures.appendChild(a);
+          });
+        } else {
+          elRemoteCaptures.classList.add("hidden");
+        }
+      }
     } else {
       elCapturesSection.classList.add("hidden");
     }
@@ -219,6 +291,17 @@
     }
   }
 
+  function hasBoundInvocation() {
+    return Boolean(state.runId || state.jobId);
+  }
+
+  function matchesBoundInvocation(card) {
+    if (!card || typeof card !== "object") return false;
+    if (state.runId && card.runId && card.runId !== state.runId) return false;
+    if (state.jobId && card.jobId && card.jobId !== state.jobId) return false;
+    return Boolean((state.runId && card.runId === state.runId) || (state.jobId && card.jobId === state.jobId));
+  }
+
   function applyState(next) {
     if (!next || typeof next !== "object") return;
     var wasRunning = state.status === "running";
@@ -240,28 +323,32 @@
     }
   }
 
-  function callTool(name, args) {
+  function sendRequest(method, params, timeoutMs) {
     var id = rpcId++;
     return new Promise(function (resolve) {
       pendingRpc[id] = resolve;
-      postRpc({ jsonrpc: "2.0", id: id, method: "tools/call", params: { name: name, arguments: args || {} } });
+      postRpc({ jsonrpc: "2.0", id: id, method: method, params: params || {} });
       setTimeout(function () {
         if (pendingRpc[id]) {
           delete pendingRpc[id];
           resolve(null);
         }
-      }, 4000);
+      }, timeoutMs || 4000);
     });
   }
 
+  function callTool(name, args) {
+    return sendRequest("tools/call", { name: name, arguments: args || {} }, 4000);
+  }
+
   function pollOnce() {
-    if (state.status !== "running") return;
+    if (state.status !== "running" || !hasBoundInvocation()) return;
+    var gen = pollGeneration;
     var query = {};
     if (state.runId) query.runId = state.runId;
     else if (state.jobId) query.jobId = state.jobId;
-    else if (state.tool) query.tool = state.tool;
     callTool("agenthaul_progress_state", query).then(function (res) {
-      if (!res) return;
+      if (gen !== pollGeneration || state.status !== "running" || !res) return;
       var meta = res["_meta"];
       var card = meta && meta.progressCard;
       if (!card && res.content && res.content[0] && res.content[0].type === "text") {
@@ -270,7 +357,7 @@
           if (parsed && parsed.state) card = parsed.state;
         } catch (_) {}
       }
-      if (card) applyState(card);
+      if (card && matchesBoundInvocation(card)) applyState(card);
     });
   }
 
@@ -280,14 +367,21 @@
         if (state.status === "running") render();
       }, 1000);
     }
-    if (!pollTimer) {
+    if (!pollTimer && hasBoundInvocation()) {
       pollTimer = setInterval(pollOnce, 1500);
     }
   }
 
   function stopPolling() {
+    pollGeneration++;
     if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
     if (tickTimer) { clearInterval(tickTimer); tickTimer = null; }
+  }
+
+  function completeInitialization() {
+    if (initialized) return;
+    initialized = true;
+    postRpc({ jsonrpc: "2.0", method: "ui/notifications/initialized", params: {} });
   }
 
   window.addEventListener("message", function (event) {
@@ -307,35 +401,62 @@
       if (msg.id !== undefined) {
         postRpc({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2026-01-26", capabilities: {} } });
       }
-      postRpc({ jsonrpc: "2.0", method: "ui/notifications/initialized", params: {} });
+      completeInitialization();
       return;
     }
 
     if (msg.method === "ui/notifications/tool-input" && msg.params) {
-      var tool = msg.params.name || msg.params.tool || state.tool;
+      pollGeneration++;
       var args = msg.params.arguments || {};
+      var tool = msg.params.name || msg.params.tool || state.tool;
+      var meta = msg.params["_meta"] || {};
+      var boundRunId = typeof meta.runId === "string" ? meta.runId : typeof msg.params.runId === "string" ? msg.params.runId : "";
+      var boundJobId =
+        typeof meta.jobId === "string"
+          ? meta.jobId
+          : typeof msg.params.jobId === "string"
+            ? msg.params.jobId
+            : typeof args.id === "string" && (tool === "agenthaul_job" || args.action === "wait" || args.action === "cancel")
+              ? args.id
+              : "";
       applyState({
+        runId: boundRunId,
+        jobId: boundJobId,
         tool: tool,
-        title: tool ? tool.replace(/^agenthaul_/, "").replace(/_/g, " ") : "Agenthaul",
-        jobId: typeof args.id === "string" && tool === "agenthaul_job" ? args.id : state.jobId,
+        title: tool ? tool.replace(/^agenthaul_/, "").replace(/_/g, " ") : state.title,
         status: "running",
         startedAt: Date.now()
       });
-      pollOnce();
+      if (hasBoundInvocation()) pollOnce();
+      return;
+    }
+
+    if (msg.method === "ui/notifications/tool-cancelled") {
+      var reason = msg.params && typeof msg.params.reason === "string" ? msg.params.reason : "Cancelled";
+      applyState({
+        status: "cancelled",
+        phase: "cancelled",
+        stage: reason,
+        error: reason
+      });
       return;
     }
 
     if (msg.method === "notifications/progress" && msg.params && typeof msg.params.message === "string") {
-      state.stage = msg.params.message;
-      render();
+      if (state.status === "running") {
+        state.stage = msg.params.message;
+        render();
+      }
       return;
     }
 
     if (msg.method === "ui/notifications/tool-result" && msg.params) {
+      pollGeneration++;
       var result = msg.params.result || msg.params;
       var resultMeta = result && result["_meta"];
       if (resultMeta && resultMeta.progressCard) {
         applyState(resultMeta.progressCard);
+        if (state.status === "running" && hasBoundInvocation()) pollOnce();
         return;
       }
       if (result && Array.isArray(result.content)) {
@@ -363,6 +484,14 @@
   // Allow deterministic rendering in tests and previews.
   window["__AGENTHAUL_SET_STATE__"] = applyState;
 
-  postRpc({ jsonrpc: "2.0", method: "ui/notifications/initialized", params: {} });
+  // MCP Apps 2026-01-26 lifecycle: view initiates ui/initialize, then sends ui/notifications/initialized after host reply.
+  sendRequest("ui/initialize", {
+    appInfo: { name: "agenthaul-progress-card", version: "1.0.0" },
+    appCapabilities: {},
+    protocolVersion: "2026-01-26"
+  }, 5000).then(function (result) {
+    if (result) completeInitialization();
+  });
+
   render();
 })();

@@ -241,9 +241,19 @@ html, body {
   cursor: pointer;
   display: flex;
   flex-direction: column;
+  padding: 0;
+  text-align: left;
+  font: inherit;
+  color: inherit;
+  width: 100%;
   transition: border-color 150ms ease;
 }
-.thumb:hover { border-color: var(--ah-primary); }
+.thumb:hover,
+.thumb:focus-visible {
+  border-color: var(--ah-primary);
+  outline: 2px solid var(--ah-primary);
+  outline-offset: 1px;
+}
 .thumb.highlight { border-color: var(--ah-danger); }
 .thumb img {
   width: 100%;
@@ -287,12 +297,29 @@ html, body {
 }
 .lightbox.open { display: flex; }
 .lightbox-inner {
+  position: relative;
   max-width: 92%;
   max-height: 520px;
   display: flex;
   flex-direction: column;
   gap: 8px;
   align-items: center;
+}
+.lightbox-close {
+  align-self: flex-end;
+  background: var(--ah-bg);
+  color: var(--ah-fg);
+  border: 1px solid var(--ah-border);
+  border-radius: 999px;
+  width: 28px;
+  height: 28px;
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+}
+.lightbox-close:focus-visible {
+  outline: 2px solid var(--ah-primary);
+  outline-offset: 2px;
 }
 .lightbox img {
   max-width: 100%;

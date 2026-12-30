@@ -27,8 +27,17 @@ import { runMaestro } from "../maestro/runner.js";
 
 function describeActStep(step: PhoneActStep): string {
   switch (step.action) {
-    case "open":
-      return `open ${step.url.split("?")[0]}`;
+    case "open": {
+      try {
+        const parsed = new URL(step.url);
+        if (parsed.host) {
+          return `open ${parsed.protocol}//${parsed.host}${parsed.pathname}`;
+        }
+        return `open ${parsed.protocol}${parsed.pathname}`;
+      } catch {
+        return "open (url)";
+      }
+    }
     case "tap":
       return `tap "${step.label}"${step.nth && step.nth > 1 ? ` (#${step.nth})` : ""}`;
     case "type":

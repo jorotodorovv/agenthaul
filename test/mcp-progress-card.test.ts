@@ -19,6 +19,8 @@ import { defineTool, type AgenthaulConfig, type Ctx } from "../src/config.js";
 import type { Provider } from "../src/core/provider.js";
 import { Machine } from "../src/core/machine.js";
 import { localSink } from "../src/sinks/index.js";
+import { iosRun } from "../src/presets/ios.js";
+import type { BatchRunner } from "../src/core/runner.js";
 
 function makeCtx(root: string, envs: Record<string, string> = {}): Ctx {
   return {
@@ -198,6 +200,142 @@ describe("ProgressCardTracker", () => {
     expect(checkState?.cost?.provider).toBe("freestyle");
     expect(checkState?.cost?.machineMinutes).toBeGreaterThanOrEqual(0);
   });
+
+  test("requires runId or jobId in getState instead of falling back to another run", () => {
+    const tracker = new ProgressCardTracker();
+    tracker.startRun({ runId: "run-only", jobId: "job-only", tool: "agenthaul_check" });
+    expect(tracker.getState({})).toBeUndefined();
+    expect(tracker.getState({ runId: "run-only" })?.runId).toBe("run-only");
+    expect(tracker.getState({ jobId: "job-only" })?.runId).toBe("run-only");
+  });
+
+  test("matches explicit step IDs before labels and preserves failed step across successful cleanup", () => {
+    const tracker = new ProgressCardTracker();
+    tracker.startRun({ runId: "run-steps", tool: "agenthaul_phone_verify" });
+    tracker.recordEvent("run-steps", { type: "step", id: "act-1", label: "type (text)", status: "done", index: 1, total: 3 });
+    tracker.recordEvent("run-steps", { type: "step", id: "act-2", label: "type (text)", status: "done", index: 2, total: 3 });
+    tracker.recordEvent("run-steps", {
+      type: "step",
+      id: "act-3",
+      label: 'tap "Checkout"',
+      status: "failed",
+      index: 3,
+      total: 3,
+      detail: 'Element "Checkout" not found',
+    });
+    tracker.recordStageMessage("run-steps", "cleanup...");
+    tracker.recordStageMessage("run-steps", "cleanup ok 0.2s");
+
+    const finished = tracker.finishRun("run-steps", "failed", {
+      content: [{ type: "text", text: JSON.stringify({ ok: false, error: 'Element "Checkout" not found' }) }],
+      isError: true,
+    });
+    expect(finished?.steps.filter((s) => s.label === "type (text)")).toHaveLength(2);
+    expect(finished?.failedStage).toBe('tap "Checkout"');
+    expect(finished?.error).toBe('Element "Checkout" not found');
+    const cleanupStep = finished?.steps.find((s) => s.label === "cleanup");
+    expect(cleanupStep?.status).toBe("done");
+    expect(cleanupStep?.durationMs).toBe(200);
+  });
+
+  test("retains latest capture past the 24-capture cap and distinguishes identical basenames by key", () => {
+    const tracker = new ProgressCardTracker();
+    tracker.startRun({ runId: "run-caps", tool: "agenthaul_phone_shard" });
+    for (let i = 1; i <= 26; i++) {
+      tracker.recordEvent("run-caps", {
+        type: "capture",
+        key: `/tmp/leg-${i}/home.png`,
+        name: "home.png",
+        dataUrl: `data:image/png;base64,shot${i}`,
+      });
+    }
+    // Updating an existing capture by key works even at cap
+    tracker.recordEvent("run-caps", {
+      type: "capture",
+      key: "/tmp/leg-26/home.png",
+      name: "home.png",
+      url: "https://cdn.example.test/leg-26/home.png",
+    });
+
+    const state = tracker.getState({ runId: "run-caps" });
+    expect(state?.captures).toHaveLength(24);
+    expect(state?.captures[0]?.key).toBe("/tmp/leg-3/home.png");
+    expect(state?.captures[23]?.key).toBe("/tmp/leg-26/home.png");
+    expect(state?.captures[23]?.url).toBe("https://cdn.example.test/leg-26/home.png");
+  });
+
+  test("ingests shard leg.id, totalBilledMinutes/totalPhoneHours, and merges published URLs with screenshots", () => {
+    const tracker = new ProgressCardTracker();
+    tracker.startRun({ runId: "run-shard", tool: "agenthaul_phone_shard" });
+    const enriched = tracker.attachToResult("run-shard", {
+      content: [
+        {
+          type: "text",
+          text: JSON.stringify({
+            ok: true,
+            legs: [
+              { id: "flows/auth/login.yaml", ok: true, durationMs: 4200 },
+              { id: "flows/billing/login.yaml", ok: false, durationMs: 3100, error: "timeout" },
+            ],
+            cost: {
+              provider: "instabox",
+              totalBilledMinutes: 4.5,
+              totalPhoneHours: 0.075,
+              estimatedUsd: 0.06,
+            },
+            screenshots: [
+              { path: "/tmp/shard/leg1/home.png", caption: "Auth home" },
+              { path: "/tmp/shard/leg2/home.png", caption: "Billing home" },
+            ],
+            published: [
+              { file: "/tmp/shard/leg1/home.png", url: "https://cdn.example.test/leg1/home.png" },
+              { file: "/tmp/shard/leg2/home.png", url: "https://cdn.example.test/leg2/home.png" },
+            ],
+          }),
+        },
+      ],
+    });
+    const card = (enriched["_meta"] as {
+      progressCard: {
+        steps: Array<{ id: string; label: string; status: string }>;
+        cost?: { machineMinutes?: number; phoneHours?: number; estimatedUsd?: number };
+        captures: Array<{ key?: string; name: string; caption?: string; url?: string }>;
+      };
+    }).progressCard;
+    expect(card.steps.map((s) => ({ id: s.id, label: s.label, status: s.status }))).toEqual([
+      { id: "leg-flows/auth/login.yaml", label: "login.yaml", status: "done" },
+      { id: "leg-flows/billing/login.yaml", label: "login.yaml", status: "failed" },
+    ]);
+    expect(card.cost?.machineMinutes).toBe(4.5);
+    expect(card.cost?.phoneHours).toBe(0.075);
+    expect(card.cost?.estimatedUsd).toBe(0.06);
+    expect(card.captures).toHaveLength(2);
+    expect(card.captures[0]).toMatchObject({
+      key: "/tmp/shard/leg1/home.png",
+      name: "home.png",
+      caption: "Auth home",
+      url: "https://cdn.example.test/leg1/home.png",
+    });
+    expect(card.captures[1]).toMatchObject({
+      key: "/tmp/shard/leg2/home.png",
+      name: "home.png",
+      caption: "Billing home",
+      url: "https://cdn.example.test/leg2/home.png",
+    });
+  });
+
+  test("preserves active running runs when pruning finished runs past retention cap", () => {
+    const tracker = new ProgressCardTracker();
+    tracker.startRun({ runId: "long-running", jobId: "long-running", tool: "agenthaul_phone_verify" });
+    for (let i = 0; i < 60; i++) {
+      const id = `short-${i}`;
+      tracker.startRun({ runId: id, tool: "agenthaul_usage" });
+      tracker.finishRun(id, "done");
+    }
+    expect(tracker.getState({ runId: "long-running" })?.status).toBe("running");
+    expect(tracker.getState({ runId: "short-0" })).toBeUndefined();
+    expect(tracker.getState({ runId: "short-59" })?.status).toBe("done");
+  });
 });
 
 describe("Phone live progress & per-step streaming", () => {
@@ -221,7 +359,7 @@ describe("Phone live progress & per-step streaming", () => {
         () =>
           phone.act(
             [
-              { action: "open", url: "https://example.test/auth?token=secret-token" },
+              { action: "open", url: "https://user:top-secret@example.test:8443/auth?token=secret-token#frag=hash-secret" },
               { action: "type", text: "my-private-input" },
               { action: "typeEnv", name: "TEST_PASS" },
               { action: "shot", caption: "After auth" },
@@ -239,10 +377,13 @@ describe("Phone live progress & per-step streaming", () => {
       expect(liveShots).toHaveLength(1);
       expect(liveShots[0]?.caption).toBe("After auth");
 
-      // Sensitive values and URL query params must never appear in progress labels
+      // Sensitive values, URL credentials, query params, and fragments must never appear in progress labels
       const allLabels = [...stepEvents.map((e) => e.label), ...progressLines].join("\n");
-      expect(allLabels).toContain("open https://example.test/auth");
+      expect(allLabels).toContain("open https://example.test:8443/auth");
+      expect(allLabels).not.toContain("top-secret");
+      expect(allLabels).not.toContain("user:");
       expect(allLabels).not.toContain("secret-token");
+      expect(allLabels).not.toContain("hash-secret");
       expect(allLabels).not.toContain("my-private-input");
       expect(allLabels).not.toContain("super-secret-pass-value");
       expect(allLabels).toContain("type (text)");
@@ -325,5 +466,156 @@ describe("MCP Apps progress card integration", () => {
     expect(html).not.toContain("/*__SCRIPT__*/");
     expect(html).not.toMatch(/<script[^>]+src=/i);
     expect(html).not.toMatch(/<link[^>]+rel=["']stylesheet["']/i);
+    expect(html).toContain('"ui/initialize"');
+    expect(html).toContain("ui/notifications/initialized");
+    expect(html).toContain("ui/notifications/tool-cancelled");
+    expect(html).toContain("lightboxClose");
+    expect(html).toContain("remoteCaptures");
+    expect(html).toContain("pollGeneration");
+  });
+
+  test("preserves target job card across agenthaul_job wait/cancel and rejects unbound progress queries", async () => {
+    const root = mkdtempSync(join(tmpdir(), "agenthaul-job-card-test-"));
+    try {
+      let releaseRun!: () => void;
+      const runDone = new Promise<void>((resolve) => {
+        releaseRun = resolve;
+      });
+      const provider = fakeProvider();
+      provider.lookup = async () => {
+        await runDone;
+        return { id: "ws-vm-1", state: "running" };
+      };
+      const session = await rpcSession(root, {
+        workspace: { machine: { provider, persistent: { name: "ws-1" }, queue: false } },
+      });
+      try {
+        const startedRes = await session.call("tools/call", {
+          name: "agenthaul_workspace",
+          arguments: { action: "up", async: true },
+        });
+        const startedPayload = JSON.parse(
+          ((startedRes.result as { content: Array<{ text: string }> }).content[0]?.text) ?? "{}",
+        ) as { jobId: string };
+        const jobId = startedPayload.jobId;
+        expect(jobId).toBeTruthy();
+
+        // Unbound progress query must fail cleanly without leaking the running job
+        const unboundRes = await session.call("tools/call", {
+          name: PROGRESS_STATE_TOOL_NAME,
+          arguments: {},
+        });
+        const unboundPayload = JSON.parse(
+          ((unboundRes.result as { content: Array<{ text: string }> }).content[0]?.text) ?? "{}",
+        ) as { ok: boolean };
+        expect(unboundPayload.ok).toBe(false);
+
+        // Waiting on a still-running job returns the target job's running card (not a synthetic finished agenthaul_job card)
+        const waitRunning = await session.call("tools/call", {
+          name: "agenthaul_job",
+          arguments: { action: "wait", id: jobId, waitSeconds: 0 },
+        });
+        const runningCard = (waitRunning.result as { _meta?: { progressCard?: { jobId?: string; tool: string; status: string } } })["_meta"]?.progressCard;
+        expect(runningCard?.jobId).toBe(jobId);
+        expect(runningCard?.tool).toBe("agenthaul_workspace");
+        expect(runningCard?.status).toBe("running");
+
+        // Completing the job and waiting returns the finished workspace card
+        releaseRun();
+        const waitDone = await session.call("tools/call", {
+          name: "agenthaul_job",
+          arguments: { action: "wait", id: jobId, waitSeconds: 5 },
+        });
+        const doneCard = (waitDone.result as { _meta?: { progressCard?: { jobId?: string; tool: string; status: string } } })["_meta"]?.progressCard;
+        expect(doneCard?.jobId).toBe(jobId);
+        expect(doneCard?.tool).toBe("agenthaul_workspace");
+        expect(doneCard?.status).toBe("done");
+      } finally {
+        releaseRun();
+        await session.close();
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("finalizes progress card when a foreground tool throws and ingests downloaded iOS screenshots", async () => {
+    const root = mkdtempSync(join(tmpdir(), "agenthaul-ios-card-test-"));
+    try {
+      const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
+      const runner: BatchRunner = {
+        name: "fake-ios",
+        async trigger() {
+          return { id: "run-99", url: "https://ci.example.test/runs/99" };
+        },
+        async status() {
+          return { id: "run-99", status: "succeeded", url: "https://ci.example.test/runs/99" };
+        },
+        async cancel() {},
+        async artifacts() {
+          return [{ id: "art-1", name: "sim-home.png" }];
+        },
+        async downloadArtifact() {
+          return pngBytes;
+        },
+      };
+
+      // Verify throwing onProgress before trigger still releases usage reservation without triggering runner
+      let triggered = false;
+      const throwingRunner: BatchRunner = {
+        ...runner,
+        async trigger() {
+          triggered = true;
+          return { id: "never" };
+        },
+      };
+      await expect(
+        iosRun({ runner: throwingRunner }, makeCtx(root), {
+          ref: "main",
+          out: join(root, "out-throw"),
+          onProgress: () => {
+            throw new Error("progress sink exploded");
+          },
+        }),
+      ).rejects.toThrow("progress sink exploded");
+      expect(triggered).toBe(false);
+
+      // Verify agenthaul_ios_run attaches downloaded simulator PNGs as inline captures and foreground throws finalize cleanly
+      const session = await rpcSession(root, {
+        ios: { runner },
+        tools: {
+          boom: defineTool({
+            description: "Explode",
+            input: z.object({}),
+            run: () => {
+              throw new Error("boom failed");
+            },
+          }),
+        },
+      });
+      try {
+        const iosRes = await session.call("tools/call", {
+          name: "agenthaul_ios_run",
+          arguments: { ref: "main", out: join(root, "ios-out") },
+        });
+        const iosCard = (iosRes.result as {
+          _meta?: { progressCard?: { status: string; captures: Array<{ name: string; dataUrl?: string; mimeType?: string }> } };
+        })["_meta"]?.progressCard;
+        expect(iosCard?.status).toBe("done");
+        expect(iosCard?.captures).toHaveLength(1);
+        expect(iosCard?.captures[0]).toMatchObject({
+          name: "sim-home.png",
+          mimeType: "image/png",
+          dataUrl: `data:image/png;base64,${Buffer.from(pngBytes).toString("base64")}`,
+        });
+
+        const boomRes = await session.call("tools/call", { name: "agenthaul_tool_boom", arguments: {} });
+        expect((boomRes.result as { isError?: boolean })?.isError || boomRes.error).toBeTruthy();
+      } finally {
+        await session.close();
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

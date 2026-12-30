@@ -245,8 +245,8 @@ async function runBatchWorkflow(
       expiresAt: new Date(triggeredAt.getTime() + options.timeoutMinutes * 60_000).toISOString(),
     }, late ? undefined : reservation);
     let triggered: Awaited<ReturnType<BatchRunner["trigger"]>>;
-    options.onProgress?.(`Triggering ${runner.name} workflow (${workflow})...`);
     try {
+      options.onProgress?.(`Triggering ${runner.name} workflow (${workflow})...`);
       triggered = await raceResource(runner.trigger({
         ref, workflow, env,
         ...(options.secretEnv && Object.keys(options.secretEnv).length ? { secretEnv: options.secretEnv } : {}),

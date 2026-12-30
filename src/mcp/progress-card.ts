@@ -32,6 +32,7 @@ interface ProgressStep {
 }
 
 interface ProgressCapture {
+  key?: string;
   name: string;
   caption?: string;
   url?: string;
@@ -80,7 +81,7 @@ export type ProgressStructuredEvent =
   | { type: "phase"; phase: string; stage?: string }
   | { type: "machine"; machineId: string; provider?: string; stage?: string }
   | { type: "step"; id?: string; label: string; status: ProgressStepStatus; index?: number; total?: number; durationMs?: number; detail?: string }
-  | { type: "capture"; name: string; caption?: string; url?: string; dataUrl?: string; mimeType?: string }
+  | { type: "capture"; key?: string; name: string; caption?: string; url?: string; dataUrl?: string; mimeType?: string }
   | { type: "cost"; provider?: string; machineMinutes?: number; phoneHours?: number; estimatedUsd?: number; currency?: string }
   | { type: "link"; label: string; url: string }
   | { type: "error"; message: string; stage?: string };
@@ -159,6 +160,24 @@ function parseJsonObject(text: string): Record<string, unknown> | undefined {
   }
 }
 
+function parseTerminalStageMessage(
+  message: string,
+): { label: string; status: "done" | "failed"; durationMs: number; detail?: string } | undefined {
+  const match = /^(.+?)\s+(ok|failed)\s+(\d+(?:\.\d+)?)s(?:\s+\((.+)\))?$/.exec(message);
+  if (!match) return undefined;
+  const label = match[1]?.trim();
+  const outcome = match[2];
+  const secs = Number(match[3]);
+  if (!label || (outcome !== "ok" && outcome !== "failed") || !Number.isFinite(secs)) return undefined;
+  const detail = match[4]?.trim();
+  return {
+    label,
+    status: outcome === "ok" ? "done" : "failed",
+    durationMs: Math.round(secs * 1000),
+    ...(detail ? { detail } : {}),
+  };
+}
+
 function basenameFromPath(filePath: string): string {
   const normalized = filePath.replace(/\\/g, "/");
   const idx = normalized.lastIndexOf("/");
@@ -220,6 +239,44 @@ export class ProgressCardTracker {
 
     if (!isDetail) {
       const now = Date.now();
+      const terminal = parseTerminalStageMessage(cleaned);
+      if (terminal) {
+        let matching: ProgressStep | undefined;
+        for (let i = state.steps.length - 1; i >= 0; i--) {
+          const candidate = state.steps[i];
+          if (
+            candidate &&
+            candidate.status === "running" &&
+            (candidate.label === `${terminal.label}...` || candidate.label === terminal.label)
+          ) {
+            matching = candidate;
+            break;
+          }
+        }
+        if (matching) {
+          matching.label = terminal.label;
+          matching.status = terminal.status;
+          matching.finishedAt = now;
+          matching.durationMs = terminal.durationMs;
+          if (terminal.detail !== undefined) matching.detail = terminal.detail;
+        } else if (state.steps.length < MAX_STEPS_PER_RUN) {
+          state.steps.push({
+            id: `step-${state.steps.length + 1}`,
+            label: terminal.label,
+            status: terminal.status,
+            startedAt: Math.max(state.startedAt, now - terminal.durationMs),
+            finishedAt: now,
+            durationMs: terminal.durationMs,
+            ...(terminal.detail !== undefined ? { detail: terminal.detail } : {}),
+          });
+        }
+        if (terminal.status === "failed") {
+          state.failedStage ??= terminal.label;
+          if (terminal.detail) state.error ??= terminal.detail;
+        }
+        return;
+      }
+
       const prev = state.steps[state.steps.length - 1];
       if (prev && prev.status === "running" && prev.label !== cleaned) {
         prev.status = "done";
@@ -261,8 +318,11 @@ export class ProgressCardTracker {
         if (event.index !== undefined) state.stepIndex = event.index;
         if (event.total !== undefined) state.stepTotal = event.total;
         const id = event.id ?? `step-${event.label}`;
-        const existing = state.steps.find((s) => s.id === id || s.label === event.label);
+        const existing = event.id !== undefined
+          ? state.steps.find((s) => s.id === event.id)
+          : state.steps.find((s) => s.id === id || s.label === event.label);
         if (existing) {
+          existing.label = event.label;
           existing.status = event.status;
           if (event.detail !== undefined) existing.detail = event.detail;
           if (event.durationMs !== undefined) existing.durationMs = event.durationMs;
@@ -278,24 +338,19 @@ export class ProgressCardTracker {
             label: event.label,
             status: event.status,
             startedAt: now,
-            ...(event.status === "done" || event.status === "failed" ? { finishedAt: now } : {}),
+            ...(event.status === "done" || event.status === "failed" || event.status === "skipped" ? { finishedAt: now } : {}),
             ...(event.durationMs !== undefined ? { durationMs: event.durationMs } : {}),
             ...(event.detail !== undefined ? { detail: event.detail } : {}),
           });
         }
+        if (event.status === "failed") {
+          state.failedStage ??= event.label;
+          if (event.detail) state.error ??= event.detail;
+        }
         break;
       }
       case "capture": {
-        if (state.captures.length >= MAX_CAPTURES_PER_RUN) break;
-        const safeUrl = event.url && isSafeHttpUrl(event.url) ? event.url : undefined;
-        state.captures.push({
-          name: event.name,
-          ...(event.caption ? { caption: event.caption } : {}),
-          ...(safeUrl ? { url: safeUrl } : {}),
-          ...(event.dataUrl ? { dataUrl: event.dataUrl } : {}),
-          ...(event.mimeType ? { mimeType: event.mimeType } : {}),
-          capturedAt: now,
-        });
+        this.#upsertCapture(state, event, now);
         break;
       }
       case "cost": {
@@ -352,7 +407,9 @@ export class ProgressCardTracker {
       state.failedStage = state.stage;
     }
 
-    return this.#snapshot(state);
+    const snapshot = this.#snapshot(state);
+    this.#prune();
+    return snapshot;
   }
 
   attachToResult(runId: string, result: McpToolResult, status: ProgressRunStatus = result.isError ? "failed" : "done"): McpToolResult {
@@ -368,33 +425,28 @@ export class ProgressCardTracker {
     };
   }
 
-  getState(query: { runId?: string; jobId?: string; tool?: string } = {}): ProgressCardState | undefined {
+  attachExisting(runId: string, result: McpToolResult): McpToolResult {
+    const existingMeta = result["_meta"];
+    if (isRecord(existingMeta) && "progressCard" in existingMeta) return result;
+    const state = this.getState({ runId });
+    if (!state) return result;
+    return {
+      ...result,
+      _meta: {
+        ...(existingMeta ?? {}),
+        ui: { resourceUri: PROGRESS_CARD_URI },
+        progressCard: state,
+      },
+    };
+  }
+
+  getState(query: { runId?: string; jobId?: string } = {}): ProgressCardState | undefined {
     let state: ProgressCardState | undefined;
     if (query.runId) {
       state = this.#runs.get(query.runId);
     } else if (query.jobId) {
       const mapped = this.#byJobId.get(query.jobId);
       if (mapped) state = this.#runs.get(mapped);
-    } else if (query.tool) {
-      for (let i = this.#order.length - 1; i >= 0; i--) {
-        const id = this.#order[i];
-        if (!id) continue;
-        const candidate = this.#runs.get(id);
-        if (candidate && candidate.tool === query.tool) {
-          state = candidate;
-          break;
-        }
-      }
-    } else {
-      for (let i = this.#order.length - 1; i >= 0; i--) {
-        const id = this.#order[i];
-        if (!id) continue;
-        const candidate = this.#runs.get(id);
-        if (candidate) {
-          state = candidate;
-          break;
-        }
-      }
     }
     return state ? this.#snapshot(state) : undefined;
   }
@@ -451,11 +503,13 @@ export class ProgressCardTracker {
         const legSteps: ProgressStep[] = [];
         for (const leg of parsed.legs) {
           if (!isRecord(leg)) continue;
-          const label = typeof leg.flow === "string" ? basenameFromPath(leg.flow) : `leg-${legSteps.length + 1}`;
+          const rawId = typeof leg.id === "string" ? leg.id : typeof leg.flow === "string" ? leg.flow : undefined;
+          const label = rawId ? basenameFromPath(rawId) : `leg-${legSteps.length + 1}`;
+          const stepId = rawId ? `leg-${rawId}` : `leg-${legSteps.length + 1}`;
           const ok = leg.ok === true;
           const durationMs = typeof leg.durationMs === "number" ? leg.durationMs : undefined;
           legSteps.push({
-            id: `leg-${label}`,
+            id: stepId,
             label,
             status: ok ? "done" : "failed",
             ...(durationMs !== undefined ? { durationMs } : {}),
@@ -471,11 +525,23 @@ export class ProgressCardTracker {
 
       // Extract cost/usage if present in result payload
       if (isRecord(parsed.cost)) {
+        const machineMinutes =
+          typeof parsed.cost.machineMinutes === "number"
+            ? parsed.cost.machineMinutes
+            : typeof parsed.cost.totalBilledMinutes === "number"
+              ? parsed.cost.totalBilledMinutes
+              : undefined;
+        const phoneHours =
+          typeof parsed.cost.phoneHours === "number"
+            ? parsed.cost.phoneHours
+            : typeof parsed.cost.totalPhoneHours === "number"
+              ? parsed.cost.totalPhoneHours
+              : undefined;
         this.recordEvent(state.runId, {
           type: "cost",
           ...(typeof parsed.cost.provider === "string" ? { provider: parsed.cost.provider } : {}),
-          ...(typeof parsed.cost.machineMinutes === "number" ? { machineMinutes: parsed.cost.machineMinutes } : {}),
-          ...(typeof parsed.cost.phoneHours === "number" ? { phoneHours: parsed.cost.phoneHours } : {}),
+          ...(machineMinutes !== undefined ? { machineMinutes } : {}),
+          ...(phoneHours !== undefined ? { phoneHours } : {}),
           ...(typeof parsed.cost.estimatedUsd === "number" ? { estimatedUsd: parsed.cost.estimatedUsd } : {}),
           ...(typeof parsed.cost.currency === "string" ? { currency: parsed.cost.currency } : {}),
         });
@@ -487,21 +553,54 @@ export class ProgressCardTracker {
         });
       }
 
-      // Pair screenshot metadata with inline image blocks
+      // Pair screenshot metadata with inline image blocks and merge published URLs
       const rawShots = Array.isArray(parsed.screenshots)
         ? parsed.screenshots
         : Array.isArray(parsed.shots)
           ? parsed.shots
-          : Array.isArray(parsed.published)
-            ? parsed.published
-            : [];
+          : [];
+      const rawPublished = Array.isArray(parsed.published) ? parsed.published : [];
       const imageBlocks = result.content.filter(
         (c): c is { type: "image"; data: string; mimeType: string } => c.type === "image",
       );
 
+      interface PublishedEntry {
+        file: string;
+        name: string;
+        url?: string;
+        caption?: string;
+        matched: boolean;
+      }
+      const publishedEntries: PublishedEntry[] = [];
+      const publishedByPath = new Map<string, PublishedEntry>();
+      const publishedByName = new Map<string, PublishedEntry | "ambiguous">();
+      for (const item of rawPublished) {
+        if (!isRecord(item)) continue;
+        const file = typeof item.file === "string" ? item.file : typeof item.path === "string" ? item.path : undefined;
+        if (!file) continue;
+        const name = basenameFromPath(file);
+        const url = typeof item.url === "string" && isSafeHttpUrl(item.url) ? item.url : undefined;
+        const caption =
+          typeof item.caption === "string"
+            ? item.caption
+            : typeof item.description === "string"
+              ? item.description
+              : undefined;
+        const entry: PublishedEntry = {
+          file,
+          name,
+          ...(url ? { url } : {}),
+          ...(caption ? { caption } : {}),
+          matched: false,
+        };
+        publishedEntries.push(entry);
+        publishedByPath.set(file, entry);
+        publishedByName.set(name, publishedByName.has(name) ? "ambiguous" : entry);
+      }
+
       if (imageBlocks.length > 0 || rawShots.length > 0) {
         const count = Math.max(imageBlocks.length, rawShots.length);
-        for (let i = 0; i < count && state.captures.length < MAX_CAPTURES_PER_RUN; i++) {
+        for (let i = 0; i < count; i++) {
           const meta = isRecord(rawShots[i]) ? rawShots[i] : undefined;
           const img = imageBlocks[i];
           const pathOrFile =
@@ -511,30 +610,93 @@ export class ProgressCardTracker {
                 ? meta.file
                 : undefined;
           const name = pathOrFile ? basenameFromPath(pathOrFile) : `capture-${i + 1}.png`;
-          const caption = typeof meta?.caption === "string" ? meta.caption : undefined;
-          const url = typeof meta?.url === "string" && isSafeHttpUrl(meta.url) ? meta.url : undefined;
+          const byPath = pathOrFile ? publishedByPath.get(pathOrFile) : undefined;
+          const byNameCandidate = publishedByName.get(name);
+          const pub = byPath ?? (byNameCandidate && byNameCandidate !== "ambiguous" ? byNameCandidate : undefined);
+          if (pub) pub.matched = true;
+          const caption =
+            (typeof meta?.caption === "string" ? meta.caption : undefined) ??
+            (typeof meta?.description === "string" ? meta.description : undefined) ??
+            pub?.caption;
+          const url =
+            (typeof meta?.url === "string" && isSafeHttpUrl(meta.url) ? meta.url : undefined) ??
+            pub?.url;
           const dataUrl = img ? `data:${img.mimeType};base64,${img.data}` : undefined;
-          if (!url && !dataUrl) continue;
-          const existing = state.captures.find((c) => c.name === name);
-          if (existing) {
-            if (url) existing.url = url;
-            if (dataUrl) existing.dataUrl = dataUrl;
-            if (caption) existing.caption = caption;
-          } else {
-            state.captures.push({
+          this.#upsertCapture(
+            state,
+            {
+              ...(pathOrFile ? { key: pathOrFile } : {}),
               name,
               ...(caption ? { caption } : {}),
               ...(url ? { url } : {}),
               ...(dataUrl ? { dataUrl } : {}),
               ...(img ? { mimeType: img.mimeType } : {}),
-              capturedAt: now,
-            });
-          }
+            },
+            now,
+          );
         }
+      }
+
+      for (const pub of publishedEntries) {
+        if (pub.matched || !pub.url) continue;
+        // Enrich an existing capture by exact key, or unambiguous basename if it lacks a URL
+        const exact = state.captures.find((c) => c.key === pub.file);
+        if (exact) {
+          exact.url = pub.url;
+          if (!exact.caption && pub.caption) exact.caption = pub.caption;
+          continue;
+        }
+        const sameName = state.captures.filter((c) => c.name === pub.name);
+        if (sameName.length === 1 && sameName[0] && !sameName[0].url) {
+          sameName[0].url = pub.url;
+          if (!sameName[0].caption && pub.caption) sameName[0].caption = pub.caption;
+          continue;
+        }
+        this.#upsertCapture(
+          state,
+          {
+            key: pub.file,
+            name: pub.name,
+            ...(pub.caption ? { caption: pub.caption } : {}),
+            url: pub.url,
+          },
+          now,
+        );
       }
     } else if (result.isError && textBlock) {
       state.error = textBlock.text.trim().slice(0, 300);
     }
+  }
+
+  #upsertCapture(
+    state: ProgressCardState,
+    entry: { key?: string; name: string; caption?: string; url?: string; dataUrl?: string; mimeType?: string },
+    now: number,
+  ): void {
+    const safeUrl = entry.url && isSafeHttpUrl(entry.url) ? entry.url : undefined;
+    if (!safeUrl && !entry.dataUrl) return;
+    const existing = entry.key !== undefined
+      ? state.captures.find((c) => c.key === entry.key)
+      : state.captures.find((c) => c.key === undefined && c.name === entry.name);
+    if (existing) {
+      if (safeUrl) existing.url = safeUrl;
+      if (entry.dataUrl) existing.dataUrl = entry.dataUrl;
+      if (entry.caption) existing.caption = entry.caption;
+      if (entry.mimeType) existing.mimeType = entry.mimeType;
+      return;
+    }
+    if (state.captures.length >= MAX_CAPTURES_PER_RUN) {
+      state.captures.shift();
+    }
+    state.captures.push({
+      ...(entry.key !== undefined ? { key: entry.key } : {}),
+      name: entry.name,
+      ...(entry.caption ? { caption: entry.caption } : {}),
+      ...(safeUrl ? { url: safeUrl } : {}),
+      ...(entry.dataUrl ? { dataUrl: entry.dataUrl } : {}),
+      ...(entry.mimeType ? { mimeType: entry.mimeType } : {}),
+      capturedAt: now,
+    });
   }
 
   #snapshot(state: ProgressCardState): ProgressCardState {
@@ -564,12 +726,28 @@ export class ProgressCardTracker {
   }
 
   #prune(): void {
-    while (this.#order.length > MAX_RETAINED_RUNS) {
-      const oldest = this.#order.shift();
-      if (!oldest) continue;
-      const removed = this.#runs.get(oldest);
-      if (removed?.jobId) this.#byJobId.delete(removed.jobId);
-      this.#runs.delete(oldest);
+    let terminalCount = 0;
+    for (const id of this.#order) {
+      const state = this.#runs.get(id);
+      if (state && state.status !== "running") terminalCount++;
+    }
+    if (terminalCount <= MAX_RETAINED_RUNS) return;
+    let toRemove = terminalCount - MAX_RETAINED_RUNS;
+    for (let i = 0; i < this.#order.length && toRemove > 0; ) {
+      const id = this.#order[i];
+      if (!id) {
+        this.#order.splice(i, 1);
+        continue;
+      }
+      const state = this.#runs.get(id);
+      if (!state || state.status !== "running") {
+        this.#order.splice(i, 1);
+        if (state?.jobId) this.#byJobId.delete(state.jobId);
+        this.#runs.delete(id);
+        toRemove--;
+      } else {
+        i++;
+      }
     }
   }
 }

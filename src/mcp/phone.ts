@@ -37,6 +37,7 @@ function emitActStep(progress: ProgressReporter, ev: PhoneActStepEvent): void {
 function emitShotCapture(progress: ProgressReporter, shot: PhoneShot): void {
   progress.event?.({
     type: "capture",
+    key: shot.path,
     name: basename(shot.path),
     ...(shot.caption !== undefined ? { caption: shot.caption } : {}),
     dataUrl: `data:image/png;base64,${Buffer.from(shot.bytes).toString("base64")}`,
