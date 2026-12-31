@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.1.4](https://github.com/jorotodorovv/agenthaul/compare/dashboard-v0.1.3...dashboard-v0.1.4) (2026-12-29)
+
+
+### Features
+
+* **dashboard:** add searchable run logs and dedicated views ([4f2365f](https://github.com/jorotodorovv/agenthaul/commit/4f2365f63abdf3c47c12d8b5fa3f5c822e832dc4))
+* **dashboard:** add searchable run logs and dedicated views ([fb2d3d8](https://github.com/jorotodorovv/agenthaul/commit/fb2d3d88d0e20a172cdcfcce884c9cbebd669ebd))
+
+
+### Bug Fixes
+
+* **usage,ios:** meter GitHub Actions with macOS 10x multiplier and include active/thrown sessions ([#109](https://github.com/jorotodorovv/agenthaul/issues/109)) ([fcfe130](https://github.com/jorotodorovv/agenthaul/commit/fcfe130fa51a63886289ac09488833eaadaaa470))
+
 ## [0.1.3](https://github.com/jorotodorovv/agenthaul/compare/dashboard-v0.1.2...dashboard-v0.1.3) (2026-12-28)
 
 
