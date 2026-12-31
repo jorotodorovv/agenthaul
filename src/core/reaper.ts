@@ -2,6 +2,7 @@ import type { AgenthaulConfig } from "../config.js";
 import { log } from "./log.js";
 import {
   AGENTHAUL_LABEL,
+  CREATE_ID_LABEL,
   CREATED_AT_LABEL,
   EXPIRES_AT_LABEL,
   LIFETIME_MINUTES_LABEL,
@@ -33,6 +34,10 @@ export interface ReapOptions {
   protect?: readonly PersistentSpec[];
   /** Additional providers to sweep alongside those referenced by `specs` (deduplicated). */
   extraProviders?: readonly Provider[];
+  /** Explicit inventory authority override for active-session lookup. */
+  authority?: string;
+  /** Per-provider inventory authority map (used by daemon sweeps across multiple projects). */
+  providerAuthorities?: ReadonlyMap<Provider, string>;
 }
 
 export interface ReapMachine {
@@ -269,12 +274,15 @@ export async function reapSpecs(specs: readonly MachineSpec[], options: ReapOpti
       try {
         await provider.destroy(machine.id);
         deleted.push(machine);
+        const expectedSession = machine.labels[CREATE_ID_LABEL];
+        const authority = options.providerAuthorities?.get(provider) ?? options.authority;
         const marker = consumeActiveSession(
           machine.provider,
           machine.id,
           options.ledgerPath,
-          undefined,
+          expectedSession,
           !process.env.AGENTHAUL_INVENTORY_ROOT,
+          authority,
         );
         const markerStartMs = marker ? Date.parse(marker.startedAt) : Number.NaN;
         const startedAt =
@@ -293,6 +301,7 @@ export async function reapSpecs(specs: readonly MachineSpec[], options: ReapOpti
           ...(marker?.billingMultiplier !== undefined ? { billingMultiplier: marker.billingMultiplier } : {}),
           ...(marker?.preflightMinutes !== undefined ? { estimatedMinutes: marker.preflightMinutes } : {}),
           ...(marker?.preflightCostUsd !== undefined ? { estimatedCostUsd: marker.preflightCostUsd } : {}),
+          ...(marker?.preflightUsdPerHour !== undefined ? { usdPerHour: marker.preflightUsdPerHour } : {}),
           ...(options.ledgerPath !== undefined ? { ledgerPath: options.ledgerPath } : {}),
         });
       } catch (error) {
@@ -348,6 +357,7 @@ export async function reapSpecs(specs: readonly MachineSpec[], options: ReapOpti
           ...(consumed.billingMultiplier !== undefined ? { billingMultiplier: consumed.billingMultiplier } : {}),
           ...(consumed.preflightMinutes !== undefined ? { estimatedMinutes: consumed.preflightMinutes } : {}),
           ...(consumed.preflightCostUsd !== undefined ? { estimatedCostUsd: consumed.preflightCostUsd } : {}),
+          ...(consumed.preflightUsdPerHour !== undefined ? { usdPerHour: consumed.preflightUsdPerHour } : {}),
           ...(options.ledgerPath !== undefined ? { ledgerPath: options.ledgerPath } : {}),
         });
         terminalSessionIds.add(consumed.sessionId);

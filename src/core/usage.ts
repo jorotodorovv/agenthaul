@@ -95,6 +95,7 @@ export const ActiveSessionSchema = z.object({
   estimatedMinutes: z.number().positive().optional(),
   preflightMinutes: z.number().positive().optional(),
   preflightCostUsd: z.number().nonnegative().optional(),
+  preflightUsdPerHour: z.number().nonnegative().optional(),
   lifetimeMinutes: z.number().positive().optional(),
   expiresAt: z.string().min(1).optional(),
   billingMultiplier: z.number().positive().optional(),
@@ -690,6 +691,12 @@ function mergeUsagePolicy(explicit?: UsageConfig): UsageConfig {
   };
 }
 
+/** Scope an explicit `UsageConfig` merged with any active policy without weakening daemon scopes. */
+export function withEffectiveUsagePolicy<T>(explicit: UsageConfig | undefined, fn: () => T): T {
+  if (!explicit || process.env.AGENTHAUL_RUN_SCOPE) return fn();
+  return usageScope.run(mergeUsagePolicy(explicit), fn);
+}
+
 function loadHistoricalMinutes(
   provider: string,
   purpose: string,
@@ -711,13 +718,9 @@ function loadHistoricalMinutes(
             `SELECT record FROM usage
              WHERE provider=?
                AND json_extract(record,'$.purpose')=?
-               AND json_extract(record,'$.outcome')!='reaped'
-               AND json_extract(record,'$.durationMs')>0
-             ORDER BY ended DESC, rowid DESC
-             LIMIT ?`,
+             ORDER BY ended DESC, rowid DESC`,
             provider,
             purpose,
-            limit * 3,
           )
           .map((row) => UsageRecordSchema.parse(JSON.parse(row.record)));
       } catch {
@@ -790,8 +793,7 @@ export function estimateCost(options: CostPreflightOptions): CostPreflightEstima
   const { budget } = resolveProviderBudget(provider, policy);
   const units = estimateUnits(provider, purpose, estimatedMinutes * 60_000, budget, multiplier);
   const usdPerHour = budget?.usdPerHour;
-  const estimatedCostUsd =
-    usdPerHour !== undefined ? roundTo((estimatedMinutes / 60) * usdPerHour * multiplier, 6) : undefined;
+  const estimatedCostUsd = units.estimatedUsd;
   const confirmAboveUsd = policy.confirmAboveUsd;
   const requiresApproval =
     confirmAboveUsd !== undefined &&
@@ -845,6 +847,7 @@ export interface RegisterActiveSessionInput {
   estimatedMinutes?: number;
   preflightMinutes?: number;
   preflightCostUsd?: number;
+  preflightUsdPerHour?: number;
   sessionId: string;
   provider: string;
   machineId: string;
@@ -881,6 +884,9 @@ export function registerActiveSession(input: RegisterActiveSessionInput, reserva
       : {}),
     ...(input.preflightCostUsd !== undefined && Number.isFinite(input.preflightCostUsd) && input.preflightCostUsd >= 0
       ? { preflightCostUsd: roundTo(input.preflightCostUsd, 6) }
+      : {}),
+    ...(input.preflightUsdPerHour !== undefined && Number.isFinite(input.preflightUsdPerHour) && input.preflightUsdPerHour >= 0
+      ? { preflightUsdPerHour: roundTo(input.preflightUsdPerHour, 6) }
       : {}),
     ...(input.lifetimeMinutes !== undefined && Number.isFinite(input.lifetimeMinutes) && input.lifetimeMinutes > 0
       ? { lifetimeMinutes: input.lifetimeMinutes }
@@ -1064,6 +1070,7 @@ export function consumeActiveSession(
   ledgerPath?: string,
   expectedSession?: string,
   anyAuthority = false,
+  authority?: string,
 ): ActiveSession | undefined {
   const resolved = resolveLedgerPath(ledgerPath);
   if (!resolved) return undefined;
@@ -1072,20 +1079,45 @@ export function consumeActiveSession(
   if (isDatabase(resolved)) {
     try {
       const db = openLedger(resolved);
+      const targetAuthority = authority ?? inventoryAuthority();
       const row = db.get<{ record: string }>(
         `DELETE FROM active_sessions WHERE authority=? AND provider=? AND machine=?
           AND (? IS NULL OR json_extract(record,'$.sessionId')=?) RETURNING record`,
-        inventoryAuthority(), cleanProvider, cleanMachineId, expectedSession ?? null, expectedSession ?? null,
+        targetAuthority, cleanProvider, cleanMachineId, expectedSession ?? null, expectedSession ?? null,
       );
       if (row) return ActiveSessionSchema.parse(JSON.parse(row.record));
       if (anyAuthority) {
-        const fallback = db.get<{ record: string }>(
+        if (expectedSession) {
+          const bySession = db.get<{ record: string }>(
+            `DELETE FROM active_sessions WHERE provider=? AND machine=?
+              AND json_extract(record,'$.sessionId')=? RETURNING record`,
+            cleanProvider, cleanMachineId, expectedSession,
+          );
+          if (bySession) return ActiveSessionSchema.parse(JSON.parse(bySession.record));
+        }
+        const needsReap = db.get<{ record: string }>(
           `DELETE FROM active_sessions WHERE provider=? AND machine=?
             AND json_extract(record,'$.needsReap')=1
             AND (? IS NULL OR json_extract(record,'$.sessionId')=?) RETURNING record`,
           cleanProvider, cleanMachineId, expectedSession ?? null, expectedSession ?? null,
         );
-        return fallback && ActiveSessionSchema.parse(JSON.parse(fallback.record));
+        if (needsReap) return ActiveSessionSchema.parse(JSON.parse(needsReap.record));
+        if (authority === undefined && !expectedSession) {
+          return db.transaction(() => {
+            const matches = db.all<{ authority: string; record: string }>(
+              "SELECT authority, record FROM active_sessions WHERE provider=? AND machine=?",
+              cleanProvider, cleanMachineId,
+            );
+            if (matches.length !== 1) return undefined;
+            const only = matches[0];
+            if (!only) return undefined;
+            const deleted = db.get<{ record: string }>(
+              "DELETE FROM active_sessions WHERE authority=? AND provider=? AND machine=? RETURNING record",
+              only.authority, cleanProvider, cleanMachineId,
+            );
+            return deleted && ActiveSessionSchema.parse(JSON.parse(deleted.record));
+          });
+        }
       }
       return undefined;
     } catch { return undefined; }
@@ -1126,6 +1158,10 @@ export function activeSessionToUsageRecord(active: ActiveSession, nowMs: number 
   const endedMs = Number.isFinite(startedMs) ? Math.max(startedMs, cappedMs) : cappedMs;
   const durationMs = Number.isFinite(startedMs) ? Math.max(0, Math.round(endedMs - startedMs)) : 0;
   const billingMultiplier = normalizeBillingMultiplier(active.billingMultiplier);
+  const fallbackBudget: ProviderBudget | undefined =
+    active.preflightUsdPerHour !== undefined && DEFAULT_PROVIDER_BUDGETS[active.provider]?.usdPerHour === undefined
+      ? { ...DEFAULT_PROVIDER_BUDGETS[active.provider], usdPerHour: active.preflightUsdPerHour }
+      : undefined;
   return {
     version: 1,
     sessionId: active.sessionId,
@@ -1140,7 +1176,7 @@ export function activeSessionToUsageRecord(active: ActiveSession, nowMs: number 
     ...(billingMultiplier !== undefined ? { billingMultiplier } : {}),
     ...(active.preflightMinutes !== undefined ? { estimatedMinutes: active.preflightMinutes } : {}),
     ...(active.preflightCostUsd !== undefined ? { estimatedCostUsd: active.preflightCostUsd } : {}),
-    units: estimateUnits(active.provider, active.purpose, durationMs, undefined, billingMultiplier),
+    units: estimateUnits(active.provider, active.purpose, durationMs, fallbackBudget, billingMultiplier),
   };
 }
 
@@ -1156,6 +1192,7 @@ export interface RecordUsageInput {
   billingMultiplier?: number;
   estimatedMinutes?: number;
   estimatedCostUsd?: number;
+  usdPerHour?: number;
   ledgerPath?: string;
 }
 
@@ -1193,6 +1230,14 @@ export function recordUsageSession(input: RecordUsageInput, reservation?: UsageR
       ? roundTo(input.estimatedCostUsd, 6)
       : undefined;
   const scopedBudget = resolveProviderBudget(provider, usageScope.getStore()).budget;
+  const fallbackUsdPerHour =
+    input.usdPerHour !== undefined && Number.isFinite(input.usdPerHour) && input.usdPerHour >= 0
+      ? roundTo(input.usdPerHour, 6)
+      : undefined;
+  const effectiveBudget: ProviderBudget | undefined =
+    scopedBudget?.usdPerHour !== undefined || fallbackUsdPerHour === undefined
+      ? scopedBudget
+      : { ...DEFAULT_PROVIDER_BUDGETS[provider], ...scopedBudget, usdPerHour: fallbackUsdPerHour };
 
   const record: UsageRecord = {
     version: 1,
@@ -1208,7 +1253,7 @@ export function recordUsageSession(input: RecordUsageInput, reservation?: UsageR
     ...(billingMultiplier !== undefined ? { billingMultiplier } : {}),
     ...(estimatedMinutes !== undefined ? { estimatedMinutes } : {}),
     ...(estimatedCostUsd !== undefined ? { estimatedCostUsd } : {}),
-    units: estimateUnits(provider, purpose, durationMs, scopedBudget, billingMultiplier),
+    units: estimateUnits(provider, purpose, durationMs, effectiveBudget, billingMultiplier),
   };
 
   try {
@@ -1553,10 +1598,10 @@ export function summarizeUsage(options: SummarizeUsageOptions = {}): UsageSummar
       acc.preflightSessions += 1;
       acc.preflightEstimatedMinutesSum += record.estimatedMinutes * ratio;
       acc.preflightActualMinutesSum += billedDurationMs / 60_000;
-      if (record.estimatedCostUsd !== undefined) {
+      if (record.estimatedCostUsd !== undefined && usdValue !== undefined) {
         acc.preflightHasCost = true;
         acc.preflightEstimatedCostUsdSum += record.estimatedCostUsd * ratio;
-        acc.preflightActualCostUsdSum += usdValue ?? 0;
+        acc.preflightActualCostUsdSum += usdValue;
       }
     }
 

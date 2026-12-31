@@ -174,6 +174,7 @@ async function acquireForVerify<D extends MobileDevice>(
       ...(options.args !== undefined ? { args: options.args } : {}),
       ...(resolvedNamed ? { snapshot: `${resolvedNamed.name}@${resolvedNamed.version}` } : {}),
       ...(preflight !== undefined ? { preflight } : {}),
+      ...(options.usage !== undefined ? { usage: options.usage } : {}),
       ...(options.approveCost !== undefined ? { approveCost: options.approveCost } : {}),
       ...(signal !== undefined ? { signal } : {}),
       ...(onMachine !== undefined ? { onMachine } : {}),
@@ -387,6 +388,7 @@ async function acquireForVerify<D extends MobileDevice>(
       [REUSABLE_LABEL]: "1",
     },
     ...(preflight !== undefined ? { preflight } : {}),
+    ...(options.usage !== undefined ? { usage: options.usage } : {}),
     ...(options.approveCost !== undefined ? { approveCost: options.approveCost } : {}),
     ...(signal !== undefined ? { signal } : {}),
     ...(onMachine !== undefined ? { onMachine } : {}),
@@ -446,17 +448,18 @@ export async function verifyDevice<D extends MobileDevice>(
     ...(options.approveCost !== undefined ? { approved: options.approveCost } : {}),
     ...(usage !== undefined ? { config: usage } : {}),
   });
-  const machinePreflight: MachinePreflightEstimate = {
-    provider: preflight.provider,
-    estimatedMinutes: preflight.estimatedMinutes,
-    ...(preflight.estimatedCostUsd !== undefined ? { estimatedCostUsd: preflight.estimatedCostUsd } : {}),
-  };
-
   const outDir = options.out ? resolve(options.out) : mkdtempSync(join(tmpdir(), "agenthaul-phone-verify-"));
   mkdirSync(outDir, { recursive: true });
 
-  const acquired = await acquireForVerify(platform, phoneConfig, ctx, options, machinePreflight);
+  const acquired = await acquireForVerify(
+    platform,
+    phoneConfig,
+    ctx,
+    usage !== undefined && options.usage === undefined ? { ...options, usage } : options,
+    preflight,
+  );
   const { phone, reused, explicit, tracked } = acquired;
+  const effectivePreflight = phone.machine.preflight ?? preflight;
   phoneProgress(`Phone ready (${phone.machine.id}${reused ? ", reused" : ""})`);
 
   let verified = false;
@@ -582,7 +585,7 @@ export async function verifyDevice<D extends MobileDevice>(
       ...(published !== undefined ? { published } : {}),
       ...(prCommentUrl !== undefined ? { prCommentUrl } : {}),
       ...(prArtifactUrl !== undefined ? { prArtifactUrl } : {}),
-      preflight,
+      preflight: effectivePreflight,
       ...(errors.length ? { error: errors.join(" ") } : {}),
     };
   } finally {

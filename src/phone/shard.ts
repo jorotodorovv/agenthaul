@@ -596,6 +596,8 @@ export interface PhoneShardOptions<D extends MobileDevice = Phone> {
   sinks?: Record<string, Sink>;
   /** Usage config used for cost estimation when `config` is a `PhoneConfig`. */
   usage?: UsageConfig;
+  /** Explicit approval when estimated per-leg cost exceeds `usage.confirmAboveUsd` (`--yes` / `--approve-cost`). */
+  approveCost?: boolean;
   /** Optional progress callback. */
   onProgress?: (message: string) => void;
   /** Abort the entire sharded run and tear down all leased phones. */
@@ -777,6 +779,8 @@ export async function shardDeviceFlows<D extends MobileDevice>(
         ...(options.failOn !== undefined ? { failOn: options.failOn } : {}),
         ...(options.skipPrepare !== undefined ? { skipPrepare: options.skipPrepare } : {}),
         ...(options.args !== undefined ? { args: options.args } : {}),
+        ...(usage !== undefined ? { usage } : {}),
+        ...(options.approveCost !== undefined ? { approveCost: options.approveCost } : {}),
         signal: workerCtx.signal,
         onMachine: (machine) => {
           acquiredMachineIds.set(workerCtx.index, machine.id);

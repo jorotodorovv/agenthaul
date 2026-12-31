@@ -13,6 +13,8 @@ import {
   recordUsageSession,
   registerActiveSession,
   reserveUsage,
+  type CostPreflightEstimate,
+  type UsageConfig,
   type UsageReservation,
   type UsageSessionMode,
 } from "./usage.js";
@@ -104,6 +106,11 @@ export interface MachinePreflightEstimate {
   provider?: string;
   estimatedMinutes: number;
   estimatedCostUsd?: number;
+  usdPerHour?: number;
+}
+
+function isCostPreflightEstimate(value: MachinePreflightEstimate | undefined): value is CostPreflightEstimate {
+  return value !== undefined && "purpose" in value && "source" in value && "units" in value;
 }
 
 /** Optional session metadata passed to `Machine` for local usage ledger tracking. */
@@ -115,6 +122,8 @@ export interface MachineSessionOptions {
   startedAt?: Date;
   /** Preflight estimate to record alongside actuals in the usage ledger. */
   preflight?: MachinePreflightEstimate;
+  /** Full effective cost preflight estimate for the acquired provider (including fallback recalculation). */
+  preflightEstimate?: CostPreflightEstimate;
   /** True when obtained via `attach()` rather than `acquire()`. */
   attached?: boolean;
   /** True when `acquire()` woke this persistent machine from a paused/stopped state. */
@@ -134,6 +143,8 @@ export interface AcquireOptions {
   estimatedMinutes?: number;
   /** Optional preflight estimate to persist alongside actuals (re-evaluated if fallback switches providers). */
   preflight?: MachinePreflightEstimate;
+  /** Explicit usage policy carried into fallback cost preflight recalculation. */
+  usage?: UsageConfig;
   /** Explicit cost approval (`--yes` / `--approve-cost`), enforced if fallback switches to a pricier provider. */
   approveCost?: boolean;
   /** Defer publishing `observer.machine(...)` until the caller commits to this candidate. */
@@ -166,6 +177,8 @@ export class Machine {
   readonly woke: boolean;
   /** The resolved `MachineSpec` that produced this machine, when created via `acquire()`. */
   readonly spec: MachineSpec | undefined;
+  /** Effective cost preflight estimate for the acquired provider, when preflight ran before acquisition. */
+  readonly preflight: CostPreflightEstimate | undefined;
   #ended = false;
 
   constructor(
@@ -187,6 +200,7 @@ export class Machine {
     this.#ledgerPath = session.ledgerPath;
     this.woke = session.woke === true;
     this.spec = session.spec;
+    this.preflight = session.preflightEstimate;
   }
 
   /** Timestamp when this machine acquisition started. */
@@ -396,6 +410,7 @@ export class Machine {
       endedAt: this.#now(),
       ...(this.#preflight?.estimatedMinutes !== undefined ? { estimatedMinutes: this.#preflight.estimatedMinutes } : {}),
       ...(this.#preflight?.estimatedCostUsd !== undefined ? { estimatedCostUsd: this.#preflight.estimatedCostUsd } : {}),
+      ...(this.#preflight?.usdPerHour !== undefined ? { usdPerHour: this.#preflight.usdPerHour } : {}),
       ...(this.#ledgerPath !== undefined ? { ledgerPath: this.#ledgerPath } : {}),
     }, this.#reservation);
   }
@@ -412,6 +427,7 @@ export class Machine {
     const mode: UsageSessionMode = this.#attached ? (marker?.mode ?? "ephemeral") : this.#mode;
     const estimatedMinutes = this.#attached ? marker?.preflightMinutes : this.#preflight?.estimatedMinutes;
     const estimatedCostUsd = this.#attached ? marker?.preflightCostUsd : this.#preflight?.estimatedCostUsd;
+    const usdPerHour = this.#attached ? marker?.preflightUsdPerHour : this.#preflight?.usdPerHour;
     recordUsageSession({
       sessionId,
       provider: this.provider.name,
@@ -423,6 +439,7 @@ export class Machine {
       endedAt: this.#now(),
       ...(estimatedMinutes !== undefined ? { estimatedMinutes } : {}),
       ...(estimatedCostUsd !== undefined ? { estimatedCostUsd } : {}),
+      ...(usdPerHour !== undefined ? { usdPerHour } : {}),
       ...(this.#ledgerPath !== undefined ? { ledgerPath: this.#ledgerPath } : {}),
     }, this.#reservation);
   }
@@ -553,6 +570,7 @@ async function acquireSingle(spec: MachineSpec, purpose: string, options: Acquir
     ? options.estimatedMinutes ?? 1
     : Math.min(options.estimatedMinutes ?? lifetimeMinutes, lifetimeMinutes);
   let preflight = options.preflight;
+  let preflightEstimate: CostPreflightEstimate | undefined = isCostPreflightEstimate(preflight) ? preflight : undefined;
   if (preflight?.provider && preflight.provider !== provider.name) {
     // Re-evaluate cost preflight if routing fell back to a different provider.
     const fallbackEstimate = preflightCost({
@@ -560,13 +578,11 @@ async function acquireSingle(spec: MachineSpec, purpose: string, options: Acquir
       purpose,
       fallbackMinutes: preflight.estimatedMinutes,
       ...(options.approveCost !== undefined ? { approved: options.approveCost } : {}),
+      ...(options.usage !== undefined ? { config: options.usage } : {}),
       ...(options.ledgerPath !== undefined ? { ledgerPath: options.ledgerPath } : {}),
     });
-    preflight = {
-      provider: fallbackEstimate.provider,
-      estimatedMinutes: fallbackEstimate.estimatedMinutes,
-      ...(fallbackEstimate.estimatedCostUsd !== undefined ? { estimatedCostUsd: fallbackEstimate.estimatedCostUsd } : {}),
-    };
+    preflightEstimate = fallbackEstimate;
+    preflight = fallbackEstimate;
   }
   const reservation = reserveUsage({
     provider: provider.name, purpose, estimatedMinutes,
@@ -577,6 +593,7 @@ async function acquireSingle(spec: MachineSpec, purpose: string, options: Acquir
       lifetimeMinutes,
       estimatedMinutes,
       ...(preflight !== undefined ? { preflight } : {}),
+      ...(preflightEstimate !== undefined ? { preflightEstimate } : {}),
     });
   } catch (error) {
     reservation.release();
@@ -589,10 +606,11 @@ async function acquireReserved(
   purpose: string,
   options: AcquireOptions,
   reservation: UsageReservation,
-  { lifetimeMinutes, estimatedMinutes, preflight }: {
+  { lifetimeMinutes, estimatedMinutes, preflight, preflightEstimate }: {
     lifetimeMinutes: number;
     estimatedMinutes: number;
     preflight?: MachinePreflightEstimate;
+    preflightEstimate?: CostPreflightEstimate;
   },
 ): Promise<Machine> {
   const { provider } = spec;
@@ -656,6 +674,7 @@ async function acquireReserved(
         startedAt: startedAt.toISOString(), lifetimeMinutes, estimatedMinutes, ledgerPath,
         ...(preflight?.estimatedMinutes !== undefined ? { preflightMinutes: preflight.estimatedMinutes } : {}),
         ...(preflight?.estimatedCostUsd !== undefined ? { preflightCostUsd: preflight.estimatedCostUsd } : {}),
+        ...(preflight?.usdPerHour !== undefined ? { preflightUsdPerHour: preflight.usdPerHour } : {}),
         ...(labels[EXPIRES_AT_LABEL] ? { expiresAt: labels[EXPIRES_AT_LABEL] } : {}),
       }, reservation);
     } catch (error) {
@@ -674,6 +693,7 @@ async function acquireReserved(
       ledgerPath,
       reservation,
       ...(preflight !== undefined ? { preflight } : {}),
+      ...(preflightEstimate !== undefined ? { preflightEstimate } : {}),
       ...(options.deferObserve !== undefined ? { deferObserve: options.deferObserve } : {}),
       ...(options.now !== undefined ? { now: options.now } : {}),
     });
@@ -702,6 +722,7 @@ async function acquireReserved(
     ledgerPath,
     reservation,
     ...(preflight !== undefined ? { preflight } : {}),
+    ...(preflightEstimate !== undefined ? { preflightEstimate } : {}),
     ...(options.deferObserve !== undefined ? { deferObserve: options.deferObserve } : {}),
     ...(options.now !== undefined ? { now: options.now } : {}),
   });

@@ -57,7 +57,7 @@ Usage: agenthaul [--config <file>] <command> [args]
                                    boot a cloud phone (running phone.prepare unless --no-prepare); prints its id
   phone verify [flow] [--snapshot <name[@version]>] [--pr <n>] [--sink <name>] [--title <text>] [--prefix <path>] [--fail-on <text>]... [--out <dir>] [--no-prepare] [--keep-on-failure] [--reuse-phone] [--phone <id>] [--reuse-scope <scope>] [--keep-phone] [--yes|--approve-cost] [--arg key=value]...
                                    atomic flow: boot (or opt-in reuse), prepare, Maestro, logcat, publish, and cleanup
-  phone shard [flow|dir] [--flows <a,b,...>] [--concurrency <n>] [--snapshot <name[@version]>] [--leg-timeout <sec>] [--pr <n>] [--sink <name>] [--title <text>] [--prefix <path>] [--fail-on <text>]... [--out <dir>] [--no-prepare] [--arg key=value]... [--json]
+  phone shard [flow|dir] [--flows <a,b,...>] [--concurrency <n>] [--snapshot <name[@version]>] [--leg-timeout <sec>] [--pr <n>] [--sink <name>] [--title <text>] [--prefix <path>] [--fail-on <text>]... [--out <dir>] [--no-prepare] [--yes|--approve-cost] [--arg key=value]... [--json]
                                    shard Maestro flows across parallel cloud phones (one flow per phone) with a merged report
   phone pool [list] [--scope <scope>] [--json]
   phone pool clear [--scope <scope>] [--all] [--json]
@@ -160,7 +160,7 @@ const commandFlags: Record<string, FlagSpec> = {
     values: [...phoneFlow, "phone", "reuse-scope"],
     booleans: ["no-prepare", "keep-on-failure", "reuse-phone", "keep-phone", "yes", "approve-cost"],
   },
-  "phone shard": { values: [...phoneFlow, "flows", "concurrency", "leg-timeout"], booleans: ["no-prepare", "json"] },
+  "phone shard": { values: [...phoneFlow, "flows", "concurrency", "leg-timeout"], booleans: ["no-prepare", "json", "yes", "approve-cost"] },
   "phone pool list": { values: ["scope"], booleans: ["json"] },
   "phone pool clear": { values: ["scope"], booleans: ["all", "json"] },
   "phone snapshot create": { values: ["app", "description", "retention"], booleans: ["no-validate", "json"] },
@@ -405,6 +405,7 @@ async function phone(config: AgenthaulConfig, ctx: Ctx, args: Parsed): Promise<n
     const failOn = args.flags.get("fail-on");
     const out = one(args, "out");
     const skipPrepare = one(args, "no-prepare") === "true";
+    const approveCost = one(args, "yes") === "true" || one(args, "approve-cost") === "true";
     const prepArgs = parseKeyValueArgs(args.flags.get("arg"));
     const asJson = one(args, "json") === "true";
     const r = await withCliSignal((signal) =>
@@ -421,6 +422,7 @@ async function phone(config: AgenthaulConfig, ctx: Ctx, args: Parsed): Promise<n
         ...(failOn !== undefined ? { failOn } : {}),
         ...(out !== undefined ? { out } : {}),
         ...(skipPrepare ? { skipPrepare: true } : {}),
+        ...(approveCost ? { approveCost: true } : {}),
         ...(prepArgs !== undefined ? { args: prepArgs } : {}),
         signal,
       }),

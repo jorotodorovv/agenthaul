@@ -1,28 +1,32 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { main, parseArgs } from "../src/cli.js";
 import { makeCtx, validateConfig, type CheckConfig } from "../src/config.js";
 import { Database } from "../src/core/database.js";
-import { acquire, attach } from "../src/core/machine.js";
+import { acquire, attach, CREATE_ID_LABEL } from "../src/core/machine.js";
 import { ProviderError, type Provider } from "../src/core/provider.js";
+import { reapSpecs } from "../src/core/reaper.js";
 import {
   CostApprovalRequiredError,
   DEFAULT_ESTIMATED_MINUTES,
   estimateCost,
   formatUsageReport,
+  listActiveSessions,
   openLedger,
   preflightCost,
   readUsageLedger,
   recordUsageSession,
+  registerActiveSession,
   summarizeUsage,
   withUsagePolicy,
   type UsageConfig,
 } from "../src/core/usage.js";
-import { phoneVerify } from "../src/phone/index.js";
+import { createMcpServer } from "../src/mcp/server.js";
+import { phoneShard, phoneVerify } from "../src/phone/index.js";
 import { runCheck } from "../src/presets/check.js";
 import { runRemote } from "../src/presets/run.js";
-import { fakePhoneProvider, gitRepo, localProvider, tempDir } from "./helpers.js";
+import { connectMcp, fakePhoneProvider, gitRepo, localProvider, tempDir } from "./helpers.js";
 
 function captureCli(argv: string[], cwd?: string): Promise<{ code: number; stdout: string; stderr: string }> {
   const origOut = process.stdout.write.bind(process.stdout);
@@ -642,5 +646,325 @@ describe("SQLite schema migration and estimate-vs-actual persistence", () => {
     expect(textRes.code).toBe(0);
     expect(textRes.stdout).toContain("Preflight estimate vs actual (1 session):");
     expect(textRes.stdout).toContain("est 6.0m / act 4.0m (-2.0m)");
+  });
+
+  test("direct API runCheck and runRemote preserve explicit options.usage on fallback and return selected provider preflight", async () => {
+    const root = gitRepo({ "a.txt": "1\n" });
+    const ledgerPath = join(tempDir(), "direct-fallback.db");
+    const primary: Provider = {
+      ...localProvider(tempDir()),
+      name: "free-primary",
+      async create() {
+        throw new ProviderError("No capacity", "unavailable", "free-primary");
+      },
+    };
+    const fallback = countingProvider(tempDir(), "modal");
+    const explicitUsage: UsageConfig = {
+      ledgerPath,
+      confirmAboveUsd: 0.05,
+      defaultEstimatedMinutes: { check: 10, run: 10 },
+      budgets: { modal: { usdPerHour: 0.6 } }, // fallback $0.10 > $0.05
+    };
+
+    // Without withUsagePolicy, direct options.usage must still block fallback before creating VM.
+    await expect(
+      runRemote([{ provider: primary }, { provider: fallback.provider }], makeCtx(root), {
+        command: "echo hi",
+        usage: explicitUsage,
+        onLine: () => {},
+      }),
+    ).rejects.toThrow(CostApprovalRequiredError);
+    expect(fallback.counts.create).toBe(0);
+
+    await expect(
+      runCheck(
+        { machine: [{ provider: primary }, { provider: fallback.provider }], steps: { ok: "echo ok" } },
+        makeCtx(root),
+        [],
+        { logsDir: tempDir(), usage: explicitUsage },
+      ),
+    ).rejects.toThrow(CostApprovalRequiredError);
+    expect(fallback.counts.create).toBe(0);
+
+    // Approved fallback check returns the selected fallback provider's estimate on success.
+    const passRes = await runCheck(
+      { machine: [{ provider: primary }, { provider: fallback.provider }], steps: { ok: "echo ok" } },
+      makeCtx(root),
+      [],
+      { logsDir: tempDir(), usage: explicitUsage, approveCost: true },
+    );
+    expect(passRes.ok).toBe(true);
+    expect(passRes.preflight).toMatchObject({
+      provider: "modal",
+      purpose: "check",
+      estimatedMinutes: 10,
+      estimatedCostUsd: 0.1,
+      requiresApproval: true,
+      approved: true,
+    });
+
+    // Approved fallback check also returns the selected fallback provider's estimate on setup failure.
+    const setupFailRes = await runCheck(
+      {
+        machine: [{ provider: primary }, { provider: fallback.provider }],
+        setup: "exit 1",
+        steps: { ok: "echo ok" },
+      },
+      makeCtx(root),
+      [],
+      {
+        logsDir: tempDir(),
+        usage: { ...explicitUsage, ledgerPath: join(tempDir(), "direct-fallback-setup-fail.db") },
+        approveCost: true,
+      },
+    );
+    expect(setupFailRes.ok).toBe(false);
+    expect(setupFailRes.preflight).toMatchObject({
+      provider: "modal",
+      purpose: "check",
+      estimatedCostUsd: 0.1,
+      requiresApproval: true,
+      approved: true,
+    });
+  });
+
+  test("daemon reap preserves preflight estimates across project authority while preserving project isolation", async () => {
+    const ledgerPath = join(tempDir(), "daemon-reap.db");
+    const origAuthority = process.env.AGENTHAUL_INVENTORY_ROOT;
+    const now = new Date("2026-12-10T13:00:00.000Z");
+    try {
+      // Project A and Project B both register colliding (custom-cloud, vm-1) markers under their own authorities.
+      process.env.AGENTHAUL_INVENTORY_ROOT = "/project-a";
+      registerActiveSession({
+        sessionId: "sess-a",
+        provider: "custom-cloud",
+        machineId: "vm-1",
+        purpose: "phone",
+        mode: "ephemeral",
+        startedAt: "2026-12-10T12:00:00.000Z",
+        expiresAt: "2026-12-10T12:30:00.000Z",
+        preflightMinutes: 8,
+        preflightCostUsd: 0.08,
+        preflightUsdPerHour: 0.6,
+        ledgerPath,
+      });
+
+      process.env.AGENTHAUL_INVENTORY_ROOT = "/project-b";
+      registerActiveSession({
+        sessionId: "sess-b",
+        provider: "custom-cloud",
+        machineId: "vm-1",
+        purpose: "phone",
+        mode: "ephemeral",
+        startedAt: "2026-12-10T12:50:00.000Z",
+        expiresAt: "2026-12-10T13:50:00.000Z",
+        preflightMinutes: 12,
+        preflightCostUsd: 0.12,
+        preflightUsdPerHour: 0.6,
+        ledgerPath,
+      });
+
+      // Daemon runs with AGENTHAUL_INVENTORY_ROOT unset and maps project A's provider to /project-a.
+      delete process.env.AGENTHAUL_INVENTORY_ROOT;
+      const baseA = localProvider(tempDir());
+      const providerA: Provider = {
+        ...baseA,
+        name: "custom-cloud",
+        async list() {
+          return [
+            {
+              id: "vm-1",
+              state: "running",
+              createdAt: "2026-12-10T12:00:00.000Z",
+              expiresAt: "2026-12-10T12:30:00.000Z",
+              labels: { agenthaul: "phone", [CREATE_ID_LABEL]: "sess-a" },
+            },
+          ];
+        },
+        async destroy() {},
+      };
+
+      const res = await reapSpecs([{ provider: providerA, from: "snap" }], {
+        now,
+        ledgerPath,
+        providerAuthorities: new Map([[providerA, "/project-a"]]),
+      });
+      expect(res.deleted).toHaveLength(1);
+      // Project B's colliding active marker must stay untouched.
+      expect(listActiveSessions(ledgerPath)).toMatchObject([{ sessionId: "sess-b" }]);
+      // Reaped record retains Project A's sessionId, preflight estimates, and rate.
+      const { records } = readUsageLedger(ledgerPath);
+      expect(records).toHaveLength(1);
+      expect(records[0]).toMatchObject({
+        sessionId: "sess-a",
+        provider: "custom-cloud",
+        outcome: "reaped",
+        estimatedMinutes: 8,
+        estimatedCostUsd: 0.08,
+        units: { estimatedUsd: 0.6 }, // 60m @ $0.60/h
+      });
+    } finally {
+      if (origAuthority === undefined) delete process.env.AGENTHAUL_INVENTORY_ROOT;
+      else process.env.AGENTHAUL_INVENTORY_ROOT = origAuthority;
+    }
+  });
+
+  test("SQLite historical preflight collapses sessions before excluding reaped outcomes", () => {
+    const ledgerPath = join(tempDir(), "collapsed-history.db");
+    const closedRow = {
+      version: 1 as const,
+      sessionId: "s-reaped-after-closed",
+      provider: "modal",
+      machineId: "vm-1",
+      purpose: "check",
+      mode: "ephemeral" as const,
+      outcome: "closed" as const,
+      startedAt: "2026-12-10T10:00:00.000Z",
+      endedAt: "2026-12-10T10:01:00.000Z",
+      durationMs: 60_000,
+      units: { machineMinutes: 1, phoneHours: 0 },
+    };
+    const reapedRow = {
+      ...closedRow,
+      outcome: "reaped" as const,
+      endedAt: "2026-12-10T11:00:00.000Z",
+      durationMs: 60 * 60_000,
+      units: { machineMinutes: 60, phoneHours: 0 },
+    };
+    const db = openLedger(ledgerPath);
+    db.run("INSERT INTO usage(record) VALUES(?)", JSON.stringify(closedRow));
+    db.run("INSERT INTO usage(record) VALUES(?)", JSON.stringify(reapedRow));
+
+    const fromSqlite = estimateCost({ provider: "modal", purpose: "check", ledgerPath });
+    const fromRecords = estimateCost({ provider: "modal", purpose: "check", records: [closedRow, reapedRow] });
+    expect(fromSqlite.source).toBe("default");
+    expect(fromSqlite.sampleCount).toBe(0);
+    expect(fromSqlite.estimatedMinutes).toBe(fromRecords.estimatedMinutes);
+    expect(fromRecords.source).toBe("default");
+  });
+
+  test("estimateCost uses one USD rule across estimatedCostUsd, units.estimatedUsd, and recorded actuals", () => {
+    const est = estimateCost({
+      provider: "custom-mult",
+      purpose: "ios",
+      billingMultiplier: 10,
+      config: {
+        defaultEstimatedMinutes: { ios: 10 },
+        budgets: { "custom-mult": { usdPerHour: 6 } },
+      },
+      records: [],
+    });
+    expect(est.units.machineMinutes).toBe(100);
+    expect(est.units.estimatedUsd).toBe(1);
+    expect(est.estimatedCostUsd).toBe(est.units.estimatedUsd);
+  });
+
+  test("summarizeUsage omits unavailable actual cost instead of reporting zero and keeps cost totals paired", () => {
+    // Legacy/rateless custom record: estimatedCostUsd is present, but units.estimatedUsd is absent and no config rate exists.
+    const rateless = {
+      version: 1 as const,
+      sessionId: "rateless-1",
+      provider: "custom-unpriced",
+      machineId: "vm-1",
+      purpose: "phone",
+      mode: "ephemeral" as const,
+      outcome: "destroyed" as const,
+      startedAt: "2026-12-10T10:00:00.000Z",
+      endedAt: "2026-12-10T10:10:00.000Z",
+      durationMs: 10 * 60_000,
+      estimatedMinutes: 8,
+      estimatedCostUsd: 0.08,
+      units: { machineMinutes: 10, phoneHours: 10 / 60 },
+    };
+
+    const withoutRate = summarizeUsage({ records: [rateless], month: "2026-12" });
+    expect(withoutRate.preflight).toEqual({
+      sessions: 1,
+      estimatedMinutes: 8,
+      actualMinutes: 10,
+      deltaMinutes: 2,
+    });
+    expect(withoutRate.preflight?.actualCostUsd).toBeUndefined();
+    expect(withoutRate.preflight?.estimatedCostUsd).toBeUndefined();
+    expect(withoutRate.preflight?.deltaCostUsd).toBeUndefined();
+
+    // When config supplies the rate, actual and delta are computed cleanly.
+    const withRate = summarizeUsage({
+      records: [rateless],
+      month: "2026-12",
+      config: { budgets: { "custom-unpriced": { usdPerHour: 0.6 } } },
+    });
+    expect(withRate.preflight).toMatchObject({
+      estimatedCostUsd: 0.08,
+      actualCostUsd: 0.1,
+      deltaCostUsd: 0.02,
+    });
+  });
+
+  test("phoneShard API, CLI, and MCP support cost approval via approveCost / --yes / --approve-cost", async () => {
+    expect(parseArgs(["phone", "shard", "--yes"]).flags.get("yes")).toEqual(["true"]);
+    expect(parseArgs(["phone", "shard", "--approve-cost"]).flags.get("approve-cost")).toEqual(["true"]);
+
+    const root = gitRepo({ "app.json": "{}" });
+    mkdirSync(join(root, ".maestro"), { recursive: true });
+    writeFileSync(join(root, ".maestro", "login.yaml"), "appId: com.example\n---\n- launchApp\n");
+    const ledgerPath = join(tempDir(), "shard-approval.db");
+    const fake = fakePhoneProvider();
+    const pricedProvider: Provider = { ...fake.provider, name: "priced-shard-phone" };
+    const policy: UsageConfig = {
+      ledgerPath,
+      confirmAboveUsd: 0.05,
+      defaultEstimatedMinutes: { phone: 10 },
+      budgets: { "priced-shard-phone": { usdPerHour: 0.6 } }, // $0.10 > $0.05
+    };
+    const shardConfig = {
+      phone: { machine: { provider: pricedProvider, from: "snap-1", lifetimeMinutes: 30 } },
+      usage: policy,
+    };
+
+    // Unapproved shard leg fails preflight without creating a VM.
+    const blocked = await phoneShard(shardConfig, makeCtx(root), {
+      flows: [".maestro/login.yaml"],
+      concurrency: 1,
+    });
+    expect(blocked.ok).toBe(false);
+    expect(blocked.legs[0]?.error).toContain("Cost preflight blocked");
+    expect(fake.created).toEqual([]);
+
+    // Approved shard leg succeeds via API.
+    const approved = await phoneShard(shardConfig, makeCtx(root), {
+      flows: [".maestro/login.yaml"],
+      concurrency: 1,
+      approveCost: true,
+    });
+    expect(approved.ok).toBe(true);
+    expect(fake.created).toEqual(["phone-vm-1"]);
+
+    // MCP agenthaul_phone_shard accepts approveCost and forwards it.
+    const server = createMcpServer(shardConfig, makeCtx(root), { handleSignals: false, maxPhones: 1 });
+    const client = await connectMcp(server);
+    try {
+      const mcpBlocked = await client.callTool({
+        name: "agenthaul_phone_shard",
+        arguments: { flows: [".maestro/login.yaml"], concurrency: 1 },
+      });
+      const blockedPayload = JSON.parse((mcpBlocked.content as Array<{ text: string }>)[0]!.text) as {
+        ok?: boolean;
+        legs?: Array<{ error?: string }>;
+      };
+      expect(blockedPayload.ok).toBe(false);
+      expect(blockedPayload.legs?.[0]?.error).toContain("Cost preflight blocked");
+
+      const mcpApproved = await client.callTool({
+        name: "agenthaul_phone_shard",
+        arguments: { flows: [".maestro/login.yaml"], concurrency: 1, approveCost: true },
+      });
+      expect(mcpApproved.isError).not.toBe(true);
+      const approvedPayload = JSON.parse((mcpApproved.content as Array<{ text: string }>)[0]!.text) as { ok?: boolean };
+      expect(approvedPayload.ok).toBe(true);
+    } finally {
+      await client.close();
+      await server.close();
+    }
   });
 });

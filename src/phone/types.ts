@@ -1,4 +1,4 @@
-import type { Machine, MachinePreflightEstimate } from "./host.js";
+import type { Machine, MachinePreflightEstimate, UsageConfig } from "./host.js";
 import { z } from "zod";
 
 export const PhoneActStepSchema = z.discriminatedUnion("action", [
@@ -87,6 +87,8 @@ export interface PhoneUpOptions {
   snapshot?: string;
   /** Optional preflight cost estimate to persist alongside actuals in the usage ledger. */
   preflight?: MachinePreflightEstimate;
+  /** Optional usage policy carried into fallback cost preflight recalculation. */
+  usage?: UsageConfig;
   /** Explicit cost approval (`--yes` / `--approve-cost`). */
   approveCost?: boolean;
 }

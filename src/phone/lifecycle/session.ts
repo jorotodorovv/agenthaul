@@ -73,6 +73,7 @@ export async function startDevice<D extends MobileDevice>(
   };
   const acquireOpts = {
     ...(options.preflight !== undefined ? { preflight: options.preflight } : {}),
+    ...(options.usage !== undefined ? { usage: options.usage } : {}),
     ...(options.approveCost !== undefined ? { approveCost: options.approveCost } : {}),
   };
   let machine: Machine;

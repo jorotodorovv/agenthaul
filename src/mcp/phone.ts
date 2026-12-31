@@ -597,6 +597,7 @@ export class PhoneTools {
       failOn: z.array(text).exactOptional(),
       out: text.exactOptional(),
       includeImages: z.boolean().optional(),
+      approveCost: z.boolean().exactOptional().describe("Explicit approval when estimated per-leg cost exceeds usage.confirmAboveUsd."),
       ...prepareFields,
       ...asyncFields,
     });

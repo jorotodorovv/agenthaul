@@ -6,7 +6,7 @@ import { resolveCacheEnv, type TurboCacheConfig } from "../core/cache.js";
 import { acquire, destroyEphemeral, isPersistent, type Machine } from "../core/machine.js";
 import { normalizeMachineSpecs, type MachineSpecInput } from "../core/routing.js";
 import { takeLease } from "../core/lease.js";
-import { DEFAULT_ESTIMATED_MINUTES, preflightCost, type UsageConfig } from "../core/usage.js";
+import { DEFAULT_ESTIMATED_MINUTES, preflightCost, withEffectiveUsagePolicy, type UsageConfig } from "../core/usage.js";
 import { uploadTree } from "../core/workspace.js";
 import { runLocal } from "../core/proc.js";
 import { exportsFor, quote } from "../core/shell.js";
@@ -40,6 +40,7 @@ export interface RunOptions {
 
 /** `agenthaul run -- <cmd>`: upload the tree, run any command remotely, stream it, pull artifacts back. */
 export async function runRemote(spec: MachineSpecInput, ctx: Ctx, options: RunOptions): Promise<number> {
+  return withEffectiveUsagePolicy(options.usage, async () => {
   const { signal, onMachine, onProgress } = options;
   throwIfAborted(signal);
   const started = Date.now();
@@ -62,11 +63,8 @@ export async function runRemote(spec: MachineSpecInput, ctx: Ctx, options: RunOp
     acquire(machineSpecs, "run", {
       queueName: MACHINE_QUEUE,
       estimatedMinutes: timeoutMinutes,
-      preflight: {
-        provider: preflight.provider,
-        estimatedMinutes: preflight.estimatedMinutes,
-        ...(preflight.estimatedCostUsd !== undefined ? { estimatedCostUsd: preflight.estimatedCostUsd } : {}),
-      },
+      preflight,
+      ...(options.usage !== undefined ? { usage: options.usage } : {}),
       ...(options.approveCost !== undefined ? { approveCost: options.approveCost } : {}),
       ...(signal !== undefined ? { signal } : {}),
     }),
@@ -158,4 +156,5 @@ export async function runRemote(spec: MachineSpecInput, ctx: Ctx, options: RunOp
   }
   if (destroyError) throw destroyError;
   return exitCode;
+  });
 }

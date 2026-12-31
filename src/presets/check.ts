@@ -11,6 +11,7 @@ import { MACHINE_QUEUE, takeLease, type Lease } from "../core/lease.js";
 import {
   DEFAULT_ESTIMATED_MINUTES,
   preflightCost,
+  withEffectiveUsagePolicy,
   type CostPreflightEstimate,
   type UsageConfig,
 } from "../core/usage.js";
@@ -89,6 +90,7 @@ export async function runCheck(
     onMachine?: (machine: Machine) => void;
   } = {},
 ): Promise<CheckResult> {
+  return withEffectiveUsagePolicy(options.usage, async () => {
   const { signal, onMachine, onProgress } = options;
   throwIfAborted(signal);
   const writeOut = options.onOutput ?? ((text: string) => process.stdout.write(text));
@@ -122,7 +124,8 @@ export async function runCheck(
   let remoteWorkUnclean = false;
   let destroyError: Error | undefined;
   const results: CheckResult["steps"] = [];
-  let result: CheckResult = { ok: false, steps: results, logs, preflight };
+  let effectivePreflight: CostPreflightEstimate = preflight;
+  let result: CheckResult = { ok: false, steps: results, logs, preflight: effectivePreflight };
   const runSettled = async <T>(promise: Promise<T>, activeSignal: AbortSignal | undefined): Promise<T> => {
     try {
       return await raceAbort(promise, activeSignal);
@@ -143,17 +146,16 @@ export async function runCheck(
       acquire(machineSpecs, "check", {
         queueName: MACHINE_QUEUE,
         estimatedMinutes: timeoutMinutes,
-        preflight: {
-          provider: preflight.provider,
-          estimatedMinutes: preflight.estimatedMinutes,
-          ...(preflight.estimatedCostUsd !== undefined ? { estimatedCostUsd: preflight.estimatedCostUsd } : {}),
-        },
+        preflight,
+        ...(options.usage !== undefined ? { usage: options.usage } : {}),
         ...(options.approveCost !== undefined ? { approveCost: options.approveCost } : {}),
         ...(signal !== undefined ? { signal } : {}),
       }),
       signal,
       (m) => (m.owned ? destroyEphemeral(m, "check abort") : m.close()),
     );
+    effectivePreflight = machine.preflight ?? preflight;
+    result = { ok: false, steps: results, logs, preflight: effectivePreflight };
     onMachine?.(machine);
     const selectedSpec = machine.spec ?? normalizeMachineSpecs(config.machine)[0];
     if (selectedSpec && isPersistent(selectedSpec) && selectedSpec.queue !== false) {
@@ -237,7 +239,7 @@ export async function runCheck(
         if (!outcome.ok) {
           await activeMachine.sh(`rm -f ${quote(setupMarker)}`).catch(() => undefined);
           setupFailed = true;
-          result = { ok: false, steps: results, logs, preflight };
+          result = { ok: false, steps: results, logs, preflight: effectivePreflight };
         } else {
           await activeMachine.write(setupMarker, hash);
         }
@@ -259,7 +261,7 @@ export async function runCheck(
           if (script !== undefined) reportStep(await executeStep(step, script));
         }
       }
-      result = { ok: results.every((s) => s.ok), steps: results, logs, preflight };
+      result = { ok: results.every((s) => s.ok), steps: results, logs, preflight: effectivePreflight };
     }
   } finally {
     if (remoteWorkUnclean) lease?.abandon();
@@ -278,4 +280,5 @@ export async function runCheck(
   }
   if (destroyError) throw destroyError;
   return result;
+  });
 }
