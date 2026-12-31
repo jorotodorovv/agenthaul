@@ -31,7 +31,7 @@ function describeActStep(step: PhoneActStep): string {
       return `install ${basename(step.path)}`;
     case "open": {
       if (!step.url) return step.app ? `open ${step.app}` : "open";
-      if (!step.url.includes("://")) return `open ${step.url}`;
+      if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(step.url)) return `open ${step.url}`;
       try {
         const parsed = new URL(step.url);
         if (parsed.host) {

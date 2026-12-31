@@ -10,7 +10,7 @@ Agenthaul exposes composable CLI commands and MCP tools backed by `agenthaul.con
 ## Primitives
 
 ### Setup (`init`)
-- `agenthaul init --non-interactive --provider <instabox|freestyle|github-actions|codespaces|modal|ssh|codemagic> [--preset <checks|t3os|phone|ios|gpu>] [--mode keep|extend|overwrite] [--no-run] [--json]`
+- `agenthaul init --non-interactive --provider <instabox|freestyle|github-actions|codespaces|modal|ssh|codemagic> [--host <user@host>] [--preset <checks|t3os|phone|ios|gpu>] [--mode keep|extend|overwrite] [--no-run] [--json]` (`--provider ssh` requires `--host <user@host>` or `AGENTHAUL_INIT_SSH_HOST`)
 - Pass provider keys only via environment variables or `.env.local` (never on CLI argv; never echo values). Use `--write-env` to save them to `.env.local` (`0600`) with `.gitignore` protection.
 
 ### Remote execution (`check`, `run`, `env`, `cache`)
@@ -30,7 +30,7 @@ Agenthaul exposes composable CLI commands and MCP tools backed by `agenthaul.con
   - `phone ui <id>`, `phone tap <id> <label> [n]`, `phone type <id> <text>`, `phone type-env <id> <VAR>` (allowlisted via `phone.typeEnvAllowlist`; never print or screenshot revealed secrets), `phone shot <id> <file.png>`.
   - `phone adb <id> <args...>` (`adb` step returns stdout in `outputs`): run arbitrary `adb` or on-device test commands (e.g. `adb shell am instrument ...`).
   - `phone logcat <id> [--filter <spec>] [--fail-on <text>]...`: read/check Android logs (`--filter ""` for all logs, or `phone.logcatFilter`; defaults to `ReactNativeJS:V`).
-  - Stack conveniences: `phone expo-go <id>` (install matching Expo Go), `phone maestro <id> [flow|dir] [out]` (`agenthaul_phone_maestro`), `phone verify` (`agenthaul_phone_verify`, single-call boot/reuse -> prepare -> act/Maestro -> logcat -> publish -> cleanup), `phone shard` (`agenthaul_phone_shard`, parallel sharding across phones).
+  - Stack conveniences: `phone expo-go <id>` (install matching Expo Go; requires a configured `phone.expoGo.sdk`, otherwise no-op), `phone maestro <id> [flow|dir] [out]` (`agenthaul_phone_maestro`), `phone verify` (`agenthaul_phone_verify`, single-call boot/reuse -> prepare -> act/Maestro -> logcat -> publish -> cleanup), `phone shard` (`agenthaul_phone_shard`, parallel sharding across phones).
 
 ### iOS Simulator
 - `agenthaul ios run [--device <name>] [--url <url>] [--command <cmd>] [--flow <path>] [--out <dir>]` / `agenthaul_ios_run`: boots a simulator on a CI runner, installs configured `.app` (`buildCommand`/`appPath`/`appUrl`) or `expoGo`, optionally opens a URL, runs an arbitrary simulator command (`AGENTHAUL_IOS_UDID` set) and/or Maestro flows, and downloads artifacts.
@@ -61,5 +61,5 @@ agenthaul phone verify .maestro/smoke.yaml --fail-on "Font loading failed" --out
 Optional flags: `--keep-on-failure` (leave VM up to inspect), `--reuse-phone` / `--phone <id>` (opt-in pooled reuse with state reset; disposable VMs are default).
 
 Custom PR report (layout example in [references/pr-comment.md](references/pr-comment.md) / MCP resource `agenthaul://skill/references/pr-comment.md`):
-1. Upload selected files without posting (`agenthaul publish a.png b.png`, or add `--pr 123 --upload-only` for PR-scoped sinks such as `githubPrArtifactSink`).
-2. Compose Markdown with the returned URLs and post once (`agenthaul publish --pr 123 --markdown-file report.md`, or `agenthaul_publish({ pr: 123, markdown })`).
+1. Ensure a shareable sink is configured (or pass `--sink <name>`; without a configured sink, `localSink` writes local filesystem paths that PR readers cannot open), then upload selected files without posting (`agenthaul publish a.png b.png`, or add `--pr 123 --upload-only` for PR-scoped sinks such as `githubPrArtifactSink`).
+2. Verify the returned entries are shareable URLs, then compose Markdown with those URLs and post once (`agenthaul publish --pr 123 --markdown-file report.md`, or `agenthaul_publish({ pr: 123, markdown })`).
