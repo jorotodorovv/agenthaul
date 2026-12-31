@@ -245,7 +245,18 @@ function defaultBaseRef(root: string): string {
   return "HEAD";
 }
 
-const CAPTURE_ABORT_KILL_GRACE_MS = 1_000;
+const CAPTURE_ABORT_KILL_GRACE_MS = 250;
+const CAPTURE_ABORT_POLL_MS = 20;
+const CAPTURE_ABORT_SIGKILL_WAIT_MS = 500;
+
+function isProcessGroupAlive(pgid: number): boolean {
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
 
 function defaultCommandRunner(input: EvidenceCommandInput): Promise<void> {
   return new Promise((resolvePromise, rejectPromise) => {
@@ -265,7 +276,12 @@ function defaultCommandRunner(input: EvidenceCommandInput): Promise<void> {
     child.stdout?.on("data", (chunk: Buffer) => stdoutChunks.push(chunk));
     child.stderr?.on("data", (chunk: Buffer) => stderrChunks.push(chunk));
 
+    let abortStartedAt: number | undefined;
     let killTimer: ReturnType<typeof setTimeout> | undefined;
+    let groupPollTimer: ReturnType<typeof setInterval> | undefined;
+    let sigkilled = false;
+    let settled = false;
+
     const signalProcessTree = (sig: NodeJS.Signals) => {
       if (useProcessGroup && child.pid !== undefined) {
         try {
@@ -282,18 +298,13 @@ function defaultCommandRunner(input: EvidenceCommandInput): Promise<void> {
       }
     };
 
-    const onAbort = () => {
-      signalProcessTree("SIGTERM");
-      if (killTimer === undefined) {
-        killTimer = setTimeout(() => {
-          signalProcessTree("SIGKILL");
-          child.stdout?.destroy();
-          child.stderr?.destroy();
-        }, CAPTURE_ABORT_KILL_GRACE_MS);
-        killTimer.unref?.();
-      }
+    const escalateSigkill = () => {
+      if (sigkilled) return;
+      sigkilled = true;
+      signalProcessTree("SIGKILL");
+      child.stdout?.destroy();
+      child.stderr?.destroy();
     };
-    input.signal?.addEventListener("abort", onAbort, { once: true });
 
     const cleanup = () => {
       input.signal?.removeEventListener("abort", onAbort);
@@ -301,19 +312,70 @@ function defaultCommandRunner(input: EvidenceCommandInput): Promise<void> {
         clearTimeout(killTimer);
         killTimer = undefined;
       }
+      if (groupPollTimer !== undefined) {
+        clearInterval(groupPollTimer);
+        groupPollTimer = undefined;
+      }
+    };
+
+    const onAbort = () => {
+      if (abortStartedAt !== undefined) return;
+      abortStartedAt = Date.now();
+      signalProcessTree("SIGTERM");
+      killTimer = setTimeout(() => {
+        escalateSigkill();
+      }, CAPTURE_ABORT_KILL_GRACE_MS);
+      killTimer.unref?.();
+    };
+    input.signal?.addEventListener("abort", onAbort, { once: true });
+
+    const waitForProcessGroupExit = (onDone: () => void) => {
+      if (!useProcessGroup || child.pid === undefined || !isProcessGroupAlive(child.pid)) {
+        cleanup();
+        onDone();
+        return;
+      }
+      const pgid = child.pid;
+      const finish = () => {
+        cleanup();
+        onDone();
+      };
+      groupPollTimer = setInterval(() => {
+        if (!isProcessGroupAlive(pgid)) {
+          finish();
+          return;
+        }
+        const elapsed = Date.now() - (abortStartedAt ?? Date.now());
+        if (!sigkilled && elapsed >= CAPTURE_ABORT_KILL_GRACE_MS) {
+          escalateSigkill();
+        } else if (sigkilled && elapsed >= CAPTURE_ABORT_KILL_GRACE_MS + CAPTURE_ABORT_SIGKILL_WAIT_MS) {
+          signalProcessTree("SIGKILL");
+          finish();
+        }
+      }, CAPTURE_ABORT_POLL_MS);
+      groupPollTimer.unref?.();
     };
 
     child.on("error", (err) => {
+      if (settled) return;
+      settled = true;
       cleanup();
       rejectPromise(err);
     });
 
     child.on("close", (code, signalName) => {
-      cleanup();
+      if (settled) return;
       if (input.signal?.aborted) {
-        rejectPromise(input.signal.reason ?? new Error("Evidence capture aborted."));
+        onAbort();
+        waitForProcessGroupExit(() => {
+          if (settled) return;
+          settled = true;
+          rejectPromise(input.signal?.reason ?? new Error("Evidence capture aborted."));
+        });
         return;
       }
+      settled = true;
+      cleanup();
       if (code === 0) {
         resolvePromise();
         return;

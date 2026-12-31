@@ -629,6 +629,40 @@ describe("evidence primitives", () => {
         runEvidence(config2, makeCtx(dir), { signal: ctrl2.signal, onProgress: () => {} }),
       ).rejects.toThrow(/abort-stubborn/);
       expect(Date.now() - start2).toBeLessThan(3_000);
+
+      // 3) SIGTERM-ignoring descendant with redirected stdout/stderr outliving Bash:
+      //    escalation must remain effective until the process group terminates.
+      const readyFile = join(dir, "redirected-ready.txt");
+      const redirectedLeak = join(dir, "redirected-leaked.txt");
+      const config3 = defineConfig({
+        evidence: {
+          baseRef: "main",
+          captures: [
+            {
+              name: "stubborn-redirected",
+              run: `sh -c 'trap "" TERM; echo ready > ${JSON.stringify(readyFile)}; sleep 0.6; echo leaked > ${JSON.stringify(redirectedLeak)}' >/dev/null 2>&1 & wait`,
+            },
+          ],
+        },
+      });
+      const ctrl3 = new AbortController();
+      const pollReady = setInterval(() => {
+        if (existsSync(readyFile)) {
+          clearInterval(pollReady);
+          ctrl3.abort(new Error("abort-redirected"));
+        }
+      }, 10);
+      try {
+        const start3 = Date.now();
+        await expect(
+          runEvidence(config3, makeCtx(dir), { signal: ctrl3.signal, onProgress: () => {} }),
+        ).rejects.toThrow(/abort-redirected/);
+        expect(Date.now() - start3).toBeLessThan(3_000);
+      } finally {
+        clearInterval(pollReady);
+      }
+      await new Promise((r) => setTimeout(r, 700));
+      expect(existsSync(redirectedLeak)).toBe(false);
     });
   });
 });
