@@ -663,6 +663,51 @@ describe("evidence primitives", () => {
       }
       await new Promise((r) => setTimeout(r, 700));
       expect(existsSync(redirectedLeak)).toBe(false);
+
+      // 4) Standalone process with no other open handles must stay alive until SIGKILL finishes.
+      const standaloneReady = join(dir, "standalone-ready.txt");
+      const standaloneLeak = join(dir, "standalone-leaked.txt");
+      const standaloneScript = join(dir, "run-abort.ts");
+      const indexUrl = new URL("../src/index.ts", import.meta.url).href;
+      writeFileSync(
+        standaloneScript,
+        `import { existsSync } from "node:fs";
+import { defineConfig, makeCtx, runEvidence } from ${JSON.stringify(indexUrl)};
+const ctrl = new AbortController();
+const poll = setInterval(() => {
+  if (existsSync(${JSON.stringify(standaloneReady)})) {
+    clearInterval(poll);
+    ctrl.abort(new Error("abort-standalone"));
+  }
+}, 10);
+try {
+  await runEvidence(
+    defineConfig({
+      evidence: {
+        baseRef: "main",
+        captures: [{
+          name: "standalone-redirected",
+          run: ${JSON.stringify(`sh -c 'trap "" TERM; echo ready > ${JSON.stringify(standaloneReady)}; sleep 0.6; echo leaked > ${JSON.stringify(standaloneLeak)}' >/dev/null 2>&1 & wait`)},
+        }],
+      },
+    }),
+    makeCtx(${JSON.stringify(dir)}),
+    { signal: ctrl.signal, onProgress: () => {} },
+  );
+} catch (err) {
+  console.log("CAUGHT:" + (err instanceof Error ? err.message : String(err)));
+}
+`,
+      );
+      const standaloneRes = spawnSync(process.execPath, [standaloneScript], {
+        cwd: dir,
+        encoding: "utf8",
+        timeout: 10_000,
+      });
+      expect(standaloneRes.status).toBe(0);
+      expect(standaloneRes.stdout).toContain("CAUGHT:abort-standalone");
+      await new Promise((r) => setTimeout(r, 700));
+      expect(existsSync(standaloneLeak)).toBe(false);
     });
   });
 });

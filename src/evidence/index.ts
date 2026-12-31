@@ -325,7 +325,6 @@ function defaultCommandRunner(input: EvidenceCommandInput): Promise<void> {
       killTimer = setTimeout(() => {
         escalateSigkill();
       }, CAPTURE_ABORT_KILL_GRACE_MS);
-      killTimer.unref?.();
     };
     input.signal?.addEventListener("abort", onAbort, { once: true });
 
@@ -353,7 +352,6 @@ function defaultCommandRunner(input: EvidenceCommandInput): Promise<void> {
           finish();
         }
       }, CAPTURE_ABORT_POLL_MS);
-      groupPollTimer.unref?.();
     };
 
     child.on("error", (err) => {
