@@ -1063,6 +1063,10 @@ export function listReapableSessions(ledgerPath?: string, nowMs: number = Date.n
   });
 }
 
+function sessionIdSuffix(sessionId: string): string {
+  return createHash("sha256").update(sessionId).digest("hex").slice(0, 8);
+}
+
 /** Read and remove an active session marker if one exists for `(provider, machineId)`. Best-effort. */
 export function consumeActiveSession(
   provider: string,
@@ -1071,21 +1075,39 @@ export function consumeActiveSession(
   expectedSession?: string,
   anyAuthority = false,
   authority?: string,
+  expectedSessionSuffix?: string,
 ): ActiveSession | undefined {
   const resolved = resolveLedgerPath(ledgerPath);
   if (!resolved) return undefined;
   const cleanProvider = sanitizeIdentifier(provider, "unknown");
   const cleanMachineId = sanitizeIdentifier(machineId, "unknown");
+  const normalizedSuffix = expectedSessionSuffix?.trim().toLowerCase() || undefined;
+  const matchesIdentity = (session: ActiveSession): boolean => {
+    if (expectedSession) return session.sessionId === expectedSession;
+    if (normalizedSuffix) return sessionIdSuffix(session.sessionId) === normalizedSuffix;
+    return true;
+  };
   if (isDatabase(resolved)) {
     try {
       const db = openLedger(resolved);
       const targetAuthority = authority ?? inventoryAuthority();
-      const row = db.get<{ record: string }>(
-        `DELETE FROM active_sessions WHERE authority=? AND provider=? AND machine=?
-          AND (? IS NULL OR json_extract(record,'$.sessionId')=?) RETURNING record`,
-        targetAuthority, cleanProvider, cleanMachineId, expectedSession ?? null, expectedSession ?? null,
-      );
-      if (row) return ActiveSessionSchema.parse(JSON.parse(row.record));
+      const own = db.transaction(() => {
+        const candidate = db.get<{ record: string }>(
+          `SELECT record FROM active_sessions WHERE authority=? AND provider=? AND machine=?
+            AND (? IS NULL OR json_extract(record,'$.sessionId')=?)`,
+          targetAuthority, cleanProvider, cleanMachineId, expectedSession ?? null, expectedSession ?? null,
+        );
+        if (!candidate) return undefined;
+        const parsed = ActiveSessionSchema.parse(JSON.parse(candidate.record));
+        if (!matchesIdentity(parsed)) return undefined;
+        const deleted = db.get<{ record: string }>(
+          `DELETE FROM active_sessions WHERE authority=? AND provider=? AND machine=?
+            AND json_extract(record,'$.sessionId')=? RETURNING record`,
+          targetAuthority, cleanProvider, cleanMachineId, parsed.sessionId,
+        );
+        return deleted && ActiveSessionSchema.parse(JSON.parse(deleted.record));
+      });
+      if (own) return own;
       if (anyAuthority) {
         if (expectedSession) {
           const bySession = db.get<{ record: string }>(
@@ -1095,28 +1117,54 @@ export function consumeActiveSession(
           );
           if (bySession) return ActiveSessionSchema.parse(JSON.parse(bySession.record));
         }
-        const needsReap = db.get<{ record: string }>(
-          `DELETE FROM active_sessions WHERE provider=? AND machine=?
-            AND json_extract(record,'$.needsReap')=1
-            AND (? IS NULL OR json_extract(record,'$.sessionId')=?) RETURNING record`,
-          cleanProvider, cleanMachineId, expectedSession ?? null, expectedSession ?? null,
-        );
-        if (needsReap) return ActiveSessionSchema.parse(JSON.parse(needsReap.record));
-        if (authority === undefined && !expectedSession) {
-          return db.transaction(() => {
-            const matches = db.all<{ authority: string; record: string }>(
+        if (normalizedSuffix) {
+          const bySuffix = db.transaction(() => {
+            const rows = db.all<{ authority: string; record: string }>(
               "SELECT authority, record FROM active_sessions WHERE provider=? AND machine=?",
               cleanProvider, cleanMachineId,
             );
-            if (matches.length !== 1) return undefined;
-            const only = matches[0];
+            const matched: Array<{ authority: string; session: ActiveSession }> = [];
+            for (const r of rows) {
+              const parsed = ActiveSessionSchema.parse(JSON.parse(r.record));
+              if (sessionIdSuffix(parsed.sessionId) === normalizedSuffix) {
+                matched.push({ authority: r.authority, session: parsed });
+              }
+            }
+            if (matched.length !== 1) return undefined;
+            const only = matched[0];
             if (!only) return undefined;
             const deleted = db.get<{ record: string }>(
-              "DELETE FROM active_sessions WHERE authority=? AND provider=? AND machine=? RETURNING record",
-              only.authority, cleanProvider, cleanMachineId,
+              `DELETE FROM active_sessions WHERE authority=? AND provider=? AND machine=?
+                AND json_extract(record,'$.sessionId')=? RETURNING record`,
+              only.authority, cleanProvider, cleanMachineId, only.session.sessionId,
             );
             return deleted && ActiveSessionSchema.parse(JSON.parse(deleted.record));
           });
+          if (bySuffix) return bySuffix;
+        }
+        if (!expectedSession && !normalizedSuffix) {
+          const needsReap = db.get<{ record: string }>(
+            `DELETE FROM active_sessions WHERE provider=? AND machine=?
+              AND json_extract(record,'$.needsReap')=1 RETURNING record`,
+            cleanProvider, cleanMachineId,
+          );
+          if (needsReap) return ActiveSessionSchema.parse(JSON.parse(needsReap.record));
+          if (authority === undefined) {
+            return db.transaction(() => {
+              const matches = db.all<{ authority: string; record: string }>(
+                "SELECT authority, record FROM active_sessions WHERE provider=? AND machine=?",
+                cleanProvider, cleanMachineId,
+              );
+              if (matches.length !== 1) return undefined;
+              const only = matches[0];
+              if (!only) return undefined;
+              const deleted = db.get<{ record: string }>(
+                "DELETE FROM active_sessions WHERE authority=? AND provider=? AND machine=? RETURNING record",
+                only.authority, cleanProvider, cleanMachineId,
+              );
+              return deleted && ActiveSessionSchema.parse(JSON.parse(deleted.record));
+            });
+          }
         }
       }
       return undefined;
@@ -1132,7 +1180,8 @@ export function consumeActiveSession(
   } catch {
     // Ignore malformed marker files.
   }
-  if (expectedSession && session?.sessionId !== expectedSession) return undefined;
+  if (session && !matchesIdentity(session)) return undefined;
+  if (!session && (expectedSession || normalizedSuffix)) return undefined;
   try {
     rmSync(file, { force: true });
   } catch {

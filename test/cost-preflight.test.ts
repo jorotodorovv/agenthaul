@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { main, parseArgs } from "../src/cli.js";
 import { makeCtx, validateConfig, type CheckConfig } from "../src/config.js";
 import { Database } from "../src/core/database.js";
-import { acquire, attach, CREATE_ID_LABEL } from "../src/core/machine.js";
+import { acquire, attach, CREATE_ID_LABEL, CREATE_SUFFIX_LABEL, createIdSuffix } from "../src/core/machine.js";
 import { ProviderError, type Provider } from "../src/core/provider.js";
 import { reapSpecs } from "../src/core/reaper.js";
 import {
@@ -802,6 +802,110 @@ describe("SQLite schema migration and estimate-vs-actual persistence", () => {
         estimatedMinutes: 8,
         estimatedCostUsd: 0.08,
         units: { estimatedUsd: 0.6 }, // 60m @ $0.60/h
+      });
+    } finally {
+      if (origAuthority === undefined) delete process.env.AGENTHAUL_INVENTORY_ROOT;
+      else process.env.AGENTHAUL_INVENTORY_ROOT = origAuthority;
+    }
+  });
+
+  test("daemon reap preserves preflight estimates across shared Codespaces inventory via CREATE_SUFFIX_LABEL without crossing projects", async () => {
+    const ledgerPath = join(tempDir(), "daemon-codespaces-shared.db");
+    const origAuthority = process.env.AGENTHAUL_INVENTORY_ROOT;
+    const now = new Date("2026-12-10T13:00:00.000Z");
+    try {
+      // Project A has an active Codespace cs-a; Project B has an expired Codespace cs-b (same shared GitHub account).
+      process.env.AGENTHAUL_INVENTORY_ROOT = "/project-a";
+      registerActiveSession({
+        sessionId: "sess-cs-a",
+        provider: "codespaces",
+        machineId: "cs-a",
+        purpose: "check",
+        mode: "ephemeral",
+        startedAt: "2026-12-10T12:50:00.000Z",
+        expiresAt: "2026-12-10T13:50:00.000Z",
+        preflightMinutes: 5,
+        preflightCostUsd: 0.015,
+        preflightUsdPerHour: 0.18,
+        ledgerPath,
+      });
+
+      process.env.AGENTHAUL_INVENTORY_ROOT = "/project-b";
+      registerActiveSession({
+        sessionId: "sess-cs-b",
+        provider: "codespaces",
+        machineId: "cs-b",
+        purpose: "check",
+        mode: "ephemeral",
+        startedAt: "2026-12-10T12:00:00.000Z",
+        expiresAt: "2026-12-10T12:30:00.000Z",
+        preflightMinutes: 10,
+        preflightCostUsd: 0.03,
+        preflightUsdPerHour: 0.18,
+        ledgerPath,
+      });
+
+      // Daemon runs with AGENTHAUL_INVENTORY_ROOT unset; Project A's Codespaces provider lists both VMs first.
+      delete process.env.AGENTHAUL_INVENTORY_ROOT;
+      const sharedInventory = [
+        {
+          id: "cs-a",
+          state: "running" as const,
+          createdAt: "2026-12-10T12:50:00.000Z",
+          expiresAt: "2026-12-10T13:50:00.000Z",
+          labels: { agenthaul: "check", [CREATE_SUFFIX_LABEL]: createIdSuffix("sess-cs-a") },
+        },
+        {
+          id: "cs-b",
+          state: "running" as const,
+          createdAt: "2026-12-10T12:00:00.000Z",
+          expiresAt: "2026-12-10T12:30:00.000Z",
+          labels: { agenthaul: "check", [CREATE_SUFFIX_LABEL]: createIdSuffix("sess-cs-b") },
+        },
+      ];
+      const providerA: Provider = {
+        ...localProvider(tempDir()),
+        name: "codespaces",
+        async list() {
+          return sharedInventory;
+        },
+        async destroy() {},
+      };
+      const providerB: Provider = {
+        ...localProvider(tempDir()),
+        name: "codespaces",
+        async list() {
+          return sharedInventory;
+        },
+        async destroy() {},
+      };
+
+      const res = await reapSpecs(
+        [
+          { provider: providerA, from: "default" },
+          { provider: providerB, from: "default" },
+        ],
+        {
+          now,
+          ledgerPath,
+          providerAuthorities: new Map([
+            [providerA, "/project-a"],
+            [providerB, "/project-b"],
+          ]),
+        },
+      );
+      expect(res.deleted.map((m) => m.id)).toEqual(["cs-b"]);
+      expect(listActiveSessions(ledgerPath)).toMatchObject([{ sessionId: "sess-cs-a" }]);
+      const { records } = readUsageLedger(ledgerPath);
+      expect(records).toHaveLength(1);
+      expect(records[0]).toMatchObject({
+        sessionId: "sess-cs-b",
+        provider: "codespaces",
+        machineId: "cs-b",
+        outcome: "reaped",
+        estimatedMinutes: 10,
+        estimatedCostUsd: 0.03,
+        units: { estimatedUsd: 0.18 }, // 60m @ $0.18/h
       });
     } finally {
       if (origAuthority === undefined) delete process.env.AGENTHAUL_INVENTORY_ROOT;

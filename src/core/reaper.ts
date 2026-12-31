@@ -3,6 +3,7 @@ import { log } from "./log.js";
 import {
   AGENTHAUL_LABEL,
   CREATE_ID_LABEL,
+  CREATE_SUFFIX_LABEL,
   CREATED_AT_LABEL,
   EXPIRES_AT_LABEL,
   LIFETIME_MINUTES_LABEL,
@@ -275,6 +276,7 @@ export async function reapSpecs(specs: readonly MachineSpec[], options: ReapOpti
         await provider.destroy(machine.id);
         deleted.push(machine);
         const expectedSession = machine.labels[CREATE_ID_LABEL];
+        const expectedSessionSuffix = expectedSession ? undefined : machine.labels[CREATE_SUFFIX_LABEL];
         const authority = options.providerAuthorities?.get(provider) ?? options.authority;
         const marker = consumeActiveSession(
           machine.provider,
@@ -283,6 +285,7 @@ export async function reapSpecs(specs: readonly MachineSpec[], options: ReapOpti
           expectedSession,
           !process.env.AGENTHAUL_INVENTORY_ROOT,
           authority,
+          expectedSessionSuffix,
         );
         const markerStartMs = marker ? Date.parse(marker.startedAt) : Number.NaN;
         const startedAt =
