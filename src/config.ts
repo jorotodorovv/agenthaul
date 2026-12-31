@@ -1005,7 +1005,7 @@ const AgenthaulConfigSchema = z.strictObject({
 export function validateConfig(
   raw: unknown,
   source = "agenthaul config",
-  options?: { silent?: boolean },
+  options?: { silent?: boolean; skipCapabilities?: boolean },
 ): AgenthaulConfig {
   const result = AgenthaulConfigSchema.safeParse(raw);
   if (!result.success) {
@@ -1016,15 +1016,17 @@ export function validateConfig(
     throw new Error(`Invalid ${source}: ${details.join("; ")}`);
   }
   const config = raw as AgenthaulConfig;
-  const { errors, warnings } = validateConfigCapabilities(config);
-  if (!options?.silent) {
-    for (const w of warnings) {
-      log(`Warning: ${source}: ${w.path}: ${w.message}${w.suggestion ? ` ${w.suggestion}` : ""}`);
+  if (!options?.skipCapabilities) {
+    const { errors, warnings } = validateConfigCapabilities(config);
+    if (!options?.silent) {
+      for (const w of warnings) {
+        log(`Warning: ${source}: ${w.path}: ${w.message}${w.suggestion ? ` ${w.suggestion}` : ""}`);
+      }
     }
-  }
-  const first = errors[0];
-  if (first) {
-    throw new Error(`Invalid ${source}: ${first.path}: ${first.message}${first.suggestion ? ` ${first.suggestion}` : ""}`);
+    const first = errors[0];
+    if (first) {
+      throw new Error(`Invalid ${source}: ${first.path}: ${first.message}${first.suggestion ? ` ${first.suggestion}` : ""}`);
+    }
   }
   return config;
 }
@@ -1033,7 +1035,7 @@ export function validateConfig(
 export async function loadConfigFile(
   file: string,
   root: string,
-  options?: { fresh?: boolean; silent?: boolean; sourceName?: string; expectedHash?: string },
+  options?: { fresh?: boolean; silent?: boolean; skipCapabilities?: boolean; sourceName?: string; expectedHash?: string },
 ): Promise<AgenthaulConfig> {
   const sourceName = options?.sourceName ?? file;
   let importTarget = file;
@@ -1084,6 +1086,7 @@ export async function loadConfigFile(
     if (!mod.default) throw new Error(`${sourceName} has no default export (use \`export default defineConfig({...})\`).`);
     return validateConfig(await resolveSdk(mod.default, root), sourceName, {
       ...(options?.silent !== undefined ? { silent: options.silent } : {}),
+      ...(options?.skipCapabilities !== undefined ? { skipCapabilities: options.skipCapabilities } : {}),
     });
   } finally {
     if (tempFile) {
