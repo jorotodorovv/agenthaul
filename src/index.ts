@@ -27,6 +27,20 @@ export {
 } from "./capabilities.js";
 export type { CapabilityDiagnostic, RunnerCapabilities } from "./capabilities.js";
 export {
+  runDoctor,
+  formatDoctorReport,
+  maskSecret,
+  redactSecrets,
+} from "./doctor.js";
+export type {
+  DoctorCheck,
+  DoctorOptions,
+  DoctorReport,
+  DoctorStatus,
+  ReachabilityProbeResult,
+  ReachabilityTarget,
+} from "./doctor.js";
+export {
   runInit,
   INIT_PROVIDERS,
   resolveProviderOption,

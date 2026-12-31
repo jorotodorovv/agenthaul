@@ -1030,7 +1030,7 @@ const AgenthaulConfigSchema = z.strictObject({
 export function validateConfig(
   raw: unknown,
   source = "agenthaul config",
-  options?: { silent?: boolean },
+  options?: { silent?: boolean; skipCapabilities?: boolean },
 ): AgenthaulConfig {
   const result = AgenthaulConfigSchema.safeParse(raw);
   if (!result.success) {
@@ -1041,15 +1041,17 @@ export function validateConfig(
     throw new Error(`Invalid ${source}: ${details.join("; ")}`);
   }
   const config = raw as AgenthaulConfig;
-  const { errors, warnings } = validateConfigCapabilities(config);
-  if (!options?.silent) {
-    for (const w of warnings) {
-      log(`Warning: ${source}: ${w.path}: ${w.message}${w.suggestion ? ` ${w.suggestion}` : ""}`);
+  if (!options?.skipCapabilities) {
+    const { errors, warnings } = validateConfigCapabilities(config);
+    if (!options?.silent) {
+      for (const w of warnings) {
+        log(`Warning: ${source}: ${w.path}: ${w.message}${w.suggestion ? ` ${w.suggestion}` : ""}`);
+      }
     }
-  }
-  const first = errors[0];
-  if (first) {
-    throw new Error(`Invalid ${source}: ${first.path}: ${first.message}${first.suggestion ? ` ${first.suggestion}` : ""}`);
+    const first = errors[0];
+    if (first) {
+      throw new Error(`Invalid ${source}: ${first.path}: ${first.message}${first.suggestion ? ` ${first.suggestion}` : ""}`);
+    }
   }
   return config;
 }
@@ -1087,7 +1089,7 @@ function writeStagedSnapshot(baseDir: string, digest: ConfigDigestSnapshot, link
 async function loadConfigFileInternal(
   file: string,
   root: string,
-  options?: { fresh?: boolean; silent?: boolean; sourceName?: string; expectedHash?: string; captureDigest?: boolean },
+  options?: { fresh?: boolean; silent?: boolean; skipCapabilities?: boolean; sourceName?: string; expectedHash?: string; captureDigest?: boolean },
 ): Promise<{ config: AgenthaulConfig; configHash: string | null }> {
   const sourceName = options?.sourceName ?? file;
   let importTarget = file;
@@ -1191,6 +1193,7 @@ async function loadConfigFileInternal(
     if (!mod.default) throw new Error(`${sourceName} has no default export (use \`export default defineConfig({...})\`).`);
     const config = validateConfig(await resolveSdk(mod.default, root), sourceName, {
       ...(options?.silent !== undefined ? { silent: options.silent } : {}),
+      ...(options?.skipCapabilities !== undefined ? { skipCapabilities: options.skipCapabilities } : {}),
     });
     return { config, configHash };
   } finally {
@@ -1207,7 +1210,7 @@ async function loadConfigFileInternal(
 export async function loadConfigFile(
   file: string,
   root: string,
-  options?: { fresh?: boolean; silent?: boolean; sourceName?: string; expectedHash?: string },
+  options?: { fresh?: boolean; silent?: boolean; skipCapabilities?: boolean; sourceName?: string; expectedHash?: string },
 ): Promise<AgenthaulConfig> {
   const { config } = await loadConfigFileInternal(file, root, options);
   return config;
@@ -1239,7 +1242,7 @@ export async function validateConfigSource(
 export async function loadConfig(
   explicit?: string,
   cwd: string = process.cwd(),
-  options?: { fresh?: boolean; expectedHash?: string },
+  options?: { fresh?: boolean; silent?: boolean; skipCapabilities?: boolean; expectedHash?: string },
 ): Promise<{ config: AgenthaulConfig; root: string; file: string; configHash: string | null }> {
   const root = repoRoot(cwd);
   const file = explicit ? resolve(cwd, explicit) : discoverConfig(root);
