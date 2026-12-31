@@ -1,10 +1,11 @@
 import { mkdirSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { stripVTControlCharacters } from "node:util";
-import { startStage, timed } from "../timing/stages.js";
+import { phoneProgress, startStage, timed } from "../timing/stages.js";
 import { asUser } from "../defaults.js";
 import { runLocal, quote, type Machine, type Ctx } from "../host.js";
 import type { PhoneConfig } from "../config.js";
+import type { PhoneMaestroOptions } from "../types.js";
 
 interface MaestroTarget {
   machine: Machine;
@@ -16,7 +17,12 @@ interface MaestroTarget {
   beforeRun(): Promise<unknown>;
 }
 
-export async function runMaestro(phone: MaestroTarget, target: string | undefined, artifacts?: string): Promise<{ code: number | null; files: string[] }> {
+export async function runMaestro(
+  phone: MaestroTarget,
+  target: string | undefined,
+  artifacts?: string,
+  options?: PhoneMaestroOptions,
+): Promise<{ code: number | null; files: string[] }> {
   const command = await timed("Maestro setup", async () => {
     const m = phone.config.maestro ?? {};
     const root = resolve(phone.ctx.root, m.dir ?? ".maestro");
@@ -49,11 +55,20 @@ maestro test --test-output-dir /tmp/agenthaul-maestro-out ${vars} /tmp/agenthaul
     name: "maestro",
     timeoutMs: 20 * 60_000,
     onLine: (line) => {
+      const cleaned = stripVTControlCharacters(line).trim();
       // Maestro 2.13 emits " > Flow <name>" just before command output.
-      if (!running && /^\s*(?:>\s*)?Flow[ :]/.test(stripVTControlCharacters(line))) {
+      if (!running && /^(?:>\s*)?Flow[ :]/.test(cleaned)) {
         end();
         running = true;
         end = startStage("Maestro flow");
+      }
+      if (cleaned) {
+        options?.onLine?.(cleaned);
+        if (/^(?:>\s*)?Flow[ :]|(?:COMPLETED|FAILED|SKIPPED|PASSED)\b/.test(cleaned)) {
+          const msg = `Maestro: ${cleaned.slice(0, 160)}`;
+          options?.onProgress?.(msg);
+          phoneProgress(msg);
+        }
       }
       process.stderr.write(`${line}\n`);
     },

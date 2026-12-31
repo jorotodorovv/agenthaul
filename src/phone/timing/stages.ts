@@ -44,6 +44,19 @@ export function timeVerification<T extends { ok: boolean }>(
   return scope.run(run, () => timed("verify", () => fn(run.id), (r) => ({ failed: !r.ok })));
 }
 
+/**
+ * Run a phone lifecycle operation (`phoneUp`, `phone.maestro`, snapshot capture/restore) with an active
+ * progress scope so `startStage`/`timed`/`phoneProgress` stream live updates without writing to the verify timing log.
+ */
+export function withPhoneProgress<T>(
+  progress: Run["progress"],
+  fn: () => Promise<T>,
+): Promise<T> {
+  if (!progress || scope.getStore()) return fn();
+  const run: Run = { id: randomUUID(), start: performance.now(), file: undefined, progress };
+  return scope.run(run, fn);
+}
+
 export function phoneProgress(message: string): void {
   try {
     scope.getStore()?.progress?.(message);
