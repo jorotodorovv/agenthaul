@@ -44,6 +44,10 @@ export interface CappedLogTail {
 
 export interface CappedLogFile extends CappedLogTail {
   logFile: string;
+  /** True when writing to `logFile` failed mid-run; the in-memory capped tail is still preserved. */
+  logIncomplete?: boolean;
+  /** Underlying write error message when `logIncomplete` is true. */
+  logWriteError?: string;
 }
 
 export interface MediaSummary {
@@ -250,11 +254,20 @@ export function createLogCapture(
   const ring: string[] = [];
   let totalLines = 0;
   let totalBytes = 0;
+  let logWriteFailed = false;
+  let logWriteError: string | undefined;
 
   return {
     logFile,
     push(line: string): void {
-      appendFileSync(logFile, `${line}\n`, "utf8");
+      if (!logWriteFailed) {
+        try {
+          appendFileSync(logFile, `${line}\n`, "utf8");
+        } catch (err) {
+          logWriteFailed = true;
+          logWriteError = err instanceof Error ? err.message : String(err);
+        }
+      }
       const lineBytes = Buffer.byteLength(line, "utf8");
       totalBytes += totalLines === 0 ? lineBytes : lineBytes + 1;
       totalLines++;
@@ -275,6 +288,7 @@ export function createLogCapture(
         shownBytes: capped.shownBytes,
         omittedLines: Math.max(0, totalLines - capped.shownLines),
         omittedBytes: Math.max(0, totalBytes - capped.shownBytes),
+        ...(logWriteFailed ? { logIncomplete: true, ...(logWriteError ? { logWriteError } : {}) } : {}),
       };
     },
   };
@@ -288,11 +302,34 @@ export function capLogcatResult(
 ) {
   const capped = writeAndCapLog(logFile, logcat.text, budget);
   const maxHits = budget.maxLogHits ?? DEFAULT_MAX_LOG_HITS;
-  const hitsTruncated = logcat.hits.length > maxHits;
-  const hits = hitsTruncated ? logcat.hits.slice(-maxHits) : logcat.hits;
+  const maxHitBytes = budget.maxLogBytes ?? DEFAULT_MAX_LOG_BYTES;
+  const candidateHits = logcat.hits.length > maxHits ? logcat.hits.slice(-maxHits) : logcat.hits;
+  const keptHits: string[] = [];
+  let hitBytes = 0;
+  let hitLineTruncated = false;
+  for (let i = candidateHits.length - 1; i >= 0; i--) {
+    const line = candidateHits[i] ?? "";
+    const lineBytes = Buffer.byteLength(line, "utf8");
+    const extra = keptHits.length > 0 ? lineBytes + 1 : lineBytes;
+    if (hitBytes + extra <= maxHitBytes) {
+      keptHits.push(line);
+      hitBytes += extra;
+    } else if (keptHits.length === 0) {
+      const sliced = sliceUtf8Tail(line, maxHitBytes);
+      keptHits.push(sliced);
+      hitBytes = Buffer.byteLength(sliced, "utf8");
+      hitLineTruncated = true;
+      break;
+    } else {
+      break;
+    }
+  }
+  keptHits.reverse();
+  const omittedHits = Math.max(0, logcat.hits.length - keptHits.length);
+  const hitsTruncated = omittedHits > 0 || hitLineTruncated;
   return {
     text: capped.text,
-    hits,
+    hits: keptHits,
     logFile: capped.logFile,
     ...(capped.truncated
       ? {
@@ -303,7 +340,13 @@ export function capLogcatResult(
           omittedBytes: capped.omittedBytes,
         }
       : {}),
-    ...(hitsTruncated ? { hitsTruncated: true, totalHits: logcat.hits.length } : {}),
+    ...(hitsTruncated
+      ? {
+          hitsTruncated: true,
+          totalHits: logcat.hits.length,
+          ...(omittedHits > 0 ? { omittedHits } : {}),
+        }
+      : {}),
   };
 }
 
@@ -330,6 +373,11 @@ export function parsePngDimensions(bytes: Uint8Array): { width: number; height: 
  */
 export class InlineMediaTracker {
   readonly #sentHashes = new Set<string>();
+  readonly #crossCallDedup: boolean;
+
+  constructor(options: { crossCallDedup?: boolean } = {}) {
+    this.#crossCallDedup = options.crossCallDedup ?? true;
+  }
 
   #remember(hash: string): void {
     this.#sentHashes.add(hash);
@@ -345,6 +393,7 @@ export class InlineMediaTracker {
   ): { metadata: MediaSummary[]; blocks: Array<{ type: "image"; data: string; mimeType: string }> } {
     const metadata: MediaSummary[] = [];
     const blocks: Array<{ type: "image"; data: string; mimeType: string }> = [];
+    const seenInResponse = new Set<string>();
     let inlineBytes = 0;
 
     for (const shot of shots) {
@@ -364,7 +413,7 @@ export class InlineMediaTracker {
         continue;
       }
 
-      if (this.#sentHashes.has(fullHash)) {
+      if (seenInResponse.has(fullHash) || (this.#crossCallDedup && this.#sentHashes.has(fullHash))) {
         metadata.push({ ...base, inline: false, inlineOmittedReason: "duplicate" });
         continue;
       }
@@ -377,7 +426,8 @@ export class InlineMediaTracker {
         continue;
       }
 
-      this.#remember(fullHash);
+      seenInResponse.add(fullHash);
+      if (this.#crossCallDedup) this.#remember(fullHash);
       inlineBytes += shot.bytes.byteLength;
       blocks.push({
         type: "image",

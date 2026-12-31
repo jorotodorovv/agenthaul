@@ -77,6 +77,8 @@ export interface IosBatchResult {
   outDir: string;
   files: string[];
   screenshots: string[];
+  /** Path to `runner.log` when fetched and written during this run. */
+  logFile?: string;
 }
 
 /** Resolve the active `BatchRunner` from `ios.runner` or `ios.runners`. */
@@ -320,13 +322,16 @@ async function runBatchWorkflow(
       }
     }
 
+    let runnerLogFile: string | undefined;
     if (final.status !== "succeeded" && runner.logs) {
       const text = await runner.logs(triggered.id).catch(() => "");
       if (text) {
         run?.line?.("stderr", text, "runner");
         const logFile = join(outDir, "runner.log");
+        rmSync(logFile, { force: true });
         writeFileSync(logFile, text);
         files.push(logFile);
+        runnerLogFile = logFile;
       }
     }
 
@@ -343,6 +348,7 @@ async function runBatchWorkflow(
       outDir,
       files,
       screenshots,
+      ...(runnerLogFile !== undefined ? { logFile: runnerLogFile } : {}),
     };
   };
 

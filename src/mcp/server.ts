@@ -29,6 +29,7 @@ import { runCheck } from "../presets/check.js";
 import { claimIdleForRetirement, releaseRetirementClaim, removePooledPhone } from "../phone/index.js";
 import {
   capLogFile,
+  capLogTail,
   createLogCapture,
   isToolInProfile,
   resolveOutputBudget,
@@ -245,12 +246,15 @@ export class McpServer extends SdkServer {
     this.#progressCards = options.progressCards ?? new ProgressCardTracker();
     // HTTP workers all use the daemon's ledger and policy. A checkout must not
     // be able to weaken the shared limits or redirect its own accounting.
-    this.#usage = process.env.AGENTHAUL_RUN_SCOPE
+    const isSharedWorker = Boolean(process.env.AGENTHAUL_RUN_SCOPE);
+    this.#usage = isSharedWorker
       ? { ...JSON.parse(process.env.AGENTHAUL_POLICY ?? "{}"), ledgerPath: process.env.AGENTHAUL_USAGE_LEDGER }
       : projectUsagePolicy(config.usage, ctx.root);
     this.#toolset = resolveToolsetProfile(options.toolset);
     this.#outputBudget = resolveOutputBudget(options.outputBudget);
-    this.#phones = new PhoneTools(options.maxPhones, this.#outputBudget);
+    this.#phones = new PhoneTools(options.maxPhones, this.#outputBudget, {
+      crossCallDedup: !isSharedWorker,
+    });
     this.#syncWaitMs = options.syncWaitMs ?? DEFAULT_SYNC_WAIT_SECONDS * 1000;
     registerSkills(this);
     registerUiResources(this);
@@ -620,6 +624,12 @@ export class McpServer extends SdkServer {
                     omittedBytes: capped.omittedBytes,
                   }
                 : {}),
+              ...(capped.logIncomplete
+                ? {
+                    logIncomplete: true,
+                    ...(capped.logWriteError ? { logWriteError: capped.logWriteError } : {}),
+                  }
+                : {}),
               artifactsDir,
             },
             code !== 0,
@@ -678,26 +688,28 @@ export class McpServer extends SdkServer {
             }
           }
           if (remote && result.status === "cancelled") remote.status = result.status;
-          const runnerLog = join(result.outDir, "runner.log");
-          if (!result.ok && existsSync(runnerLog)) {
-            const capped = capLogFile(runnerLog, this.#outputBudget);
-            return jsonText(
-              {
-                ...result,
-                logFile: capped.logFile,
-                logTail: capped.text,
-                ...(capped.truncated
-                  ? {
-                      logTruncated: true,
-                      totalLines: capped.totalLines,
-                      totalBytes: capped.totalBytes,
-                      omittedLines: capped.omittedLines,
-                      omittedBytes: capped.omittedBytes,
-                    }
-                  : {}),
-              },
-              true,
-            );
+          if (!result.ok && outDirRoot && result.logFile) {
+            const logBytes = readContainedRegularFile(result.logFile, outDirRoot);
+            if (logBytes) {
+              const capped = capLogTail(logBytes.toString("utf8"), this.#outputBudget);
+              return jsonText(
+                {
+                  ...result,
+                  logFile: result.logFile,
+                  logTail: capped.text,
+                  ...(capped.truncated
+                    ? {
+                        logTruncated: true,
+                        totalLines: capped.totalLines,
+                        totalBytes: capped.totalBytes,
+                        omittedLines: capped.omittedLines,
+                        omittedBytes: capped.omittedBytes,
+                      }
+                    : {}),
+                },
+                true,
+              );
+            }
           }
           return jsonText(result, !result.ok);
         } catch (error) {

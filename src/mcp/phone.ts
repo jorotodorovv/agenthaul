@@ -64,12 +64,17 @@ export class PhoneTools {
   readonly #pooledMachines = new Map<string, Machine>();
   readonly #phoneLocks = new Map<string, Promise<void>>();
   readonly #tempDirs = new Set<string>();
-  readonly #media = new InlineMediaTracker();
+  readonly #media: InlineMediaTracker;
   readonly #budget: Required<McpOutputBudgetOptions>;
   shuttingDown = false;
 
-  constructor(private readonly maxPhones: number | undefined, outputBudget?: McpOutputBudgetOptions) {
+  constructor(
+    private readonly maxPhones: number | undefined,
+    outputBudget?: McpOutputBudgetOptions,
+    options?: { crossCallDedup?: boolean },
+  ) {
     this.#budget = resolveOutputBudget(outputBudget);
+    this.#media = new InlineMediaTracker(options);
   }
 
   #phoneResult(

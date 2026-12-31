@@ -25,7 +25,7 @@ import {
 import { createMcpHandler } from "@modelcontextprotocol/server";
 import { log } from "../core/log.js";
 import { gateway, worker } from "./gateway.js";
-import { resolveToolsetProfile, type McpToolsetProfile } from "./output.js";
+import { MCP_TOOLSET_ENV, resolveToolsetProfile, type McpToolsetProfile } from "./output.js";
 import { PROGRESS_STATE_TOOL_NAME } from "./progress-card.js";
 import type { McpToolResult } from "./tools.js";
 import { trustedConfig } from "./workspace.js";
@@ -125,6 +125,7 @@ export async function listen(options: ServeOptions) {
         AGENTHAUL_DAEMON_ID: slots,
         AGENTHAUL_USAGE_LEDGER: ledger,
         AGENTHAUL_POLICY: JSON.stringify(policy),
+        [MCP_TOOLSET_ENV]: "full",
       });
       workers.set(project.root, child);
     }

@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 import { defineTool, makeCtx, type AgenthaulConfig } from "../src/config.js";
@@ -11,11 +12,14 @@ import {
   capLogTail,
   capLogcatResult,
   createLogCapture,
+  InlineMediaTracker,
   measureToolList,
   parsePngDimensions,
   parseToolsetProfile,
+  resolveOutputBudget,
   MCP_TOOLSET_ENV,
 } from "../src/mcp/output.js";
+import { ProgressCardTracker } from "../src/mcp/progress-card.js";
 import { createMcpServer, type McpToolResult } from "../src/mcp/server.js";
 import { localSink } from "../src/sinks/index.js";
 import { Client } from "@modelcontextprotocol/client";
@@ -598,5 +602,270 @@ describe("MCP toolset profiles and tool list measurement", () => {
     }
 
     await expect(main(["mcp", "--global", "--toolset", "unknown-profile"])).rejects.toThrow(/Invalid --toolset/);
+  });
+
+  test("createLogCapture retains capped tail and marks logIncomplete when log-file writes fail mid-run", () => {
+    const dir = tempDir("agenthaul-log-write-err-");
+    const file = join(dir, "run.log");
+    const capture = createLogCapture(file, { maxLogLines: 3, maxLogBytes: 256 });
+    capture.push("line-1");
+    // Replace logFile with a directory so subsequent appendFileSync fails with EISDIR.
+    rmSync(file, { force: true });
+    mkdirSync(file);
+    expect(() => capture.push("line-2")).not.toThrow();
+    expect(() => capture.push("line-3")).not.toThrow();
+    expect(() => capture.push("line-4")).not.toThrow();
+
+    const finished = capture.finish();
+    expect(finished.text).toBe("line-2\nline-3\nline-4");
+    expect(finished.truncated).toBe(true);
+    expect(finished.totalLines).toBe(4);
+    expect(finished.logIncomplete).toBe(true);
+    expect(typeof finished.logWriteError).toBe("string");
+  });
+
+  test("capLogcatResult enforces cumulative UTF-8 byte budget on matching hit lines while preserving full logFile", () => {
+    const dir = tempDir("agenthaul-logcat-hit-bytes-");
+    const logFile = join(dir, "logcat.log");
+    const bigHits = Array.from({ length: 50 }, (_, i) => `HIT-${String(i + 1).padStart(2, "0")}-${"x".repeat(4000)}`);
+    const capped = capLogcatResult({ text: bigHits.join("\n"), hits: bigHits }, logFile, {
+      maxLogLines: 100,
+      maxLogBytes: 16 * 1024,
+      maxLogHits: 50,
+    });
+
+    const totalReturnedHitBytes = Buffer.byteLength(capped.hits.join("\n"), "utf8");
+    expect(totalReturnedHitBytes).toBeLessThanOrEqual(16 * 1024);
+    expect(capped.hits.length).toBeLessThan(50);
+    expect(capped.hits.at(-1)).toBe(bigHits[49]);
+    expect(capped.hitsTruncated).toBe(true);
+    expect(capped.totalHits).toBe(50);
+    expect(capped.omittedHits).toBe(50 - capped.hits.length);
+    // Complete matches remain preserved on disk.
+    expect(readFileSync(logFile, "utf8").split("\n")).toHaveLength(50);
+  });
+
+  test("ProgressCardTracker keeps image-block pairing aligned when an earlier image is omitted by budget", () => {
+    const tracker = new ProgressCardTracker();
+    tracker.startRun({ runId: "run-1", tool: "agenthaul_phone_act" });
+    const pngA = makePngWithDimensions(1080, 2400, 1200);
+    const pngB = makePngWithDimensions(320, 640, 100);
+    const base64A = Buffer.from(pngA).toString("base64");
+    const base64B = Buffer.from(pngB).toString("base64");
+
+    // Earlier progress event recorded capture A.
+    tracker.recordEvent("run-1", {
+      type: "capture",
+      key: "/tmp/shot-a.png",
+      name: "shot-a.png",
+      dataUrl: `data:image/png;base64,${base64A}`,
+      mimeType: "image/png",
+    });
+
+    // Final tool result omits A (budget_exceeded) and attaches only B.
+    const state = tracker.finishRun("run-1", "done", {
+      content: [
+        {
+          type: "text",
+          text: JSON.stringify({
+            ok: true,
+            shots: [
+              { path: "/tmp/shot-a.png", mimeType: "image/png", bytes: pngA.byteLength, inline: false, inlineOmittedReason: "budget_exceeded" },
+              { path: "/tmp/shot-b.png", mimeType: "image/png", bytes: pngB.byteLength, inline: true },
+            ],
+          }),
+        },
+        { type: "image", data: base64B, mimeType: "image/png" },
+      ],
+    })!;
+
+    const capA = state.captures.find((c) => c.key === "/tmp/shot-a.png");
+    const capB = state.captures.find((c) => c.key === "/tmp/shot-b.png");
+    expect(capA?.dataUrl).toBe(`data:image/png;base64,${base64A}`);
+    expect(capB?.dataUrl).toBe(`data:image/png;base64,${base64B}`);
+
+    // Without a prior progress event, an omitted shot stays without a dataUrl and the inline shot still gets its image.
+    tracker.startRun({ runId: "run-2", tool: "agenthaul_phone_act" });
+    const state2 = tracker.finishRun("run-2", "done", {
+      content: [
+        {
+          type: "text",
+          text: JSON.stringify({
+            ok: true,
+            shots: [
+              { path: "/tmp/shot-omitted.png", mimeType: "image/png", bytes: pngA.byteLength, inline: false, inlineOmittedReason: "duplicate" },
+              { path: "/tmp/shot-inlined.png", mimeType: "image/png", bytes: pngB.byteLength, inline: true },
+            ],
+          }),
+        },
+        { type: "image", data: base64B, mimeType: "image/png" },
+      ],
+    })!;
+    expect(state2.captures.find((c) => c.key === "/tmp/shot-omitted.png")?.dataUrl).toBeUndefined();
+    expect(state2.captures.find((c) => c.key === "/tmp/shot-inlined.png")?.dataUrl).toBe(`data:image/png;base64,${base64B}`);
+  });
+
+  test("shared HTTP workers deduplicate inline images per response without leaking history across independent clients", async () => {
+    const budget = resolveOutputBudget({ maxInlineImages: 4, maxInlineImageBytes: 512 * 1024 });
+    const pngX = makePngWithDimensions(320, 640, 128);
+
+    const sharedTracker = new InlineMediaTracker({ crossCallDedup: false });
+    // Within one response, identical shots still deduplicate.
+    const firstCall = sharedTracker.formatMedia(
+      [
+        { path: "/tmp/x1.png", bytes: pngX },
+        { path: "/tmp/x2.png", bytes: pngX },
+      ],
+      { includeImages: true, budget },
+    );
+    expect(firstCall.blocks).toHaveLength(1);
+    expect(firstCall.metadata[0]!.inline).toBe(true);
+    expect(firstCall.metadata[1]!.inline).toBe(false);
+    expect(firstCall.metadata[1]!.inlineOmittedReason).toBe("duplicate");
+
+    // Next independent client request for identical X still receives the image block.
+    const secondClientCall = sharedTracker.formatMedia(
+      [{ path: "/tmp/x3.png", bytes: pngX }],
+      { includeImages: true, budget },
+    );
+    expect(secondClientCall.blocks).toHaveLength(1);
+    expect(secondClientCall.metadata[0]!.inline).toBe(true);
+
+    // Verify McpServer selects response-local dedup when AGENTHAUL_RUN_SCOPE is set.
+    const root = tempDir("agenthaul-shared-media-");
+    const fake = fakePhoneProvider();
+    const origRead = fake.provider.read.bind(fake.provider);
+    fake.provider.read = async (id, path) => (path === "/tmp/agenthaul-shot.png" ? pngX : origRead(id, path));
+    const prevScope = process.env.AGENTHAUL_RUN_SCOPE;
+    const prevLedger = process.env.AGENTHAUL_USAGE_LEDGER;
+    const prevPolicy = process.env.AGENTHAUL_POLICY;
+    process.env.AGENTHAUL_RUN_SCOPE = "shared-http-scope";
+    process.env.AGENTHAUL_USAGE_LEDGER = join(root, "usage.db");
+    process.env.AGENTHAUL_POLICY = "{}";
+    try {
+      const server = createMcpServer(
+        { phone: { machine: { provider: fake.provider, from: "snap", lifetimeMinutes: 15 } } },
+        makeCtx(root),
+        { handleSignals: false },
+      );
+      const client = await connectMcp(server);
+      try {
+        const up = parseTextBody<{ id: string }>(
+          await client.callTool({ name: "agenthaul_phone_session", arguments: { action: "up" } }),
+        );
+        const r1 = await client.callTool({
+          name: "agenthaul_phone_act",
+          arguments: { id: up.id, includeImages: true, steps: [{ action: "shot" }] },
+        });
+        const r2 = await client.callTool({
+          name: "agenthaul_phone_act",
+          arguments: { id: up.id, includeImages: true, steps: [{ action: "shot" }] },
+        });
+        expect(r1.content).toHaveLength(2);
+        expect(r2.content).toHaveLength(2);
+      } finally {
+        await client.close();
+      }
+    } finally {
+      if (prevScope === undefined) delete process.env.AGENTHAUL_RUN_SCOPE;
+      else process.env.AGENTHAUL_RUN_SCOPE = prevScope;
+      if (prevLedger === undefined) delete process.env.AGENTHAUL_USAGE_LEDGER;
+      else process.env.AGENTHAUL_USAGE_LEDGER = prevLedger;
+      if (prevPolicy === undefined) delete process.env.AGENTHAUL_POLICY;
+      else process.env.AGENTHAUL_POLICY = prevPolicy;
+    }
+  });
+
+  test("agenthaul_ios_run ignores stale runner.log from earlier runs and rejects artifact-controlled runner.log symlinks", async () => {
+    const repo = gitRepo({ "README.md": "hi\n" });
+    const outDir = tempDir("agenthaul-ios-stale-");
+    const sentinelDir = tempDir("agenthaul-ios-sentinel-");
+    const sentinelFile = join(sentinelDir, "secret.txt");
+    writeFileSync(sentinelFile, "TOP_SECRET_LOCAL_FILE\n");
+
+    // Build a hostile .tgz artifact containing a runner.log symlink to sentinelFile.
+    const tarStage = tempDir("agenthaul-ios-tar-");
+    symlinkSync(sentinelFile, join(tarStage, "runner.log"));
+    const tarArchive = join(tarStage, "evil.tgz");
+    const tarRes = spawnSync("tar", ["-czf", tarArchive, "-C", tarStage, "runner.log"], { encoding: "utf8" });
+    expect(tarRes.status).toBe(0);
+    const evilTarBytes = new Uint8Array(readFileSync(tarArchive));
+
+    // 1) Stale runner.log from earlier run must not be attached when the next failed run produces no logs.
+    writeFileSync(join(outDir, "runner.log"), "STALE_PREVIOUS_RUN_LOG\n");
+    const noLogRunner = fakeIosRunner("");
+    const staleServer = createMcpServer(
+      { ios: { runner: noLogRunner, harnessRef: "main" } },
+      makeCtx(repo),
+      { handleSignals: false },
+    );
+    const staleClient = await connectMcp(staleServer);
+    try {
+      const res = await staleClient.callTool({ name: "agenthaul_ios_run", arguments: { out: outDir, flow: "" } });
+      expect(res.isError).toBe(true);
+      const body = parseTextBody<{ ok: boolean; logTail?: string; logFile?: string }>(res);
+      expect(body.ok).toBe(false);
+      expect(body.logTail).toBeUndefined();
+      expect(body.logFile).toBeUndefined();
+    } finally {
+      await staleClient.close();
+    }
+
+    // 2) Hostile .tgz artifact with a runner.log symlink must never leak sentinelFile when runner.logs is empty.
+    const evilOutDir = tempDir("agenthaul-ios-evil-");
+    const evilRunner: BatchRunner = {
+      ...fakeIosRunner(""),
+      async artifacts() {
+        return [{ id: "a1", name: "evil.tgz" }];
+      },
+      async downloadArtifact() {
+        return evilTarBytes;
+      },
+    };
+    const evilServer = createMcpServer(
+      { ios: { runner: evilRunner, harnessRef: "main" } },
+      makeCtx(repo),
+      { handleSignals: false },
+    );
+    const evilClient = await connectMcp(evilServer);
+    try {
+      const res = await evilClient.callTool({ name: "agenthaul_ios_run", arguments: { out: evilOutDir, flow: "" } });
+      expect(res.isError).toBe(true);
+      const body = parseTextBody<{ ok: boolean; logTail?: string }>(res);
+      expect(body.logTail).toBeUndefined();
+      expect(JSON.stringify(body)).not.toContain("TOP_SECRET_LOCAL_FILE");
+    } finally {
+      await evilClient.close();
+    }
+
+    // 3) When runner.logs returns real log text despite a hostile symlink artifact, overwrite replaces the symlink cleanly without clobbering sentinelFile.
+    const evilOutDir2 = tempDir("agenthaul-ios-evil2-");
+    const evilWithLogsRunner: BatchRunner = {
+      ...evilRunner,
+      async logs() {
+        return "REAL_RUNNER_FAILURE_LOG\n";
+      },
+    };
+    const evilServer2 = createMcpServer(
+      { ios: { runner: evilWithLogsRunner, harnessRef: "main" } },
+      makeCtx(repo),
+      { handleSignals: false },
+    );
+    const evilClient2 = await connectMcp(evilServer2);
+    try {
+      const res = await evilClient2.callTool({ name: "agenthaul_ios_run", arguments: { out: evilOutDir2, flow: "" } });
+      expect(res.isError).toBe(true);
+      const body = parseTextBody<{ ok: boolean; logTail?: string }>(res);
+      expect(body.logTail).toBe("REAL_RUNNER_FAILURE_LOG\n");
+      expect(readFileSync(sentinelFile, "utf8")).toBe("TOP_SECRET_LOCAL_FILE\n");
+    } finally {
+      await evilClient2.close();
+    }
+  });
+
+  test("SKILL.md documents default screenshot paths/metadata and includeImages: true opt-in", () => {
+    const skill = readFileSync(new URL("../skills/agenthaul/SKILL.md", import.meta.url), "utf8");
+    expect(skill).toContain("returns screenshot file paths and metadata by default; pass `includeImages: true` for inline PNGs");
+    expect(skill).toContain("Maestro returns screenshot paths and metadata by default (pass `includeImages: true` for inline PNGs)");
   });
 });
