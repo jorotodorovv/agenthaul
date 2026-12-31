@@ -38,6 +38,7 @@ export interface TriggerPrediction {
   readonly predictedTrigger: boolean;
   readonly reason: string;
   readonly score?: number;
+  readonly payload?: ReturnType<typeof buildLiveTriggerPrompt>;
 }
 
 export interface LiveEvalOptions {
@@ -213,7 +214,13 @@ export function scorePredictions(cases: readonly SkillEvalCase[], predictions: r
   return { predictions: ordered, metrics: { total: cases.length, truePositives: tp, trueNegatives: tn, falsePositives: fp, falseNegatives: fn, precision, recall, f1, accuracy: cases.length === 0 ? 1 : (tp + tn) / cases.length }, failures };
 }
 
-const selectCases = (cases: readonly SkillEvalCase[], filter?: string) => filter ? cases.filter((c) => c.id.includes(filter) || c.category.includes(filter)) : cases;
+const selectCases = (cases: readonly SkillEvalCase[], filter?: string) => {
+  const selected = filter ? cases.filter((c) => c.id.includes(filter) || c.category.includes(filter)) : cases;
+  if (selected.length === 0) {
+    throw new Error(filter ? `No eval cases matched filter "${filter}"` : "Eval dataset contains no cases");
+  }
+  return selected;
+};
 
 export function evaluateStructuralBoundary(skill: SkillDocument, dataset: SkillEvalDataset, filter?: string) {
   const cases = selectCases(dataset.cases, filter);
@@ -279,18 +286,28 @@ export async function runLiveTriggerEval(skill: SkillDocument, dataset: SkillEva
     const d = options.dryRun
       ? { trigger: classifyPromptDeterministically(skill, c.prompt).predictedTrigger, reason: `dry-run (${payload.prompt.length} chars)` }
       : await queryLiveProvider(payload, options);
-    predictions.push({ caseId: c.id, shouldTrigger: c.shouldTrigger, predictedTrigger: d.trigger, reason: d.reason || "(no reason provided)" });
+    predictions.push({
+      caseId: c.id,
+      shouldTrigger: c.shouldTrigger,
+      predictedTrigger: d.trigger,
+      reason: d.reason || "(no reason provided)",
+      ...(options.dryRun ? { payload } : {}),
+    });
   }
   return scorePredictions(cases, predictions);
 }
 
 const pct = (v: number) => `${(v * 100).toFixed(1)}%`;
 
-export function formatSummaryReport(mode: "structural" | "live", summary: ReturnType<typeof scorePredictions>, validation?: ValidationResult): string {
+export function formatSummaryReport(mode: "structural" | "live", summary: ReturnType<typeof scorePredictions> | undefined, validation?: ValidationResult): string {
   const lines = [`agenthaul skill eval (${mode})`];
   if (validation) {
     lines.push(`structural: ${validation.ok ? "PASS" : "FAIL"} (positives=${validation.positiveCount}, negatives=${validation.negativeCount}, sections=${validation.coveredSections.length}/${validation.coveredSections.length + validation.uncoveredSections.length})`);
     for (const i of validation.issues) lines.push(`  [${i.severity}] ${i.code}: ${i.message}`);
+  }
+  if (!summary) {
+    lines.push("live evaluation skipped due to structural/dataset validation errors");
+    return `${lines.join("\n")}\n`;
   }
   const m = summary.metrics;
   lines.push(`trigger metrics: total=${m.total} tp=${m.truePositives} tn=${m.trueNegatives} fp=${m.falsePositives} fn=${m.falseNegatives} precision=${pct(m.precision)} recall=${pct(m.recall)} f1=${pct(m.f1)} accuracy=${pct(m.accuracy)}`);
@@ -355,6 +372,14 @@ export async function runCli(argv: readonly string[], deps: CliDeps = {}): Promi
 
   let summary: ReturnType<typeof scorePredictions>;
   if (opts.mode === "live") {
+    if (!opts.dryRun && !validation.ok) {
+      stdout(
+        opts.json
+          ? `${JSON.stringify({ ok: false, mode: opts.mode, skill: dataset.skill, validation, failures: [], predictions: [] }, null, 2)}\n`
+          : formatSummaryReport(opts.mode, undefined, validation),
+      );
+      return 1;
+    }
     const apiKey = opts.provider === "anthropic" ? env["ANTHROPIC_API_KEY"] : opts.provider === "openai" ? env["OPENAI_API_KEY"] : undefined;
     try {
       summary = await runLiveTriggerEval(skill, dataset, {
@@ -364,7 +389,9 @@ export async function runCli(argv: readonly string[], deps: CliDeps = {}): Promi
       });
     } catch (e) { stderr(`${e instanceof Error ? e.message : String(e)}\n`); return 1; }
   } else {
-    summary = evaluateStructuralBoundary(skill, dataset, opts.filter);
+    try {
+      summary = evaluateStructuralBoundary(skill, dataset, opts.filter);
+    } catch (e) { stderr(`${e instanceof Error ? e.message : String(e)}\n`); return 1; }
   }
   const ok = validation.ok && summary.metrics.precision >= opts.minPrecision && summary.metrics.recall >= opts.minRecall;
   stdout(opts.json ? `${JSON.stringify({ ok, mode: opts.mode, skill: dataset.skill, validation, metrics: summary.metrics, failures: summary.failures, predictions: summary.predictions }, null, 2)}\n` : formatSummaryReport(opts.mode, summary, validation));

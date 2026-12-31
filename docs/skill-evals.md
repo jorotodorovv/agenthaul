@@ -47,10 +47,11 @@ trigger metrics: total=26 tp=14 tn=12 fp=0 fn=0 precision=100.0% recall=100.0% f
 
 To measure real-world skill-router triggering against `SKILL.md` frontmatter (and optionally `##` headings with `--with-headings`), run `--mode live` against an LLM API or any local agent CLI wrapper.
 
-Inspect the exact router payloads without making network requests first:
+Run a network-free dry-run smoke check first, or pass `--json` to inspect the exact router payloads that would be sent:
 
 ```sh
 bun run eval:skill -- --mode live --dry-run
+bun run eval:skill -- --mode live --dry-run --json
 ```
 
 Run against the Anthropic Messages API (uses `ANTHROPIC_API_KEY`, never logged):

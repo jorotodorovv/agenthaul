@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import {
   DEFAULT_DATASET_PATH,
   SkillEvalCaseSchema,
@@ -47,13 +48,15 @@ describe("agenthaul skill evals", () => {
 
   test("deterministic boundary classifier separates all should-trigger and should-not-trigger tasks", () => {
     const summary = evaluateStructuralBoundary(skill, dataset);
+    const expectedPositives = dataset.cases.filter((c) => c.shouldTrigger).length;
+    const expectedNegatives = dataset.cases.filter((c) => !c.shouldTrigger).length;
     expect(summary.failures).toEqual([]);
     expect(summary.metrics.precision).toBe(1);
     expect(summary.metrics.recall).toBe(1);
     expect(summary.metrics.f1).toBe(1);
     expect(summary.metrics.accuracy).toBe(1);
-    expect(summary.metrics.truePositives).toBe(14);
-    expect(summary.metrics.trueNegatives).toBe(12);
+    expect(summary.metrics.truePositives).toBe(expectedPositives);
+    expect(summary.metrics.trueNegatives).toBe(expectedNegatives);
   });
 
   test("deterministic classifier flips when a local prompt becomes a remote offload task", () => {
@@ -153,6 +156,8 @@ describe("agenthaul skill evals", () => {
     });
     expect(drySummary.metrics.total).toBe(1);
     expect(drySummary.metrics.truePositives).toBe(1);
+    expect(drySummary.predictions[0]?.payload?.caseId).toBe("should-remote-checks");
+    expect(drySummary.predictions[0]?.payload?.prompt).toContain(skill.frontmatter.description);
 
     const mockFetch = (async () =>
       new Response(
@@ -242,5 +247,116 @@ describe("agenthaul skill evals", () => {
     const result = validateSkillAndDataset(skill, invalidDataset, REPO_ROOT);
     expect(result.ok).toBe(false);
     expect(result.issues.some((issue) => issue.code === "dataset.negative_has_sections")).toBe(true);
+  });
+
+  test("rejects filters that select no cases while preserving negative-only subsets", async () => {
+    expect(() => evaluateStructuralBoundary(skill, dataset, "no-such-eval-case")).toThrow(/No eval cases matched filter/);
+    await expect(
+      runLiveTriggerEval(skill, dataset, { provider: "anthropic", dryRun: true, filter: "no-such-eval-case" }),
+    ).rejects.toThrow(/No eval cases matched filter/);
+
+    let structuralErr = "";
+    expect(
+      await runCli(["--filter", "no-such-eval-case"], {
+        stderr: (chunk) => {
+          structuralErr += chunk;
+        },
+      }),
+    ).toBe(1);
+    expect(structuralErr).toContain("No eval cases matched filter");
+
+    let liveErr = "";
+    expect(
+      await runCli(["--mode", "live", "--dry-run", "--filter", "no-such-eval-case"], {
+        stderr: (chunk) => {
+          liveErr += chunk;
+        },
+      }),
+    ).toBe(1);
+    expect(liveErr).toContain("No eval cases matched filter");
+
+    // Negative-only subset still succeeds cleanly.
+    const negOnly = evaluateStructuralBoundary(skill, dataset, "should-not-local-typo-edit");
+    expect(negOnly.metrics.total).toBe(1);
+    expect(negOnly.metrics.trueNegatives).toBe(1);
+    expect(negOnly.failures).toEqual([]);
+  });
+
+  test("live mode aborts before calling provider when dataset validation fails, while dry-run still runs", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agenthaul-skill-eval-secret-"));
+    const badDatasetPath = join(dir, "skill-evals.json");
+    const secretDataset: SkillEvalDataset = {
+      ...dataset,
+      cases: [
+        ...dataset.cases,
+        {
+          id: "should-not-secret-leak",
+          shouldTrigger: false,
+          category: "local-edit",
+          prompt: `Inspect why ${["sk", "1234567890abcdefghijklmno"].join("-")} appears in a local test fixture.`,
+          rationale: "Contains a secret-like token that must never be sent to an external provider.",
+        },
+      ],
+    };
+    writeFileSync(badDatasetPath, JSON.stringify(secretDataset, null, 2));
+
+    let fetchCalls = 0;
+    const guardedFetch = (async () => {
+      fetchCalls += 1;
+      throw new Error("Provider fetch must not be called when validation fails");
+    }) as unknown as typeof fetch;
+
+    try {
+      let jsonOut = "";
+      const jsonCode = await runCli(
+        ["--mode", "live", "--provider", "anthropic", "--dataset", badDatasetPath, "--json"],
+        {
+          env: { ANTHROPIC_API_KEY: "test-key" },
+          fetchImpl: guardedFetch,
+          stdout: (chunk) => {
+            jsonOut += chunk;
+          },
+        },
+      );
+      expect(jsonCode).toBe(1);
+      expect(fetchCalls).toBe(0);
+      const parsed = JSON.parse(jsonOut) as { ok: boolean; validation: { ok: boolean; issues: { code: string }[] } };
+      expect(parsed.ok).toBe(false);
+      expect(parsed.validation.ok).toBe(false);
+      expect(parsed.validation.issues.some((i) => i.code === "dataset.secret_pattern")).toBe(true);
+
+      let textOut = "";
+      const textCode = await runCli(
+        ["--mode", "live", "--provider", "anthropic", "--dataset", badDatasetPath],
+        {
+          env: { ANTHROPIC_API_KEY: "test-key" },
+          fetchImpl: guardedFetch,
+          stdout: (chunk) => {
+            textOut += chunk;
+          },
+        },
+      );
+      expect(textCode).toBe(1);
+      expect(fetchCalls).toBe(0);
+      expect(textOut).toContain("dataset.secret_pattern");
+
+      // Dry-run still executes locally (no network calls) and reports payloads in --json mode.
+      let dryOut = "";
+      const dryCode = await runCli(
+        ["--mode", "live", "--dry-run", "--dataset", badDatasetPath, "--filter", "should-remote-checks", "--json"],
+        {
+          fetchImpl: guardedFetch,
+          stdout: (chunk) => {
+            dryOut += chunk;
+          },
+        },
+      );
+      expect(dryCode).toBe(1);
+      expect(fetchCalls).toBe(0);
+      const dryParsed = JSON.parse(dryOut) as { predictions: { payload?: { prompt: string } }[] };
+      expect(dryParsed.predictions[0]?.payload?.prompt).toContain("User request:");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
