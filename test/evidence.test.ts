@@ -1,17 +1,22 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   collectEvidenceFiles,
+  commentOnPr,
   defineConfig,
+  githubPrArtifactSink,
   localSink,
   makeCtx,
   pairByFilename,
   pairedMarkdownTable,
   runEvidence,
   validateConfig,
+  type Sink,
 } from "../src/index.js";
+import { main as cliMain } from "../src/cli.js";
 import { createMcpServer } from "../src/mcp/server.js";
 import { listTools } from "./helpers.js";
 
@@ -271,6 +276,359 @@ describe("evidence primitives", () => {
       const tools = (await listTools(server)).map((t) => t.name);
       expect(tools).toContain("agenthaul_evidence");
       expect(tools).toContain("agenthaul_publish");
+    });
+  });
+
+  test("rejects empty or whitespace-only markers across commentOnPr, runEvidence, and CLI", async () => {
+    await withTempDir(async (dir) => {
+      await expect(
+        commentOnPr(12, "body", { repo: "o/r", token: "tok", update: true, marker: "" }),
+      ).rejects.toThrow(/marker must not be empty/i);
+      await expect(
+        commentOnPr(12, "body", { repo: "o/r", token: "tok", update: true, marker: "   " }),
+      ).rejects.toThrow(/marker must not be empty/i);
+
+      const config = defineConfig({
+        evidence: { captures: [{ name: "smoke", run: "true" }] },
+      });
+      let ran = false;
+      await expect(
+        runEvidence(config, makeCtx(dir), {
+          marker: "  ",
+          commandRunner: () => {
+            ran = true;
+          },
+          onProgress: () => {},
+        }),
+      ).rejects.toThrow(/marker must not be empty/i);
+      expect(ran).toBe(false);
+
+      const cfgPath = join(dir, "agenthaul.config.mjs");
+      writeFileSync(cfgPath, `export default { evidence: { captures: [{ name: "smoke", run: "true" }] } };\n`);
+      const mdPath = join(dir, "report.md");
+      writeFileSync(mdPath, "hello\n");
+      await expect(
+        cliMain(["--config", cfgPath, "publish", "--pr", "1", "--update", "--marker", "", "--markdown-file", mdPath]),
+      ).rejects.toThrow(/--marker must not be empty/i);
+      await expect(
+        cliMain(["--config", cfgPath, "evidence", "--pr", "1", "--marker", "   "]),
+      ).rejects.toThrow(/--marker must not be empty/i);
+    });
+  });
+
+  test("detects changed file contents in configured outDir when size and mtime stay unchanged", async () => {
+    await withTempDir(async (dir) => {
+      const outDir = join(dir, "shared-out");
+      const sinkDir = join(dir, "published");
+      mkdirSync(outDir, { recursive: true });
+      const target = join(outDir, "screen.png");
+      writeFileSync(target, "aaa");
+      const originalStat = statSync(target);
+
+      const config = defineConfig({
+        sinks: { default: localSink({ dir: sinkDir }) },
+        evidence: {
+          baseRef: "main",
+          outDir,
+          captures: [{ name: "same-meta", run: "true" }],
+        },
+      });
+
+      const result = await runEvidence(config, makeCtx(dir), {
+        commandRunner: ({ refRole, outDir: captureOut }) => {
+          const file = join(captureOut, "screen.png");
+          writeFileSync(file, refRole === "base" ? "bbb" : "ccc");
+          utimesSync(file, originalStat.atime, originalStat.mtime);
+        },
+        onProgress: () => {},
+      });
+
+      expect(result.captures[0]!.pairs).toHaveLength(1);
+      expect(readFileSync(result.captures[0]!.pairs[0]!.baseUrl!, "utf8")).toBe("bbb");
+      expect(readFileSync(result.captures[0]!.pairs[0]!.headUrl!, "utf8")).toBe("ccc");
+    });
+  });
+
+  test("propagates AbortSignal across artifact uploads without starting subsequent writes", async () => {
+    await withTempDir(async (dir) => {
+      const controller = new AbortController();
+      const putPaths: string[] = [];
+      const sink: Sink = {
+        name: "abort-sink",
+        async put(path) {
+          putPaths.push(path);
+          if (putPaths.length === 1) {
+            controller.abort(new Error("upload-cancelled"));
+          }
+          return { url: `https://example.test/${path}` };
+        },
+      };
+      const config = defineConfig({
+        sinks: { default: sink },
+        evidence: {
+          baseRef: "main",
+          captures: [{ name: "upload-abort", run: "true" }],
+        },
+      });
+
+      await expect(
+        runEvidence(config, makeCtx(dir), {
+          signal: controller.signal,
+          commandRunner: ({ outDir, refRole }) => {
+            writeFileSync(join(outDir, "screen.png"), `img-${refRole}`);
+          },
+          onProgress: () => {},
+        }),
+      ).rejects.toThrow(/upload-cancelled/);
+
+      expect(putPaths).toHaveLength(1);
+      expect(putPaths[0]).toContain("/base/");
+    });
+  });
+
+  test("secret-scans upload prefix, capture names, and staged filenames before any sink write", async () => {
+    await withTempDir(async (dir) => {
+      const fakeToken = ["ghp_", "1234567890abcdefghijklmnopqrstuvwxyz"].join("");
+      const uploads: string[] = [];
+      const trackingSink: Sink = {
+        name: "tracking",
+        async put(path) {
+          uploads.push(path);
+          return { url: `https://example.test/${path}` };
+        },
+      };
+
+      const cleanConfig = defineConfig({
+        sinks: { default: trackingSink },
+        evidence: {
+          baseRef: "main",
+          captures: [
+            { name: "cap-1", run: "true" },
+            { name: "cap-2", run: "true" },
+          ],
+        },
+      });
+
+      // Secret in upload prefix
+      await expect(
+        runEvidence(cleanConfig, makeCtx(dir), {
+          prefix: `pr-1/${fakeToken}`,
+          commandRunner: ({ outDir }) => writeFileSync(join(outDir, "a.png"), "ok"),
+          onProgress: () => {},
+        }),
+      ).rejects.toThrow(/secret/i);
+      expect(uploads).toHaveLength(0);
+
+      // Secret in capture name
+      const badNameConfig = defineConfig({
+        sinks: { default: trackingSink },
+        evidence: {
+          baseRef: "main",
+          captures: [{ name: `cap-${fakeToken}`, run: "true" }],
+        },
+      });
+      await expect(
+        runEvidence(badNameConfig, makeCtx(dir), {
+          commandRunner: ({ outDir }) => writeFileSync(join(outDir, "a.png"), "ok"),
+          onProgress: () => {},
+        }),
+      ).rejects.toThrow(/secret/i);
+      expect(uploads).toHaveLength(0);
+
+      // Secret in staged relative filename of capture 2 blocks capture 1 from uploading too
+      await expect(
+        runEvidence(cleanConfig, makeCtx(dir), {
+          commandRunner: ({ captureName, outDir }) => {
+            const filename = captureName === "cap-2" ? `shot-${fakeToken}.png` : "clean.png";
+            writeFileSync(join(outDir, filename), "ok");
+          },
+          onProgress: () => {},
+        }),
+      ).rejects.toThrow(/secret/i);
+      expect(uploads).toHaveLength(0);
+    });
+  });
+
+  test("resolves relative refs and annotated tags once in original repo and pins PR artifact commitOid", async () => {
+    await withTempDir(async (dir) => {
+      const runGit = (...args: string[]) => {
+        const res = spawnSync("git", args, { cwd: dir, encoding: "utf8" });
+        if (res.status !== 0) throw new Error(`git ${args.join(" ")} failed: ${res.stderr}`);
+        return res.stdout.trim();
+      };
+      runGit("init", "-b", "main");
+      runGit("config", "user.email", "test@example.com");
+      runGit("config", "user.name", "Test");
+
+      writeFileSync(join(dir, "state.txt"), "commit-1\n");
+      runGit("add", "state.txt");
+      runGit("commit", "-m", "commit 1");
+      const sha1 = runGit("rev-parse", "HEAD");
+      runGit("tag", "-a", "v1", "-m", "release v1");
+
+      writeFileSync(join(dir, "state.txt"), "commit-2\n");
+      runGit("add", "state.txt");
+      runGit("commit", "-m", "commit 2");
+      const sha2 = runGit("rev-parse", "HEAD");
+
+      writeFileSync(join(dir, "state.txt"), "commit-3\n");
+      runGit("add", "state.txt");
+      runGit("commit", "-m", "commit 3");
+
+      const publishedBodies: Array<{ url: string; body: Record<string, unknown> }> = [];
+      const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? "GET";
+        if (method === "GET" && url.endsWith("/pulls/77")) {
+          return new Response(
+            JSON.stringify({ head: { sha: "ffffffffffffffffffffffffffffffffffffffff" }, base: { repo: { id: 99 } } }),
+            { status: 200 },
+          );
+        }
+        if (method === "POST" && url.includes("/attachment-uploads")) {
+          return new Response(JSON.stringify({ upload_token: "tok" }), { status: 200 });
+        }
+        if (method === "POST" && url.includes("/user-attachments/assets")) {
+          return new Response(JSON.stringify({ url: "https://github.com/user-attachments/assets/abc" }), { status: 201 });
+        }
+        if (method === "PUT" && url.includes("/pulls/77/artifacts/")) {
+          publishedBodies.push({ url, body: JSON.parse(String(init?.body)) as Record<string, unknown> });
+          return new Response(
+            JSON.stringify({ number: 5, name: "Evidence", html_url: "https://github.com/o/r/pull/77/artifacts/5" }),
+            { status: 201 },
+          );
+        }
+        return new Response("not found", { status: 404 });
+      }) as typeof fetch;
+
+      const config = defineConfig({
+        sinks: { default: githubPrArtifactSink({ repo: "o/r", token: "tok", fetch: mockFetch }) },
+        evidence: {
+          captures: [
+            {
+              name: "git-ref-check",
+              run: 'cat state.txt > "$AGENTHAUL_EVIDENCE_OUT/state.png"',
+            },
+          ],
+        },
+      });
+
+      const result = await runEvidence(config, makeCtx(dir), {
+        pr: 77,
+        baseRef: "v1",
+        headRef: "HEAD~1",
+        onProgress: () => {},
+      });
+
+      expect(result.manifest.baseCommitSha).toBe(sha1);
+      expect(result.manifest.commitSha).toBe(sha2);
+      expect(publishedBodies).toHaveLength(1);
+      expect(publishedBodies[0]!.body.commit_oid).toBe(sha2);
+    });
+  });
+
+  test("leaves PR artifact explicitly unassociated when head commit SHA cannot be resolved", async () => {
+    await withTempDir(async (dir) => {
+      const publishedBodies: Array<Record<string, unknown>> = [];
+      const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? "GET";
+        if (method === "GET" && url.endsWith("/pulls/88")) {
+          return new Response(
+            JSON.stringify({ head: { sha: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" }, base: { repo: { id: 99 } } }),
+            { status: 200 },
+          );
+        }
+        if (method === "POST" && url.includes("/attachment-uploads")) {
+          return new Response(JSON.stringify({ upload_token: "tok" }), { status: 200 });
+        }
+        if (method === "POST" && url.includes("/user-attachments/assets")) {
+          return new Response(JSON.stringify({ url: "https://github.com/user-attachments/assets/xyz" }), { status: 201 });
+        }
+        if (method === "PUT" && url.includes("/pulls/88/artifacts/")) {
+          publishedBodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+          return new Response(
+            JSON.stringify({ number: 6, name: "Evidence", html_url: "https://github.com/o/r/pull/88/artifacts/6" }),
+            { status: 201 },
+          );
+        }
+        return new Response("not found", { status: 404 });
+      }) as typeof fetch;
+
+      const config = defineConfig({
+        sinks: { default: githubPrArtifactSink({ repo: "o/r", token: "tok", fetch: mockFetch }) },
+        evidence: {
+          baseRef: "main",
+          captures: [{ name: "non-git", run: "true" }],
+        },
+      });
+
+      await runEvidence(config, makeCtx(dir), {
+        pr: 88,
+        commandRunner: ({ outDir, refRole }) => writeFileSync(join(outDir, "a.png"), refRole),
+        onProgress: () => {},
+      });
+
+      expect(publishedBodies).toHaveLength(1);
+      expect(publishedBodies[0]!.commit_oid).toBeUndefined();
+    });
+  });
+
+  test("cancels compound capture process tree and escalates SIGKILL for SIGTERM-ignoring children", async () => {
+    await withTempDir(async (dir) => {
+      const runGit = (...args: string[]) => {
+        const res = spawnSync("git", args, { cwd: dir, encoding: "utf8" });
+        if (res.status !== 0) throw new Error(`git ${args.join(" ")} failed: ${res.stderr}`);
+      };
+      runGit("init", "-b", "main");
+      runGit("config", "user.email", "test@example.com");
+      runGit("config", "user.name", "Test");
+      writeFileSync(join(dir, "f.txt"), "1\n");
+      runGit("add", "f.txt");
+      runGit("commit", "-m", "init");
+
+      // 1) Compound command: child process must be terminated with its process group and never write leaked file.
+      const leakFile = join(dir, "leaked.txt");
+      const config1 = defineConfig({
+        evidence: {
+          baseRef: "main",
+          captures: [
+            {
+              name: "compound",
+              run: `sh -c 'sleep 0.4 && echo leaked > ${JSON.stringify(leakFile)}' && true`,
+            },
+          ],
+        },
+      });
+      const ctrl1 = new AbortController();
+      setTimeout(() => ctrl1.abort(new Error("abort-compound")), 80);
+      const start1 = Date.now();
+      await expect(
+        runEvidence(config1, makeCtx(dir), { signal: ctrl1.signal, onProgress: () => {} }),
+      ).rejects.toThrow(/abort-compound/);
+      expect(Date.now() - start1).toBeLessThan(1_500);
+      await new Promise((r) => setTimeout(r, 450));
+      expect(existsSync(leakFile)).toBe(false);
+
+      // 2) SIGTERM-ignoring child: bounded SIGKILL escalation settles cleanly.
+      const config2 = defineConfig({
+        evidence: {
+          baseRef: "main",
+          captures: [
+            {
+              name: "stubborn",
+              run: `trap '' TERM; sleep 10`,
+            },
+          ],
+        },
+      });
+      const ctrl2 = new AbortController();
+      setTimeout(() => ctrl2.abort(new Error("abort-stubborn")), 80);
+      const start2 = Date.now();
+      await expect(
+        runEvidence(config2, makeCtx(dir), { signal: ctrl2.signal, onProgress: () => {} }),
+      ).rejects.toThrow(/abort-stubborn/);
+      expect(Date.now() - start2).toBeLessThan(3_000);
     });
   });
 });

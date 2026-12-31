@@ -43,6 +43,8 @@ export interface CollectPublishArtifactsOptions {
 export interface UploadOptions {
   /** Sync options supplying secret path allowlist and content secret-scan settings. */
   sync?: SyncOptions;
+  /** Optional abort signal checked before each upload write. */
+  signal?: AbortSignal;
 }
 
 function tryRealpath(target: string): string | undefined {
@@ -196,6 +198,7 @@ export async function upload(
   const out: Published[] = [];
   const used = new Set<string>();
   for (const item of items) {
+    options?.signal?.throwIfAborted();
     const data = readFileSync(item.file);
     // Before/after directories often contain identically named screenshots.
     const name = basename(item.file);
@@ -222,6 +225,9 @@ export interface CommentOnPrOptions extends GitHubOptions {
 export async function commentOnPr(pr: number, body: string, options: CommentOnPrOptions = {}): Promise<string> {
   const gh = new GitHub(options);
   if (options.update) {
+    if (options.marker !== undefined && !options.marker.trim()) {
+      throw new Error("PR comment update marker must not be empty.");
+    }
     const marker = options.marker ?? "<!-- agenthaul:screenshots -->";
     const taggedBody = body.includes(marker) ? body : `${body}\n${marker}`;
     const comments = await gh.request(

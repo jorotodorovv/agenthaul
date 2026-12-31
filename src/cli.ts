@@ -1409,6 +1409,9 @@ export async function main(argv: readonly string[]): Promise<number> {
       const explicitTitle = one(args, "title");
       const update = one(args, "update") === "true";
       const marker = one(args, "marker");
+      if (marker !== undefined && !marker.trim()) {
+        throw new Error("--marker must not be empty.");
+      }
       const sinkName = one(args, "sink") ?? "default";
       const sync = effectivePublishSync(config, sub);
       const sink = config.sinks?.[sinkName] ?? (sinkName === "default" ? localSink({ dir: resolve(root, "agenthaul-published") }) : undefined);
@@ -1475,6 +1478,9 @@ export async function main(argv: readonly string[]): Promise<number> {
       const sink = one(args, "sink");
       const title = one(args, "title");
       const marker = one(args, "marker");
+      if (marker !== undefined && !marker.trim()) {
+        throw new Error("--marker must not be empty.");
+      }
       const prefix = one(args, "prefix");
       const device = one(args, "device");
       const viewport = one(args, "viewport");

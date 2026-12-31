@@ -681,7 +681,7 @@ export class McpServer extends SdkServer {
         dir: text.exactOptional(),
         ...publishFields,
         updateComment: z.boolean().optional(),
-        marker: text.exactOptional().describe("Optional HTML comment marker used when updateComment is true."),
+        marker: z.string().regex(/\S/).exactOptional().describe("Optional non-empty HTML comment marker used when updateComment is true."),
         uploadOnly: z
           .boolean()
           .optional()
@@ -814,16 +814,16 @@ export class McpServer extends SdkServer {
         baseRef: text.exactOptional().describe("Base git ref to compare against."),
         headRef: text.exactOptional().describe("Head git ref (defaults to current working tree HEAD)."),
         ...publishFields,
-        marker: text.exactOptional().describe("HTML comment marker used for PR comment upsert."),
+        marker: z.string().regex(/\S/).exactOptional().describe("Non-empty HTML comment marker used for PR comment upsert (ignored by githubPrArtifactSink, which updates artifacts by title)."),
         device: text.exactOptional().describe("Optional device label recorded in the evidence manifest."),
         viewport: EvidenceViewportInputSchema.optional().describe("Optional viewport specification recorded in the evidence manifest."),
         costEstimate: EvidenceCostEstimateSchema.optional().describe("Optional cost estimate recorded in the evidence manifest."),
         notChecked: strings.exactOptional().describe("Consumer-supplied notes listing what was not checked in this run."),
-        uploadOnly: z.boolean().optional().describe("Upload paired artifacts and return manifest + URLs without posting a PR comment."),
+        uploadOnly: z.boolean().optional().describe("Upload paired artifacts and return manifest + URLs without posting a PR comment or PR artifact."),
       });
       this.#register(
         "agenthaul_evidence",
-        "Run configured opaque evidence captures on base and head refs, pair collected media by filename, build a structured evidence manifest, upload via sink, and optionally upsert one tagged PR comment.",
+        "Run configured opaque evidence captures on base and head refs, pair collected media by filename, build a structured evidence manifest, upload via sink, and optionally publish a PR artifact (with githubPrArtifactSink, updated by title) or upsert one tagged PR comment (matched by marker).",
         evidenceSchema,
         async (args, { progress, signal }) => {
           const evidenceSync: SyncOptions | undefined =

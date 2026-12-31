@@ -355,6 +355,29 @@ describe("evidence manifest primitive", () => {
           onProgress: () => {},
         }),
       ).rejects.toThrow(/secret/i);
+
+      // Secret scanning also runs before writing GITHUB_STEP_SUMMARY when pr is unset.
+      const summaryPath = join(dir, "step-summary.md");
+      const prevSummary = process.env.GITHUB_STEP_SUMMARY;
+      process.env.GITHUB_STEP_SUMMARY = summaryPath;
+      try {
+        await expect(
+          runEvidence(config, makeCtx(dir), {
+            notChecked: [`leaked ${fakeGithubToken}`],
+            commandRunner: ({ outDir, refRole }) => {
+              writeFileSync(join(outDir, "page.png"), `png-${refRole}`);
+            },
+            onProgress: () => {},
+          }),
+        ).rejects.toThrow(/secret/i);
+        expect(() => readFileSync(summaryPath, "utf8")).toThrow();
+      } finally {
+        if (prevSummary === undefined) {
+          delete process.env.GITHUB_STEP_SUMMARY;
+        } else {
+          process.env.GITHUB_STEP_SUMMARY = prevSummary;
+        }
+      }
     });
   });
 });

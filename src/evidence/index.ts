@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import type { AgenthaulConfig, Ctx } from "../config.js";
@@ -232,7 +233,7 @@ export function pairedMarkdownTable(
 }
 
 function resolveOptionalCommitSha(root: string, ref: string): string | undefined {
-  const sha = git(root, ["rev-parse", "--verify", "--quiet", ref], { allowFail: true });
+  const sha = git(root, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`], { allowFail: true }).trim();
   return sha || undefined;
 }
 
@@ -244,29 +245,62 @@ function defaultBaseRef(root: string): string {
   return "HEAD";
 }
 
+const CAPTURE_ABORT_KILL_GRACE_MS = 1_000;
+
 function defaultCommandRunner(input: EvidenceCommandInput): Promise<void> {
   return new Promise((resolvePromise, rejectPromise) => {
     if (input.signal?.aborted) {
       rejectPromise(input.signal.reason ?? new Error("Evidence capture aborted."));
       return;
     }
+    const useProcessGroup = process.platform !== "win32";
     const child = spawn("bash", ["-lc", input.command], {
       cwd: input.cwd,
       env: input.env,
       stdio: ["ignore", "pipe", "pipe"],
+      detached: useProcessGroup,
     });
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
     child.stdout?.on("data", (chunk: Buffer) => stdoutChunks.push(chunk));
     child.stderr?.on("data", (chunk: Buffer) => stderrChunks.push(chunk));
 
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
+    const signalProcessTree = (sig: NodeJS.Signals) => {
+      if (useProcessGroup && child.pid !== undefined) {
+        try {
+          process.kill(-child.pid, sig);
+          return;
+        } catch {
+          // Process group may already have exited; fall back to signaling the direct child.
+        }
+      }
+      try {
+        child.kill(sig);
+      } catch {
+        // Ignore ESRCH if the child already exited.
+      }
+    };
+
     const onAbort = () => {
-      child.kill("SIGTERM");
+      signalProcessTree("SIGTERM");
+      if (killTimer === undefined) {
+        killTimer = setTimeout(() => {
+          signalProcessTree("SIGKILL");
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+        }, CAPTURE_ABORT_KILL_GRACE_MS);
+        killTimer.unref?.();
+      }
     };
     input.signal?.addEventListener("abort", onAbort, { once: true });
 
     const cleanup = () => {
       input.signal?.removeEventListener("abort", onAbort);
+      if (killTimer !== undefined) {
+        clearTimeout(killTimer);
+        killTimer = undefined;
+      }
     };
 
     child.on("error", (err) => {
@@ -300,6 +334,22 @@ function defaultCommandRunner(input: EvidenceCommandInput): Promise<void> {
 interface FileSnapshot {
   mtimeMs: number;
   size: number;
+  sha256: string;
+}
+
+function hashFile(filePath: string): string {
+  const hash = createHash("sha256");
+  const fd = openSync(filePath, "r");
+  try {
+    const buffer = Buffer.allocUnsafe(64 * 1024);
+    let bytesRead = 0;
+    while ((bytesRead = readSync(fd, buffer, 0, buffer.length, null)) > 0) {
+      hash.update(buffer.subarray(0, bytesRead));
+    }
+  } finally {
+    closeSync(fd);
+  }
+  return hash.digest("hex");
 }
 
 function snapshotMediaDir(dir: string): Map<string, FileSnapshot> {
@@ -307,7 +357,7 @@ function snapshotMediaDir(dir: string): Map<string, FileSnapshot> {
   for (const rel of collectEvidenceFiles(dir)) {
     const full = resolve(dir, rel);
     const st = statSync(full);
-    map.set(rel, { mtimeMs: st.mtimeMs, size: st.size });
+    map.set(rel, { mtimeMs: st.mtimeMs, size: st.size, sha256: hashFile(full) });
   }
   return map;
 }
@@ -324,7 +374,9 @@ function stageNewMedia(
     const st = statSync(full);
     const prev = before.get(rel);
     const isNew = !prev;
-    const isModified = prev !== undefined && (prev.mtimeMs !== st.mtimeMs || prev.size !== st.size);
+    const isModified =
+      prev !== undefined &&
+      (prev.mtimeMs !== st.mtimeMs || prev.size !== st.size || hashFile(full) !== prev.sha256);
     if (isNew || isModified) {
       const target = resolve(destDir, rel);
       mkdirSync(dirname(target), { recursive: true });
@@ -401,9 +453,15 @@ export async function runEvidence(
     throw new Error(`No sink named ${sinkName} in the config.`);
   }
 
+  if (options.marker !== undefined && !options.marker.trim()) {
+    throw new Error("Evidence PR comment marker must not be empty.");
+  }
+
   const title = options.title ?? evidence.title ?? "Evidence";
   const marker = options.marker ?? DEFAULT_EVIDENCE_MARKER;
   const prefix = options.prefix ?? (options.pr !== undefined ? `pr-${options.pr}/evidence` : "evidence");
+  assertNoSecretsInText("evidence upload prefix", prefix, options.sync);
+  assertNoSecretsInText("evidence capture names", selected.map((c) => c.name).join("\n"), options.sync);
   const runner = options.commandRunner ?? defaultCommandRunner;
   const signal = options.signal;
   const emit = options.onProgress ?? ((msg: string) => log(msg));
@@ -412,16 +470,19 @@ export async function runEvidence(
   };
 
   checkAborted();
+  const baseCommitSha = resolveOptionalCommitSha(ctx.root, baseRef);
+  const resolvedHeadCommitSha = resolveOptionalCommitSha(ctx.root, headRef);
+  const headCommitSha = resolvedHeadCommitSha ?? headRef;
   const scratchRoot = mkdtempSync(join(tmpdir(), "agenthaul-evidence-out-"));
   const worktrees: string[] = [];
 
   try {
-    const baseCwd = options.commandRunner ? ctx.root : resolveWorktree(ctx.root, baseRef, worktrees);
+    const baseCwd = options.commandRunner ? ctx.root : resolveWorktree(ctx.root, baseCommitSha ?? baseRef, worktrees);
     checkAborted();
     const headCwd =
       options.commandRunner || !options.headRef || options.headRef === "HEAD"
         ? ctx.root
-        : resolveWorktree(ctx.root, headRef, worktrees);
+        : resolveWorktree(ctx.root, resolvedHeadCommitSha ?? headRef, worktrees);
 
     const firstCapture = selected[0];
     if (evidence.setup && firstCapture) {
@@ -453,10 +514,7 @@ export async function runEvidence(
       }
     }
 
-    const headCommitSha = resolveOptionalCommitSha(headCwd, headRef) ?? headRef;
-    const baseCommitSha = resolveOptionalCommitSha(ctx.root, baseRef);
-    const publishedCaptures: PublishedEvidenceCapture[] = [];
-    const manifestCaptures: EvidenceManifestCaptureInput[] = [];
+    const stagedCaptures: Array<{ capture: EvidenceCapture; pairs: EvidencePair[]; durationMs: number }> = [];
 
     for (const [captureIndex, capture] of selected.entries()) {
       checkAborted();
@@ -504,8 +562,20 @@ export async function runEvidence(
 
       checkAborted();
       const pairs = pairByFilename(stagedBaseDir, stagedHeadDir);
-      const publishedPairs = await uploadPairs(sink, pairs, `${prefix}/${capture.name}`, options.pr, options.sync);
       const durationMs = Math.max(0, Date.now() - captureStart);
+      stagedCaptures.push({ capture, pairs, durationMs });
+    }
+
+    const stagedFilenames = stagedCaptures.flatMap((entry) => entry.pairs.map((pair) => pair.name));
+    if (stagedFilenames.length > 0) {
+      assertNoSecretsInText("evidence artifact filenames", stagedFilenames.join("\n"), options.sync);
+    }
+
+    const publishedCaptures: PublishedEvidenceCapture[] = [];
+    const manifestCaptures: EvidenceManifestCaptureInput[] = [];
+    for (const { capture, pairs, durationMs } of stagedCaptures) {
+      checkAborted();
+      const publishedPairs = await uploadPairs(sink, pairs, `${prefix}/${capture.name}`, options.pr, options.sync, signal);
       const device = options.device ?? capture.device;
       const viewport = options.viewport ?? capture.viewport;
       publishedCaptures.push({ name: capture.name, pairs: publishedPairs });
@@ -541,8 +611,10 @@ export async function runEvidence(
     let artifactName: string | undefined;
     let created: boolean | undefined;
 
-    if (options.pr !== undefined && !options.uploadOnly) {
+    if (!options.uploadOnly) {
       assertNoSecretsInText("evidence markdown", markdown, options.sync);
+    }
+    if (options.pr !== undefined && !options.uploadOnly) {
       emit(
         sink.publishPr
           ? `Publishing evidence PR artifact on PR #${options.pr}...`
@@ -556,6 +628,7 @@ export async function runEvidence(
           title,
           update: true,
           marker,
+          commitOid: resolvedHeadCommitSha ?? "",
         },
         options.github,
       );
@@ -613,6 +686,7 @@ async function uploadPairs(
   prefix: string,
   pr?: number,
   sync?: SyncOptions,
+  signal?: AbortSignal,
 ): Promise<PublishedEvidencePair[]> {
   const baseArtifacts: Array<{ idx: number; artifact: Artifact }> = [];
   const headArtifacts: Array<{ idx: number; artifact: Artifact }> = [];
@@ -622,7 +696,11 @@ async function uploadPairs(
   }
 
   const context = pr !== undefined ? { pr } : undefined;
-  const uploadOptions = sync !== undefined ? { sync } : undefined;
+  const uploadOptions =
+    sync !== undefined || signal !== undefined
+      ? { ...(sync !== undefined ? { sync } : {}), ...(signal !== undefined ? { signal } : {}) }
+      : undefined;
+  signal?.throwIfAborted();
   const basePublished: Published[] = baseArtifacts.length
     ? await upload(
         sink,
@@ -632,6 +710,7 @@ async function uploadPairs(
         uploadOptions,
       )
     : [];
+  signal?.throwIfAborted();
   const headPublished: Published[] = headArtifacts.length
     ? await upload(
         sink,
