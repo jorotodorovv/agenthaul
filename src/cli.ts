@@ -34,6 +34,7 @@ import { localSink } from "./sinks/index.js";
 import { jobSummary, markdownTable, parseArtifactArg, publishPrReport, upload } from "./reporters/index.js";
 import { runEvidence } from "./evidence/index.js";
 import { runInit } from "./init/index.js";
+import { formatDoctorReport, runDoctor } from "./doctor.js";
 
 const HELP = `agenthaul - haul heavy dev work off your laptop
 
@@ -42,6 +43,7 @@ Usage: agenthaul [--config <file>] <command> [args]
 
   init [--provider <name>] [--preset <preset>] [--mode <keep|extend|overwrite>] [--non-interactive] [--no-run] [--json]
                                    interactive (or flag-driven) setup from zero to first successful run
+  doctor [--json]                  run diagnostic checks (config, credentials, reachability, capabilities, ledger, MCP)
   check [--skip-secret-scan] [step...]
                                    run the configured checks on the check machine
   run [--skip-secret-scan] [--artifact <glob>]... [--out <dir>] [--timeout <min>] -- <command...>
@@ -151,6 +153,7 @@ const commandFlags: Record<string, FlagSpec> = {
     booleans: ["non-interactive", "yes", "force", "write-env", "no-write-env", "run", "no-run", "no-gitignore", "json"],
   },
   check: { booleans: ["skip-secret-scan"] },
+  doctor: { booleans: ["json"] },
   run: { values: ["artifact", "out", "timeout"], booleans: ["skip-secret-scan"] },
   probe: { values: ["require"] },
   usage: { values: ["ledger", "month", "provider"], booleans: ["all", "json"] },
@@ -1022,6 +1025,20 @@ async function runUsageCommand(args: Parsed): Promise<number> {
   return 0;
 }
 
+async function runDoctorCommand(args: Parsed): Promise<number> {
+  const configPath = one(args, "config");
+  const asJson = one(args, "json") === "true";
+  const report = await runDoctor({
+    ...(configPath !== undefined ? { configPath } : {}),
+  });
+  if (asJson) {
+    process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+  } else {
+    process.stdout.write(`${formatDoctorReport(report)}\n`);
+  }
+  return report.ok ? 0 : 1;
+}
+
 export async function main(argv: readonly string[]): Promise<number> {
   const args = parseArgs(argv);
   const [command, ...positional] = args.positional;
@@ -1137,6 +1154,9 @@ export async function main(argv: readonly string[]): Promise<number> {
   }
   if (command === "usage") {
     return runUsageCommand(args);
+  }
+  if (command === "doctor") {
+    return runDoctorCommand(args);
   }
   if (command === "reap") {
     return runReapCommand(args);
