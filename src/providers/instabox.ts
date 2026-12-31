@@ -5,7 +5,15 @@ import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { getProviderCapabilities } from "../capabilities.js";
 import { CREATE_ID_LABEL, createIdSuffix, DEFAULT_EPHEMERAL_LIFETIME_MINUTES } from "../core/machine.js";
-import { ProviderError, type ExecResult, type ListedMachine, type MachineInfo, type MachineState, type Provider } from "../core/provider.js";
+import {
+  ProviderError,
+  recordCredentialPresence,
+  type ExecResult,
+  type ListedMachine,
+  type MachineInfo,
+  type MachineState,
+  type Provider,
+} from "../core/provider.js";
 import { errorMessage, parseJson, tryParseJson } from "../core/json.js";
 import { log, sleep } from "../core/log.js";
 
@@ -304,7 +312,7 @@ export function instabox(options: InstaboxOptions = {}): Provider {
     }
   }
 
-  return {
+  const provider: Provider = {
     name: NAME,
     capabilities: getProviderCapabilities({ name: NAME }),
     maxExecMs: (EXEC_CAP_SECONDS - 10) * 1000,
@@ -458,4 +466,9 @@ export function instabox(options: InstaboxOptions = {}): Provider {
 
     list,
   };
+  return recordCredentialPresence(
+    provider,
+    { explicit: { INSTABOX_API_KEY: Boolean(options.apiKey?.trim()) } },
+    [options.apiKey],
+  );
 }
