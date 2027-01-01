@@ -13,7 +13,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { z } from "zod";
@@ -1169,6 +1169,40 @@ function linkOverlayEntries(srcDir: string, destDir: string): void {
   }
 }
 
+function isInsideCanonicalRoot(canonicalRoot: string, candidatePath: string): boolean {
+  let target = candidatePath;
+  try {
+    target = realpathSync(candidatePath);
+  } catch {
+    target = resolve(candidatePath);
+  }
+  const rel = relative(canonicalRoot, target);
+  return rel === "" || (!rel.startsWith(`..${sep}`) && rel !== ".." && !isAbsolute(rel));
+}
+
+function resolveSnapshotStageParent(canonicalRoot: string): string | undefined {
+  const envTmp = tmpdir();
+  if (!isInsideCanonicalRoot(canonicalRoot, envTmp)) {
+    return envTmp;
+  }
+  const xdgCache = process.env.XDG_CACHE_HOME?.trim();
+  const fallbacks = [
+    ...(xdgCache ? [join(xdgCache, "agenthaul")] : []),
+    join(homedir(), ".cache", "agenthaul"),
+    ...(process.platform !== "win32" ? ["/tmp"] : []),
+  ];
+  for (const dir of fallbacks) {
+    if (isInsideCanonicalRoot(canonicalRoot, dir)) continue;
+    try {
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      return dir;
+    } catch {
+      // Try next candidate outside repository root.
+    }
+  }
+  return undefined;
+}
+
 function writeStagedSnapshot(stageBase: string, digest: ConfigDigestSnapshot): string {
   // Mirror ancestor node_modules/package.json directories above canonicalRoot so bare package
   // resolution matches in-place execution in monorepos and nested packages.
@@ -1237,11 +1271,18 @@ async function loadConfigFileInternal(
 
   const stageVerifiedSnapshot = (digest: ConfigDigestSnapshot) => {
     configHash = digest.hash;
-    // Always stage outside the repository root (in tmpdir()) so neither ordinary loads nor
-    // long-lived workers ever introduce untracked files into git status / checkout dirty state.
+    // Always stage outside the repository root so neither ordinary loads nor long-lived workers
+    // ever introduce untracked files into git status / checkout dirty state (even if TMPDIR
+    // points inside the checkout).
+    const stageParent = resolveSnapshotStageParent(digest.canonicalRoot);
+    if (!stageParent) {
+      throw new Error(
+        `Unable to stage verified config snapshot for ${sourceName}: no writable temporary directory outside repository root.`,
+      );
+    }
     let tmpStage: string | undefined;
     try {
-      tmpStage = mkdtempSync(join(tmpdir(), "agenthaul-cfg-"));
+      tmpStage = mkdtempSync(join(stageParent, "agenthaul-cfg-"));
       tempDir = tmpStage;
       importTarget = writeStagedSnapshot(tmpStage, digest);
       return;

@@ -728,16 +728,30 @@ describe("MCP checkout identity & preflight assertions", () => {
     gitIn(repo, "commit", "-m", "commit async config");
 
     const digest = computeConfigDigest(repo, join(repo, "agenthaul.config.mjs"));
-    for (const opts of [undefined, { expectedHash: digest.hash }]) {
-      expect(inspectCheckout(repo).dirty).toBe(false);
-      const loaded = await loadConfig(undefined, repo, opts);
-      try {
-        expect(spawnSync("cat", [statusFile], { encoding: "utf8" }).stdout).toBe("");
-        expect(inspectCheckout(repo).dirty).toBe(false);
-      } finally {
-        releaseConfigSnapshot(loaded.config);
+    const prevTmpdir = process.env.TMPDIR;
+    try {
+      for (const tmpOverride of [undefined, repo]) {
+        if (tmpOverride === undefined) {
+          if (prevTmpdir === undefined) delete process.env.TMPDIR;
+          else process.env.TMPDIR = prevTmpdir;
+        } else {
+          process.env.TMPDIR = tmpOverride;
+        }
+        for (const opts of [undefined, { expectedHash: digest.hash }]) {
+          expect(inspectCheckout(repo).dirty).toBe(false);
+          const loaded = await loadConfig(undefined, repo, opts);
+          try {
+            expect(spawnSync("cat", [statusFile], { encoding: "utf8" }).stdout).toBe("");
+            expect(inspectCheckout(repo).dirty).toBe(false);
+          } finally {
+            releaseConfigSnapshot(loaded.config);
+          }
+          expect(inspectCheckout(repo).dirty).toBe(false);
+        }
       }
-      expect(inspectCheckout(repo).dirty).toBe(false);
+    } finally {
+      if (prevTmpdir === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = prevTmpdir;
     }
   });
 
