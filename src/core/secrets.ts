@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, extname, join, relative, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { z } from "zod";
-import { tryParseJson } from "./json.js";
+import { errorMessage, tryParseJson } from "./json.js";
 import { log } from "./log.js";
 import { matches, matchesPath } from "./sync.js";
 
@@ -390,7 +390,7 @@ function compileAllowPatterns(patterns: readonly (string | RegExp)[] | undefined
     try {
       return new RegExp(p);
     } catch (error) {
-      throw new Error(`Invalid sync.secretScan.allowPatterns regex "${p}": ${error instanceof Error ? error.message : String(error)}`, {
+      throw new Error(`Invalid sync.secretScan.allowPatterns regex "${p}": ${errorMessage(error)}`, {
         cause: error,
       });
     }

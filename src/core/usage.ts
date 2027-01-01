@@ -5,8 +5,9 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { z } from "zod";
 import { database, isDatabase, type Database } from "./database.js";
+import { expandTilde, isEnvDisabled } from "./env.js";
 import { errorMessage } from "./json.js";
-import { log } from "./log.js";
+import { formatTable, log } from "./log.js";
 
 /** Environment variable overriding the default local usage ledger path (`~/.agenthaul/agenthaul.db`). */
 export const USAGE_LEDGER_ENV = "AGENTHAUL_USAGE_LEDGER";
@@ -202,7 +203,6 @@ export const DEFAULT_PROVIDER_BUDGETS: Readonly<Record<string, ProviderBudget>> 
   },
 };
 
-const DISABLED_LEDGER_VALUES = new Set(["", "0", "false", "off", "none"]);
 const usageScope = new AsyncLocalStorage<UsageConfig>();
 const MONTH_RE = /^(\d{4})-(0[1-9]|1[0-2])$/;
 
@@ -234,12 +234,6 @@ export function defaultLedgerPath(): string {
   return join(homedir(), ".agenthaul", "agenthaul.db");
 }
 
-function expandTilde(path: string): string {
-  if (path === "~") return homedir();
-  if (path.startsWith("~/")) return join(homedir(), path.slice(2));
-  return path;
-}
-
 /**
  * Resolve the active ledger path in priority order:
  * explicit argument -> scoped `config.usage.ledgerPath` -> `AGENTHAUL_USAGE_LEDGER` env -> `~/.agenthaul/agenthaul.db`.
@@ -248,9 +242,8 @@ function expandTilde(path: string): string {
 export function resolveLedgerPath(explicit?: string): string | undefined {
   const raw = explicit ?? scopedLedgerPath() ?? process.env[USAGE_LEDGER_ENV];
   if (raw !== undefined) {
-    const trimmed = raw.trim();
-    if (DISABLED_LEDGER_VALUES.has(trimmed.toLowerCase())) return undefined;
-    return expandTilde(trimmed);
+    if (isEnvDisabled(raw, true)) return undefined;
+    return expandTilde(raw.trim());
   }
   return defaultLedgerPath();
 }
@@ -1408,8 +1401,7 @@ export function formatUsageTable(summary: UsageSummary): string {
       formatStatusCell(p),
     ]),
   ];
-  const widths = (rows[0] ?? []).map((_, col) => Math.max(...rows.map((r) => (r[col] ?? "").length)));
-  return rows.map((r) => r.map((cell, col) => (col === widths.length - 1 ? cell : cell.padEnd(widths[col] ?? 0))).join("  ")).join("\n");
+  return formatTable(rows);
 }
 
 /** Format a complete human-readable usage report (header + table, or an empty-state message). */

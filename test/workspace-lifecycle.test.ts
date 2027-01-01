@@ -173,6 +173,15 @@ test("takeLease waits for an in-flight suspension to settle, wakes the VM, and a
     await new Promise<void>(r => { releaseSuspend = r; });
     setState("paused");
   };
+  let wakeAttempts = 0;
+  let releaseWake!: () => void;
+  const allowWake = new Promise<void>(r => { releaseWake = r; });
+  const baseWake = provider.wake;
+  provider.wake = async id => {
+    wakeAttempts += 1;
+    await allowWake;
+    await baseWake(id);
+  };
 
   const suspendPromise = workspace({ machine: config.machine }, "suspend");
   await entered;
@@ -189,12 +198,18 @@ test("takeLease waits for an in-flight suspension to settle, wakes the VM, and a
   // While provider.suspend is still in flight, takeLease must not acquire.
   await Bun.sleep(80);
   expect(acquired).toBe(false);
+  expect(wakeAttempts).toBe(0);
 
-  releaseSuspend();
-  expect((await suspendPromise).state).toBe("paused");
+  try {
+    releaseSuspend();
+    expect((await suspendPromise).state).toBe("paused");
+  } finally {
+    releaseWake();
+  }
   const lease = await leasePromise;
   try {
     expect(acquired).toBe(true);
+    expect(wakeAttempts).toBe(1);
     expect(calls).toEqual(["suspend local", "wake local"]);
   } finally {
     await lease.release();
@@ -312,6 +327,15 @@ test("suspension reservation heartbeat keeps an in-flight suspend protected past
     await new Promise<void>(r => { finishSuspend = r; });
     setState("paused");
   };
+  let wakeAttempts = 0;
+  let releaseWake!: () => void;
+  const allowWake = new Promise<void>(r => { releaseWake = r; });
+  const baseWake = provider.wake;
+  provider.wake = async id => {
+    wakeAttempts += 1;
+    await allowWake;
+    await baseWake(id);
+  };
 
   // Start a suspension with a 2-second initial reservation TTL and hold provider.suspend open past that TTL.
   const suspendPromise = workspace({ machine: config.machine }, "suspend", undefined, undefined, {
@@ -331,16 +355,106 @@ test("suspension reservation heartbeat keeps an in-flight suspend protected past
   // Stay in flight for 2.5s (> 2s initial TTL): heartbeat must renew $d/suspend so takeLease stays blocked.
   await Bun.sleep(2_500);
   expect(acquired).toBe(false);
+  expect(wakeAttempts).toBe(0);
 
   // Once provider.suspend settles and pauses the VM, heartbeat stops and takeLease wakes and acquires.
-  finishSuspend();
-  expect((await suspendPromise).state).toBe("paused");
+  try {
+    finishSuspend();
+    expect((await suspendPromise).state).toBe("paused");
+  } finally {
+    releaseWake();
+  }
   const lease = await leasePromise;
   try {
     expect(acquired).toBe(true);
+    expect(wakeAttempts).toBe(1);
     expect(calls).toEqual(["suspend local", "wake local"]);
   } finally {
     await lease.release();
+  }
+});
+
+test("suspension heartbeat overlap with an eager waiting lease settles cleanly across repeated runs", async () => {
+  for (let i = 0; i < 6; i++) {
+    const { config, provider, calls, setState } = fixture("running");
+    let finishSuspend!: () => void;
+    let suspendEntered!: () => void;
+    const entered = new Promise<void>(r => { suspendEntered = r; });
+    provider.suspend = async id => {
+      calls.push("suspend " + id);
+      suspendEntered();
+      await new Promise<void>(r => { finishSuspend = r; });
+      setState("paused");
+    };
+
+    // Hold one heartbeat renewal in flight across finishSuspend() so stopHeartbeat() overlaps with takeLease waking.
+    let renewStarted!: () => void;
+    const renewInFlight = new Promise<void>(r => { renewStarted = r; });
+    let releaseRenew!: () => void;
+    const allowRenew = new Promise<void>(r => { releaseRenew = r; });
+    let interceptedRenew = false;
+    const baseExec = provider.exec;
+    provider.exec = async (id, script, opts) => {
+      if (!interceptedRenew && script.includes("echo renewed")) {
+        interceptedRenew = true;
+        renewStarted();
+        await allowRenew;
+      }
+      return baseExec(id, script, opts);
+    };
+
+    const coordinateWake = i % 2 === 0;
+    let wakeAttempts = 0;
+    let wakeEntered!: () => void;
+    const wakeObserved = new Promise<void>(r => { wakeEntered = r; });
+    let releaseWake!: () => void;
+    const allowWake = new Promise<void>(r => { releaseWake = r; });
+    const baseWake = provider.wake;
+    provider.wake = async id => {
+      wakeAttempts += 1;
+      wakeEntered();
+      if (coordinateWake) await allowWake;
+      await baseWake(id);
+    };
+
+    const suspendPromise = workspace({ machine: config.machine }, "suspend", undefined, undefined, {
+      reservationSeconds: 2,
+    });
+    await entered;
+
+    let acquired = false;
+    const leasePromise = takeLease(new Machine(provider, "local", false), MACHINE_QUEUE, {
+      leaseMinutes: 5,
+      pollMs: 10,
+    }).then(lease => {
+      acquired = true;
+      return lease;
+    });
+
+    await renewInFlight;
+    expect(acquired).toBe(false);
+    expect(wakeAttempts).toBe(0);
+
+    try {
+      finishSuspend();
+      // Wait for takeLease to observe the paused machine while stopHeartbeat() is still awaiting the in-flight renewal.
+      await wakeObserved;
+      releaseRenew();
+      const info = await suspendPromise;
+      expect(info.state).toBe(coordinateWake ? "paused" : "running");
+    } finally {
+      releaseRenew();
+      releaseWake();
+    }
+
+    const lease = await leasePromise;
+    try {
+      expect(acquired).toBe(true);
+      expect(wakeAttempts).toBe(1);
+      expect(calls).toEqual(["suspend local", "wake local"]);
+    } finally {
+      await lease.release();
+    }
   }
 });
 
@@ -360,9 +474,17 @@ test("delayed heartbeat lookup beyond reservation TTL still keeps in-flight susp
   };
 
   // A separate host's provider sees the same VM filesystem and state without suffering the lookup stall.
+  let wakeAttempts = 0;
+  let releaseWake!: () => void;
+  const allowWake = new Promise<void>(r => { releaseWake = r; });
   const remoteProvider = localProvider(home);
   remoteProvider.lookup = async () => ({ id: "local", state: getState() });
-  remoteProvider.wake = async id => { calls.push("wake " + id); setState("running"); };
+  remoteProvider.wake = async id => {
+    wakeAttempts += 1;
+    await allowWake;
+    calls.push("wake " + id);
+    setState("running");
+  };
 
   let finishSuspend!: () => void;
   let suspendEntered!: () => void;
@@ -394,15 +516,21 @@ test("delayed heartbeat lookup beyond reservation TTL still keeps in-flight susp
   await lookupStarted;
   await Bun.sleep(2_500);
   expect(acquired).toBe(false);
+  expect(wakeAttempts).toBe(0);
 
   // Suspension finishes while the stalled lookup is STILL unresolved; workspace suspend must not hang on it.
-  finishSuspend();
-  expect((await suspendPromise).state).toBe("paused");
-  releaseDelayedLookup();
+  try {
+    finishSuspend();
+    expect((await suspendPromise).state).toBe("paused");
+  } finally {
+    releaseDelayedLookup();
+    releaseWake();
+  }
 
   const lease = await leasePromise;
   try {
     expect(acquired).toBe(true);
+    expect(wakeAttempts).toBe(1);
     expect(calls).toEqual(["suspend local", "wake local"]);
   } finally {
     await lease.release();
