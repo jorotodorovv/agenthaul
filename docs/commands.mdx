@@ -81,6 +81,7 @@ See [Remote cache](/docs/cache).
 | `tool <name> [--json <json>]` | Runs a custom tool defined under `tools` in the config, with Zod validation. |
 | `mcp` | Start the stdio MCP server for the selected config. |
 | `mcp --global` | Select one trusted checkout from MCP roots or the launch directory. |
+| `mcp connect [--fallback-stdio]` | Bridge stdio MCP clients to the local HTTP daemon in `~/.agenthaul/service.json` with automatic `X-Agenthaul-Workspace` worktree routing and dashboard tracing (`--fallback-stdio` falls back to `mcp --global` when the daemon is unavailable or doesn't route the repo). |
 | `mcp serve [--dashboard] [--port n] [--global] [--project name=path]... [--max-phones n] [--max-runs n] [--budgets file] [--budget-mode hard\|warn] [--retention-days n]` | Start the [shared HTTP server](/docs/mcp#shared-http-server) on loopback. Requires `AGENTHAUL_MCP_TOKEN`. |
 | `mcp install`, `mcp status`, `mcp uninstall` | Manage the [user service](/docs/mcp#start-automatically) on Linux or macOS. |
 | `mcp trust` / `mcp untrust` | Grant or revoke access for this checkout, then reconnect global stdio or restart the HTTP server. |
