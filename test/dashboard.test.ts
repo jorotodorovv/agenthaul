@@ -107,8 +107,9 @@ describe("dashboard RunStore analytics, usage breakdown, and detailed search", (
     const db = openLedger(ledger);
     const store = new RunStore(db, "scope-1", dashboardHost);
 
-    const month = dashboardHost.currentUtcMonth();
-    const base = Date.parse(`${month}-10T10:00:00.000Z`);
+    const past = new Date(Date.now() - 20 * 86_400_000);
+    const month = past.toISOString().slice(0, 7);
+    const base = Date.parse(`${past.toISOString().slice(0, 10)}T10:00:00.000Z`);
     const recCompleted: UsageRecord = {
       version: 1,
       sessionId: "s-done",
@@ -195,8 +196,9 @@ describe("dashboard RunStore analytics, usage breakdown, and detailed search", (
     const ledger = join(dir, "agenthaul.db");
     const db = openLedger(ledger);
     const store = new RunStore(db, "scope-gha", dashboardHost);
-    const month = dashboardHost.currentUtcMonth();
-    const base = Date.parse(`${month}-10T10:00:00.000Z`);
+    const past = new Date(Date.now() - 20 * 86_400_000);
+    const month = past.toISOString().slice(0, 7);
+    const base = Date.parse(`${past.toISOString().slice(0, 10)}T10:00:00.000Z`);
 
     registerActiveSession({
       sessionId: "gha-act",
