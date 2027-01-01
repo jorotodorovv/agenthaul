@@ -330,6 +330,10 @@ Need to customize the Worker code yourself? Use `bunx agenthaul cache init [dir]
 | `init [--provider name] [--preset preset] [--mode keep\|extend\|overwrite] [--non-interactive] [--no-run] [--json]` | Interactive or non-interactive onboarding from zero to a validated config, gitignored `.env.local` key storage, and first smoke run. |
 | `check [--skip-secret-scan] [step...]` | Uploads the tree (tracked and untracked files, nothing gitignored, never `.env*`, keys or local settings, after scanning changed files for hardcoded secrets), runs `setup`, then each step. Prints one line per step and the failing log's tail; exits non-zero when any step fails. |
 | `run [--skip-secret-scan] [--artifact glob]... [--out dir] -- <cmd>` | Scans changed files for secrets, runs any command in the uploaded tree, and copies matching files back, even when the command fails. |
+| `controller init [dir]` | Create a standalone [Cloudflare workspace controller](assets/cloudflare-workspace/README.md) for existing Instabox VMs. |
+| `controller <status\|up\|hold\|cancel> <name>` | Inspect a registered VM, request a start, block automatic wakes, or cancel a timer. |
+| `controller schedule <name> <ISO-time>` | Schedule one wake for an idle-paused on-demand VM. |
+| `controller report <name> <busy\|idle\|unknown>` | Send a Linux VM heartbeat with a machine-specific credential. |
 | `workspace <status\|up\|suspend\|watch>` | Inspect, resume or explicitly suspend a persistent workspace. `watch` requires a configured idle probe. |
 | `probe <check\|run\|phone> [--require <cap>]...` | Reports what the machine actually offers: KVM, GPU, CPUs, memory, free disk, sudo, tools. With `--require <cap>` (e.g. `kvm`, `gpu`, `sudo`, `systemd`, `docker`, `bun`), exits `0` when all requirements are met and `1` when any requirement is missing. |
 | `phone up [--no-prepare] [--arg k=v]` / `down <id>` | Boots a phone (Quick Boot snapshot, cold boot fallback, then optional `phone.prepare`) and prints its id; deletes it. |
