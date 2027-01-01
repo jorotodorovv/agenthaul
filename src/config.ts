@@ -4,20 +4,19 @@ import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node
 import { pathToFileURL } from "node:url";
 import { z } from "zod";
 import { validateConfigCapabilities } from "./capabilities.js";
-import { resolveSdk } from "./resolve-sdk.js";
 import { log } from "./core/log.js";
 import type { WorkspaceConfig } from "./presets/workspace.js";
 import type { MachineSpecInput } from "./core/routing.js";
 import type { BatchRunner } from "./core/runner.js";
 import type { SecretScanConfig } from "./core/secrets.js";
 import type { SyncOptions } from "./core/sync.js";
-import { phoneConfigSchema, type PhoneConfig } from "./phone/index.js";
-export type { PhoneConfig } from "./phone/index.js";
+import { phoneConfigSchema, type PhoneConfig } from "./phone/config.js";
+export type { PhoneConfig } from "./phone/config.js";
 import type { Sink } from "./sinks/types.js";
-import { normalizeCacheUrl, type TurboCacheConfig } from "./core/cache.js";
+import type { TurboCacheConfig } from "./core/cache.js";
 import { localEnv } from "./core/env.js";
 import { repoRoot } from "./core/proc.js";
-import { DEFAULT_PROVIDER_BUDGETS, type UsageConfig } from "./core/usage.js";
+import type { UsageConfig } from "./core/usage.js";
 
 /** Context handed to config callbacks. */
 export interface Ctx {
@@ -756,239 +755,251 @@ export function makeCtx(root: string): Ctx {
   return { root, env: (name) => localEnv(name, root) };
 }
 
-const ProviderShapeSchema = z.looseObject({
-  name: z.string().min(1),
-  maxExecMs: z.number().positive(),
-  create: z.custom<(...args: unknown[]) => unknown>((v) => typeof v === "function", "must be a function"),
-  lookup: z.custom<(...args: unknown[]) => unknown>((v) => typeof v === "function", "must be a function"),
-  wake: z.custom<(...args: unknown[]) => unknown>((v) => typeof v === "function", "must be a function"),
-  exec: z.custom<(...args: unknown[]) => unknown>((v) => typeof v === "function", "must be a function"),
-  write: z.custom<(...args: unknown[]) => unknown>((v) => typeof v === "function", "must be a function"),
-  read: z.custom<(...args: unknown[]) => unknown>((v) => typeof v === "function", "must be a function"),
-  destroy: z.custom<(...args: unknown[]) => unknown>((v) => typeof v === "function", "must be a function"),
-});
+const BUILTIN_BUDGET_UNITS = new Set(["freestyle", "codespaces", "modal", "codemagic", "github-actions"]);
 
-const EphemeralSpecSchema = z.strictObject({
-  provider: ProviderShapeSchema,
-  from: z.string().optional(),
-  lifetimeMinutes: z.number().positive().optional(),
-  labels: z.record(z.string(), z.string()).optional(),
-});
-
-const PersistentSpecSchema = z.strictObject({
-  provider: ProviderShapeSchema,
-  persistent: z
-    .strictObject({
-      id: z.string().min(1).optional(),
-      name: z.string().min(1).optional(),
-    })
-    .refine((p) => Boolean(p.id || p.name), "persistent machine needs id or name"),
-  queue: z.boolean().optional(),
-  maxQueueDepth: z.number().int().nonnegative().optional(),
-});
-
-// A union can hide unknown keys behind a generic "Invalid input" or accept the wrong branch.
-function validateBranch(select: (value: unknown) => z.ZodType) {
-  return z.unknown().superRefine((value, ctx) => {
-    const result = select(value).safeParse(value);
-    if (!result.success) {
-      for (const issue of result.error.issues) ctx.addIssue({ ...issue });
-    }
-  });
+function isValidCacheUrl(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return (parsed.protocol === "http:" || parsed.protocol === "https:") && Boolean(parsed.hostname) && !parsed.search && !parsed.hash;
+  } catch {
+    return false;
+  }
 }
 
-// Match isPersistent() even when the persistent spec is malformed.
-const MachineSpecSchema = validateBranch(value =>
-  value !== null && typeof value === "object" && "persistent" in value ? PersistentSpecSchema : EphemeralSpecSchema,
-);
-const MachineSpecInputSchema = validateBranch(value =>
-  Array.isArray(value) ? z.array(MachineSpecSchema).min(1) : MachineSpecSchema,
-);
+let cachedConfigSchema: z.ZodType | undefined;
 
-const SinkShapeSchema = z.looseObject({
-  name: z.string().min(1),
-  maxFiles: z.number().int().positive().optional(),
-  put: z.custom<(...args: unknown[]) => unknown>((v) => typeof v === "function", "must be a function"),
-  publishPr: z.custom<(...args: unknown[]) => unknown>((v) => typeof v === "function", "must be a function").optional(),
-});
+function getConfigSchema(): z.ZodType {
+  if (cachedConfigSchema) return cachedConfigSchema;
+  const ProviderShapeSchema = z.looseObject({
+    name: z.string().min(1),
+    maxExecMs: z.number().positive(),
+    create: z.custom<(...args: unknown[]) => unknown>((v) => typeof v === "function", "must be a function"),
+    lookup: z.custom<(...args: unknown[]) => unknown>((v) => typeof v === "function", "must be a function"),
+    wake: z.custom<(...args: unknown[]) => unknown>((v) => typeof v === "function", "must be a function"),
+    exec: z.custom<(...args: unknown[]) => unknown>((v) => typeof v === "function", "must be a function"),
+    write: z.custom<(...args: unknown[]) => unknown>((v) => typeof v === "function", "must be a function"),
+    read: z.custom<(...args: unknown[]) => unknown>((v) => typeof v === "function", "must be a function"),
+    destroy: z.custom<(...args: unknown[]) => unknown>((v) => typeof v === "function", "must be a function"),
+  });
 
-const BatchRunnerShapeSchema = z.looseObject({
-  name: z.string().min(1),
-  trigger: z.custom<(...args: unknown[]) => unknown>((v) => typeof v === "function", "must be a function"),
-  status: z.custom<(...args: unknown[]) => unknown>((v) => typeof v === "function", "must be a function"),
-  cancel: z.custom<(...args: unknown[]) => unknown>((v) => typeof v === "function", "must be a function"),
-  artifacts: z.custom<(...args: unknown[]) => unknown>((v) => typeof v === "function", "must be a function"),
-  downloadArtifact: z.custom<(...args: unknown[]) => unknown>((v) => typeof v === "function", "must be a function"),
-});
+  const EphemeralSpecSchema = z.strictObject({
+    provider: ProviderShapeSchema,
+    from: z.string().optional(),
+    lifetimeMinutes: z.number().positive().optional(),
+    labels: z.record(z.string(), z.string()).optional(),
+  });
 
-const FnSchema = z.custom<(...args: unknown[]) => unknown>((v) => typeof v === "function", "must be a function");
-const ZodTypeSchema = z.custom<z.ZodType>(
-  (v) => typeof v === "object" && v !== null && typeof (v as { safeParse?: unknown }).safeParse === "function",
-  "must be a Zod schema",
-);
-const ToolNameSchema = z
-  .string()
-  .regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/, "tool name must start with a letter or digit and contain only letters, digits, '_' or '-'");
-const BudgetUnitSchema = z.enum(["vcpuHours", "machineMinutes", "phoneHours", "usd"]);
-const ProviderBudgetSchema = z.strictObject({
-  label: z.string().min(1).optional(),
-  vcpus: z.number().positive().optional(),
-  usdPerHour: z.number().nonnegative().optional(),
-  limit: z.number().positive().optional(),
-  unit: BudgetUnitSchema.optional(),
-  warnAt: z.number().gt(0).lte(1).optional(),
-  note: z.string().optional(),
-});
+  const PersistentSpecSchema = z.strictObject({
+    provider: ProviderShapeSchema,
+    persistent: z
+      .strictObject({
+        id: z.string().min(1).optional(),
+        name: z.string().min(1).optional(),
+      })
+      .refine((p) => Boolean(p.id || p.name), "persistent machine needs id or name"),
+    queue: z.boolean().optional(),
+    maxQueueDepth: z.number().int().nonnegative().optional(),
+  });
 
-const SecretScanOptionsSchema = z.strictObject({
-  enabled: z.boolean().optional(),
-  allowPaths: z.array(z.string().min(1)).optional(),
-  allowPatterns: z
-    .array(
-      z.union([
-        z
+  // A union can hide unknown keys behind a generic "Invalid input" or accept the wrong branch.
+  function validateBranch(select: (value: unknown) => z.ZodType) {
+    return z.unknown().superRefine((value, ctx) => {
+      const result = select(value).safeParse(value);
+      if (!result.success) {
+        for (const issue of result.error.issues) ctx.addIssue({ ...issue });
+      }
+    });
+  }
+
+  // Match isPersistent() even when the persistent spec is malformed.
+  const MachineSpecSchema = validateBranch(value =>
+    value !== null && typeof value === "object" && "persistent" in value ? PersistentSpecSchema : EphemeralSpecSchema,
+  );
+  const MachineSpecInputSchema = validateBranch(value =>
+    Array.isArray(value) ? z.array(MachineSpecSchema).min(1) : MachineSpecSchema,
+  );
+
+  const SinkShapeSchema = z.looseObject({
+    name: z.string().min(1),
+    maxFiles: z.number().int().positive().optional(),
+    put: z.custom<(...args: unknown[]) => unknown>((v) => typeof v === "function", "must be a function"),
+    publishPr: z.custom<(...args: unknown[]) => unknown>((v) => typeof v === "function", "must be a function").optional(),
+  });
+
+  const BatchRunnerShapeSchema = z.looseObject({
+    name: z.string().min(1),
+    trigger: z.custom<(...args: unknown[]) => unknown>((v) => typeof v === "function", "must be a function"),
+    status: z.custom<(...args: unknown[]) => unknown>((v) => typeof v === "function", "must be a function"),
+    cancel: z.custom<(...args: unknown[]) => unknown>((v) => typeof v === "function", "must be a function"),
+    artifacts: z.custom<(...args: unknown[]) => unknown>((v) => typeof v === "function", "must be a function"),
+    downloadArtifact: z.custom<(...args: unknown[]) => unknown>((v) => typeof v === "function", "must be a function"),
+  });
+
+  const FnSchema = z.custom<(...args: unknown[]) => unknown>((v) => typeof v === "function", "must be a function");
+  const ZodTypeSchema = z.custom<z.ZodType>(
+    (v) => typeof v === "object" && v !== null && typeof (v as { safeParse?: unknown }).safeParse === "function",
+    "must be a Zod schema",
+  );
+  const ToolNameSchema = z
+    .string()
+    .regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/, "tool name must start with a letter or digit and contain only letters, digits, '_' or '-'");
+  const BudgetUnitSchema = z.enum(["vcpuHours", "machineMinutes", "phoneHours", "usd"]);
+  const ProviderBudgetSchema = z.strictObject({
+    label: z.string().min(1).optional(),
+    vcpus: z.number().positive().optional(),
+    usdPerHour: z.number().nonnegative().optional(),
+    limit: z.number().positive().optional(),
+    unit: BudgetUnitSchema.optional(),
+    warnAt: z.number().gt(0).lte(1).optional(),
+    note: z.string().optional(),
+  });
+
+  const SecretScanOptionsSchema = z.strictObject({
+    enabled: z.boolean().optional(),
+    allowPaths: z.array(z.string().min(1)).optional(),
+    allowPatterns: z
+      .array(
+        z.union([
+          z
+            .string()
+            .min(1)
+            .refine((pattern) => {
+              try {
+                return Boolean(new RegExp(pattern));
+              } catch {
+                return false;
+              }
+            }, "must be a valid regular expression"),
+          z.instanceof(RegExp),
+        ]),
+      )
+      .optional(),
+    allowRules: z.array(z.string().min(1)).optional(),
+    gitleaks: z.union([z.enum(["auto", "always", "never"]), z.boolean()]).optional(),
+    gitleaksPath: z.string().min(1).optional(),
+  });
+  const SecretScanConfigSchema = validateBranch(value => typeof value === "boolean" ? z.boolean() : SecretScanOptionsSchema);
+
+  cachedConfigSchema = z.strictObject({
+    workspace: z.strictObject({
+      machine: PersistentSpecSchema,
+      idleCheck: z.string().trim().min(1).optional(),
+      idleSeconds: z.number().int().positive().optional(),
+      timeoutMinutes: z.number().positive().optional(),
+    }).optional(),
+    check: z
+      .strictObject({
+        machine: MachineSpecInputSchema,
+        setup: z.string().optional(),
+        steps: z.record(z.string(), z.string()),
+        defaultSteps: z.array(z.string()).optional(),
+        forwardEnv: z.array(z.string()).optional(),
+        env: z.record(z.string(), z.string()).optional(),
+        parallel: z.boolean().optional(),
+        timeoutMinutes: z.number().positive().optional(),
+        tailLines: z.number().int().positive().optional(),
+      })
+      .optional(),
+    run: z
+      .strictObject({
+        machine: MachineSpecInputSchema,
+        timeoutMinutes: z.number().positive().optional(),
+        forwardEnv: z.array(z.string()).optional(),
+      })
+      .optional(),
+    phone: phoneConfigSchema(MachineSpecSchema, FnSchema).optional(),
+    ios: z
+      .strictObject({
+        runner: BatchRunnerShapeSchema.optional(),
+        runners: z.record(z.string(), BatchRunnerShapeSchema).optional(),
+        defaultRunner: z.string().min(1).optional(),
+        workflow: z.string().min(1).optional(),
+        harnessRef: z.string().min(1).optional(),
+        device: z.string().min(1).optional(),
+        machine: z.string().min(1).optional(),
+        setup: z.string().optional(),
+        buildCommand: z.string().optional(),
+        appPath: z.string().optional(),
+        appUrl: z.string().optional(),
+        expoGo: z.strictObject({ sdk: FnSchema }).optional(),
+        maestro: z
+          .strictObject({
+            dir: z.string().optional(),
+            version: z.string().optional(),
+            appId: z.string().optional(),
+            env: FnSchema.optional(),
+          })
+          .optional(),
+        checks: z.record(z.string(), z.string()).optional(),
+        forwardEnv: z.array(z.string()).optional(),
+        env: z.record(z.string(), z.string()).optional(),
+        timeoutMinutes: z.number().positive().optional(),
+      })
+      .refine((c) => Boolean(c.runner || (c.runners && Object.keys(c.runners).length > 0)), "ios config needs runner or runners")
+      .optional(),
+    sinks: z.record(z.string(), SinkShapeSchema).optional(),
+    publish: z
+      .strictObject({
+        allowOutsidePaths: z.array(z.string().min(1)).optional(),
+        secretScan: SecretScanConfigSchema.optional(),
+      })
+      .optional(),
+    cache: z
+      .strictObject({
+        url: z
           .string()
           .min(1)
-          .refine((pattern) => {
-            try {
-              return Boolean(new RegExp(pattern));
-            } catch {
-              return false;
-            }
-          }, "must be a valid regular expression"),
-        z.instanceof(RegExp),
-      ]),
-    )
-    .optional(),
-  allowRules: z.array(z.string().min(1)).optional(),
-  gitleaks: z.union([z.enum(["auto", "always", "never"]), z.boolean()]).optional(),
-  gitleaksPath: z.string().min(1).optional(),
-});
-const SecretScanConfigSchema = validateBranch(value => typeof value === "boolean" ? z.boolean() : SecretScanOptionsSchema);
-
-const AgenthaulConfigSchema = z.strictObject({
-  workspace: z.strictObject({
-    machine: PersistentSpecSchema,
-    idleCheck: z.string().trim().min(1).optional(),
-    idleSeconds: z.number().int().positive().optional(),
-    timeoutMinutes: z.number().positive().optional(),
-  }).optional(),
-  check: z
-    .strictObject({
-      machine: MachineSpecInputSchema,
-      setup: z.string().optional(),
-      steps: z.record(z.string(), z.string()),
-      defaultSteps: z.array(z.string()).optional(),
-      forwardEnv: z.array(z.string()).optional(),
-      env: z.record(z.string(), z.string()).optional(),
-      parallel: z.boolean().optional(),
-      timeoutMinutes: z.number().positive().optional(),
-      tailLines: z.number().int().positive().optional(),
-    })
-    .optional(),
-  run: z
-    .strictObject({
-      machine: MachineSpecInputSchema,
-      timeoutMinutes: z.number().positive().optional(),
-      forwardEnv: z.array(z.string()).optional(),
-    })
-    .optional(),
-  phone: phoneConfigSchema(MachineSpecSchema, FnSchema).optional(),
-  ios: z
-    .strictObject({
-      runner: BatchRunnerShapeSchema.optional(),
-      runners: z.record(z.string(), BatchRunnerShapeSchema).optional(),
-      defaultRunner: z.string().min(1).optional(),
-      workflow: z.string().min(1).optional(),
-      harnessRef: z.string().min(1).optional(),
-      device: z.string().min(1).optional(),
-      machine: z.string().min(1).optional(),
-      setup: z.string().optional(),
-      buildCommand: z.string().optional(),
-      appPath: z.string().optional(),
-      appUrl: z.string().optional(),
-      expoGo: z.strictObject({ sdk: FnSchema }).optional(),
-      maestro: z
-        .strictObject({
-          dir: z.string().optional(),
-          version: z.string().optional(),
-          appId: z.string().optional(),
-          env: FnSchema.optional(),
-        })
-        .optional(),
-      checks: z.record(z.string(), z.string()).optional(),
-      forwardEnv: z.array(z.string()).optional(),
-      env: z.record(z.string(), z.string()).optional(),
-      timeoutMinutes: z.number().positive().optional(),
-    })
-    .refine((c) => Boolean(c.runner || (c.runners && Object.keys(c.runners).length > 0)), "ios config needs runner or runners")
-    .optional(),
-  sinks: z.record(z.string(), SinkShapeSchema).optional(),
-  publish: z
-    .strictObject({
-      allowOutsidePaths: z.array(z.string().min(1)).optional(),
-      secretScan: SecretScanConfigSchema.optional(),
-    })
-    .optional(),
-  cache: z
-    .strictObject({
-      url: z
-        .string()
-        .min(1)
-        .refine((v) => {
-          try {
-            normalizeCacheUrl(v);
-            return true;
-          } catch {
-            return false;
-          }
-        }, "must be a valid http:// or https:// URL without query or fragment"),
-      team: z.string().min(1).optional(),
-      token: z.string().optional(),
-      signatureKey: z.string().optional(),
-      timeoutSeconds: z.number().positive().optional(),
-      uploadTimeoutSeconds: z.number().positive().optional(),
-      allowAnonymous: z.boolean().optional(),
-    })
-    .optional(),
-  sync: z
-    .strictObject({
-      exclude: z.array(z.string()).optional(),
-      allow: z.array(z.string()).optional(),
-      secretScan: SecretScanConfigSchema.optional(),
-    })
-    .optional(),
-  usage: z
-    .strictObject({
-      ledgerPath: z.string().min(1).optional(),
-      enforce: z.enum(["hard", "warn"]).optional(),
-      maxConcurrent: z.number().int().positive().optional(),
-      warnAt: z.number().gt(0).lte(1).optional(),
-      confirmAboveUsd: z.number().nonnegative().optional(),
-      defaultEstimatedMinutes: z.record(z.string().min(1), z.number().positive()).optional(),
-      budgets: z
-        .record(z.string().min(1), ProviderBudgetSchema)
-        .refine(
-          (budgets) =>
-            Object.entries(budgets).every(
-              ([name, b]) => b.limit === undefined || b.unit !== undefined || DEFAULT_PROVIDER_BUDGETS[name]?.unit !== undefined,
-            ),
-          "custom provider budget with limit needs a unit (vcpuHours, machineMinutes, phoneHours, or usd)",
-        )
-        .optional(),
-    })
-    .optional(),
-  tools: z
-    .record(
-      ToolNameSchema,
-      z.strictObject({
-        description: z.string().min(1),
-        input: ZodTypeSchema.optional(),
-        run: FnSchema,
-      }),
-    )
-    .optional(),
-});
+          .refine(isValidCacheUrl, "must be a valid http:// or https:// URL without query or fragment"),
+        team: z.string().min(1).optional(),
+        token: z.string().optional(),
+        signatureKey: z.string().optional(),
+        timeoutSeconds: z.number().positive().optional(),
+        uploadTimeoutSeconds: z.number().positive().optional(),
+        allowAnonymous: z.boolean().optional(),
+      })
+      .optional(),
+    sync: z
+      .strictObject({
+        exclude: z.array(z.string()).optional(),
+        allow: z.array(z.string()).optional(),
+        secretScan: SecretScanConfigSchema.optional(),
+      })
+      .optional(),
+    usage: z
+      .strictObject({
+        ledgerPath: z.string().min(1).optional(),
+        enforce: z.enum(["hard", "warn"]).optional(),
+        maxConcurrent: z.number().int().positive().optional(),
+        warnAt: z.number().gt(0).lte(1).optional(),
+        confirmAboveUsd: z.number().nonnegative().optional(),
+        defaultEstimatedMinutes: z.record(z.string().min(1), z.number().positive()).optional(),
+        budgets: z
+          .record(z.string().min(1), ProviderBudgetSchema)
+          .refine(
+            (budgets) =>
+              Object.entries(budgets).every(
+                ([name, b]) => b.limit === undefined || b.unit !== undefined || BUILTIN_BUDGET_UNITS.has(name),
+              ),
+            "custom provider budget with limit needs a unit (vcpuHours, machineMinutes, phoneHours, or usd)",
+          )
+          .optional(),
+      })
+      .optional(),
+    tools: z
+      .record(
+        ToolNameSchema,
+        z.strictObject({
+          description: z.string().min(1),
+          input: ZodTypeSchema.optional(),
+          run: FnSchema,
+        }),
+      )
+      .optional(),
+  });
+  return cachedConfigSchema;
+}
 
 /** Validate a loaded config object at runtime, failing fast with clear field paths. */
 export function validateConfig(
@@ -996,7 +1007,7 @@ export function validateConfig(
   source = "agenthaul config",
   options?: { silent?: boolean; skipCapabilities?: boolean },
 ): AgenthaulConfig {
-  const result = AgenthaulConfigSchema.safeParse(raw);
+  const result = getConfigSchema().safeParse(raw);
   if (!result.success) {
     // Include unknown keys even when a typo also leaves a required field missing.
     const details = result.error.issues.map(({ path, message }) =>
@@ -1073,7 +1084,11 @@ export async function loadConfigFile(
     }
     const mod = (await import(url.href)) as { default?: unknown };
     if (!mod.default) throw new Error(`${sourceName} has no default export (use \`export default defineConfig({...})\`).`);
-    return validateConfig(await resolveSdk(mod.default, root), sourceName, {
+    const resolved =
+      typeof mod.default === "object" && mod.default !== null && "agenthaulSdk" in mod.default
+        ? await (await import("./resolve-sdk.js")).resolveSdk(mod.default, root)
+        : mod.default;
+    return validateConfig(resolved, sourceName, {
       ...(options?.silent !== undefined ? { silent: options.silent } : {}),
       ...(options?.skipCapabilities !== undefined ? { skipCapabilities: options.skipCapabilities } : {}),
     });

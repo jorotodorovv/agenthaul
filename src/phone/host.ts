@@ -4,7 +4,7 @@ export { acquire, AGENTHAUL_LABEL, attach, isPersistent, type Machine, type Mach
 export { isNotFound, ProviderError, type ImageStore } from "../core/provider.js";
 export { raceAbort, raceResource, sleepAbortable, throwIfAborted, withDisposalDrain } from "../core/abort.js";
 export { errorMessage } from "../core/json.js";
-export { runLocal } from "../core/proc.js";
+export { isProcessAlive, runLocal } from "../core/proc.js";
 export { exportsFor, join as joinArgv, quote } from "../core/shell.js";
 export { log, sleep } from "../core/log.js";
 export { jobSummary, markdownTable, publishPrReport, upload, type Artifact, type Published } from "../reporters/index.js";

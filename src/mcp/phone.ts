@@ -8,17 +8,8 @@ import { errorMessage } from "../core/json.js";
 import type { Machine } from "../core/machine.js";
 import { isNotFound } from "../core/provider.js";
 import { observer } from "../core/telemetry.js";
-import {
-  DEFAULT_SHARD_CONCURRENCY, MAX_SHARD_CONCURRENCY,
-  discoverMaestroFlows, normalizeConcurrency,
-  assertPhoneOwnership,
-  type Phone, PhoneActStepSchema, type PhoneActStepEvent, phoneAt, phoneShard, phoneUp, type PhoneShot, phoneVerify,
-  withPhoneProgress,
-  createNamedSnapshot, deleteNamedSnapshot, formatSnapshotSize, listNamedSnapshots, restoreNamedSnapshot,
-  claimExplicitPhone, listPooledPhones, projectIsolationKey, releasePooledPhone,
-  removePooledPhone, wasPooledPhoneDeleted,
-} from "../phone/index.js";
-import { releasePhones, reserve } from "./slots.js";
+import type { Phone } from "../phone/index.js";
+import { DEFAULT_SHARD_CONCURRENCY, MAX_SHARD_CONCURRENCY, PhoneActStepSchema, type PhoneActStepEvent, type PhoneShot } from "../phone/types.js";
 import { jsonText, type McpToolResult, type ProgressReporter, type RegisterTool, type ToolCallContext, type toolFields } from "./tools.js";
 
 function emitActStep(progress: ProgressReporter, ev: PhoneActStepEvent): void {
@@ -73,9 +64,19 @@ export class PhoneTools {
   readonly #pooledMachines = new Map<string, Machine>();
   readonly #phoneLocks = new Map<string, Promise<void>>();
   readonly #tempDirs = new Set<string>();
+  #slots: typeof import("./slots.js") | undefined;
+  #phoneMod: typeof import("../phone/index.js") | undefined;
   shuttingDown = false;
 
   constructor(private readonly maxPhones: number | undefined) {}
+
+  async #ensureRuntime() {
+    this.#phoneMod ??= await import("../phone/index.js");
+    if (process.env.AGENTHAUL_DAEMON_ID) {
+      this.#slots ??= await import("./slots.js");
+    }
+    return this.#phoneMod;
+  }
 
   activePhoneIds(): string[] {
     return [...this.#activePhones.keys()];
@@ -101,7 +102,7 @@ export class PhoneTools {
   releaseSlot(id: string) {
     this.#releases.get(id)?.();
     this.#releases.delete(id);
-    releasePhones([id]);
+    this.#slots?.releasePhones([id]);
   }
 
   /**
@@ -121,9 +122,10 @@ export class PhoneTools {
   }
 
   #reconcilePooledPhones(): void {
+    if (!this.#pooledMachines.size || !this.#phoneMod) return;
     for (const id of [...this.#pooledMachines.keys()]) {
       if (this.#activePhones.has(id)) continue;
-      if (wasPooledPhoneDeleted(id)) {
+      if (this.#phoneMod.wasPooledPhoneDeleted(id)) {
         this.#releaseTrackedPhone(id);
       }
     }
@@ -139,7 +141,7 @@ export class PhoneTools {
   #acquirePhoneSlot(): { keep: (id: string) => void; release: () => void } | undefined {
     this.#reconcilePooledPhones();
     const daemon = process.env.AGENTHAUL_DAEMON_ID;
-    const slot = daemon ? reserve(daemon, this.maxPhones ?? 1) : undefined;
+    const slot = daemon ? this.#slots?.reserve(daemon, this.maxPhones ?? 1) : undefined;
     if (daemon ? !slot : this.#localPhoneCount() >= (this.maxPhones ?? Infinity)) {
       return undefined;
     }
@@ -180,8 +182,9 @@ export class PhoneTools {
     this.releaseSlot(id);
   }
 
-  releasePhone(id: string) {
-    removePooledPhone(id);
+  async releasePhone(id: string) {
+    const phoneMod = await this.#ensureRuntime();
+    phoneMod.removePooledPhone(id);
     this.#releaseTrackedPhone(id);
   }
 
@@ -226,9 +229,11 @@ export class PhoneTools {
       ...prepareFields,
       ...asyncFields,
     });
-    const projectKey = projectIsolationKey(ctx.root);
-    const listProjectPooled = () =>
-      listPooledPhones({ projectKey, provider: phoneConfig.machine.provider.name }).map((p) => ({
+    let cachedProjectKey: string | undefined;
+    const getProjectKey = (phoneMod: typeof import("../phone/index.js")) =>
+      (cachedProjectKey ??= phoneMod.projectIsolationKey(ctx.root));
+    const listProjectPooled = (phoneMod: typeof import("../phone/index.js")) =>
+      phoneMod.listPooledPhones({ projectKey: getProjectKey(phoneMod), provider: phoneConfig.machine.provider.name }).map((p) => ({
         id: p.machineId,
         scope: p.scope,
         status: p.status,
@@ -242,6 +247,7 @@ export class PhoneTools {
       "Atomically boot a cloud Android phone (or opt in to reuse a healthy running phone via `reusePhone`/`phoneId` with state reset), run prepare/act/Maestro/logcat checks, optionally publish screenshots, and clean up. Disposable VMs are the default. Prefer `async: true` on slower providers, image rebuilds, or multi-flow suites.",
       phoneVerifySchema,
       async (args, { progress, ...job }) => {
+        const phoneMod = this.#phoneMod ?? await this.#ensureRuntime();
         const runVerify = async (keep?: (id: string) => void, allowDynamicSlot = false) => {
           const seenMachines = new Map<string, Machine>();
           let dynamicSlot: { keep: (id: string) => void; release: () => void } | undefined;
@@ -250,7 +256,7 @@ export class PhoneTools {
             else dynamicSlot?.keep(id);
           };
           try {
-            const { shots, act, ...summary } = await phoneVerify(config, ctx, {
+            const { shots, act, ...summary } = await phoneMod.phoneVerify(config, ctx, {
               ...args,
               onProgress: progress.emit,
               onStep: (ev) => emitActStep(progress, ev),
@@ -305,8 +311,8 @@ export class PhoneTools {
         }
         if (args.reusePhone) {
           this.#reconcilePooledPhones();
-          const projectPooled = listPooledPhones({
-            projectKey,
+          const projectPooled = phoneMod.listPooledPhones({
+            projectKey: getProjectKey(phoneMod),
             provider: phoneConfig.machine.provider.name,
           });
           const requestedScope = args.reuseScope ?? "default";
@@ -321,13 +327,15 @@ export class PhoneTools {
       },
       true,
       true,
+      () => this.#ensureRuntime(),
     );
 
     const usePhone = (id: string, signal: AbortSignal, run: (phone: Phone) => Promise<McpToolResult>) =>
       this.#withPhoneLock(id, async () => {
         signal.throwIfAborted();
+        const phoneMod = this.#phoneMod ?? await this.#ensureRuntime();
         const tracked = this.#activePhones.get(id);
-        await assertPhoneOwnership(phoneConfig, ctx, id, {
+        await phoneMod.assertPhoneOwnership(phoneConfig, ctx, id, {
           trackedIds: new Set(this.#activePhones.keys()),
           signal,
         });
@@ -335,7 +343,7 @@ export class PhoneTools {
           observer.getStore()?.machine(tracked.machine.provider.name, id, tracked.machine.owned);
           return run(tracked);
         }
-        const phone = await raceResource(phoneAt(phoneConfig, ctx, id), signal, p => p.machine.close());
+        const phone = await raceResource(phoneMod.phoneAt(phoneConfig, ctx, id), signal, p => p.machine.close());
         try {
           return await run(phone);
         } finally {
@@ -357,13 +365,14 @@ export class PhoneTools {
       "Start (`up`), list (`list`) or destroy (`down`) interactive cloud Android phones. Open phones are shared by clients of this worker until explicitly closed or the worker exits. Prefer `async: true` for `up` when booting cold or rebuilding images.",
       phoneSessionSchema,
       async (args, { progress, ...job }) => {
+        const phoneMod = this.#phoneMod ?? await this.#ensureRuntime();
         if (args.action === "list") {
-          return jsonText({ ok: true, ids: this.activePhoneIds(), booting: this.#bootingPhones, pooled: listProjectPooled() });
+          return jsonText({ ok: true, ids: this.activePhoneIds(), booting: this.#bootingPhones, pooled: listProjectPooled(phoneMod) });
         }
         if (args.action === "up") {
           return this.#withPhoneSlot(async keep => {
             progress.emit("Booting cloud phone...");
-            const phone = await withPhoneProgress(progress.emit, () => phoneUp(phoneConfig, ctx, { ...args, ...job }));
+            const phone = await phoneMod.withPhoneProgress(progress.emit, () => phoneMod.phoneUp(phoneConfig, ctx, { ...args, ...job }));
             if (this.shuttingDown || job.signal.aborted) {
               await phone.machine.destroy().catch(() => undefined);
               return jsonText({ ok: false, action: "up", error: "MCP server is shutting down." }, true);
@@ -382,15 +391,15 @@ export class PhoneTools {
           return await usePhone(id, job.signal, async phone => {
             progress.emit(`Destroying cloud phone (${id})...`);
             await phone.machine.destroy();
-            this.releasePhone(id);
-            releasePhones([id]);
+            await this.releasePhone(id);
+            this.#slots?.releasePhones([id]);
             return jsonText({ ok: true, action: "down", id });
           });
         } catch (error) {
           if (isNotFound(error)) {
             const tracked = this.#releases.has(id) || this.#activePhones.has(id) || this.#pooledMachines.has(id);
-            this.releasePhone(id);
-            releasePhones([id]);
+            await this.releasePhone(id);
+            this.#slots?.releasePhones([id]);
             if (tracked) return jsonText({ ok: true, action: "down", id });
           }
           throw error;
@@ -398,6 +407,7 @@ export class PhoneTools {
       },
       true,
       true,
+      () => this.#ensureRuntime(),
     );
 
     const phoneSnapshotSchema = z.object({
@@ -417,17 +427,19 @@ export class PhoneTools {
       "Manage named, versioned emulator snapshots: `create` from a prepared phone, `list` with metadata and sizes, `restore` onto a fresh phone session, or `delete`.",
       phoneSnapshotSchema,
       async (args, { progress, ...job }) => {
+        const phoneMod = this.#phoneMod ?? await this.#ensureRuntime();
         if (args.action === "list") {
-          const snapshots = listNamedSnapshots(phoneConfig, ctx, {
+          const snapshots = phoneMod.listNamedSnapshots(phoneConfig, ctx, {
             ...(args.name !== undefined ? { name: args.name } : {}),
             ...(args.includeQuarantined !== undefined ? { includeQuarantined: args.includeQuarantined } : {}),
-          }).map((s) => ({ ...s, sizeFormatted: formatSnapshotSize(s.sizeBytes) }));
+          }).map((s) => ({ ...s, sizeFormatted: phoneMod.formatSnapshotSize(s.sizeBytes) }));
           return jsonText({ ok: true, action: "list", snapshots });
         }
         if (args.action === "create") {
           if (!args.phoneId || !args.name) {
             return jsonText({ ok: false, error: 'Action "create" requires both "phoneId" and "name".' }, true);
           }
+          const { assertPhoneOwnership, claimExplicitPhone, createNamedSnapshot, formatSnapshotSize, releasePooledPhone } = phoneMod;
           const phoneId = args.phoneId;
           const snapName = args.name;
           const effectiveValidate = args.validate ?? phoneConfig.snapshots?.validate ?? true;
@@ -474,7 +486,7 @@ export class PhoneTools {
 
             try {
               progress.emit(`Creating snapshot "${snapName}" from phone ${phoneId}...`);
-              const result = await withPhoneProgress(progress.emit, () =>
+              const result = await phoneMod.withPhoneProgress(progress.emit, () =>
                 createNamedSnapshot(phoneConfig, ctx, tracked ?? phoneId, snapName, {
                   ...(args.appPackage !== undefined ? { appPackage: args.appPackage } : {}),
                   ...(args.description !== undefined ? { description: args.description } : {}),
@@ -512,8 +524,8 @@ export class PhoneTools {
           const ref = args.name;
           return this.#withPhoneSlot(async (keep) => {
             progress.emit(`Restoring snapshot "${ref}"...`);
-            const { phone, snapshot } = await withPhoneProgress(progress.emit, () =>
-              restoreNamedSnapshot(phoneConfig, ctx, ref, {
+            const { phone, snapshot } = await phoneMod.withPhoneProgress(progress.emit, () =>
+              phoneMod.restoreNamedSnapshot(phoneConfig, ctx, ref, {
                 skipPrepare: args.skipPrepare ?? true,
                 ...(args.args !== undefined ? { args: args.args } : {}),
                 signal: job.signal,
@@ -531,14 +543,14 @@ export class PhoneTools {
               ok: true,
               action: "restore",
               id: phone.machine.id,
-              snapshot: { ...snapshot, sizeFormatted: formatSnapshotSize(snapshot.sizeBytes) },
+              snapshot: { ...snapshot, sizeFormatted: phoneMod.formatSnapshotSize(snapshot.sizeBytes) },
             });
           });
         }
         if (!args.name) {
           return jsonText({ ok: false, error: 'Action "delete" requires "name" (e.g. "logged-in" or "logged-in@2").' }, true);
         }
-        const result = await deleteNamedSnapshot(phoneConfig, ctx, args.name);
+        const result = await phoneMod.deleteNamedSnapshot(phoneConfig, ctx, args.name);
         return jsonText({
           ok: result.errors.length === 0,
           action: "delete",
@@ -548,6 +560,7 @@ export class PhoneTools {
       },
       true,
       true,
+      () => this.#ensureRuntime(),
     );
 
     const runInteractive = (
@@ -575,7 +588,8 @@ export class PhoneTools {
         call.progress.event?.({ type: "machine", machineId: phone.machine.id, provider: phone.machine.provider.name });
         call.progress.emit(`Running ${args.steps.length} step(s) on phone ${args.id}...`);
         const shotSteps = args.steps.filter((step) => step.action === "shot");
-        const res = await withPhoneProgress(call.progress.emit, () =>
+        const phoneMod = this.#phoneMod ?? await this.#ensureRuntime();
+        const res = await phoneMod.withPhoneProgress(call.progress.emit, () =>
           phone.act(args.steps, {
             onStep: (ev) => emitActStep(call.progress, ev),
             onShot: (shot) => emitShotCapture(call.progress, shot),
@@ -602,8 +616,9 @@ export class PhoneTools {
         const outDir = args.out ? resolve(ctx.root, args.out) : mkdtempSync(join(tmpdir(), "agenthaul-phone-maestro-"));
         if (!args.out) this.#trackTempDir(outDir);
         mkdirSync(outDir, { recursive: true });
+        const phoneMod = this.#phoneMod ?? await this.#ensureRuntime();
         const maestro = await raceAbort(
-          withPhoneProgress(call.progress.emit, () =>
+          phoneMod.withPhoneProgress(call.progress.emit, () =>
             phone.maestro(args.flow, outDir, { onProgress: call.progress.emit }),
           ),
           call.signal,
@@ -621,6 +636,7 @@ export class PhoneTools {
       }),
       true,
       true,
+      () => this.#ensureRuntime(),
     );
 
     const phoneShardSchema = z.object({
@@ -663,8 +679,9 @@ export class PhoneTools {
         if (this.shuttingDown || job.signal.aborted) {
           return jsonText({ ok: false, error: "MCP server is shutting down." }, true);
         }
-        const discoveredFlows = discoverMaestroFlows(ctx.root, args.flow ?? phoneConfig.maestro?.dir, args.flows);
-        const requestedConcurrency = normalizeConcurrency(args.concurrency);
+        const phoneMod = this.#phoneMod ?? await this.#ensureRuntime();
+        const discoveredFlows = phoneMod.discoverMaestroFlows(ctx.root, args.flow ?? phoneConfig.maestro?.dir, args.flows);
+        const requestedConcurrency = phoneMod.normalizeConcurrency(args.concurrency);
         const targetSlots = Math.min(requestedConcurrency, discoveredFlows.length);
         const leases: Array<{ keep: (id: string) => void; release: () => void }> = [];
         for (let i = 0; i < targetSlots; i++) {
@@ -677,7 +694,7 @@ export class PhoneTools {
         }
         try {
           const { legTimeoutSeconds, includeImages, ...rest } = args;
-          const result = await phoneShard(config, ctx, {
+          const result = await phoneMod.phoneShard(config, ctx, {
             ...rest,
             flows: discoveredFlows,
             concurrency: leases.length,
@@ -710,6 +727,7 @@ export class PhoneTools {
       },
       true,
       true,
+      () => this.#ensureRuntime(),
     );
   }
 }

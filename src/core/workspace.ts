@@ -5,7 +5,7 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { z } from "zod";
 import { tryParseJson } from "./json.js";
 import type { Machine } from "./machine.js";
-import { git } from "./proc.js";
+import { gitCommonDir } from "./proc.js";
 import { assertNoSecrets } from "./secrets.js";
 import { quote } from "./shell.js";
 import { listFiles, tarball, type SyncOptions } from "./sync.js";
@@ -28,7 +28,7 @@ const ManifestSchema = z.object({
  * name), so worktrees share one work directory and one warm node_modules on a shared machine.
  */
 export function repoName(root: string): string {
-  const common = git(root, ["rev-parse", "--git-common-dir"], { allowFail: true }).trim();
+  const common = gitCommonDir(root);
   if (!common) return basename(root);
   return basename(dirname(isAbsolute(common) ? common : resolve(root, common)));
 }

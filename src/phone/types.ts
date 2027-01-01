@@ -1,6 +1,12 @@
 import type { Machine, MachinePreflightEstimate, UsageConfig } from "./host.js";
 import { z } from "zod";
 
+/** Default maximum number of concurrent cloud phones for sharded runs. */
+export const DEFAULT_SHARD_CONCURRENCY = 4;
+
+/** Hard upper bound on concurrent sharded phones to prevent accidental unbounded fan-out. */
+export const MAX_SHARD_CONCURRENCY = 32;
+
 export const PhoneActStepSchema = z.discriminatedUnion("action", [
   z.object({
     action: z.literal("open"),

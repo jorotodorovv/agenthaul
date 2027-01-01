@@ -1,6 +1,39 @@
 import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
-import { git } from "./proc.js";
+import { findGitRootFast, git, gitCommonDir } from "./proc.js";
+
+const DISABLED_ENV_VALUES = new Set(["0", "false", "off", "none"]);
+
+/** True when an env toggle string is explicitly disabled (`0`, `false`, `off`, `none`). */
+export function isEnvDisabled(raw: string | undefined, emptyDisables = false): boolean {
+  if (raw === undefined) return false;
+  const normalized = raw.trim().toLowerCase();
+  return (emptyDisables && normalized === "") || DISABLED_ENV_VALUES.has(normalized);
+}
+
+/** Expand leading `~` or `~/` to the user's home directory. */
+export function expandTilde(path: string): string {
+  if (path === "~") return homedir();
+  if (path.startsWith("~/")) return join(homedir(), path.slice(2));
+  return path;
+}
+
+/** Resolve a configured path against `base`, expanding leading `~` / `~/`. */
+export function resolveWithHome(value: string, base: string): string {
+  if (value === "~" || value.startsWith("~/")) return expandTilde(value);
+  return resolve(base, value);
+}
+
+/** Collect defined environment variables named in `names` via `read`. */
+export function collectEnv(names: readonly string[] | undefined, read: (name: string) => string | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const name of names ?? []) {
+    const value = read(name);
+    if (value !== undefined) out[name] = value;
+  }
+  return out;
+}
 
 /** Parse a dotenv file's text. Later assignments win; values are never evaluated. */
 export function parseEnvFile(text: string): Record<string, string> {
@@ -36,7 +69,7 @@ export function parseEnvFile(text: string): Record<string, string> {
  */
 export function envFiles(root: string): string[] {
   const files = [join(root, ".env.local")];
-  const common = git(root, ["rev-parse", "--git-common-dir"], { allowFail: true }).trim();
+  const common = gitCommonDir(root);
   if (common) {
     const main = dirname(isAbsolute(common) ? common : resolve(root, common));
     if (resolve(main) !== resolve(root)) files.push(join(main, ".env.local"));
@@ -65,11 +98,15 @@ export function localEnv(name: string, root: string, env: NodeJS.ProcessEnv = pr
  * (falling back to the main checkout's), e.g. `freestyle({ apiKey: fromEnv("FREESTYLE_API_KEY") })`.
  */
 export function fromEnv(name: string): string | undefined {
-  let root = process.cwd();
-  try {
-    root = git(process.cwd(), ["rev-parse", "--show-toplevel"]).trim() || root;
-  } catch {
-    // Not in a git checkout: only the environment and ./.env.local count.
+  const cwd = process.cwd();
+  let root = findGitRootFast(cwd);
+  if (!root) {
+    try {
+      root = git(cwd, ["rev-parse", "--show-toplevel"]).trim() || cwd;
+    } catch {
+      // Not in a git checkout: only the environment and ./.env.local count.
+      root = cwd;
+    }
   }
   return localEnv(name, root);
 }

@@ -1,5 +1,6 @@
 import type { AgenthaulConfig } from "../config.js";
-import { log } from "./log.js";
+import { errorMessage } from "./json.js";
+import { formatTable, log } from "./log.js";
 import {
   AGENTHAUL_LABEL,
   CREATE_ID_LABEL,
@@ -199,7 +200,7 @@ export async function reapSpecs(specs: readonly MachineSpec[], options: ReapOpti
       listedByProviderName.set(provider.name, existing);
     } catch (error) {
       incompleteProviderNames.add(provider.name);
-      errors.push({ provider: provider.name, message: error instanceof Error ? error.message : String(error) });
+      errors.push({ provider: provider.name, message: errorMessage(error) });
     }
   }
 
@@ -311,7 +312,7 @@ export async function reapSpecs(specs: readonly MachineSpec[], options: ReapOpti
         errors.push({
           provider: machine.provider,
           id: machine.id,
-          message: error instanceof Error ? error.message : String(error),
+          message: errorMessage(error),
         });
       }
     }
@@ -421,8 +422,7 @@ export function formatReapTable(machines: readonly ReapMachine[], options: { now
       return [m.provider, m.id, m.purpose, m.state, age, expiry, status];
     }),
   ];
-  const widths = (rows[0] ?? []).map((_, col) => Math.max(...rows.map((r) => (r[col] ?? "").length)));
-  return rows.map((r) => r.map((cell, col) => (col === widths.length - 1 ? cell : cell.padEnd(widths[col] ?? 0))).join("  ")).join("\n");
+  return formatTable(rows);
 }
 
 export interface PeriodicReapHandle {
@@ -455,7 +455,7 @@ export function startPeriodicReap(sweep: () => Promise<ReapResult>, intervalMs: 
           }
         },
         (error: unknown) => {
-          log(`Auto-reap sweep failed: ${error instanceof Error ? error.message : String(error)}`);
+          log(`Auto-reap sweep failed: ${errorMessage(error)}`);
         },
       )
       .finally(() => {

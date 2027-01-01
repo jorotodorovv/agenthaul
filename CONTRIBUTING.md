@@ -27,6 +27,16 @@ bash conformance/hosts.sh down
 
 Changes to cloud provider implementations (`src/providers/freestyle.ts`, `src/providers/instabox.ts`, `src/providers/modal.ts`, `src/providers/codespaces.ts`) can also be exercised against real sandboxes using the live conformance suite (`AGENTHAUL_LIVE=1`; see the [Develop](README.md#develop) section of the README).
 
+### Skill Evaluations
+
+Changes to [`skills/agenthaul/SKILL.md`](skills/agenthaul/SKILL.md) are checked by the deterministic skill evaluation suite (included in `bun run verify`) and can also be scored with a live LLM trigger-eval runner. See [`docs/skill-evals.md`](docs/skill-evals.md) for dataset conventions and live provider options:
+
+```sh
+bun run test:skill-evals
+bun run eval:skill
+bun run eval:skill -- --mode live --dry-run
+```
+
 ## Architecture & Conventions
 
 - **Keep core provider-agnostic:** Provider-specific behavior lives in `src/providers/<name>.ts` behind the `Provider` interface in [`src/core/provider.ts`](src/core/provider.ts). Anything every provider can do with `exec` belongs in `Machine` (`src/core/machine.ts`), not duplicated per provider. Batch CI runners implement `BatchRunner` in [`src/core/runner.ts`](src/core/runner.ts) under `src/runners/<name>.ts`.

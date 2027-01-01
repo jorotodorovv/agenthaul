@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
-import { type Ctx, errorMessage, log, attach, runLocal, isNotFound } from "../host.js";
+import { type Ctx, errorMessage, isProcessAlive, log, attach, runLocal, isNotFound } from "../host.js";
 import type { PhoneConfig } from "../config.js";
 import { mutatePool, removePooledPhone } from "../store/pool.js";
 import { resolvePhoneDbPath } from "../store/ledger.js";
@@ -13,16 +13,6 @@ const DEFAULT_REUSE_MAX_REUSES = 10;
 const MIN_REMAINING_LIFETIME_MS = 5 * 60_000;
 export const PROJECT_LABEL = "agenthaul_project";
 export const REUSABLE_LABEL = "agenthaul_reusable";
-
-function isProcessAlive(pid: number | undefined): boolean {
-  if (!pid || !Number.isSafeInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "EPERM";
-  }
-}
 
 /**
  * Compute a stable, non-sensitive project isolation key for a checkout (shared across linked
