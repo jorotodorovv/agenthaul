@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
@@ -241,12 +242,13 @@ sudo -n rm -f "$avd_dir"/*.lock >/dev/null 2>&1 || rm -f "$avd_dir"/*.lock >/dev
   /** Upload and install a local APK onto the phone (`adb install -r`). */
   async install(apkPath: string): Promise<void> {
     const local = resolve(this.ctx.root, apkPath);
-    await this.machine.write("/tmp/agenthaul-install.apk", readFileSync(local));
+    const remote = `/tmp/agenthaul-install-${randomUUID()}.apk`;
+    await this.machine.write(remote, readFileSync(local));
     try {
-      const r = await this.adbRun(["install", "-r", "/tmp/agenthaul-install.apk"], 300_000);
+      const r = await this.adbRun(["install", "-r", remote], 300_000);
       if (!r.ok || /Failure\s*\[/.test(r.output)) throw new Error(`Could not install ${apkPath}: ${r.output.trim()}`);
     } finally {
-      await this.machine.sh("rm -f /tmp/agenthaul-install.apk").catch(() => {});
+      await this.machine.sh(`rm -f ${quote(remote)}`).catch(() => {});
     }
   }
 

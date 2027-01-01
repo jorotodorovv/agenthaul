@@ -30,7 +30,7 @@ function collectEnv(names: readonly string[] | undefined, read: (name: string) =
   const out: Record<string, string> = {};
   for (const name of names ?? []) {
     const value = read(name);
-    if (value !== undefined) out[name] = value;
+    if (value !== undefined) Object.defineProperty(out, name, { value, enumerable: true, writable: true, configurable: true });
   }
   return out;
 }
@@ -113,12 +113,12 @@ export function resolveJobEnv(
   sources: readonly (EnvSource | undefined)[],
   options: { base?: Record<string, string>; home?: string } = {},
 ): Record<string, string> {
-  const out: Record<string, string> = { ...options.base };
+  let out: Record<string, string> = { ...options.base };
   for (const src of sources) {
     if (!src) continue;
     const resolved = typeof src.env === "function" ? src.env(ctx) : src.env;
-    if (resolved) Object.assign(out, options.home ? expandHome(resolved, options.home) : resolved);
-    Object.assign(out, collectEnv(src.forwardEnv, ctx.env));
+    if (resolved) out = { ...out, ...(options.home ? expandHome(resolved, options.home) : resolved) };
+    out = { ...out, ...collectEnv(src.forwardEnv, ctx.env) };
   }
   return out;
 }

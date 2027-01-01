@@ -57,8 +57,8 @@ Optional flags: `--keep-on-failure` (leave VM up to inspect), `--reuse-phone` / 
 ## Publishing
 - `agenthaul publish [--sink <name>] [--pr <n>] [--title <text>] [--prefix <path>] [--upload-only] [--markdown-file <path>] [file[::caption]...]` / `agenthaul_publish`: upload files to a sink, post/update (`updateComment: true`) custom Markdown, or generate a table.
 - Custom PR report (layout example in [references/pr-comment.md](references/pr-comment.md) / MCP resource `agenthaul://skill/references/pr-comment.md`):
-  1. Ensure a shareable sink is configured (or pass `--sink <name>`; without a configured sink, `localSink` writes local filesystem paths that PR readers cannot open), then upload selected files without posting (`agenthaul publish a.png b.png`, or add `--pr 123 --upload-only` for PR-scoped sinks such as `githubPrArtifactSink`).
-  2. Verify the returned entries are shareable URLs, then compose Markdown with those URLs and post once (`agenthaul publish --pr 123 --markdown-file report.md`, or `agenthaul_publish({ pr: 123, markdown })`).
+  1. Inspect each screenshot and exclude any that show secrets or private details. Ensure a shareable sink is configured (or pass `--sink <name>`; without a configured sink, `localSink` writes local filesystem paths that PR readers cannot open), then upload selected files without posting (`agenthaul publish a.png b.png`, or add `--pr 123 --upload-only` for PR-scoped sinks such as `githubPrArtifactSink`).
+  2. Verify the returned entries are shareable URLs, then compose Markdown with those URLs and post once, keeping the same `--sink <name>` / `sink` if step 1 used a named sink (`agenthaul publish [--sink <name>] --pr 123 --markdown-file report.md`, or `agenthaul_publish({ pr: 123, markdown, sink })`).
 
 ## Cleanup & Usage
 - `agenthaul probe <check|run|phone> [--require <cap>]` (`agenthaul_probe`), `agenthaul reap [--list|--all] [--json]` (`agenthaul_reap`), `agenthaul usage [--month YYYY-MM] [--json]` (`agenthaul_usage`).

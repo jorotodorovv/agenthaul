@@ -7,6 +7,7 @@ import { raceAbort, raceResource } from "../core/abort.js";
 import { errorMessage } from "../core/json.js";
 import type { Machine } from "../core/machine.js";
 import { isNotFound } from "../core/provider.js";
+import { assertNoSecretsInFiles } from "../core/secrets.js";
 import { isExcludedSecretPath } from "../core/sync.js";
 import { observer } from "../core/telemetry.js";
 import type { Phone } from "../phone/index.js";
@@ -42,9 +43,15 @@ const PHONE_LIMIT_ERROR =
 
 class PhoneLimitReachedError extends Error {}
 
-function validateInstallSteps(root: string, steps: readonly PhoneActStep[] | undefined, allow?: readonly string[]): void {
+function validateInstallSteps(
+  root: string,
+  steps: readonly PhoneActStep[] | undefined,
+  sync?: AgenthaulConfig["sync"],
+): void {
   if (!steps?.length) return;
   const canonicalRoot = realpathSync(root);
+  const allow = sync?.allow;
+  const files: string[] = [];
   for (const step of steps) {
     if (step.action !== "install") continue;
     const target = resolve(root, step.path);
@@ -56,6 +63,10 @@ function validateInstallSteps(root: string, steps: readonly PhoneActStep[] | und
     if (isExcludedSecretPath(target, allow) || isExcludedSecretPath(real, allow)) {
       throw new Error(`Refusing to install excluded secret file: ${step.path}`);
     }
+    files.push(target);
+  }
+  if (files.length > 0) {
+    assertNoSecretsInFiles(files, sync);
   }
 }
 
@@ -266,7 +277,7 @@ export class PhoneTools {
       "Atomically boot a cloud Android phone (or opt in to reuse a healthy running phone via `reusePhone`/`phoneId` with state reset), run prepare/act/Maestro/logcat checks, optionally publish screenshots, and clean up. Disposable VMs are the default. Prefer `async: true` on slower providers, image rebuilds, or multi-flow suites.",
       phoneVerifySchema,
       async (args, { progress, ...job }) => {
-        validateInstallSteps(ctx.root, args.steps, config.sync?.allow);
+        validateInstallSteps(ctx.root, args.steps, config.sync);
         const phoneMod = this.#phoneMod ?? await this.#ensureRuntime();
         const runVerify = async (keep?: (id: string) => void, allowDynamicSlot = false) => {
           const seenMachines = new Map<string, Machine>();
@@ -605,7 +616,7 @@ export class PhoneTools {
       "Run a batch of UI/adb/screenshot steps on an open cloud Android phone, returning the latest UI tree and inline PNG screenshots.",
       interactiveSchema.extend({ steps: z.array(PhoneActStepSchema).min(1) }),
       async (args, call) => runInteractive(args, call, "shots", async phone => {
-        validateInstallSteps(ctx.root, args.steps, config.sync?.allow);
+        validateInstallSteps(ctx.root, args.steps, config.sync);
         call.progress.event?.({ type: "machine", machineId: phone.machine.id, provider: phone.machine.provider.name });
         call.progress.emit(`Running ${args.steps.length} step(s) on phone ${args.id}...`);
         const shotSteps = args.steps.filter((step) => step.action === "shot");

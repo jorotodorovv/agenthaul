@@ -372,10 +372,12 @@ describe("Phone.boot and Quick Boot", () => {
 });
 
 describe("Phone generic primitives (install, open, logcat, act outputs)", () => {
-  test("install uploads APK, runs adb install -r, cleans up, and fails on adb Failure output", async () => {
+  test("install uploads APK to a unique remote path, runs adb install -r, cleans up only that path, and fails on adb Failure output", async () => {
     const root = tempDir();
-    const apk = join(root, "app.apk");
-    writeFileSync(apk, "fake-apk-bytes");
+    const apkA = join(root, "a.apk");
+    const apkB = join(root, "b.apk");
+    writeFileSync(apkA, "fake-apk-a");
+    writeFileSync(apkB, "fake-apk-b");
     const fake = fakePhoneProvider({
       onExec: (_id, script) => {
         if (script.includes("adb install -r")) return { code: 0, stdout: "Performing Streamed Install\nSuccess\n", stderr: "", timedOut: false };
@@ -383,9 +385,15 @@ describe("Phone generic primitives (install, open, logcat, act outputs)", () => 
       },
     });
     const phone = new Phone(new Machine(fake.provider, "phone-vm-1", true), { machine: { provider: fake.provider, from: "snap", lifetimeMinutes: 15 } }, makeCtx(root));
-    await phone.install(apk);
-    expect(fake.scripts.some((s) => s.includes("adb install -r /tmp/agenthaul-install.apk"))).toBe(true);
-    expect(fake.scripts.some((s) => s.includes("rm -f /tmp/agenthaul-install.apk"))).toBe(true);
+    await Promise.all([phone.install(apkA), phone.install(apkB)]);
+    const installPaths = fake.scripts
+      .map((s) => s.match(/adb install -r (\/tmp\/agenthaul-install-[0-9a-f-]+\.apk)/)?.[1])
+      .filter((p): p is string => Boolean(p));
+    expect(installPaths).toHaveLength(2);
+    expect(new Set(installPaths).size).toBe(2);
+    for (const remote of installPaths) {
+      expect(fake.scripts.some((s) => s.includes(`rm -f ${remote}`))).toBe(true);
+    }
 
     const failFake = fakePhoneProvider({
       onExec: (_id, script) => {
@@ -394,8 +402,12 @@ describe("Phone generic primitives (install, open, logcat, act outputs)", () => 
       },
     });
     const failPhone = new Phone(new Machine(failFake.provider, "phone-vm-2", true), { machine: { provider: failFake.provider, from: "snap", lifetimeMinutes: 15 } }, makeCtx(root));
-    await expect(failPhone.install(apk)).rejects.toThrow(/INSTALL_FAILED_INVALID_APK/);
-    expect(failFake.scripts.some((s) => s.includes("rm -f /tmp/agenthaul-install.apk"))).toBe(true);
+    await expect(failPhone.install(apkA)).rejects.toThrow(/INSTALL_FAILED_INVALID_APK/);
+    const failRemote = failFake.scripts
+      .map((s) => s.match(/adb install -r (\/tmp\/agenthaul-install-[0-9a-f-]+\.apk)/)?.[1])
+      .find((p): p is string => Boolean(p));
+    expect(failRemote).toBeDefined();
+    expect(failFake.scripts.some((s) => s.includes(`rm -f ${failRemote}`))).toBe(true);
   });
 
   test("open launches packages/components directly and avoids Expo Go for generic URLs", async () => {
