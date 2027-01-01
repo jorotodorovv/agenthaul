@@ -728,15 +728,21 @@ describe("MCP checkout identity & preflight assertions", () => {
     gitIn(repo, "commit", "-m", "commit async config");
 
     const digest = computeConfigDigest(repo, join(repo, "agenthaul.config.mjs"));
+    const xdgSymlink = join(tempDir(), "xdg-link-to-repo");
+    symlinkSync(repo, xdgSymlink);
     const prevTmpdir = process.env.TMPDIR;
+    const prevXdg = process.env.XDG_CACHE_HOME;
     try {
-      for (const tmpOverride of [undefined, repo]) {
-        if (tmpOverride === undefined) {
-          if (prevTmpdir === undefined) delete process.env.TMPDIR;
-          else process.env.TMPDIR = prevTmpdir;
-        } else {
-          process.env.TMPDIR = tmpOverride;
-        }
+      const envCases: Array<{ tmp: string | undefined; xdg: string | undefined }> = [
+        { tmp: prevTmpdir, xdg: prevXdg },
+        { tmp: repo, xdg: prevXdg },
+        { tmp: repo, xdg: xdgSymlink },
+      ];
+      for (const envCase of envCases) {
+        if (envCase.tmp === undefined) delete process.env.TMPDIR;
+        else process.env.TMPDIR = envCase.tmp;
+        if (envCase.xdg === undefined) delete process.env.XDG_CACHE_HOME;
+        else process.env.XDG_CACHE_HOME = envCase.xdg;
         for (const opts of [undefined, { expectedHash: digest.hash }]) {
           expect(inspectCheckout(repo).dirty).toBe(false);
           const loaded = await loadConfig(undefined, repo, opts);
@@ -749,9 +755,12 @@ describe("MCP checkout identity & preflight assertions", () => {
           expect(inspectCheckout(repo).dirty).toBe(false);
         }
       }
+      expect(existsSync(join(repo, "agenthaul"))).toBe(false);
     } finally {
       if (prevTmpdir === undefined) delete process.env.TMPDIR;
       else process.env.TMPDIR = prevTmpdir;
+      if (prevXdg === undefined) delete process.env.XDG_CACHE_HOME;
+      else process.env.XDG_CACHE_HOME = prevXdg;
     }
   });
 

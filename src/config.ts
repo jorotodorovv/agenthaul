@@ -14,7 +14,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { z } from "zod";
 import { validateConfigCapabilities } from "./capabilities.js";
@@ -1169,13 +1169,25 @@ function linkOverlayEntries(srcDir: string, destDir: string): void {
   }
 }
 
-function isInsideCanonicalRoot(canonicalRoot: string, candidatePath: string): boolean {
-  let target = candidatePath;
-  try {
-    target = realpathSync(candidatePath);
-  } catch {
-    target = resolve(candidatePath);
+function canonicalizeWithMissingTail(candidatePath: string): string {
+  const abs = resolve(candidatePath);
+  const missing: string[] = [];
+  let current = abs;
+  while (true) {
+    try {
+      const real = realpathSync(current);
+      return missing.length > 0 ? join(real, ...missing.reverse()) : real;
+    } catch {
+      const parent = dirname(current);
+      if (parent === current) return abs;
+      missing.push(basename(current));
+      current = parent;
+    }
   }
+}
+
+function isInsideCanonicalRoot(canonicalRoot: string, candidatePath: string): boolean {
+  const target = canonicalizeWithMissingTail(candidatePath);
   const rel = relative(canonicalRoot, target);
   return rel === "" || (!rel.startsWith(`..${sep}`) && rel !== ".." && !isAbsolute(rel));
 }
