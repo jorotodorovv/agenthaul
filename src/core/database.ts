@@ -102,6 +102,39 @@ CREATE INDEX budget_reservations_expiry ON budget_reservations(expires_at);
 CREATE INDEX budget_reservations_provider ON budget_reservations(provider);
 PRAGMA user_version=4;`;
 
+const SQLITE_BUSY = 5;
+const OPEN_BUSY_RETRY_MS = 10_000;
+const sleepBuffer = new Int32Array(new SharedArrayBuffer(4));
+
+function isSqliteBusyError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const err = error as { code?: unknown; errno?: unknown; errcode?: unknown; errstr?: unknown; message?: unknown };
+  if (typeof err.errno === "number" && (err.errno & 0xff) === SQLITE_BUSY) return true;
+  if (typeof err.errcode === "number" && (err.errcode & 0xff) === SQLITE_BUSY) return true;
+  if (typeof err.code === "string" && err.code.startsWith("SQLITE_BUSY")) return true;
+  if (typeof err.errstr === "string" && /database is locked/i.test(err.errstr)) return true;
+  if (typeof err.message === "string" && /database is locked/i.test(err.message)) return true;
+  return false;
+}
+
+function retryOnBusy<T>(fn: () => T, timeoutMs = OPEN_BUSY_RETRY_MS): T {
+  const deadline = performance.now() + timeoutMs;
+  let attempt = 0;
+  for (;;) {
+    try {
+      return fn();
+    } catch (error) {
+      const remaining = deadline - performance.now();
+      if (!isSqliteBusyError(error) || remaining <= 0) throw error;
+      const backoff = Math.min(50, 5 * 2 ** Math.min(attempt, 4));
+      const jitter = Math.floor(Math.random() * 15);
+      const delay = Math.min(remaining, backoff + jitter);
+      Atomics.wait(sleepBuffer, 0, 0, Math.max(1, Math.floor(delay)));
+      attempt += 1;
+    }
+  }
+}
+
 function loadSqliteDriver(): new (path: string, options?: Record<string, unknown>) => Connection {
   const load = createRequire(import.meta.url);
   return process.versions.bun ? load("bun:sqlite").Database : load("node:sqlite").DatabaseSync;
@@ -118,21 +151,34 @@ export class Database {
     this.connection = new Driver(path);
     try {
       this.connection.exec("PRAGMA busy_timeout=10000; PRAGMA foreign_keys=ON;");
-      this.transaction(() => {
-        const app = this.get<{ application_id: number }>("PRAGMA application_id")?.application_id;
-        if (app !== AGENTHAUL_APP_ID && (app !== 0 || this.get("SELECT 1 FROM sqlite_schema LIMIT 1"))) {
-          throw new Error("The selected file is not an Agenthaul database.");
-        }
-        const version = this.get<{ user_version: number }>("PRAGMA user_version")?.user_version;
-        if (version === undefined || version < 0 || version > CURRENT_SCHEMA_VERSION) throw new Error("Unsupported Agenthaul database version.");
-        if (version < 1) this.connection.exec(schema);
-        if (version < 2) this.connection.exec(scopeMarkers);
-        if (version < 3) this.connection.exec(jobStoreSchema);
-        if (version < 4) this.connection.exec(budgetSchema);
+      retryOnBusy(() => {
+        this.transaction(() => {
+          const app = this.get<{ application_id: number }>("PRAGMA application_id")?.application_id;
+          if (app !== AGENTHAUL_APP_ID && (app !== 0 || this.get("SELECT 1 FROM sqlite_schema LIMIT 1"))) {
+            throw new Error("The selected file is not an Agenthaul database.");
+          }
+          const version = this.get<{ user_version: number }>("PRAGMA user_version")?.user_version;
+          if (version === undefined || version < 0 || version > CURRENT_SCHEMA_VERSION) throw new Error("Unsupported Agenthaul database version.");
+          if (version < 1) this.connection.exec(schema);
+          if (version < 2) this.connection.exec(scopeMarkers);
+          if (version < 3) this.connection.exec(jobStoreSchema);
+          if (version < 4) this.connection.exec(budgetSchema);
+        });
       });
-      if (this.get<{ journal_mode: string }>("PRAGMA journal_mode")?.journal_mode !== "wal") {
-        this.connection.exec("PRAGMA journal_mode=WAL;");
-      }
+      retryOnBusy(() => {
+        const current = (this.connection.prepare("PRAGMA journal_mode").get() as { journal_mode?: string } | undefined)
+          ?.journal_mode;
+        if (current?.toLowerCase() !== "wal") {
+          const mode = (
+            this.connection.prepare("PRAGMA journal_mode=WAL").get() as { journal_mode?: string } | undefined
+          )?.journal_mode;
+          if (mode?.toLowerCase() !== "wal") {
+            const err = new Error(`database is locked (journal_mode=${mode ?? "unknown"})`) as Error & { code: string };
+            err.code = "SQLITE_BUSY";
+            throw err;
+          }
+        }
+      });
       this.connection.exec("PRAGMA synchronous=NORMAL;");
     } catch (error) {
       this.connection.close();

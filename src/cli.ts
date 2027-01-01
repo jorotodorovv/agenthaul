@@ -1,39 +1,15 @@
 #!/usr/bin/env node
 import { readFileSync, realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { z } from "zod";
-import { validateConfig, loadConfig, makeCtx, runCustomTool, type AgenthaulConfig, type Ctx } from "./config.js";
-import { normalizeCacheUrl, probeCache, resolveCacheConfig, resolveCacheEnv, scaffoldCloudflareCache } from "./core/cache.js";
-import { deployCloudflareCache, writeTokenToEnvLocal } from "./core/cache-deploy.js";
-import { localEnv } from "./core/env.js";
-import { errorMessage, parseJson } from "./core/json.js";
-import { acquire, DEFAULT_PROBE_LIFETIME_MINUTES, destroyEphemeral, isPersistent } from "./core/machine.js";
-import { normalizeMachineSpecs } from "./core/routing.js";
-import { workspace, workspaceActions } from "./presets/workspace.js";
-import { checkProbeRequirements, probe } from "./core/probe.js";
-import { formatReapTable, reapSpecs, specsFromConfig } from "./core/reaper.js";
-import { assertNoSecretsInText } from "./core/secrets.js";
-import { isExcludedSecretPath, type SyncOptions } from "./core/sync.js";
-import {
-  formatUsageReport, listReapableSessions, projectUsagePolicy, summarizeUsage,
-  withUsageLedger, withUsagePolicy, type UsageConfig,
-} from "./core/usage.js";
-import { log } from "./core/log.js";
-import { discoverKnownProviders, isReapDiscoveryEnabled } from "./providers/discover.js";
-import { initMcpConfig } from "./mcp/init.js";
-import { setTrust } from "./mcp/workspace.js";
-import { runCheck } from "./presets/check.js";
-import { runRemote } from "./presets/run.js";
-import { iosCheck, iosExec, iosInit, iosRun } from "./presets/ios.js";
-import {
-  clearPooledPhones, createNamedSnapshot, deleteNamedSnapshot, ensureImage, formatSnapshotSize,
-  listNamedSnapshots, listPooledPhones, phoneAt, phoneShard, phoneUp, phoneVerify, projectIsolationKey,
-  removePooledPhone, restoreNamedSnapshot,
-} from "./phone/index.js";
-import { localSink } from "./sinks/index.js";
-import { jobSummary, markdownTable, parseArtifactArg, publishPrReport, upload } from "./reporters/index.js";
-import { runInit } from "./init/index.js";
-import { formatDoctorReport, runDoctor } from "./doctor.js";
+import type { AgenthaulConfig, Ctx } from "./config.js";
+import type { CacheProbeRoundtrip } from "./core/cache.js";
+import { collectEnv, isEnvDisabled, localEnv, resolveWithHome } from "./core/env.js";
+import { errorMessage } from "./core/json.js";
+import { log, packageVersion } from "./core/log.js";
+import type { ReapResult } from "./core/reaper.js";
+import type { SyncOptions } from "./core/sync.js";
+
+const WORKSPACE_ACTIONS = ["status", "up", "suspend", "watch"] as const;
 
 const HELP = `agenthaul - haul heavy dev work off your laptop
 
@@ -256,14 +232,34 @@ export function parseArgs(argv: readonly string[]): Parsed {
 }
 
 const one = (p: Parsed, name: string) => p.flags.get(name)?.at(-1);
+const hasFlag = (p: Parsed, name: string): boolean => one(p, name) === "true";
+const optFlag = (p: Parsed, name: string): true | undefined => (hasFlag(p, name) ? true : undefined);
+const optInt = (p: Parsed, name: string): number | undefined => {
+  const raw = one(p, name);
+  return raw !== undefined ? parsePositiveInt(raw, `--${name}`) : undefined;
+};
 
-const PackageJsonSchema = z.object({ version: z.string() });
-const PositiveIntSchema = z.coerce.number().int().positive();
+type Defined<T> = { [K in keyof T as undefined extends T[K] ? K : never]?: Exclude<T[K], undefined> } & {
+  [K in keyof T as undefined extends T[K] ? never : K]: T[K];
+};
+
+const writeJson = (value: unknown) => process.stdout.write(`${JSON.stringify(value, null, 2)}\n`);
+
+function defined<T extends Record<string, unknown>>(obj: T): Defined<T> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (v !== undefined) out[k] = v;
+  }
+  return out as Defined<T>;
+}
 
 export function parsePositiveInt(raw: string, what: string): number {
-  const result = PositiveIntSchema.safeParse(raw);
-  if (!result.success) throw new Error(`Invalid ${what}: "${raw}" (expected a positive integer).`);
-  return result.data;
+  const trimmed = raw.trim();
+  const n = trimmed === "" ? Number.NaN : Number(trimmed);
+  if (!Number.isSafeInteger(n) || n <= 0) {
+    throw new Error(`Invalid ${what}: "${raw}" (expected a positive integer).`);
+  }
+  return n;
 }
 
 export function parseKeyValueArgs(raw: readonly string[] | undefined): Record<string, string> | undefined {
@@ -327,56 +323,41 @@ async function withCliSignal<T>(fn: (signal: AbortSignal) => Promise<T>): Promis
 
 async function phone(config: AgenthaulConfig, ctx: Ctx, args: Parsed): Promise<number> {
   const phoneConfig = need(config.phone, "phone config (phone: {...} in agenthaul.config.ts)");
+  const phoneMod = await import("./phone/index.js");
   const [sub, id, ...more] = args.positional;
+  const phonePublishOpts = () => ({
+    snapshot: one(args, "snapshot"),
+    pr: optInt(args, "pr"),
+    sink: one(args, "sink"),
+    title: one(args, "title"),
+    prefix: one(args, "prefix"),
+    failOn: args.flags.get("fail-on"),
+    out: one(args, "out"),
+    skipPrepare: optFlag(args, "no-prepare"),
+    args: parseKeyValueArgs(args.flags.get("arg")),
+  });
   if (sub === "up") {
-    const skipPrepare = one(args, "no-prepare") === "true";
-    const snapshot = one(args, "snapshot");
-    const prepArgs = parseKeyValueArgs(args.flags.get("arg"));
-    const p = await phoneUp(phoneConfig, ctx, {
-      ...(skipPrepare ? { skipPrepare: true } : {}),
-      ...(snapshot !== undefined ? { snapshot } : {}),
-      ...(prepArgs !== undefined ? { args: prepArgs } : {}),
-    });
+    const p = await phoneMod.phoneUp(phoneConfig, ctx, defined({
+      skipPrepare: optFlag(args, "no-prepare"),
+      snapshot: one(args, "snapshot"),
+      args: parseKeyValueArgs(args.flags.get("arg")),
+    }));
     await p.machine.close();
     process.stdout.write(`${p.machine.id}\n`);
     return 0;
   }
   if (sub === "verify") {
-    const flow = id;
-    const snapshot = one(args, "snapshot");
-    const prRaw = one(args, "pr");
-    const pr = prRaw !== undefined ? parsePositiveInt(prRaw, "--pr") : undefined;
-    const sink = one(args, "sink");
-    const title = one(args, "title");
-    const prefix = one(args, "prefix");
-    const failOn = args.flags.get("fail-on");
-    const out = one(args, "out");
-    const skipPrepare = one(args, "no-prepare") === "true";
-    const keepOnFailure = one(args, "keep-on-failure") === "true";
-    const reusePhone = one(args, "reuse-phone") === "true";
-    const phoneId = one(args, "phone");
-    const reuseScope = one(args, "reuse-scope");
-    const keepPhone = one(args, "keep-phone") === "true";
-    const prepArgs = parseKeyValueArgs(args.flags.get("arg"));
     const r = await withCliSignal((signal) =>
-      phoneVerify(config, ctx, {
-        ...(flow !== undefined ? { flow } : {}),
-        ...(snapshot !== undefined ? { snapshot } : {}),
-        ...(pr !== undefined ? { pr } : {}),
-        ...(sink !== undefined ? { sink } : {}),
-        ...(title !== undefined ? { title } : {}),
-        ...(prefix !== undefined ? { prefix } : {}),
-        ...(failOn !== undefined ? { failOn } : {}),
-        ...(out !== undefined ? { out } : {}),
-        ...(skipPrepare ? { skipPrepare: true } : {}),
-        ...(keepOnFailure ? { keepOnFailure: true } : {}),
-        ...(reusePhone ? { reusePhone: true } : {}),
-        ...(phoneId !== undefined ? { phoneId } : {}),
-        ...(reuseScope !== undefined ? { reuseScope } : {}),
-        ...(keepPhone ? { keepPhone: true } : {}),
-        ...(prepArgs !== undefined ? { args: prepArgs } : {}),
+      phoneMod.phoneVerify(config, ctx, defined({
+        flow: id,
+        ...phonePublishOpts(),
+        keepOnFailure: optFlag(args, "keep-on-failure"),
+        reusePhone: optFlag(args, "reuse-phone"),
+        phoneId: one(args, "phone"),
+        reuseScope: one(args, "reuse-scope"),
+        keepPhone: optFlag(args, "keep-phone"),
         signal,
-      }),
+      })),
     );
     if (r.published?.length) {
       for (const pub of r.published) process.stdout.write(`${pub.url}\n`);
@@ -387,54 +368,30 @@ async function phone(config: AgenthaulConfig, ctx: Ctx, args: Parsed): Promise<n
     return r.ok ? 0 : 1;
   }
   if (sub === "shard") {
-    const flow = id;
     const rawFlows = args.flags.get("flows");
     const flows = rawFlows?.flatMap((entry) => entry.split(",").map((s) => s.trim()).filter(Boolean));
     if (rawFlows !== undefined && flows?.length === 0) {
       throw new Error("Invalid --flows: no flow names given.");
     }
-    const concurrencyRaw = one(args, "concurrency");
-    const concurrency = concurrencyRaw !== undefined ? parsePositiveInt(concurrencyRaw, "--concurrency") : undefined;
-    const snapshot = one(args, "snapshot");
-    const legTimeoutRaw = one(args, "leg-timeout");
-    const legTimeoutMs = legTimeoutRaw !== undefined ? parsePositiveInt(legTimeoutRaw, "--leg-timeout") * 1000 : undefined;
-    const prRaw = one(args, "pr");
-    const pr = prRaw !== undefined ? parsePositiveInt(prRaw, "--pr") : undefined;
-    const sink = one(args, "sink");
-    const title = one(args, "title");
-    const prefix = one(args, "prefix");
-    const failOn = args.flags.get("fail-on");
-    const out = one(args, "out");
-    const skipPrepare = one(args, "no-prepare") === "true";
-    const prepArgs = parseKeyValueArgs(args.flags.get("arg"));
-    const asJson = one(args, "json") === "true";
+    const legTimeout = optInt(args, "leg-timeout");
     const r = await withCliSignal((signal) =>
-      phoneShard(config, ctx, {
-        ...(flow !== undefined ? { flow } : {}),
-        ...(flows !== undefined ? { flows } : {}),
-        ...(concurrency !== undefined ? { concurrency } : {}),
-        ...(snapshot !== undefined ? { snapshot } : {}),
-        ...(legTimeoutMs !== undefined ? { legTimeoutMs } : {}),
-        ...(pr !== undefined ? { pr } : {}),
-        ...(sink !== undefined ? { sink } : {}),
-        ...(title !== undefined ? { title } : {}),
-        ...(prefix !== undefined ? { prefix } : {}),
-        ...(failOn !== undefined ? { failOn } : {}),
-        ...(out !== undefined ? { out } : {}),
-        ...(skipPrepare ? { skipPrepare: true } : {}),
-        ...(prepArgs !== undefined ? { args: prepArgs } : {}),
+      phoneMod.phoneShard(config, ctx, defined({
+        flow: id,
+        flows,
+        concurrency: optInt(args, "concurrency"),
+        legTimeoutMs: legTimeout !== undefined ? legTimeout * 1000 : undefined,
+        ...phonePublishOpts(),
         signal,
-      }),
+      })),
     );
-    if (asJson) {
-      const jsonPayload = {
+    if (hasFlag(args, "json")) {
+      writeJson({
         ...r,
         legs: r.legs.map(({ shots, ...leg }) => ({
           ...leg,
           shots: shots.map(({ path, caption }) => ({ path, caption })),
         })),
-      };
-      process.stdout.write(`${JSON.stringify(jsonPayload, null, 2)}\n`);
+      });
     } else {
       process.stdout.write(r.reportMarkdown);
     }
@@ -443,15 +400,15 @@ async function phone(config: AgenthaulConfig, ctx: Ctx, args: Parsed): Promise<n
   if (sub === "pool") {
     const action = id ?? "list";
     const scope = one(args, "scope");
-    const asJson = one(args, "json") === "true";
+    const asJson = hasFlag(args, "json");
     if (action === "list") {
-      const items = listPooledPhones({
-        projectKey: projectIsolationKey(ctx.root),
+      const items = phoneMod.listPooledPhones(defined({
+        projectKey: phoneMod.projectIsolationKey(ctx.root),
         provider: phoneConfig.machine.provider.name,
-        ...(scope !== undefined ? { scope } : {}),
-      });
+        scope,
+      }));
       if (asJson) {
-        process.stdout.write(`${JSON.stringify({ phones: items }, null, 2)}\n`);
+        writeJson({ phones: items });
       } else if (!items.length) {
         log("No reusable phones in this project's pool.");
       } else {
@@ -464,12 +421,9 @@ async function phone(config: AgenthaulConfig, ctx: Ctx, args: Parsed): Promise<n
       return 0;
     }
     if (action === "clear") {
-      const res = await clearPooledPhones(phoneConfig, ctx, {
-        ...(scope !== undefined ? { scope } : {}),
-        force: one(args, "all") === "true",
-      });
+      const res = await phoneMod.clearPooledPhones(phoneConfig, ctx, defined({ scope, force: hasFlag(args, "all") }));
       if (asJson) {
-        process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+        writeJson(res);
       } else {
         for (const destroyedId of res.destroyed) process.stdout.write(`${destroyedId}\n`);
         log(
@@ -488,40 +442,31 @@ async function phone(config: AgenthaulConfig, ctx: Ctx, args: Parsed): Promise<n
   }
   if (sub === "snapshot") {
     const action = id ?? "list";
-    const asJson = one(args, "json") === "true";
+    const asJson = hasFlag(args, "json");
     if (action === "create") {
       const targetPhoneId = need(more[0], "phone id (usage: phone snapshot create <phone-id> <name>)");
       const snapName = need(more[1], "snapshot name (usage: phone snapshot create <phone-id> <name>)");
-      const appPackage = one(args, "app");
-      const description = one(args, "description");
-      const retentionRaw = one(args, "retention");
-      const retention = retentionRaw !== undefined ? parsePositiveInt(retentionRaw, "--retention") : undefined;
-      const validate = one(args, "no-validate") === "true" ? false : undefined;
       const result = await withCliSignal((signal) =>
-        createNamedSnapshot(phoneConfig, ctx, targetPhoneId, snapName, {
-          ...(appPackage !== undefined ? { appPackage } : {}),
-          ...(description !== undefined ? { description } : {}),
-          ...(retention !== undefined ? { retention } : {}),
-          ...(validate !== undefined ? { validate } : {}),
+        phoneMod.createNamedSnapshot(phoneConfig, ctx, targetPhoneId, snapName, defined({
+          appPackage: one(args, "app"),
+          description: one(args, "description"),
+          retention: optInt(args, "retention"),
+          validate: hasFlag(args, "no-validate") ? false : undefined,
           signal,
-        }),
+        })),
       );
-      if (asJson) {
-        process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
-      } else {
-        process.stdout.write(`${result.snapshot.name}@${result.snapshot.version}\n`);
-      }
+      if (asJson) writeJson(result);
+      else process.stdout.write(`${result.snapshot.name}@${result.snapshot.version}\n`);
       return 0;
     }
     if (action === "list") {
       const snapName = more[0];
-      const includeQuarantined = one(args, "no-quarantined") !== "true";
-      const snapshots = listNamedSnapshots(phoneConfig, ctx, {
-        ...(snapName !== undefined ? { name: snapName } : {}),
-        includeQuarantined,
-      });
+      const snapshots = phoneMod.listNamedSnapshots(phoneConfig, ctx, defined({
+        name: snapName,
+        includeQuarantined: !hasFlag(args, "no-quarantined"),
+      }));
       if (asJson) {
-        process.stdout.write(`${JSON.stringify({ snapshots }, null, 2)}\n`);
+        writeJson({ snapshots });
       } else if (!snapshots.length) {
         log(snapName ? `No snapshots found for "${snapName}".` : "No named snapshots found for this project.");
       } else {
@@ -529,7 +474,7 @@ async function phone(config: AgenthaulConfig, ctx: Ctx, args: Parsed): Promise<n
           const parts = [
             `${s.name}@${s.version}`,
             s.healthStatus,
-            `size=${formatSnapshotSize(s.sizeBytes)}`,
+            `size=${phoneMod.formatSnapshotSize(s.sizeBytes)}`,
             ...(s.apiLevel ? [`api=${s.apiLevel}`] : []),
             `device=${s.deviceProfile ?? s.avd}`,
             ...(s.locale ? [`locale=${s.locale}`] : []),
@@ -543,14 +488,12 @@ async function phone(config: AgenthaulConfig, ctx: Ctx, args: Parsed): Promise<n
     }
     if (action === "restore") {
       const ref = need(more[0], "snapshot name (usage: phone snapshot restore <name[@version]>)");
-      const runPrepare = one(args, "prepare") === "true";
-      const prepArgs = parseKeyValueArgs(args.flags.get("arg"));
       const { phone: restored } = await withCliSignal((signal) =>
-        restoreNamedSnapshot(phoneConfig, ctx, ref, {
-          skipPrepare: !runPrepare,
-          ...(prepArgs !== undefined ? { args: prepArgs } : {}),
+        phoneMod.restoreNamedSnapshot(phoneConfig, ctx, ref, defined({
+          skipPrepare: !hasFlag(args, "prepare"),
+          args: parseKeyValueArgs(args.flags.get("arg")),
           signal,
-        }),
+        })),
       );
       await restored.machine.close();
       process.stdout.write(`${restored.machine.id}\n`);
@@ -558,9 +501,9 @@ async function phone(config: AgenthaulConfig, ctx: Ctx, args: Parsed): Promise<n
     }
     if (action === "delete") {
       const ref = need(more[0], "snapshot name (usage: phone snapshot delete <name[@version]>)");
-      const result = await deleteNamedSnapshot(phoneConfig, ctx, ref);
+      const result = await phoneMod.deleteNamedSnapshot(phoneConfig, ctx, ref);
       if (asJson) {
-        process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+        writeJson(result);
       } else {
         for (const d of result.deleted) process.stdout.write(`${d.name}@${d.version}\n`);
         if (!result.deleted.length && !result.errors.length) {
@@ -575,16 +518,17 @@ async function phone(config: AgenthaulConfig, ctx: Ctx, args: Parsed): Promise<n
     throw new Error(`Unknown phone snapshot action: ${action}. Use \`create\`, \`list\`, \`restore\` or \`delete\`.`);
   }
   if (sub === "image") {
-    await ensureImage(phoneConfig, ctx, { full: one(args, "full") === "true" });
+    await phoneMod.ensureImage(phoneConfig, ctx, { full: hasFlag(args, "full") });
     return 0;
   }
-  const p = await phoneAt(phoneConfig, ctx, need(id, "phone id"));
+  const p = await phoneMod.phoneAt(phoneConfig, ctx, need(id, "phone id"));
   try {
     switch (sub) {
-      case "down":
+      case "down": {
         await p.machine.destroy();
-        removePooledPhone(p.machine.id);
+        phoneMod.removePooledPhone(p.machine.id);
         return 0;
+      }
       case "open":
         await p.open(need(more[0], "url"), one(args, "browser") === "true" ? "" : undefined);
         return 0;
@@ -593,12 +537,10 @@ async function phone(config: AgenthaulConfig, ctx: Ctx, args: Parsed): Promise<n
         return 0;
       case "tap": {
         const nth = more[1] !== undefined ? parsePositiveInt(more[1], "tap match index") : 1;
-        const retriesRaw = one(args, "retries");
-        const delayRaw = one(args, "retry-delay-ms");
-        await p.tap(need(more[0], "label"), nth, {
-          ...(retriesRaw !== undefined ? { retries: parsePositiveInt(retriesRaw, "--retries") } : {}),
-          ...(delayRaw !== undefined ? { delayMs: parsePositiveInt(delayRaw, "--retry-delay-ms") } : {}),
-        });
+        await p.tap(need(more[0], "label"), nth, defined({
+          retries: optInt(args, "retries"),
+          delayMs: optInt(args, "retry-delay-ms"),
+        }));
         return 0;
       }
       case "type":
@@ -642,70 +584,45 @@ async function phone(config: AgenthaulConfig, ctx: Ctx, args: Parsed): Promise<n
 }
 
 async function ios(config: AgenthaulConfig, ctx: Ctx, args: Parsed): Promise<number> {
+  const { iosCheck, iosExec, iosInit, iosRun } = await import("./presets/ios.js");
   const iosConfig = need(config.ios, "ios config (ios: {...} in agenthaul.config.ts)");
   const [sub, ...restPositional] = args.positional;
-  const runner = one(args, "runner");
-  const ref = one(args, "ref");
-  const machine = one(args, "machine");
-  const workflow = one(args, "workflow");
-  const out = one(args, "out");
-  const timeoutRaw = one(args, "timeout");
-  const timeoutMinutes = timeoutRaw !== undefined ? parsePositiveInt(timeoutRaw, "--timeout") : undefined;
-  const sync = effectiveSync(config, args);
+  const common = {
+    runner: one(args, "runner"),
+    ref: one(args, "ref"),
+    machine: one(args, "machine"),
+    workflow: one(args, "workflow"),
+    out: one(args, "out"),
+    timeoutMinutes: optInt(args, "timeout"),
+    sync: effectiveSync(config, args),
+  };
 
   switch (sub) {
     case "run": {
-      const device = one(args, "device");
-      const url = one(args, "url");
-      const flow = one(args, "flow");
-      const r = await iosRun(iosConfig, ctx, {
-        ...(runner !== undefined ? { runner } : {}),
-        ...(ref !== undefined ? { ref } : {}),
-        ...(device !== undefined ? { device } : {}),
-        ...(machine !== undefined ? { machine } : {}),
-        ...(workflow !== undefined ? { workflow } : {}),
-        ...(url !== undefined ? { url } : {}),
-        ...(flow !== undefined ? { flow } : {}),
-        ...(out !== undefined ? { out } : {}),
-        ...(timeoutMinutes !== undefined ? { timeoutMinutes } : {}),
-        ...(sync !== undefined ? { sync } : {}),
-      });
+      const r = await iosRun(iosConfig, ctx, defined({
+        ...common,
+        device: one(args, "device"),
+        url: one(args, "url"),
+        flow: one(args, "flow"),
+      }));
       for (const s of r.screenshots) process.stdout.write(`${s}\n`);
       return r.ok ? 0 : 1;
     }
     case "check": {
-      const r = await iosCheck(iosConfig, ctx, restPositional, {
-        ...(runner !== undefined ? { runner } : {}),
-        ...(ref !== undefined ? { ref } : {}),
-        ...(machine !== undefined ? { machine } : {}),
-        ...(workflow !== undefined ? { workflow } : {}),
-        ...(out !== undefined ? { out } : {}),
-        ...(timeoutMinutes !== undefined ? { timeoutMinutes } : {}),
-        ...(sync !== undefined ? { sync } : {}),
-      });
+      const r = await iosCheck(iosConfig, ctx, restPositional, defined(common));
       return r.ok ? 0 : 1;
     }
     case "exec": {
-      const artifacts = args.flags.get("artifact");
-      const r = await iosExec(iosConfig, ctx, {
+      const r = await iosExec(iosConfig, ctx, defined({
         command: need(args.rest.length ? args.rest.join(" ") : undefined, "command after --"),
-        ...(artifacts !== undefined ? { artifacts } : {}),
-        ...(runner !== undefined ? { runner } : {}),
-        ...(ref !== undefined ? { ref } : {}),
-        ...(machine !== undefined ? { machine } : {}),
-        ...(workflow !== undefined ? { workflow } : {}),
-        ...(out !== undefined ? { out } : {}),
-        ...(timeoutMinutes !== undefined ? { timeoutMinutes } : {}),
-        ...(sync !== undefined ? { sync } : {}),
-      });
+        artifacts: args.flags.get("artifact"),
+        ...common,
+      }));
       for (const f of r.files) process.stdout.write(`${f}\n`);
       return r.ok ? 0 : 1;
     }
     case "init": {
-      const r = iosInit(iosConfig, ctx, {
-        ...(runner !== undefined ? { runner } : {}),
-        force: one(args, "force") === "true",
-      });
+      const r = iosInit(iosConfig, ctx, defined({ runner: common.runner, force: hasFlag(args, "force") }));
       for (const p of r.written) process.stdout.write(`${p}\n`);
       if (r.skipped.length) log(`Skipped existing file(s) (pass --force to overwrite): ${r.skipped.join(", ")}`);
       return 0;
@@ -715,7 +632,17 @@ async function ios(config: AgenthaulConfig, ctx: Ctx, args: Parsed): Promise<num
   }
 }
 
+function formatRoundtripParts(rt: CacheProbeRoundtrip): string[] {
+  return [
+    rt.putMs !== undefined ? `put ${rt.putMs}ms` : undefined,
+    rt.headMs !== undefined ? `head ${rt.headMs}ms` : undefined,
+    rt.getMs !== undefined ? `get ${rt.getMs}ms` : undefined,
+    rt.deleted !== undefined ? `delete ${rt.deleted ? "ok" : "skipped"}` : undefined,
+  ].filter((p): p is string => p !== undefined);
+}
+
 async function cacheStatus(config: AgenthaulConfig, ctx: Ctx, args: Parsed): Promise<number> {
+  const { normalizeCacheUrl, probeCache, resolveCacheConfig, resolveCacheEnv } = await import("./core/cache.js");
   const cacheConfig = resolveCacheConfig(need(config.cache, "cache config (cache: {...} in agenthaul.config.ts)"), ctx.env);
   const doProbe = one(args, "probe") === "true";
   const asJson = one(args, "json") === "true";
@@ -732,7 +659,7 @@ async function cacheStatus(config: AgenthaulConfig, ctx: Ctx, args: Parsed): Pro
 
   const result = await probeCache(cacheConfig, { roundtrip: doProbe });
   if (asJson) {
-    process.stdout.write(`${JSON.stringify({ ...result, signed, allowAnonymous, envEnabled }, null, 2)}\n`);
+    writeJson({ ...result, signed, allowAnonymous, envEnabled });
   } else {
     const lines = [
       `url        ${result.url}`,
@@ -742,14 +669,8 @@ async function cacheStatus(config: AgenthaulConfig, ctx: Ctx, args: Parsed): Pro
       `status     ${result.ok ? (result.status ?? "ok") : "FAILED"}${result.httpStatus !== undefined ? ` (HTTP ${result.httpStatus})` : ""} ${result.latencyMs}ms`,
     ];
     if (result.roundtrip) {
-      const rt = result.roundtrip;
-      const parts = [
-        rt.putMs !== undefined ? `put ${rt.putMs}ms` : undefined,
-        rt.headMs !== undefined ? `head ${rt.headMs}ms` : undefined,
-        rt.getMs !== undefined ? `get ${rt.getMs}ms` : undefined,
-        rt.deleted !== undefined ? `delete ${rt.deleted ? "ok" : "skipped"}` : undefined,
-      ].filter((p): p is string => p !== undefined);
-      lines.push(`roundtrip  ${rt.ok ? "ok" : "FAILED"}${parts.length ? ` (${parts.join(", ")})` : ""}`);
+      const parts = formatRoundtripParts(result.roundtrip);
+      lines.push(`roundtrip  ${result.roundtrip.ok ? "ok" : "FAILED"}${parts.length ? ` (${parts.join(", ")})` : ""}`);
     }
     if (result.error) lines.push(`error      ${result.error}`);
     process.stdout.write(`${lines.join("\n")}\n`);
@@ -759,39 +680,30 @@ async function cacheStatus(config: AgenthaulConfig, ctx: Ctx, args: Parsed): Pro
 }
 
 async function cacheDeploy(args: Parsed): Promise<number> {
+  const { deployCloudflareCache, writeTokenToEnvLocal } = await import("./core/cache-deploy.js");
   const loaded = await loadOptionalConfig(one(args, "config"));
   const envRoot = loaded?.root ?? process.cwd();
   const readEnv = (name: string) => localEnv(name, envRoot);
 
-  const workerName = one(args, "name");
-  const bucketName = one(args, "bucket");
   const teamFlags = args.flags.get("team");
   const configCache = loaded?.config.cache;
   const teams = teamFlags?.length ? teamFlags : configCache?.team ? [configCache.team] : undefined;
-  const expireDaysRaw = one(args, "expire-days");
-  const expireDays = expireDaysRaw !== undefined ? parsePositiveInt(expireDaysRaw, "--expire-days") : undefined;
-  const tokenFlag = one(args, "token");
   const configToken = configCache && Object.hasOwn(configCache, "token") ? configCache.token : undefined;
-  const token = tokenFlag ?? configToken ?? readEnv("TURBO_TOKEN");
-  const readOnly = one(args, "read-only") === "true";
-  const accountId = one(args, "account-id") ?? readEnv("CLOUDFLARE_ACCOUNT_ID");
-  const apiToken = readEnv("CLOUDFLARE_API_TOKEN");
-  const doProbe = one(args, "no-probe") !== "true";
-  const writeEnv = one(args, "write-env") === "true";
-  const asJson = one(args, "json") === "true";
+  const writeEnv = hasFlag(args, "write-env");
+  const asJson = hasFlag(args, "json");
 
-  const result = await deployCloudflareCache({
-    ...(workerName !== undefined ? { workerName } : {}),
-    ...(bucketName !== undefined ? { bucketName } : {}),
-    ...(teams !== undefined ? { teams } : {}),
-    ...(expireDays !== undefined ? { expireDays } : {}),
-    ...(token !== undefined ? { token } : {}),
-    readOnly,
-    ...(accountId !== undefined ? { accountId } : {}),
-    ...(apiToken !== undefined ? { apiToken } : {}),
-    ...(configCache?.url !== undefined ? { url: configCache.url } : {}),
-    probe: doProbe,
-  });
+  const result = await deployCloudflareCache(defined({
+    workerName: one(args, "name"),
+    bucketName: one(args, "bucket"),
+    teams,
+    expireDays: optInt(args, "expire-days"),
+    token: one(args, "token") ?? configToken ?? readEnv("TURBO_TOKEN"),
+    readOnly: hasFlag(args, "read-only"),
+    accountId: one(args, "account-id") ?? readEnv("CLOUDFLARE_ACCOUNT_ID"),
+    apiToken: readEnv("CLOUDFLARE_API_TOKEN"),
+    url: configCache?.url,
+    probe: !hasFlag(args, "no-probe"),
+  }));
 
   let tokenFile: string | undefined;
   if (result.generatedToken && writeEnv) {
@@ -803,11 +715,10 @@ async function cacheDeploy(args: Parsed): Promise<number> {
 
   if (asJson) {
     const { generatedToken, ...rest } = result;
-    const payload = {
+    writeJson({
       ...rest,
       ...(tokenFile !== undefined ? { tokenFile } : generatedToken !== undefined ? { generatedToken } : {}),
-    };
-    process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
+    });
   } else {
     const tokenLine =
       result.tokenAction === "generated"
@@ -826,15 +737,7 @@ async function cacheDeploy(args: Parsed): Promise<number> {
     ];
     if (result.probe) {
       const p = result.probe;
-      const rt = p.roundtrip;
-      const rtParts = rt
-        ? [
-            rt.putMs !== undefined ? `put ${rt.putMs}ms` : undefined,
-            rt.headMs !== undefined ? `head ${rt.headMs}ms` : undefined,
-            rt.getMs !== undefined ? `get ${rt.getMs}ms` : undefined,
-            rt.deleted !== undefined ? `delete ${rt.deleted ? "ok" : "skipped"}` : undefined,
-          ].filter((x): x is string => x !== undefined)
-        : [];
+      const rtParts = p.roundtrip ? formatRoundtripParts(p.roundtrip) : [];
       lines.push(
         `probe      ${p.ok ? "ok" : "FAILED"} (status ${p.status ?? (p.ok ? "ok" : "error")}${rtParts.length ? `, ${rtParts.join(", ")}` : ""})`,
       );
@@ -851,6 +754,7 @@ async function cacheDeploy(args: Parsed): Promise<number> {
 }
 
 async function loadOptionalConfig(explicit?: string): Promise<{ config: AgenthaulConfig; root: string } | undefined> {
+  const { loadConfig } = await import("./config.js");
   if (explicit) return loadConfig(explicit);
   try {
     return await loadConfig();
@@ -863,48 +767,73 @@ async function loadOptionalConfig(explicit?: string): Promise<{ config: Agenthau
 
 function resolveConfiguredLedger(config: AgenthaulConfig | undefined, root: string | undefined): string | undefined {
   if (process.env.AGENTHAUL_RUN_SCOPE) return process.env.AGENTHAUL_USAGE_LEDGER;
-  return root ? projectUsagePolicy(config?.usage, root).ledgerPath : undefined;
+  const ledgerPath = config?.usage?.ledgerPath;
+  return root && ledgerPath ? resolveWithHome(ledgerPath, root) : undefined;
 }
 
-function isAutoReapEnabled(): boolean {
-  const raw = process.env.AGENTHAUL_AUTO_REAP?.trim().toLowerCase();
-  return raw !== "0" && raw !== "false" && raw !== "off" && raw !== "none";
+async function pruneReapPool(result: ReapResult, ledgerPath?: string): Promise<void> {
+  if (!result.deleted.length && !result.prunedSessions.length) return;
+  const { removePooledPhone } = await import("./phone/index.js");
+  const poolOpts = ledgerPath !== undefined ? { ledgerPath } : {};
+  for (const m of result.deleted) removePooledPhone(m.id, poolOpts);
+  for (const s of result.prunedSessions) removePooledPhone(s.machineId, poolOpts);
+}
+
+async function reapWithDiscovery(
+  config: AgenthaulConfig | undefined,
+  root: string,
+  options: { dryRun: boolean; all: boolean; ledgerPath?: string; onlyProviders?: Set<string> },
+): Promise<ReapResult | undefined> {
+  const [{ reapSpecs, specsFromConfig }, { isPersistent }, { discoverKnownProviders, isReapDiscoveryEnabled }] =
+    await Promise.all([
+      import("./core/reaper.js"),
+      import("./core/machine.js"),
+      import("./providers/discover.js"),
+    ]);
+  const allSpecs = config ? specsFromConfig(config) : [];
+  const specs = options.onlyProviders
+    ? allSpecs.filter((s) => options.onlyProviders?.has(s.provider.name))
+    : allSpecs;
+  const protect = [...allSpecs.filter(isPersistent), ...(config?.workspace ? [config.workspace.machine] : [])];
+  const existingNames = new Set(specs.map((s) => s.provider.name));
+  const shouldDiscover =
+    isReapDiscoveryEnabled() &&
+    (!options.onlyProviders || [...options.onlyProviders].some((name) => !existingNames.has(name)));
+  const discovered = shouldDiscover
+    ? await discoverKnownProviders(defined({
+        existingNames,
+        env: (name: string) => localEnv(name, root),
+        ledgerPath: options.ledgerPath,
+      }))
+    : [];
+  const extraProviders = options.onlyProviders
+    ? discovered.filter((p) => options.onlyProviders?.has(p.name))
+    : discovered;
+  if (options.onlyProviders && specs.length === 0 && extraProviders.length === 0) return undefined;
+  const result = await reapSpecs(specs, defined({
+    dryRun: options.dryRun,
+    all: options.all,
+    protect: protect.length ? protect : undefined,
+    extraProviders: extraProviders.length ? extraProviders : undefined,
+    ledgerPath: options.ledgerPath,
+  }));
+  if (!options.dryRun) await pruneReapPool(result, options.ledgerPath);
+  return result;
 }
 
 async function autoReapIfNeeded(config: AgenthaulConfig, root: string, ledgerPath?: string): Promise<void> {
-  if (!isAutoReapEnabled()) return;
+  if (isEnvDisabled(process.env.AGENTHAUL_AUTO_REAP)) return;
+  const { listReapableSessions } = await import("./core/usage.js");
   const reapable = listReapableSessions(ledgerPath);
   if (reapable.length === 0) return;
-
-  const neededProviders = new Set(reapable.map((session) => session.provider));
-  const allSpecs = specsFromConfig(config);
-  const matchingSpecs = allSpecs.filter((spec) => neededProviders.has(spec.provider.name));
-  const protect = [
-    ...allSpecs.filter(isPersistent),
-    ...(config.workspace ? [config.workspace.machine] : []),
-  ];
-  const matchedNames = new Set(matchingSpecs.map((spec) => spec.provider.name));
-  const hasMissingProvider = [...neededProviders].some((name) => !matchedNames.has(name));
-  const extraProviders = hasMissingProvider && isReapDiscoveryEnabled()
-    ? (await discoverKnownProviders({
-        existingNames: matchedNames,
-        env: (name) => localEnv(name, root),
-        ...(ledgerPath !== undefined ? { ledgerPath } : {}),
-      })).filter((provider) => neededProviders.has(provider.name))
-    : [];
-  if (matchingSpecs.length === 0 && extraProviders.length === 0) return;
-
   try {
-    const result = await reapSpecs(matchingSpecs, {
+    const result = await reapWithDiscovery(config, root, defined({
       dryRun: false,
       all: false,
-      ...(protect.length ? { protect } : {}),
-      ...(extraProviders.length ? { extraProviders } : {}),
-      ...(ledgerPath !== undefined ? { ledgerPath } : {}),
-    });
-    const poolOpts = ledgerPath !== undefined ? { ledgerPath } : {};
-    for (const m of result.deleted) removePooledPhone(m.id, poolOpts);
-    for (const s of result.prunedSessions) removePooledPhone(s.machineId, poolOpts);
+      ledgerPath,
+      onlyProviders: new Set(reapable.map((s) => s.provider)),
+    }));
+    if (!result) return;
     if (result.deleted.length > 0) log(`Auto-reaped ${result.deleted.length} expired/failed machine(s).`);
     for (const err of result.errors) log(`Auto-reap warning (${err.provider}${err.id ? ` ${err.id}` : ""}): ${err.message}`);
   } catch (error) {
@@ -913,43 +842,24 @@ async function autoReapIfNeeded(config: AgenthaulConfig, root: string, ledgerPat
 }
 
 async function runReapCommand(args: Parsed): Promise<number> {
-  const loaded = await loadOptionalConfig(one(args, "config"));
+  const [loaded, { formatReapTable }, { withUsageLedger }] = await Promise.all([
+    loadOptionalConfig(one(args, "config")),
+    import("./core/reaper.js"),
+    import("./core/usage.js"),
+  ]);
   const config = loaded?.config;
   const root = loaded?.root;
   const configuredLedger = resolveConfiguredLedger(config, root);
-  const dryRun = one(args, "dry-run") === "true" || one(args, "list") === "true";
-  const all = one(args, "all") === "true";
-  const asJson = one(args, "json") === "true";
+  const dryRun = hasFlag(args, "dry-run") || hasFlag(args, "list");
+  const all = hasFlag(args, "all");
 
   return withUsageLedger(configuredLedger, async () => {
-    const specs = config ? specsFromConfig(config) : [];
-    const protect = [
-      ...specs.filter(isPersistent),
-      ...(config?.workspace ? [config.workspace.machine] : []),
-    ];
-    const extraProviders = isReapDiscoveryEnabled()
-      ? await discoverKnownProviders({
-          existingNames: new Set(specs.map((spec) => spec.provider.name)),
-          env: (name) => localEnv(name, root ?? process.cwd()),
-          ...(configuredLedger !== undefined ? { ledgerPath: configuredLedger } : {}),
-        })
-      : [];
-    const result = await reapSpecs(specs, {
-      dryRun,
-      all,
-      ...(protect.length ? { protect } : {}),
-      ...(extraProviders.length ? { extraProviders } : {}),
-      ...(configuredLedger !== undefined ? { ledgerPath: configuredLedger } : {}),
-    });
-    if (!dryRun) {
-      const poolOpts = configuredLedger !== undefined ? { ledgerPath: configuredLedger } : {};
-      for (const m of result.deleted) removePooledPhone(m.id, poolOpts);
-      for (const s of result.prunedSessions) removePooledPhone(s.machineId, poolOpts);
-    }
+    const result = await reapWithDiscovery(config, root ?? process.cwd(), defined({ dryRun, all, ledgerPath: configuredLedger }));
+    if (!result) return 0;
     for (const name of result.unsupported) log(`Skipping ${name}: provider does not support listing machines.`);
     for (const err of result.errors) log(`Reaper error (${err.provider}${err.id ? ` ${err.id}` : ""}): ${err.message}`);
-    if (asJson) {
-      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    if (hasFlag(args, "json")) {
+      writeJson(result);
     } else if (dryRun) {
       if (result.machines.length) process.stdout.write(`${formatReapTable(result.machines)}\n`);
       const eligible = result.machines.filter((m) => m.eligible).length;
@@ -980,29 +890,24 @@ async function runReapCommand(args: Parsed): Promise<number> {
 }
 
 async function runUsageCommand(args: Parsed): Promise<number> {
-  const loaded = await loadOptionalConfig(one(args, "config"));
+  const [loaded, { formatUsageReport, summarizeUsage }] = await Promise.all([
+    loadOptionalConfig(one(args, "config")),
+    import("./core/usage.js"),
+  ]);
   const rawLedger = one(args, "ledger");
   const configLedger = loaded?.config.usage?.ledgerPath;
-  const resolveConfigured = (value: string, base: string) =>
-    value === "~" || value.startsWith("~/") ? value : resolve(base, value);
   const ledgerPath = rawLedger
-    ? resolveConfigured(rawLedger, process.cwd())
+    ? resolveWithHome(rawLedger, process.cwd())
     : configLedger && loaded
-      ? resolveConfigured(configLedger, loaded.root)
+      ? resolveWithHome(configLedger, loaded.root)
       : undefined;
-  const usageConfig: UsageConfig | undefined = loaded?.config.usage;
-  const month = one(args, "month");
-  const provider = one(args, "provider");
-  const all = one(args, "all") === "true";
-  const asJson = one(args, "json") === "true";
-
-  const summary = summarizeUsage({
-    ...(ledgerPath !== undefined ? { ledgerPath } : {}),
-    ...(month !== undefined ? { month } : {}),
-    ...(provider !== undefined ? { provider } : {}),
-    ...(all ? { all: true } : {}),
-    ...(usageConfig !== undefined ? { config: usageConfig } : {}),
-  });
+  const summary = summarizeUsage(defined({
+    ledgerPath,
+    month: one(args, "month"),
+    provider: one(args, "provider"),
+    all: optFlag(args, "all"),
+    config: loaded?.config.usage,
+  }));
 
   if (summary.skippedLines > 0) {
     log(`Note: skipped ${summary.skippedLines} malformed line(s) in ${summary.ledgerPath}.`);
@@ -1010,15 +915,13 @@ async function runUsageCommand(args: Parsed): Promise<number> {
   for (const warning of summary.warnings) {
     log(`Warning: ${warning}`);
   }
-  if (asJson) {
-    process.stdout.write(`${JSON.stringify(summary, null, 2)}\n`);
-  } else {
-    process.stdout.write(`${formatUsageReport(summary)}\n`);
-  }
+  if (hasFlag(args, "json")) writeJson(summary);
+  else process.stdout.write(`${formatUsageReport(summary)}\n`);
   return 0;
 }
 
 async function runDoctorCommand(args: Parsed): Promise<number> {
+  const { formatDoctorReport, runDoctor } = await import("./doctor.js");
   const configPath = one(args, "config");
   const asJson = one(args, "json") === "true";
   const report = await runDoctor({
@@ -1036,8 +939,7 @@ export async function main(argv: readonly string[]): Promise<number> {
   const args = parseArgs(argv);
   const [command, ...positional] = args.positional;
   if (command === "version" || one(args, "version") === "true") {
-    const pkg = parseJson(readFileSync(new URL("../package.json", import.meta.url), "utf8"), PackageJsonSchema, "package.json");
-    process.stdout.write(`${pkg.version}\n`);
+    process.stdout.write(`${packageVersion()}\n`);
     return 0;
   }
   if (!command || command === "help" || one(args, "help") === "true") {
@@ -1050,16 +952,14 @@ export async function main(argv: readonly string[]): Promise<number> {
       return cacheDeploy(args);
     }
     if (cacheSub === "init") {
+      const { scaffoldCloudflareCache } = await import("./core/cache.js");
       const targetDir = resolve(process.cwd(), cacheRest[0] ?? "turbo-cache");
-      const workerName = one(args, "name");
-      const bucketName = one(args, "bucket");
-      const team = one(args, "team");
-      const r = scaffoldCloudflareCache(targetDir, {
-        ...(workerName !== undefined ? { workerName } : {}),
-        ...(bucketName !== undefined ? { bucketName } : {}),
-        ...(team !== undefined ? { team } : {}),
-        force: one(args, "force") === "true",
-      });
+      const r = scaffoldCloudflareCache(targetDir, defined({
+        workerName: one(args, "name"),
+        bucketName: one(args, "bucket"),
+        team: one(args, "team"),
+        force: hasFlag(args, "force"),
+      }));
       for (const file of r.written) process.stdout.write(`${join(r.dir, file)}\n`);
       if (r.skipped.length) log(`Skipped existing file(s) (pass --force to overwrite): ${r.skipped.join(", ")}`);
       log(`Scaffolded Cloudflare Workers + R2 Turborepo Remote Cache in ${r.dir}. See ${join(r.dir, "README.md")} for deploy steps.`);
@@ -1077,7 +977,10 @@ export async function main(argv: readonly string[]): Promise<number> {
       service(action);
       return 0;
     }
-    const { serve, validateToken, daemonLedger } = await import("./mcp/http.js");
+    const [{ serve, validateToken, daemonLedger }, { validateConfig }] = await Promise.all([
+      import("./mcp/http.js"),
+      import("./config.js"),
+    ]);
     if (action === "serve" && one(args, "service") === "true") {
       if (args.flags.size !== 1) throw new Error("Run agenthaul mcp serve --service without other flags.");
       await serve(JSON.parse(readFileSync(settings, "utf8")));
@@ -1088,9 +991,17 @@ export async function main(argv: readonly string[]): Promise<number> {
     const file = one(args, "budgets");
     const maxRuns = one(args, "max-runs");
     const source = file === undefined ? "daemon options" : `--budgets file ${file}`;
+    let parsedBudgets: unknown;
+    if (file !== undefined) {
+      try {
+        parsedBudgets = JSON.parse(readFileSync(file, "utf8"));
+      } catch (error) {
+        throw new Error(`Invalid ${source}: ${errorMessage(error)}`, { cause: error });
+      }
+    }
     const policy = validateConfig({
       usage: {
-        ...(file !== undefined && { budgets: parseJson(readFileSync(file, "utf8"), z.unknown(), source) }),
+        ...(file !== undefined && { budgets: parsedBudgets }),
         ...(maxRuns !== undefined && { maxConcurrent: parsePositiveInt(maxRuns, "--max-runs") }),
         enforce: one(args, "budget-mode") ?? "hard",
       },
@@ -1119,19 +1030,19 @@ export async function main(argv: readonly string[]): Promise<number> {
   }
   if (command === "mcp" && (positional[0] === "trust" || positional[0] === "untrust")) {
     if (positional.length !== 1) throw new Error("Run mcp trust or mcp untrust inside the target checkout.");
+    const { setTrust } = await import("./mcp/workspace.js");
     setTrust(positional[0] === "trust");
     return 0;
   }
   if (command === "mcp" && positional[0] === "init") {
+    const { initMcpConfig } = await import("./mcp/init.js");
     const path = one(args, "path");
-    const cmd = one(args, "command");
-    const configFlag = one(args, "config");
-    const r = initMcpConfig({
-      ...(path !== undefined ? { path } : {}),
-      ...(cmd !== undefined ? { command: cmd } : {}),
-      ...(configFlag !== undefined ? { config: configFlag } : {}),
-      force: one(args, "force") === "true",
-    });
+    const r = initMcpConfig(defined({
+      path,
+      command: one(args, "command"),
+      config: one(args, "config"),
+      force: hasFlag(args, "force"),
+    }));
     if (path === "-") {
       process.stdout.write(r.snippet);
       return 0;
@@ -1155,72 +1066,46 @@ export async function main(argv: readonly string[]): Promise<number> {
     return runReapCommand(args);
   }
   if (command === "init") {
-    const providerOpt = one(args, "provider");
-    const presetOpt = one(args, "preset");
-    const sectionOpt = one(args, "section");
-    const modeOpt = one(args, "mode");
-    const formatOpt = one(args, "format");
-    const configOpt = one(args, "config");
-    const envFileOpt = one(args, "env-file");
-    const machineOpt = one(args, "machine");
-    const templateOpt = one(args, "template");
-    const repoOpt = one(args, "repo");
-    const machineTypeOpt = one(args, "machine-type");
-    const imageOpt = one(args, "image");
-    const gpuOpt = one(args, "gpu");
-    const hostOpt = one(args, "host");
-    const userOpt = one(args, "user");
+    const { runInit } = await import("./init/index.js");
     const portRaw = one(args, "port");
-    const portOpt = portRaw !== undefined ? parsePositiveInt(portRaw, "--port") : undefined;
+    const portOpt = optInt(args, "port");
     if (portOpt !== undefined && portOpt > 65535) {
       throw new Error(`Invalid --port: "${portRaw}" (expected 1..65535).`);
     }
-    const identityFileOpt = one(args, "identity-file");
-    const snapshotOpt = one(args, "snapshot");
-    const setupOpt = one(args, "setup");
-    const stepsOpt = parseKeyValueArgs(args.flags.get("step"));
-    const nonInteractive = one(args, "non-interactive") === "true";
-    const yes = one(args, "yes") === "true";
-    const force = one(args, "force") === "true";
-    const writeEnv = one(args, "write-env") === "true" && one(args, "no-write-env") !== "true";
-    const runFlag = one(args, "no-run") === "true" ? false : one(args, "run") === "true" ? true : undefined;
-    const noGitignore = one(args, "no-gitignore") === "true";
-    const asJson = one(args, "json") === "true";
-
     const result = await withCliSignal((signal) =>
-      runInit({
-        ...(providerOpt !== undefined ? { provider: providerOpt } : {}),
-        ...(presetOpt !== undefined ? { preset: presetOpt } : {}),
-        ...(sectionOpt !== undefined ? { section: sectionOpt } : {}),
-        ...(modeOpt !== undefined ? { mode: modeOpt } : {}),
-        ...(formatOpt !== undefined ? { format: formatOpt } : {}),
-        ...(configOpt !== undefined ? { configPath: configOpt } : {}),
-        ...(envFileOpt !== undefined ? { envFile: envFileOpt } : {}),
-        ...(machineOpt !== undefined ? { machine: machineOpt } : {}),
-        ...(templateOpt !== undefined ? { template: templateOpt } : {}),
-        ...(repoOpt !== undefined ? { repo: repoOpt } : {}),
-        ...(machineTypeOpt !== undefined ? { machineType: machineTypeOpt } : {}),
-        ...(imageOpt !== undefined ? { image: imageOpt } : {}),
-        ...(gpuOpt !== undefined ? { gpu: gpuOpt } : {}),
-        ...(hostOpt !== undefined ? { host: hostOpt } : {}),
-        ...(userOpt !== undefined ? { user: userOpt } : {}),
-        ...(portOpt !== undefined ? { port: portOpt } : {}),
-        ...(identityFileOpt !== undefined ? { identityFile: identityFileOpt } : {}),
-        ...(snapshotOpt !== undefined ? { snapshot: snapshotOpt } : {}),
-        ...(setupOpt !== undefined ? { setup: setupOpt } : {}),
-        ...(stepsOpt !== undefined ? { steps: stepsOpt } : {}),
-        nonInteractive,
-        yes,
-        force,
-        writeEnv,
-        ...(runFlag !== undefined ? { run: runFlag } : {}),
-        noGitignore,
+      runInit(defined({
+        provider: one(args, "provider"),
+        preset: one(args, "preset"),
+        section: one(args, "section"),
+        mode: one(args, "mode"),
+        format: one(args, "format"),
+        configPath: one(args, "config"),
+        envFile: one(args, "env-file"),
+        machine: one(args, "machine"),
+        template: one(args, "template"),
+        repo: one(args, "repo"),
+        machineType: one(args, "machine-type"),
+        image: one(args, "image"),
+        gpu: one(args, "gpu"),
+        host: one(args, "host"),
+        user: one(args, "user"),
+        port: portOpt,
+        identityFile: one(args, "identity-file"),
+        snapshot: one(args, "snapshot"),
+        setup: one(args, "setup"),
+        steps: parseKeyValueArgs(args.flags.get("step")),
+        nonInteractive: hasFlag(args, "non-interactive"),
+        yes: hasFlag(args, "yes"),
+        force: hasFlag(args, "force"),
+        writeEnv: hasFlag(args, "write-env") && !hasFlag(args, "no-write-env"),
+        run: hasFlag(args, "no-run") ? false : optFlag(args, "run"),
+        noGitignore: hasFlag(args, "no-gitignore"),
         signal,
-      }),
+      })),
     );
 
-    if (asJson) {
-      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    if (hasFlag(args, "json")) {
+      writeJson(result);
     } else {
       process.stdout.write(`${result.configPath}\n`);
       for (const wf of result.workflowFiles) process.stdout.write(`${wf}\n`);
@@ -1235,6 +1120,7 @@ export async function main(argv: readonly string[]): Promise<number> {
     }
     return result.firstRun.status === "failed" ? 1 : 0;
   }
+  const { loadConfig, makeCtx, runCustomTool } = await import("./config.js");
   const expectedHash = command === "mcp" ? process.env.AGENTHAUL_TRUSTED_CONFIG_HASH : undefined;
   const { config, root } = await loadConfig(
     one(args, "config"),
@@ -1245,6 +1131,18 @@ export async function main(argv: readonly string[]): Promise<number> {
   const sub: Parsed = { ...args, positional };
   const configuredLedger = resolveConfiguredLedger(config, root);
 
+  if (command === "mcp") {
+    if (positional.length > 0) {
+      throw new Error(`Unknown mcp command: ${positional[0]}. Run \`agenthaul help\`.`);
+    }
+    const { createMcpServer } = await import("./mcp/server.js");
+    const limit = one(args, "max-phones");
+    const server = createMcpServer(config, ctx, limit === undefined ? {} : { maxPhones: parsePositiveInt(limit, "--max-phones") });
+    await server.start();
+    return 0;
+  }
+
+  const { withUsagePolicy } = await import("./core/usage.js");
   return withUsagePolicy({
     ...(!process.env.AGENTHAUL_RUN_SCOPE && config.usage),
     ...(configuredLedger ? { ledgerPath: configuredLedger } : {}),
@@ -1253,68 +1151,54 @@ export async function main(argv: readonly string[]): Promise<number> {
     case "cache":
       return cacheStatus(config, ctx, sub);
     case "check": {
-      const repeatRaw = one(sub, "repeat");
-      const repeat = repeatRaw !== undefined ? parsePositiveInt(repeatRaw, "--repeat") : 1;
+      const repeat = optInt(sub, "repeat") ?? 1;
       const failOnFlakyRaw = one(sub, "fail-on-flaky");
       const failOnFlaky = failOnFlakyRaw === undefined ? true : failOnFlakyRaw === "true";
-      const asJson = one(sub, "json") === "true";
+      const asJson = hasFlag(sub, "json");
       await autoReapIfNeeded(config, root, configuredLedger);
-      const sync = effectiveSync(config, sub);
+      const { runCheck } = await import("./presets/check.js");
       const r = await withCliSignal((signal) =>
-        runCheck(need(config.check, "check config"), ctx, positional, {
-          ...(sync !== undefined ? { sync } : {}),
-          ...(config.cache !== undefined ? { cache: config.cache } : {}),
+        runCheck(need(config.check, "check config"), ctx, positional, defined({
+          sync: effectiveSync(config, sub),
+          cache: config.cache,
           repeat,
           failOnFlaky,
-          ...(asJson ? { onOutput: (text) => process.stderr.write(text) } : {}),
+          onOutput: asJson ? (text: string) => process.stderr.write(text) : undefined,
           signal,
-        }),
+        })),
       );
       if (asJson) {
-        process.stdout.write(
-          `${JSON.stringify(
-            {
-              ok: r.ok,
-              logsDir: r.logs,
-              steps: r.steps,
-              summary: r.summary,
-            },
-            null,
-            2,
-          )}\n`,
-        );
+        writeJson({
+          ok: r.ok,
+          logsDir: r.logs,
+          steps: r.steps,
+          summary: r.summary,
+        });
       }
       return r.ok ? 0 : 1;
     }
     case "run": {
       await autoReapIfNeeded(config, root, configuredLedger);
+      const { runRemote } = await import("./presets/run.js");
       const spec = config.run?.machine ?? need(config.check, "run or check config").machine;
-      const env: Record<string, string> = {};
-      for (const name of config.run?.forwardEnv ?? []) {
-        const v = ctx.env(name);
-        if (v !== undefined) env[name] = v;
-      }
-      const timeoutRaw = one(args, "timeout");
-      const out = one(args, "out");
-      const artifacts = args.flags.get("artifact");
-      const sync = effectiveSync(config, sub);
       return withCliSignal((signal) =>
-        runRemote(spec, ctx, {
+        runRemote(spec, ctx, defined({
           command: need(args.rest.length ? args.rest.join(" ") : undefined, "command after --"),
-          ...(artifacts !== undefined ? { artifacts } : {}),
-          ...(out !== undefined ? { out } : {}),
-          timeoutMinutes: timeoutRaw !== undefined ? parsePositiveInt(timeoutRaw, "--timeout") : (config.run?.timeoutMinutes ?? 30),
-          env,
-          ...(sync !== undefined ? { sync } : {}),
-          ...(config.cache !== undefined ? { cache: config.cache } : {}),
+          artifacts: args.flags.get("artifact"),
+          out: one(args, "out"),
+          timeoutMinutes: optInt(args, "timeout") ?? (config.run?.timeoutMinutes ?? 30),
+          env: collectEnv(config.run?.forwardEnv, ctx.env),
+          sync: effectiveSync(config, sub),
+          cache: config.cache,
           signal,
-        }),
+        })),
       );
     }
     case "workspace": {
-      const action = workspaceActions.find(value => value === positional[0]);
-      if (!action || positional.length !== 1) throw new Error(`Usage: agenthaul workspace <${workspaceActions.join("|")}>`);
+      const action = WORKSPACE_ACTIONS.find(value => value === positional[0]);
+      if (!action || positional.length !== 1) throw new Error(`Usage: agenthaul workspace <${WORKSPACE_ACTIONS.join("|")}>`);
       const spec = need(config.workspace, "workspace config");
+      const { workspace } = await import("./presets/workspace.js");
       const info = await withCliSignal(signal => workspace(spec, action, signal, log));
       process.stdout.write(JSON.stringify(info) + "\n");
       return 0;
@@ -1325,46 +1209,16 @@ export async function main(argv: readonly string[]): Promise<number> {
         job === "phone" ? config.phone?.machine : job === "run" ? (config.run?.machine ?? config.check?.machine) : config.check?.machine,
         `${job} machine in the config`,
       );
-      const probeSpec = normalizeMachineSpecs(baseSpec).map((s) =>
-        isPersistent(s) ? s : { ...s, lifetimeMinutes: s.lifetimeMinutes ?? DEFAULT_PROBE_LIFETIME_MINUTES },
-      );
-      const requirements = args.flags.get("require") ?? [];
-      const machine = await acquire(probeSpec, "probe");
-      let exitCode = 0;
-      let destroyError: Error | undefined;
-      try {
-        const caps = await probe(machine);
-        const check = requirements.length > 0 ? checkProbeRequirements(caps, requirements) : undefined;
-        process.stdout.write(
-          `${JSON.stringify(
-            {
-              provider: machine.provider.name,
-              id: machine.id,
-              ...caps,
-              ...(check ? { requirements: check } : {}),
-            },
-            null,
-            2,
-          )}\n`,
-        );
-        if (check && !check.ok) {
-          for (const m of check.missing) {
-            process.stderr.write(`probe: missing required capability "${m.requirement}": ${m.reason}\n`);
-          }
-          exitCode = 1;
+      const { probeMachine } = await import("./core/probe.js");
+      const result = await probeMachine(baseSpec, args.flags.get("require") ?? []);
+      writeJson(result);
+      if (result.requirements && !result.requirements.ok) {
+        for (const m of result.requirements.missing) {
+          process.stderr.write(`probe: missing required capability "${m.requirement}": ${m.reason}\n`);
         }
-      } finally {
-        if (machine.owned) {
-          const cleanup = await destroyEphemeral(machine, "probe");
-          if (!cleanup.ok) {
-            destroyError = cleanup.error instanceof Error ? cleanup.error : new Error(String(cleanup.error));
-          }
-        } else {
-          await machine.close();
-        }
+        return 1;
       }
-      if (destroyError) throw destroyError;
-      return exitCode;
+      return 0;
     }
     case "phone": {
       const phoneSub = positional[0];
@@ -1379,16 +1233,6 @@ export async function main(argv: readonly string[]): Promise<number> {
     }
     case "ios":
       return ios(config, ctx, sub);
-    case "mcp": {
-      if (positional.length > 0) {
-        throw new Error(`Unknown mcp command: ${positional[0]}. Run \`agenthaul help\`.`);
-      }
-      const { createMcpServer } = await import("./mcp/server.js");
-      const limit = one(args, "max-phones");
-      const server = createMcpServer(config, ctx, limit === undefined ? {} : { maxPhones: parsePositiveInt(limit, "--max-phones") });
-      await server.start();
-      return 0;
-    }
     case "tool": {
       const name = need(positional[0], "tool name");
       const tool = config.tools?.[name];
@@ -1413,21 +1257,27 @@ export async function main(argv: readonly string[]): Promise<number> {
       if (typeof result === "string") {
         process.stdout.write(result.endsWith("\n") ? result : `${result}\n`);
       } else if (result !== undefined) {
-        process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+        writeJson(result);
       }
       return 0;
     }
     case "publish": {
-      const pr = one(args, "pr");
-      const prNumber = pr !== undefined ? parsePositiveInt(pr, "--pr") : undefined;
+      const [{ assertNoSecretsInText }, { isExcludedSecretPath }, { localSink }, { jobSummary, markdownTable, parseArtifactArg, publishPrReport, upload }] =
+        await Promise.all([
+          import("./core/secrets.js"),
+          import("./core/sync.js"),
+          import("./sinks/index.js"),
+          import("./reporters/index.js"),
+        ]);
+      const prNumber = optInt(args, "pr");
       const markdownFile = one(args, "markdown-file");
       const explicitTitle = one(args, "title");
       const sinkName = one(args, "sink") ?? "default";
       const sync = effectivePublishSync(config, sub);
       const sink = config.sinks?.[sinkName] ?? (sinkName === "default" ? localSink({ dir: resolve(root, "agenthaul-published") }) : undefined);
+      if (!sink) throw new Error(`No sink named ${sinkName} in the config.`);
       if (markdownFile !== undefined) {
         if (prNumber === undefined || positional.length) throw new Error("--markdown-file requires --pr and no files to upload.");
-        if (!sink) throw new Error(`No sink named ${sinkName} in the config.`);
         const resolvedMd = resolve(markdownFile);
         let realMd: string | undefined;
         try {
@@ -1441,17 +1291,11 @@ export async function main(argv: readonly string[]): Promise<number> {
         const body = readFileSync(markdownFile, "utf8");
         if (!body.trim()) throw new Error("The Markdown comment is empty.");
         assertNoSecretsInText(markdownFile, body, sync);
-        const type = /\.html?$/i.test(markdownFile) ? "embedded_html" : "generic";
-        const result = await publishPrReport(sink, {
-          pr: prNumber,
-          body,
-          ...(explicitTitle !== undefined ? { title: explicitTitle } : {}),
-          type,
-        });
+        const type = /\.html?$/i.test(markdownFile) ? ("embedded_html" as const) : ("generic" as const);
+        const result = await publishPrReport(sink, defined({ pr: prNumber, body, title: explicitTitle, type }));
         log(result.kind === "artifact" ? `Published PR artifact: ${result.url}` : `Commented: ${result.url}`);
         return 0;
       }
-      if (!sink) throw new Error(`No sink named ${sinkName} in the config.`);
       const items = need(positional.length ? positional : undefined, "files to publish").map(parseArtifactArg);
       const prefix = one(args, "prefix") ?? (prNumber !== undefined ? `pr-${prNumber}` : "uploads");
       const published = await upload(
@@ -1462,14 +1306,10 @@ export async function main(argv: readonly string[]): Promise<number> {
         sync !== undefined ? { sync } : undefined,
       );
       for (const p of published) process.stdout.write(`${p.url}\n`);
-      if (one(args, "upload-only") === "true") return 0;
+      if (hasFlag(args, "upload-only")) return 0;
       const table = markdownTable(published, explicitTitle ?? "Screenshots");
       if (prNumber !== undefined) {
-        const result = await publishPrReport(sink, {
-          pr: prNumber,
-          body: table,
-          ...(explicitTitle !== undefined ? { title: explicitTitle } : {}),
-        });
+        const result = await publishPrReport(sink, defined({ pr: prNumber, body: table, title: explicitTitle }));
         log(result.kind === "artifact" ? `Published PR artifact: ${result.url}` : `Commented: ${result.url}`);
       }
       if (jobSummary(table)) log("Added to the GitHub job summary.");
