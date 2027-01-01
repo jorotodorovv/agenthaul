@@ -85,6 +85,8 @@
     "publint": "publint && publint sdk && publint dashboard",
     "verify": "bun run typecheck && bun run lint && bun run knip && bun test test/ && bun run build && bun run publint",
     "test": "bun test test/",
+    "test:skill-evals": "bun test test/skill-evals.test.ts",
+    "eval:skill": "bun test/skill-evals-runner.ts",
     "test:conformance": "vitest run --root conformance",
     "dev": "bun src/cli.ts",
     "prepublishOnly": "bun run build",
