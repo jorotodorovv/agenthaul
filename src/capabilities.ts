@@ -1,7 +1,9 @@
 import type { AgenthaulConfig } from "./config.js";
-import { isPersistent } from "./core/machine.js";
-import { normalizeMachineSpecs, type MachineSpecInput } from "./core/routing.js";
+import type { MachineSpec, PersistentSpec } from "./core/machine.js";
+import type { MachineSpecInput } from "./core/routing.js";
 import type { CapabilitySupport, Provider, ProviderCapabilities } from "./core/provider.js";
+
+const isPersistentSpec = (spec: MachineSpec): spec is PersistentSpec => "persistent" in spec;
 
 export interface RunnerCapabilities {
   macos: CapabilitySupport;
@@ -119,7 +121,7 @@ export function validateConfigCapabilities(config: AgenthaulConfig): {
     const caps = getProviderCapabilities(provider);
     const knownOrExplicit = provider.capabilities !== undefined || provider.name in PROVIDER_CAPABILITIES;
 
-    if (isPersistent(spec) && spec.persistent) {
+    if (isPersistentSpec(spec) && spec.persistent) {
       add({
         level: "error",
         path: "phone.machine",
@@ -163,9 +165,9 @@ export function validateConfigCapabilities(config: AgenthaulConfig): {
   for (const [section, specInput] of persistentSections) {
     if (!specInput) continue;
     const isList = Array.isArray(specInput);
-    const specs = normalizeMachineSpecs(specInput);
+    const specs = Array.isArray(specInput) ? specInput : [specInput];
     for (const [i, spec] of specs.entries()) {
-      if (!isPersistent(spec) || !spec.persistent) continue;
+      if (!isPersistentSpec(spec) || !spec.persistent) continue;
       const provider = spec.provider;
       const caps = getProviderCapabilities(provider);
       const knownOrExplicit = provider.capabilities !== undefined || provider.name in PROVIDER_CAPABILITIES;
