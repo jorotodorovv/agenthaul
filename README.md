@@ -355,9 +355,10 @@ Need to customize the Worker code yourself? Use `bunx agenthaul cache init [dir]
 | `tool <name> [--json <json>]` | Runs a custom tool defined under `tools` in `agenthaul.config.*` with Zod validation. |
 | `mcp` | Start the stdio MCP server for the selected config. |
 | `mcp --global` | Discover one trusted project from the client workspace. |
-| `mcp serve` | Share a trusted checkout over authenticated loopback HTTP. |
+| `mcp serve [--dashboard] [--sync-url url] [--sync-host id]` | Share a trusted checkout over authenticated loopback HTTP (optionally syncing redacted history, usage, budgets, and phone slots to a Cloudflare control plane). |
 | `mcp trust` / `mcp untrust` | Grant or revoke global and HTTP access for the current checkout. |
 | `mcp init [--path file] [--command cmd] [--force]` | Writes or merges an `agenthaul` server entry into `.mcp.json` (pass `--path -` to print the JSON snippet; works even before `agenthaul.config.ts` exists). |
+| `dashboard <init\|sync\|status\|hosts\|usage\|hook>` | Scaffold, sync to, or query the optional [Cloudflare Worker + Durable Object control plane](docs/control-plane.mdx) across multiple hosts. |
 
 Progress goes to stderr and results to stdout, so `vm=$(agenthaul phone up)` works.
 
@@ -389,6 +390,8 @@ By default, the CLI and MCP reject work that would exceed a monthly budget and a
 For a single [global registration](docs/mcp.mdx#one-registration-across-repositories), use `agenthaul mcp --global`. Review each checkout before running `agenthaul mcp trust` there and reconnecting your client. Global mode loads one trusted checkout using MCP roots or the client's working directory. Revoke with `agenthaul mcp untrust` and reconnect.
 
 For [shared jobs and phones](docs/mcp.mdx#shared-http-server), set `AGENTHAUL_MCP_TOKEN` and run `agenthaul mcp serve` in a trusted checkout. Connect with Streamable HTTP at `http://127.0.0.1:3100/mcp`. For the optional [local dashboard](http://127.0.0.1:3100/), install `@agenthaul/dashboard` alongside `agenthaul`, start with `agenthaul mcp serve --dashboard` and enter the same bearer token. Set the `X-Agenthaul-Workspace` request header to select a linked worktree. Use `agenthaul mcp serve --global` to require a trusted workspace on every request, or `agenthaul mcp install --global` to start it at login.
+
+For multiple machines (laptop, remote VMs, CI), deploy the optional [Cloudflare Control Plane](docs/control-plane.mdx) (`agenthaul dashboard init`)—a Cloudflare Worker + SQLite Durable Object (with optional R2 log offloading)—and connect each host daemon via `--sync-url` and `--sync-host` with per-host credentials for a unified HTTPS dashboard, shared usage ledger, global budget/phone-slot coordination, and scheduled wake/reap alarms, with automatic offline fallback to local enforcement.
 
 All modes expose the bundled skill and Markdown example as resources. To register plain stdio for one project:
 

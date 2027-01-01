@@ -4,6 +4,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { z } from "zod";
 import type { AgenthaulConfig, Ctx } from "../config.js";
 import { raceAbort, raceResource } from "../core/abort.js";
+import { coordinateGlobalPhoneSlot, releaseGlobalPhoneIds } from "../core/control-plane.js";
 import { errorMessage } from "../core/json.js";
 import type { Machine } from "../core/machine.js";
 import { isNotFound } from "../core/provider.js";
@@ -60,6 +61,7 @@ function phoneResult(
 export class PhoneTools {
   #bootingPhones = 0;
   readonly #releases = new Map<string, () => void>();
+  readonly #remoteReleases = new Map<string, () => void>();
   readonly #activePhones = new Map<string, Phone>();
   readonly #pooledMachines = new Map<string, Machine>();
   readonly #phoneLocks = new Map<string, Promise<void>>();
@@ -102,6 +104,13 @@ export class PhoneTools {
   releaseSlot(id: string) {
     this.#releases.get(id)?.();
     this.#releases.delete(id);
+    const remoteRelease = this.#remoteReleases.get(id);
+    if (remoteRelease) {
+      this.#remoteReleases.delete(id);
+      remoteRelease();
+    } else {
+      releaseGlobalPhoneIds([id]);
+    }
     this.#slots?.releasePhones([id]);
   }
 
@@ -164,8 +173,19 @@ export class PhoneTools {
     };
   }
 
+  async #acquirePhoneSlotAsync(): Promise<{ keep: (id: string) => void; release: () => void } | undefined> {
+    const localLease = this.#acquirePhoneSlot();
+    if (!localLease) return undefined;
+    return coordinateGlobalPhoneSlot(localLease, {
+      root: process.cwd(),
+      onHeldRelease: (phoneId, releaseRemote) => {
+        this.#remoteReleases.set(phoneId, releaseRemote);
+      },
+    });
+  }
+
   async #withPhoneSlot(fn: (keep: (id: string) => void) => Promise<McpToolResult>): Promise<McpToolResult> {
-    const lease = this.#acquirePhoneSlot();
+    const lease = await this.#acquirePhoneSlotAsync();
     if (!lease) {
       return jsonText({ ok: false, error: PHONE_LIMIT_ERROR }, true);
     }
@@ -269,8 +289,8 @@ export class PhoneTools {
               onPhoneDestroyed: (id) => this.#releaseTrackedPhone(id),
               ...(allowDynamicSlot
                 ? {
-                    onBeforeBoot: () => {
-                      dynamicSlot = this.#acquirePhoneSlot();
+                    onBeforeBoot: async () => {
+                      dynamicSlot = await this.#acquirePhoneSlotAsync();
                       if (!dynamicSlot) throw new PhoneLimitReachedError(PHONE_LIMIT_ERROR);
                     },
                   }

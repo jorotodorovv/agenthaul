@@ -1,8 +1,15 @@
 import { loadConfigFile, type AgenthaulConfig } from "../config.js";
+import {
+  CONTROL_PLANE_HOST_ENV,
+  CONTROL_PLANE_TOKEN_ENV,
+  CONTROL_PLANE_URL_ENV,
+  resolveHostControlPlane,
+} from "../core/control-plane.js";
 import { isDatabase } from "../core/database.js";
 import { isPersistent, type MachineSpec, type PersistentSpec } from "../core/machine.js";
 import { reapSpecs, specsFromConfig, startPeriodicReap, type ReapResult } from "../core/reaper.js";
 import { discoverKnownProviders, isReapDiscoveryEnabled } from "../providers/discover.js";
+import { ControlPlaneSyncer } from "./control-plane-sync.js";
 import { dashboardHost, loadDashboard } from "./dashboard.js";
 import { isAbsolute, resolve } from "node:path";
 import { records, totals } from "./history.js";
@@ -47,6 +54,9 @@ export interface ServeOptions {
   retentionDays?: number;
   policy?: UsageConfig;
   reapIntervalMs?: number;
+  syncUrl?: string;
+  syncHost?: string;
+  syncIntervalMs?: number;
   port: number;
   token: string;
   projects: string[];
@@ -78,6 +88,10 @@ export async function listen(options: ServeOptions) {
   validateToken(options.token);
 
   const source = daemonLedger();
+  const controlPlane = resolveHostControlPlane({
+    ...(options.syncUrl !== undefined ? { url: options.syncUrl } : {}),
+    ...(options.syncHost !== undefined ? { host: options.syncHost } : {}),
+  });
   const addon = options.dashboard ? await loadDashboard() : undefined;
   const expected = Buffer.from(`Bearer ${options.token}`);
   const routes = new Map<string, Project | undefined>();
@@ -123,6 +137,13 @@ export async function listen(options: ServeOptions) {
         AGENTHAUL_DAEMON_ID: slots,
         AGENTHAUL_USAGE_LEDGER: ledger,
         AGENTHAUL_POLICY: JSON.stringify(policy),
+        ...(controlPlane
+          ? {
+              [CONTROL_PLANE_URL_ENV]: controlPlane.url.origin,
+              [CONTROL_PLANE_HOST_ENV]: controlPlane.hostId,
+              [CONTROL_PLANE_TOKEN_ENV]: controlPlane.token,
+            }
+          : {}),
       });
       workers.set(project.root, child);
     }
@@ -362,9 +383,24 @@ export async function listen(options: ServeOptions) {
     throw error;
   }
   const reaper = startPeriodicReap(sweepDaemon, resolveReapIntervalMs(options.reapIntervalMs));
+  const syncer = controlPlane
+    ? new ControlPlaneSyncer({
+        db,
+        config: controlPlane,
+        scope,
+        projects: () => [...new Set([...roots, ...workers.keys()])],
+        maxPhones: options.maxPhones,
+        ...(options.syncIntervalMs !== undefined ? { intervalMs: options.syncIntervalMs } : {}),
+        onReapHook: async () => {
+          await sweepDaemon();
+        },
+      })
+    : undefined;
+  syncer?.start();
   const address = server.address();
   if (!address || typeof address === "string") {
     reaper.stop();
+    await syncer?.close();
     throw new Error("Missing HTTP address");
   }
   return {
@@ -372,6 +408,7 @@ export async function listen(options: ServeOptions) {
     async close() {
       reaper.stop();
       closing = true;
+      await syncer?.close();
       dashboard?.close();
       server.close();
       server.closeAllConnections();
