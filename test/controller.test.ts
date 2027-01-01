@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { controllerCommand } from "../src/controller.js";
-import { command, nextAlarm, tick, type Power, type State } from "../assets/cloudflare-workspace/src/policy.js";
+import { command, nextAlarm, retryAlarm, tick, type Power, type State } from "../assets/cloudflare-workspace/src/policy.js";
 import { ApiFailure, instabox, type Observation } from "../assets/cloudflare-workspace/src/providers/instabox.js";
 import { tempDir } from "./helpers.js";
 
@@ -142,4 +142,52 @@ test("provider status uses only metadata and does not expose a failed response b
   await expect(instabox("m_test", randomUUID(), send).observe()).rejects.toMatchObject({
     message: "Provider HTTP 503", retryAfterMs: 45_000,
   });
+});
+
+test("activity release treats HTTP 404 as already released and propagates other errors", async () => {
+  const send404 = (async (url, init) => {
+    expect(String(url)).toBe("https://api.instabox.sh/v1/machines/m_test/activity-leases/agenthaul-workspace");
+    expect(init?.method).toBe("DELETE");
+    return new Response(null, { status: 404 });
+  }) as typeof fetch;
+  await expect(instabox("m_test", randomUUID(), send404).activity(false)).resolves.toBeUndefined();
+
+  const send503 = (async (_url: string | URL | Request) => new Response(null, { status: 503 })) as typeof fetch;
+  await expect(instabox("m_test", randomUUID(), send503).activity(false)).rejects.toMatchObject({
+    message: "Provider HTTP 503",
+  });
+});
+
+test("always-on retry exhaustion preserves a longer provider Retry-After cooldown", async () => {
+  const { state, api } = fixture();
+  api.observe = async () => { throw new ApiFailure(429, 600_000); };
+  command(state, { action: "up" }, "nonce", 0);
+  state.pending!.attempts = 11;
+  await tick(state, "always-on", api, 1_000);
+  expect(state.pending?.kind).toBe("recover");
+  expect(state.pending?.due).toBe(601_000);
+  expect(state.lastResult).toBe("wake retries exhausted");
+});
+
+test("retryAlarm delays overdue wakes, preserves later wakes, and respects holds", () => {
+  const overdue: State = {
+    id: "m_test", policy: "enabled", recent: [],
+    pending: { kind: "schedule", nonce: "n1", due: 1_000, attempts: 0 },
+  };
+  expect(retryAlarm(overdue, 10_000)).toBe(310_000);
+
+  const future: State = {
+    id: "m_test", policy: "enabled", recent: [],
+    pending: { kind: "schedule", nonce: "n2", due: 900_000, attempts: 0 },
+  };
+  expect(retryAlarm(future, 10_000)).toBe(900_000);
+
+  const held: State = {
+    id: "m_test", policy: "held", recent: [],
+    pending: { kind: "schedule", nonce: "n3", due: 1_000, attempts: 0 },
+  };
+  expect(retryAlarm(held, 10_000)).toBeUndefined();
+
+  const idle: State = { id: "m_test", policy: "enabled", recent: [] };
+  expect(retryAlarm(idle, 10_000)).toBeUndefined();
 });

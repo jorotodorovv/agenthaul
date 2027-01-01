@@ -62,6 +62,11 @@ export function nextAlarm(state: State): number | undefined {
   return state.pending?.due;
 }
 
+export function retryAlarm(state: State, now: number): number | undefined {
+  const due = nextAlarm(state);
+  return due === undefined ? undefined : Math.max(due, now + interval);
+}
+
 export async function tick(state: State, mode: Workspace["mode"], api: Power, now: number): Promise<void> {
   const wake = state.pending;
   if (!wake || wake.due > now || state.policy === "held") return;
@@ -70,10 +75,10 @@ export async function tick(state: State, mode: Workspace["mode"], api: Power, no
     delete state.pending;
     return;
   }
-  const finish = (result: string) => {
+  const finish = (result: string, minDue = now + interval) => {
     state.lastResult = result;
     if (monitor) {
-      state.pending = { kind: "recover", nonce: crypto.randomUUID(), due: now + interval, attempts: 0 };
+      state.pending = { kind: "recover", nonce: crypto.randomUUID(), due: Math.max(now + interval, minDue), attempts: 0 };
     } else {
       delete state.pending;
     }
@@ -100,10 +105,11 @@ export async function tick(state: State, mode: Workspace["mode"], api: Power, no
     wake.due = now + 10_000;
   } catch (error) {
     const status = error instanceof ApiFailure ? error.status : 0;
+    const retryAfter = error instanceof ApiFailure ? error.retryAfterMs : 0;
     state.lastResult = status ? `provider HTTP ${status}` : "provider unreachable";
-    if (status >= 400 && status < 500 && ![408, 409, 429].includes(status)) return finish(state.lastResult);
+    if (status >= 400 && status < 500 && ![408, 409, 429].includes(status)) return finish(state.lastResult, now + retryAfter);
     const backoff = Math.min(300_000, 5000 * 2 ** (wake.attempts - 1));
-    wake.due = now + Math.max(error instanceof ApiFailure ? error.retryAfterMs : 0, backoff);
+    wake.due = now + Math.max(retryAfter, backoff);
   }
-  if (wake.attempts >= 12) finish("wake retries exhausted");
+  if (wake.attempts >= 12) finish("wake retries exhausted", wake.due);
 }

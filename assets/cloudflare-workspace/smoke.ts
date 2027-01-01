@@ -12,8 +12,10 @@ const reporter = randomUUID();
 const store = mkdtempSync(join(tmpdir(), "agenthaul-controller-"));
 const events: string[] = [];
 let paused = true;
+let putStatus = 200;
+let deleteStatus = 200;
 
-function runtime() {
+function runtime(overrides: Record<string, unknown> = {}) {
   return new Miniflare({
     modules: true,
     scriptPath: ".wrangler/smoke/index.js",
@@ -28,11 +30,14 @@ function runtime() {
         { name: "build", id: "m_build", mode: "on-demand" },
         { name: "main", id: "m_main", mode: "always-on" },
       ],
+      ...overrides,
     },
     outboundService: async (request: { url: string; method: string }) => {
       const url = new URL(request.url);
       assert.equal(url.origin, "https://api.instabox.sh");
       events.push(request.method + " " + url.pathname);
+      if (request.method === "PUT" && putStatus !== 200) return new Response(null, { status: putStatus });
+      if (request.method === "DELETE" && deleteStatus !== 200) return new Response(null, { status: deleteStatus });
       if (url.pathname.endsWith("/wake")) paused = false;
       return Response.json({
         id: "m_build", state: paused ? "suspended" : "running",
@@ -50,7 +55,7 @@ async function call(action: string, expected: number, body?: unknown, token: str
     ...(body !== undefined && { body: JSON.stringify(body) }),
   });
   assert.equal(response.status, expected, action);
-  return await response.json() as { activity?: string; pending?: { kind: string } };
+  return await response.json() as { activity?: string; pending?: { kind: string; attempts?: number } };
 }
 
 try {
@@ -74,6 +79,38 @@ try {
   await call("report", 200, { ...report, activity: "idle" }, reporter);
   assert(events.includes("PUT /v1/machines/m_build/activity-leases/agenthaul-workspace"));
   assert(events.includes("DELETE /v1/machines/m_build/activity-leases/agenthaul-workspace"));
+
+  // A failed PUT still persists leaseUntil so the next idle report attempts DELETE, and 404 clears it.
+  putStatus = 503;
+  deleteStatus = 404;
+  await call("report", 503, report, reporter);
+  const deletesBefore = events.filter(event => event.startsWith("DELETE ")).length;
+  await call("report", 200, { ...report, activity: "idle" }, reporter);
+  assert.equal(events.filter(event => event.startsWith("DELETE ")).length, deletesBefore + 1);
+  await call("report", 200, { ...report, activity: "idle" }, reporter);
+  assert.equal(events.filter(event => event.startsWith("DELETE ")).length, deletesBefore + 1);
+  putStatus = 200;
+  deleteStatus = 200;
+
+  // Finish the first wake before scheduling a second one.
+  await call("hold", 202);
+  await call("up", 202);
+  const readyDeadline = Date.now() + 5000;
+  while ((await call("status", 200)).pending && Date.now() < readyDeadline) await sleep(50);
+
+  // An alarm firing while configuration is unusable re-arms instead of losing the pending wake.
+  const wakesBefore = events.filter(event => event.endsWith("/wake")).length;
+  await call("schedule", 202, { at: Date.now() + 1000 });
+  await worker.dispose();
+  worker = runtime({ INSTABOX_API_KEY: "" });
+  await sleep(1500);
+  assert.equal(events.filter(event => event.endsWith("/wake")).length, wakesBefore);
+  await worker.dispose();
+  worker = runtime();
+  const afterMissingKey = await call("status", 200);
+  assert.equal(afterMissingKey.pending?.kind, "schedule");
+  assert.equal(afterMissingKey.pending?.attempts, 0);
+
   await call("hold", 202);
   await call("schedule", 409, { at: Date.now() + 2000 });
   const count = events.length;

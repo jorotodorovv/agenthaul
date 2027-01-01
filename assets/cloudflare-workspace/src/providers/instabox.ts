@@ -63,8 +63,16 @@ export function instabox(id: string, key: string, send: typeof fetch = fetch) {
     },
     async activity(busy: boolean): Promise<void> {
       const path = machine + "/activity-leases/agenthaul-workspace";
-      if (busy) await request(path, "PUT", undefined, JSON.stringify({ ttlSeconds: 300 }));
-      else await request(path, "DELETE");
+      if (busy) {
+        await request(path, "PUT", undefined, JSON.stringify({ ttlSeconds: 300 }));
+        return;
+      }
+      try {
+        await request(path, "DELETE");
+      } catch (error) {
+        if (error instanceof ApiFailure && error.status === 404) return;
+        throw error;
+      }
     },
   };
 }

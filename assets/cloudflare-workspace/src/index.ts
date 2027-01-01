@@ -1,5 +1,5 @@
 import { instabox } from "./providers/instabox.js";
-import { command, nextAlarm, tick, type Activity, type State, type Workspace } from "./policy.js";
+import { command, nextAlarm, retryAlarm, tick, type Activity, type State, type Workspace } from "./policy.js";
 
 interface Env {
   CONTROLLERS: DurableObjectNamespace;
@@ -130,8 +130,9 @@ export class WorkspaceController implements DurableObject {
               // Taking a provider lease can wake an idle machine. Never do so on a stale report.
               const vm = await api.observe();
               if (vm.state !== "running" || !vm.ready) throw new Error("Machine unavailable");
-              await api.activity(true);
               state.leaseUntil = now + 300_000;
+              await this.save(state);
+              await api.activity(true);
             } else if (activity === "idle" && state.leaseUntil) {
               await api.activity(false);
               delete state.leaseUntil;
@@ -161,9 +162,15 @@ export class WorkspaceController implements DurableObject {
     // All power changes run here. Serialize them with holds and lease updates.
     await this.ctx.blockConcurrencyWhile(async () => {
       const state = this.ctx.storage.kv.get<State>("state");
-      const workspace = configured(this.env).find(w => w.id === state?.id);
-      if (!state || !workspace || !this.env.INSTABOX_API_KEY) return;
-      await tick(state, workspace.mode, instabox(state.id, this.env.INSTABOX_API_KEY), Date.now());
+      if (!state) return;
+      const now = Date.now();
+      const workspace = configured(this.env).find(w => w.id === state.id);
+      if (!workspace || !this.env.INSTABOX_API_KEY) {
+        const due = retryAlarm(state, now);
+        if (due !== undefined) await this.ctx.storage.setAlarm(due);
+        return;
+      }
+      await tick(state, workspace.mode, instabox(state.id, this.env.INSTABOX_API_KEY), now);
       await this.save(state);
     });
   }
