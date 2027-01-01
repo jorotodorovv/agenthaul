@@ -1,0 +1,222 @@
+{
+  "version": 1,
+  "skill": "skills/agenthaul/SKILL.md",
+  "description": "Deterministic structural, boundary, and live trigger evaluation dataset for the agenthaul agent skill.",
+  "cases": [
+    {
+      "id": "should-remote-checks",
+      "shouldTrigger": true,
+      "category": "checks",
+      "prompt": "Offload the full monorepo typecheck, lint, and test suite to our cloud check runner instead of running it on my laptop.",
+      "rationale": "Explicitly requests offloading heavy repo checks to a remote cloud runner.",
+      "expectedSections": ["Checks", "Custom Tools & MCP"],
+      "expectedGuidance": ["agenthaul check", "agenthaul_check"]
+    },
+    {
+      "id": "should-remote-heavy-build",
+      "shouldTrigger": true,
+      "category": "checks",
+      "prompt": "Run the release container build remotely on the configured cloud machine and download the compiled bundle artifacts back locally.",
+      "rationale": "Requests running an arbitrary heavy build command remotely and pulling back artifacts.",
+      "expectedSections": ["Checks", "Custom Tools & MCP"],
+      "expectedGuidance": ["agenthaul run --", "--artifact", "agenthaul_run"]
+    },
+    {
+      "id": "should-long-running-async-job",
+      "shouldTrigger": true,
+      "category": "mcp-jobs",
+      "prompt": "Start a cold-cache remote check asynchronously via MCP so it does not hit the client RPC timeout, then wait on the job until it completes.",
+      "rationale": "Targets async MCP execution and job polling to avoid client RPC timeouts.",
+      "expectedSections": ["Custom Tools & MCP"],
+      "expectedGuidance": ["async: true", "agenthaul_job"]
+    },
+    {
+      "id": "should-android-phone-verify",
+      "shouldTrigger": true,
+      "category": "android-phone",
+      "prompt": "Boot a cloud Android emulator, run `.maestro/checkout.yaml`, fail if logcat shows a crash, save the screenshots locally, and tear down the VM automatically.",
+      "rationale": "Matches atomic one-shot cloud Android phone verification with Maestro, logcat failure matching, and guaranteed teardown.",
+      "expectedSections": ["Android phone", "Custom Tools & MCP"],
+      "expectedGuidance": ["phone verify", "--fail-on", "agenthaul_phone_verify"]
+    },
+    {
+      "id": "should-android-phone-debug",
+      "shouldTrigger": true,
+      "category": "android-phone",
+      "prompt": "Open the preview URL on a cloud Android phone, inspect the UI hierarchy, tap Settings, and capture a screenshot while keeping the session open for debugging.",
+      "rationale": "Matches interactive cloud Android phone session, batched UI actions, and cleanup requirements.",
+      "expectedSections": ["Android phone", "Custom Tools & MCP"],
+      "expectedGuidance": ["phone up", "agenthaul_phone_session", "agenthaul_phone_act", "phone down"]
+    },
+    {
+      "id": "should-android-phone-secrets",
+      "shouldTrigger": true,
+      "category": "android-phone",
+      "prompt": "Sign in to the test account on the cloud Android phone using a secret PIN from the environment without printing or screenshotting the credential.",
+      "rationale": "Matches allowlisted secret entry on a cloud Android phone via phone type-env.",
+      "expectedSections": ["Android phone"],
+      "expectedGuidance": ["phone type-env", "typeEnvAllowlist"]
+    },
+    {
+      "id": "should-ios-simulator-maestro",
+      "shouldTrigger": true,
+      "category": "ios-simulator",
+      "prompt": "Run the `.maestro/onboarding.yaml` flow on the cloud iOS simulator CI runner and download the screenshots and test report.",
+      "rationale": "Matches cloud iOS Simulator Maestro execution and artifact retrieval.",
+      "expectedSections": ["iOS Simulator"],
+      "expectedGuidance": ["agenthaul ios run", "agenthaul_ios_run"]
+    },
+    {
+      "id": "should-paired-evidence-capture",
+      "shouldTrigger": true,
+      "category": "publishing",
+      "prompt": "Capture before-and-after screenshots of the settings screen on the cloud Android phone, upload them without exposing secrets, and post a Markdown comparison table to PR #42.",
+      "rationale": "Matches paired visual evidence capture, secret screening, upload, and PR Markdown comment publishing.",
+      "expectedSections": ["Android phone", "Publishing", "Custom Tools & MCP"],
+      "expectedGuidance": ["agenthaul_publish", "references/pr-comment.md", "updateComment"]
+    },
+    {
+      "id": "should-reap-stale-vms",
+      "shouldTrigger": true,
+      "category": "cleanup-usage",
+      "prompt": "List all expired ephemeral cloud VMs left behind by previous test runs and reap them so we stop leaking machines.",
+      "rationale": "Matches listing and reaping expired agenthaul-labelled ephemeral machines.",
+      "expectedSections": ["Cleanup & Usage", "Custom Tools & MCP"],
+      "expectedGuidance": ["agenthaul reap", "agenthaul_reap"]
+    },
+    {
+      "id": "should-check-cloud-spend",
+      "shouldTrigger": true,
+      "category": "cleanup-usage",
+      "prompt": "Check our monthly cloud machine-minutes and phone-hours usage across providers against our free-tier budgets.",
+      "rationale": "Matches summarizing monthly provider usage and free-tier budgets from the usage ledger.",
+      "expectedSections": ["Cleanup & Usage", "Custom Tools & MCP"],
+      "expectedGuidance": ["agenthaul usage", "agenthaul_usage"]
+    },
+    {
+      "id": "should-persistent-workspace",
+      "shouldTrigger": true,
+      "category": "workspace",
+      "prompt": "Check whether the project's persistent remote workspace VM is running without waking it, then suspend it once all queued tasks finish.",
+      "rationale": "Matches inspecting and suspending a configured persistent remote workspace VM.",
+      "expectedSections": ["Persistent workspaces"],
+      "expectedGuidance": ["agenthaul_workspace", "agenthaul workspace"]
+    },
+    {
+      "id": "should-remote-cache-probe",
+      "shouldTrigger": true,
+      "category": "remote-cache",
+      "prompt": "Verify that our remote Turborepo build cache is reachable with a full PUT/HEAD/GET/DELETE roundtrip probe without printing any tokens.",
+      "rationale": "Matches probing the configured remote build cache without exposing secrets.",
+      "expectedSections": ["Remote Cache", "Custom Tools & MCP"],
+      "expectedGuidance": ["agenthaul cache status", "--probe", "agenthaul_cache_status"]
+    },
+    {
+      "id": "should-init-setup",
+      "shouldTrigger": true,
+      "category": "setup",
+      "prompt": "Initialize a new agenthaul config non-interactively for an SSH remote check host without overwriting any existing config silently.",
+      "rationale": "Matches non-interactive agenthaul config initialization with explicit overwrite mode safety.",
+      "expectedSections": ["Setup (`init`)"],
+      "expectedGuidance": ["agenthaul init", "--non-interactive", "--mode"]
+    },
+    {
+      "id": "should-custom-tool-mcp",
+      "shouldTrigger": true,
+      "category": "custom-tools",
+      "prompt": "Register the agenthaul stdio MCP server in `.mcp.json` and run our repository's custom agenthaul tool with JSON arguments.",
+      "rationale": "Matches initializing `.mcp.json` for agenthaul MCP and invoking repo-defined custom tools.",
+      "expectedSections": ["Custom Tools & MCP"],
+      "expectedGuidance": ["agenthaul mcp init", "agenthaul tool"]
+    },
+    {
+      "id": "should-not-local-typo-edit",
+      "shouldTrigger": false,
+      "category": "local-edit",
+      "prompt": "Fix the typo in `README.md` where 'configuraton' is misspelled on line 14.",
+      "rationale": "Trivial local text edit requires no remote runner, cloud device, or agenthaul command."
+    },
+    {
+      "id": "should-not-read-local-file",
+      "shouldTrigger": false,
+      "category": "local-read",
+      "prompt": "Read `src/utils/date.ts` and explain how timezone offsets are normalized.",
+      "rationale": "Reading and explaining a single local source file does not involve agenthaul."
+    },
+    {
+      "id": "should-not-generic-git-commit",
+      "shouldTrigger": false,
+      "category": "git-workflow",
+      "prompt": "Stage my changes, write a conventional commit message, and create a new git branch.",
+      "rationale": "Standard local git workflow is unrelated to agenthaul remote execution or devices."
+    },
+    {
+      "id": "should-not-local-unit-test",
+      "shouldTrigger": false,
+      "category": "local-test",
+      "prompt": "Run the single fast local unit test file `bun test test/parser.test.ts` on this machine and fix the failing assertion.",
+      "rationale": "Explicitly asks to run a single fast unit test locally rather than offloading heavy checks."
+    },
+    {
+      "id": "should-not-pure-docs-question",
+      "shouldTrigger": false,
+      "category": "docs-question",
+      "prompt": "What is the difference between `exactOptionalPropertyTypes` and `strictNullChecks` in TypeScript?",
+      "rationale": "Pure language documentation question requiring no tool invocation."
+    },
+    {
+      "id": "should-not-sql-query-refactor",
+      "shouldTrigger": false,
+      "category": "code-refactor",
+      "prompt": "Refactor the pagination helper in `src/db/queries.ts` to use cursor-based pagination instead of OFFSET.",
+      "rationale": "Pure local code refactoring task with no remote build, phone, or PR publishing request."
+    },
+    {
+      "id": "should-not-css-layout-fix",
+      "shouldTrigger": false,
+      "category": "frontend-edit",
+      "prompt": "Update the sidebar CSS grid breakpoint so the navigation drawer collapses below 768px.",
+      "rationale": "Local stylesheet edit with no request to capture device screenshots or run remote checks."
+    },
+    {
+      "id": "should-not-pr-code-review",
+      "shouldTrigger": false,
+      "category": "code-review",
+      "prompt": "Review the diff in PR #88 for race conditions and summarize any edge cases in a text-only review comment.",
+      "rationale": "Boundary near-miss: mentions a PR comment, but asks for a text-only code review with no screenshots or artifact uploads.",
+      "boundaryNotes": "Tests that PR mention alone without screenshots or agenthaul publishing does not false-trigger."
+    },
+    {
+      "id": "should-not-local-docker-compose",
+      "shouldTrigger": false,
+      "category": "local-infra",
+      "prompt": "Start the local PostgreSQL container with `docker compose up -d db` and run the database migration script locally.",
+      "rationale": "Boundary near-miss: mentions containers and running a script, but explicitly scopes work to local Docker.",
+      "boundaryNotes": "Tests that local container commands do not false-trigger remote VM orchestration."
+    },
+    {
+      "id": "should-not-android-logcat-docs",
+      "shouldTrigger": false,
+      "category": "docs-question",
+      "prompt": "Explain how Android `adb logcat` priority filters like `*:E` work when debugging locally.",
+      "rationale": "Boundary near-miss: mentions Android and adb logcat, but is a pure conceptual question about local debugging.",
+      "boundaryNotes": "Tests that Android keywords in a documentation question do not false-trigger cloud phone flows."
+    },
+    {
+      "id": "should-not-github-actions-yaml-docs",
+      "shouldTrigger": false,
+      "category": "ci-config",
+      "prompt": "Explain how `concurrency.cancel-in-progress` works in a GitHub Actions workflow YAML file.",
+      "rationale": "Boundary near-miss: mentions GitHub Actions, but asks a pure YAML syntax question unrelated to agenthaul.",
+      "boundaryNotes": "Tests that CI provider names in conceptual questions do not false-trigger."
+    },
+    {
+      "id": "should-not-cloud-storage-pricing",
+      "shouldTrigger": false,
+      "category": "docs-question",
+      "prompt": "Compare AWS S3 Standard and Cloudflare R2 pricing tiers for storing static website assets.",
+      "rationale": "Boundary near-miss: mentions Cloudflare R2 and pricing, but is a general cloud pricing comparison rather than agenthaul usage or remote cache checks.",
+      "boundaryNotes": "Tests that general cloud pricing or R2 mentions do not false-trigger usage or cache commands."
+    }
+  ]
+}

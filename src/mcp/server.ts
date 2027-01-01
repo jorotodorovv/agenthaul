@@ -1,7 +1,3 @@
-import { records, track } from "./history.js";
-import { jobOwner, releasePhones } from "./slots.js";
-import { iosRun } from "../presets/ios.js";
-import { observer } from "../core/telemetry.js";
 import { randomUUID } from "node:crypto";
 import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, mkdtempSync, openSync, readFileSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -12,21 +8,15 @@ import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
 import { z } from "zod";
 import type { AgenthaulConfig, Ctx } from "../config.js";
 import { raceAbort } from "../core/abort.js";
-import { probeCache, resolveCacheConfig, resolveCacheEnv } from "../core/cache.js";
+import { collectEnv, resolveWithHome } from "../core/env.js";
 import type { GitHubOptions } from "../core/github.js";
-import { errorMessage, parseJson } from "../core/json.js";
-import { log } from "../core/log.js";
-import { acquire, DEFAULT_PROBE_LIFETIME_MINUTES, destroyEphemeral, isPersistent, type Machine } from "../core/machine.js";
-import { normalizeMachineSpecs } from "../core/routing.js";
-import { checkProbeRequirements, probe } from "../core/probe.js";
+import { errorMessage } from "../core/json.js";
+import { log, packageVersion } from "../core/log.js";
+import type { Machine } from "../core/machine.js";
 import { isNotFound } from "../core/provider.js";
-import { reap } from "../core/reaper.js";
-import { assertNoSecretsInText } from "../core/secrets.js";
 import type { SyncOptions } from "../core/sync.js";
-import { projectUsagePolicy, summarizeUsage, withUsagePolicy, type UsageConfig } from "../core/usage.js";
-import { workspace, workspaceActions } from "../presets/workspace.js";
-import { runCheck } from "../presets/check.js";
-import { claimIdleForRetirement, releaseRetirementClaim, removePooledPhone } from "../phone/index.js";
+import { observer } from "../core/telemetry.js";
+import type { UsageConfig } from "../core/usage.js";
 import {
   capLogFile,
   capLogTail,
@@ -50,25 +40,31 @@ import {
 import {
   jsonText, MAX_JOB_WAIT_SECONDS, toolFields, type McpToolResult, type ProgressReporter, type RemoteRun, type ToolCallContext,
 } from "./tools.js";
-import { runRemote } from "../presets/run.js";
-import { collectPublishArtifacts, jobSummary, markdownTable, publishPrReport, upload } from "../reporters/index.js";
-import { localSink } from "../sinks/index.js";
-import { contentTypeOf } from "../sinks/types.js";
 
 const DEFAULT_JOB_WAIT_SECONDS = 60;
 const DEFAULT_SYNC_WAIT_SECONDS = 120;
 const MAX_RETAINED_FINISHED_JOBS = 50;
 const MAX_JOB_RECENT_EVENTS = 20;
 const JOB_CANCEL_WAIT_MS = 5_000;
-const PackageVersionSchema = z.object({ version: z.string() });
+const WORKSPACE_ACTIONS = ["status", "up", "suspend", "watch"] as const;
 
-export function packageVersion(): string {
-  try {
-    const pkg = parseJson(readFileSync(new URL("../../package.json", import.meta.url), "utf8"), PackageVersionSchema, "package.json");
-    return pkg.version;
-  } catch {
-    return "0.0.0";
-  }
+export { packageVersion };
+
+let historyMod: typeof import("./history.js") | undefined;
+
+function trackTool(
+  id: string,
+  tool: string,
+  signal: AbortSignal,
+  cancellable: boolean,
+  fn: () => Promise<McpToolResult>,
+): Promise<McpToolResult> {
+  if (!process.env.AGENTHAUL_RUN_SCOPE || tool === "agenthaul_job" || tool === "agenthaul_usage") return fn();
+  if (historyMod) return historyMod.track(id, tool, signal, cancellable, fn);
+  return import("./history.js").then((m) => {
+    historyMod = m;
+    return m.track(id, tool, signal, cancellable, fn);
+  });
 }
 
 export type {
@@ -168,11 +164,6 @@ function readContainedRegularFile(file: string, rootDir: string): Buffer | undef
     if (fd !== undefined) closeSync(fd);
   }
 }
-
-function resolveConfiguredPath(value: string, base: string): string {
-  return value === "~" || value.startsWith("~/") ? value : resolve(base, value);
-}
-
 export interface McpServerOptions {
   /** Concurrent phone boots, verifications and open interactive phones in this worker. */
   maxPhones?: number;
@@ -238,6 +229,7 @@ export class McpServer extends SdkServer {
   // Foreground calls also own machines, but only detached jobs belong in the client-visible history.
   readonly #running = new Set<BackgroundJob>();
   readonly #jobs = new Map<string, BackgroundJob>();
+  #slots: typeof import("./slots.js") | undefined;
   #cleanupPromise: Promise<void> | undefined;
 
   constructor(config: AgenthaulConfig, ctx: Ctx, options: McpServerOptions = {}) {
@@ -249,7 +241,9 @@ export class McpServer extends SdkServer {
     const isSharedWorker = Boolean(process.env.AGENTHAUL_RUN_SCOPE);
     this.#usage = isSharedWorker
       ? { ...JSON.parse(process.env.AGENTHAUL_POLICY ?? "{}"), ledgerPath: process.env.AGENTHAUL_USAGE_LEDGER }
-      : projectUsagePolicy(config.usage, ctx.root);
+      : config.usage?.ledgerPath
+        ? { ...config.usage, ledgerPath: resolveWithHome(config.usage.ledgerPath, ctx.root) }
+        : (config.usage ?? {});
     this.#toolset = resolveToolsetProfile(options.toolset);
     this.#outputBudget = resolveOutputBudget(options.outputBudget);
     this.#phones = new PhoneTools(options.maxPhones, this.#outputBudget, {
@@ -306,7 +300,7 @@ export class McpServer extends SdkServer {
     finished.sort((a, b) => (a.finishedAt ?? 0) - (b.finishedAt ?? 0));
     for (const job of finished.slice(0, finished.length - MAX_RETAINED_FINISHED_JOBS)) {
       this.#jobs.delete(job.id);
-      jobOwner(job.id, false);
+      this.#slots?.jobOwner(job.id, false);
     }
   }
 
@@ -338,7 +332,7 @@ export class McpServer extends SdkServer {
       },
     };
     this.#running.add(job);
-    job.completion = track(id, name, controller.signal, true, () => run({
+    job.completion = trackTool(id, name, controller.signal, true, () => run({
       progress, signal: controller.signal,
       onRemote: remote => { job.remote = remote; },
       onMachine: machine => {
@@ -394,6 +388,7 @@ export class McpServer extends SdkServer {
     handler: (args: T, callCtx: ToolCallContext) => Promise<McpToolResult>,
     supportsAsync = false,
     ui: boolean | "passthrough" = true,
+    preload?: () => Promise<unknown>,
   ): void {
     if (!isToolInProfile(name, this.#toolset)) return;
     if (supportsAsync) this.#hasAsyncTools = true;
@@ -413,6 +408,13 @@ export class McpServer extends SdkServer {
       signal.throwIfAborted();
       const progress = reportProgress(mcpReq, name, this.#options);
       try {
+        const [{ withUsagePolicy }] = await Promise.all([
+          import("../core/usage.js"),
+          preload?.(),
+          process.env.AGENTHAUL_RUN_SCOPE && !historyMod ? import("./history.js").then(m => { historyMod = m; }) : undefined,
+          process.env.AGENTHAUL_DAEMON_ID && !this.#slots ? import("./slots.js").then(m => { this.#slots = m; }) : undefined,
+        ]);
+        signal.throwIfAborted();
         const invoke = (ctx: ToolCallContext) => withUsagePolicy(this.#usage, () => handler(args, ctx));
         if (!supportsAsync) {
           const runId = `job-${randomUUID()}`;
@@ -431,7 +433,7 @@ export class McpServer extends SdkServer {
             },
           };
           try {
-            const result = await track(runId, name, signal, false, () => invoke({ progress: syncProgress, signal }));
+            const result = await trackTool(runId, name, signal, false, () => invoke({ progress: syncProgress, signal }));
             return trackCard ? this.#progressCards.attachToResult(runId, result) : result;
           } catch (error) {
             if (trackCard) {
@@ -458,7 +460,7 @@ export class McpServer extends SdkServer {
         if (signal.aborted) await job.completion;
         if (job.status !== "running") return this.#jobResult(job);
         this.#jobs.set(job.id, job);
-        jobOwner(job.id, true);
+        this.#slots?.jobOwner(job.id, true);
         if (!waitMs) {
           const pending = this.#jobResult(job);
           return trackCard ? this.#progressCards.attachToResult(job.id, pending, "running") : pending;
@@ -484,14 +486,16 @@ export class McpServer extends SdkServer {
 
     const ws = config.workspace;
     if (ws) {
+      let wsMod: typeof import("../presets/workspace.js") | undefined;
       this.#register(
         "agenthaul_workspace",
         "Control the persistent workspace. status never wakes it. Use up before delegation. " +
           (ws.idleCheck
             ? "suspend checks the queue and idle probe. Use watch with async: true to suspend after sustained idle."
             : "Only call suspend after confirming all external tasks have finished. Agenthaul checks its own queue."),
-        z.object({ action: z.enum(ws.idleCheck ? workspaceActions : ["status", "up", "suspend"] as const), ...asyncFields }),
+        z.object({ action: z.enum(ws.idleCheck ? WORKSPACE_ACTIONS : ["status", "up", "suspend"] as const), ...asyncFields }),
         async ({ action }, { progress, signal, onRemote }) => {
+          const { workspace } = wsMod ?? await import("../presets/workspace.js");
           let remote: RemoteRun | undefined;
           try {
             const info = await workspace(ws, action, signal, message => progress.emit(message), {
@@ -508,11 +512,14 @@ export class McpServer extends SdkServer {
           }
         },
         true,
+        true,
+        async () => { wsMod ??= await import("../presets/workspace.js"); },
       );
     }
 
     if (config.check) {
       const checkConfig = config.check;
+      let checkMod: typeof import("../presets/check.js") | undefined;
       const checkSchema = z.object({
         steps: strings.exactOptional(),
         skipSecretScan: z.boolean().optional(),
@@ -523,6 +530,7 @@ export class McpServer extends SdkServer {
         `Run configured repository checks remotely (${Object.keys(checkConfig.steps).join(", ")}). Prefer \`async: true\` for multi-step or cold-cache runs.`,
         checkSchema,
         async (args, { progress, ...job }) => {
+          const { runCheck } = checkMod ?? await import("../presets/check.js");
           const stepList = (args.steps?.length ? args.steps : (checkConfig.defaultSteps ?? Object.keys(checkConfig.steps))).join(", ");
           progress.emit(`Starting remote check (${stepList})...`);
           const r = await runCheck(checkConfig, ctx, args.steps ?? [], {
@@ -568,11 +576,13 @@ export class McpServer extends SdkServer {
         },
         true,
         true,
+        async () => { checkMod ??= await import("../presets/check.js"); },
       );
     }
 
     const runMachine = config.run?.machine ?? config.check?.machine;
     if (runMachine) {
+      let runMod: typeof import("../presets/run.js") | undefined;
       const runSchema = z.object({
         command: text,
         artifacts: strings.exactOptional(),
@@ -586,19 +596,15 @@ export class McpServer extends SdkServer {
         "Run an arbitrary shell command in the uploaded repository working tree on a remote machine. Prefer `async: true` for builds, installs, or long-running commands.",
         runSchema,
         async (args, { progress, ...job }) => {
+          const { runRemote } = runMod ?? await import("../presets/run.js");
           progress.emit("Starting remote command...");
-          const env: Record<string, string> = {};
-          for (const name of config.run?.forwardEnv ?? []) {
-            const v = ctx.env(name);
-            if (v !== undefined) env[name] = v;
-          }
           const runLogDir = mkdtempSync(join(tmpdir(), "agenthaul-run-"));
           const capture = createLogCapture(join(runLogDir, "run.log"), this.#outputBudget);
           const code = await runRemote(runMachine, ctx, {
             ...syncOptions(args.skipSecretScan),
             ...args,
             timeoutMinutes: args.timeoutMinutes ?? config.run?.timeoutMinutes ?? 30,
-            env,
+            env: collectEnv(config.run?.forwardEnv, ctx.env),
             ...job,
             onProgress: progress.emit,
             onLine: (line) => {
@@ -637,6 +643,7 @@ export class McpServer extends SdkServer {
         },
         true,
         true,
+        async () => { runMod ??= await import("../presets/run.js"); },
       );
     }
 
@@ -644,6 +651,7 @@ export class McpServer extends SdkServer {
 
     const ios = config.ios;
     if (ios) {
+      let iosMod: typeof import("../presets/ios.js") | undefined;
       this.#register("agenthaul_ios_run", "Run iOS Simulator checks on a configured CI runner.", z.object({
         runner: text.exactOptional(),
         ref: text.exactOptional(),
@@ -656,6 +664,7 @@ export class McpServer extends SdkServer {
         timeoutMinutes: z.number().positive().exactOptional(),
         ...asyncFields,
       }), async (args, job) => {
+        const { iosRun } = iosMod ?? await import("../presets/ios.js");
         let remote: RemoteRun | undefined;
         try {
           const result = await iosRun(ios, ctx, {
@@ -673,7 +682,8 @@ export class McpServer extends SdkServer {
           } catch {
             outDirRoot = undefined;
           }
-          if (outDirRoot) {
+          if (outDirRoot && result.screenshots.length) {
+            const { contentTypeOf } = await import("../sinks/types.js");
             for (const file of result.screenshots) {
               const bytes = readContainedRegularFile(file, outDirRoot);
               if (!bytes) continue;
@@ -717,7 +727,7 @@ export class McpServer extends SdkServer {
           remote.status = "unknown";
           return jsonText({ ok: false, ...remote, error: errorMessage(error) }, true);
         }
-      }, true, true);
+      }, true, true, async () => { iosMod ??= await import("../presets/ios.js"); });
     }
     const hasManagedMachines = Boolean(runMachine || config.phone);
     if (this.#hasAsyncTools) {
@@ -794,6 +804,12 @@ export class McpServer extends SdkServer {
         "Upload files and optionally publish as a PR comment table or GitHub PR artifact (when the sink is githubPrArtifactSink). For a custom layout, upload without pr (or with pr and uploadOnly: true for PR-scoped sinks), then post the finished markdown with pr.",
         publishSchema,
         async (args, { progress }) => {
+          const [{ assertNoSecretsInText }, { collectPublishArtifacts, jobSummary, markdownTable, publishPrReport, upload }, { localSink }] =
+            await Promise.all([
+              import("../core/secrets.js"),
+              import("../reporters/index.js"),
+              import("../sinks/index.js"),
+            ]);
           const title = args.title ?? "Screenshots";
           const commentOptions = {
             ...this.#options.github,
@@ -806,42 +822,32 @@ export class McpServer extends SdkServer {
             config.publish?.secretScan !== undefined
               ? { ...config.sync, secretScan: config.publish.secretScan }
               : config.sync;
+          const reportFields = (report: Awaited<ReturnType<typeof publishPrReport>>) =>
+            report.kind === "artifact"
+              ? { prArtifactUrl: report.url, artifactNumber: report.number, artifactName: report.name, created: report.created }
+              : { prCommentUrl: report.url };
           if (args.markdown !== undefined) {
             if (args.pr === undefined || args.files || args.dir) {
               return jsonText({ ok: false, error: 'Use "markdown" with "pr" and without "files" or "dir".' }, true);
             }
-            if (!sink) {
-              return jsonText({ ok: false, error: `No sink named ${sinkName} in the config.` }, true);
-            }
+            if (!sink) return jsonText({ ok: false, error: `No sink named ${sinkName} in the config.` }, true);
             assertNoSecretsInText("markdown", args.markdown, publishSync);
             const report = await publishPrReport(
               sink,
-              {
-                pr: args.pr,
-                body: args.markdown,
-                ...(args.title !== undefined ? { title: args.title } : {}),
-              },
+              { pr: args.pr, body: args.markdown, ...(args.title !== undefined ? { title: args.title } : {}) },
               commentOptions,
             );
-            if (report.kind === "artifact") {
-              return jsonText({
-                ok: true,
-                sink: sinkName,
-                markdown: args.markdown,
-                prArtifactUrl: report.url,
-                artifactNumber: report.number,
-                artifactName: report.name,
-                created: report.created,
-              });
-            }
-            return jsonText({ ok: true, markdown: args.markdown, prCommentUrl: report.url });
+            return jsonText({
+              ok: true,
+              ...(report.kind === "artifact" ? { sink: sinkName } : {}),
+              markdown: args.markdown,
+              ...reportFields(report),
+            });
           }
           if (!args.files?.length && !args.dir) {
             return jsonText({ ok: false, error: 'Provide at least one of "files" or "dir".' }, true);
           }
-          if (!sink) {
-            return jsonText({ ok: false, error: `No sink named ${sinkName} in the config.` }, true);
-          }
+          if (!sink) return jsonText({ ok: false, error: `No sink named ${sinkName} in the config.` }, true);
           const items = collectPublishArtifacts(ctx.root, args.files, args.dir, {
             enforceContainment: true,
             ...(config.publish?.allowOutsidePaths !== undefined
@@ -863,11 +869,7 @@ export class McpServer extends SdkServer {
             publishSync !== undefined ? { sync: publishSync } : undefined,
           );
           const markdown = markdownTable(published, title);
-          let prCommentUrl: string | undefined;
-          let prArtifactUrl: string | undefined;
-          let artifactNumber: number | undefined;
-          let artifactName: string | undefined;
-          let created: boolean | undefined;
+          let reportOut: Record<string, unknown> = { prCommentUrl: undefined };
           if (args.pr !== undefined && !args.uploadOnly) {
             progress.emit(
               sink.publishPr
@@ -876,23 +878,11 @@ export class McpServer extends SdkServer {
             );
             const report = await publishPrReport(
               sink,
-              {
-                pr: args.pr,
-                body: markdown,
-                ...(args.title !== undefined ? { title: args.title } : {}),
-              },
+              { pr: args.pr, body: markdown, ...(args.title !== undefined ? { title: args.title } : {}) },
               commentOptions,
             );
-            if (report.kind === "artifact") {
-              prArtifactUrl = report.url;
-              artifactNumber = report.number;
-              artifactName = report.name;
-              created = report.created;
-              log(`Published PR artifact: ${prArtifactUrl}`);
-            } else {
-              prCommentUrl = report.url;
-              log(`Commented: ${prCommentUrl}`);
-            }
+            reportOut = reportFields(report);
+            log(report.kind === "artifact" ? `Published PR artifact: ${report.url}` : `Commented: ${report.url}`);
           }
           const addedJobSummary = args.uploadOnly ? false : jobSummary(markdown);
           if (addedJobSummary) log("Added to the GitHub job summary.");
@@ -902,8 +892,7 @@ export class McpServer extends SdkServer {
             prefix,
             published,
             markdown,
-            prCommentUrl,
-            ...(prArtifactUrl !== undefined ? { prArtifactUrl, artifactNumber, artifactName, created } : {}),
+            ...reportOut,
             jobSummary: addedJobSummary,
           });
         },
@@ -920,6 +909,7 @@ export class McpServer extends SdkServer {
         "List or delete expired (or with `all: true`, all non-persistent) agenthaul-labelled cloud machines.",
         reapSchema,
         async (args, { progress }) => {
+          const { reap } = await import("../core/reaper.js");
           progress.emit(args.dryRun ? "Listing agenthaul machines..." : "Reaping agenthaul machines...");
           const r = await reap(config, args);
           const phoneProvider = config.phone?.machine.provider.name;
@@ -928,8 +918,11 @@ export class McpServer extends SdkServer {
               ...r.deleted.filter((m) => m.provider === phoneProvider).map((m) => m.id),
               ...r.prunedSessions.filter((s) => s.provider === phoneProvider).map((s) => s.machineId),
             ]);
-            for (const id of gone) this.#phones.releasePhone(id);
-            releasePhones([...gone]);
+            for (const id of gone) await this.#phones.releasePhone(id);
+            if (process.env.AGENTHAUL_DAEMON_ID && gone.size) {
+              this.#slots ??= await import("./slots.js");
+              this.#slots.releasePhones([...gone]);
+            }
           }
           if (process.env.AGENTHAUL_RUN_SCOPE && args.dryRun) {
             const phone = config.phone;
@@ -959,38 +952,22 @@ export class McpServer extends SdkServer {
         async ({ job, require: requirements }, { progress, signal }) => {
           const spec = machines[job];
           if (!spec) throw new Error(`No ${job} machine configured.`);
-          const probeSpec = normalizeMachineSpecs(spec).map((s) =>
-            isPersistent(s) ? s : { ...s, lifetimeMinutes: s.lifetimeMinutes ?? DEFAULT_PROBE_LIFETIME_MINUTES },
-          );
           progress.emit(`Probing ${job} machine...`);
-          const machine = await acquire(probeSpec, "probe", { signal });
-          progress.event?.({ type: "machine", machineId: machine.id, provider: machine.provider.name, stage: `Probing ${machine.id}...` });
-          let probeResult: McpToolResult = jsonText({ ok: false }, true);
-          let destroyError: Error | undefined;
-          try {
-            const caps = await probe(machine);
-            const check = requirements?.length ? checkProbeRequirements(caps, requirements) : undefined;
-            const payload = {
-              provider: machine.provider.name,
-              id: machine.id,
-              ...caps,
-              ...(check ? { requirements: check } : {}),
-            };
-            probeResult = check && !check.ok
-              ? { content: [{ type: "text" as const, text: JSON.stringify(payload, null, 2) }], isError: true }
-              : jsonText(payload);
-          } finally {
-            if (machine.owned) {
-              const cleanup = await destroyEphemeral(machine, "probe");
-              if (!cleanup.ok) {
-                destroyError = cleanup.error instanceof Error ? cleanup.error : new Error(String(cleanup.error));
-              }
-            } else {
-              await machine.close();
-            }
-          }
-          if (destroyError) throw destroyError;
-          return probeResult;
+          const { probeMachine } = await import("../core/probe.js");
+          const payload = await probeMachine(spec, requirements ?? [], {
+            signal,
+            onMachine: (machine) => {
+              progress.event?.({
+                type: "machine",
+                machineId: machine.id,
+                provider: machine.provider.name,
+                stage: `Probing ${machine.id}...`,
+              });
+            },
+          });
+          return payload.requirements && !payload.requirements.ok
+            ? { content: [{ type: "text" as const, text: JSON.stringify(payload, null, 2) }], isError: true }
+            : jsonText(payload);
         },
       );
     }
@@ -1007,13 +984,17 @@ export class McpServer extends SdkServer {
         "Summarize monthly machine-minutes and phone-hours from the local usage ledger against free-tier budgets.",
         usageSchema,
         async (args) => {
+          const { summarizeUsage } = await import("../core/usage.js");
           const { ledger = config.usage?.ledgerPath, ...filters } = args;
-          if (process.env.AGENTHAUL_RUN_SCOPE) return jsonText(summarizeUsage({
-            ...filters, config: this.#usage, records: records(),
-          }));
+          if (process.env.AGENTHAUL_RUN_SCOPE) {
+            const { records } = await import("./history.js");
+            return jsonText(summarizeUsage({
+              ...filters, config: this.#usage, records: records(),
+            }));
+          }
           return jsonText(summarizeUsage({
             ...filters,
-            ...(ledger && { ledgerPath: resolveConfiguredPath(ledger, ctx.root) }),
+            ...(ledger && { ledgerPath: resolveWithHome(ledger, ctx.root) }),
             ...(config.usage && { config: config.usage }),
           }));
         },
@@ -1030,6 +1011,7 @@ export class McpServer extends SdkServer {
         "Verify configured Turborepo remote cache reachability (and optional PUT/HEAD/GET/DELETE roundtrip with `probe: true`).",
         cacheStatusSchema,
         async (args, { progress }) => {
+          const { probeCache, resolveCacheConfig, resolveCacheEnv } = await import("../core/cache.js");
           const cacheConfig = resolveCacheConfig(rawCacheConfig, ctx.env);
           const signed = Boolean(cacheConfig.signatureKey?.trim());
           const allowAnonymous = Boolean(cacheConfig.allowAnonymous);
@@ -1095,6 +1077,11 @@ export class McpServer extends SdkServer {
     const { phones, pooledMachines } = this.#phones.drain();
     if (!phones.length && !pooledMachines.length && !runningJobs.length) return;
     this.#cleanupPromise = (async () => {
+      const [{ claimIdleForRetirement, releaseRetirementClaim, removePooledPhone }, { withUsagePolicy }] = await Promise.all([
+        import("../phone/index.js"),
+        import("../core/usage.js"),
+      ]);
+      await withUsagePolicy(this.#usage, async () => {
       const destroyMachine = async (machine: Machine, mode: "active" | "pooled" | "in-flight"): Promise<void> => {
         let retiringOwnerId: string | undefined;
         if (mode !== "active") {
@@ -1145,6 +1132,7 @@ export class McpServer extends SdkServer {
         log(`Cleaning up ${remaining.length} in-flight ephemeral machine(s)...`);
         await Promise.allSettled(remaining.map((machine) => destroyMachine(machine, "in-flight")));
       }
+      });
       this.#cleanupPromise = undefined;
     })();
     return this.#cleanupPromise;

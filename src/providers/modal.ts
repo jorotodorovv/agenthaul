@@ -24,6 +24,7 @@ import { log } from "../core/log.js";
 import { CREATE_ID_LABEL, CREATED_AT_LABEL, DEFAULT_EPHEMERAL_LIFETIME_MINUTES, EXPIRES_AT_LABEL } from "../core/machine.js";
 import {
   ProviderError,
+  recordCredentialPresence,
   type ExecResult,
   type ListedMachine,
   type MachineInfo,
@@ -612,5 +613,15 @@ export function modal(options: ModalOptions = {}): Provider {
     },
   };
 
-  return provider;
+  return recordCredentialPresence(
+    provider,
+    {
+      explicit: {
+        MODAL_TOKEN_ID: Boolean(options.tokenId?.trim()),
+        MODAL_TOKEN_SECRET: Boolean(options.tokenSecret?.trim()),
+      },
+      ...(options.client ? { customClient: true } : {}),
+    },
+    [options.tokenId, options.tokenSecret],
+  );
 }

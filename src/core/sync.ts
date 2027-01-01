@@ -1,4 +1,4 @@
-import { existsSync, lstatSync } from "node:fs";
+import { lstatSync } from "node:fs";
 import { join } from "node:path";
 import { git, runLocal } from "./proc.js";
 import type { SecretScanConfig } from "./secrets.js";
@@ -19,8 +19,13 @@ export const DEFAULT_SECRET_PATTERNS: readonly string[] = [
 /** Files a secret pattern would drop but that are meant to be shared. */
 export const DEFAULT_ALLOWED: readonly string[] = [".env.example", ".env.sample", ".env.template"];
 
+const globCache = new Map<string, RegExp>();
+const segmentGlobCache = new Map<string, RegExp>();
+
 /** A tiny glob: `*` matches within a path segment, `**` across segments. Patterns without a slash match the basename. */
 export function globToRegExp(pattern: string): RegExp {
+  const cached = globCache.get(pattern);
+  if (cached) return cached;
   let re = "";
   for (let i = 0; i < pattern.length; i++) {
     const c = pattern[i];
@@ -34,7 +39,17 @@ export function globToRegExp(pattern: string): RegExp {
     } else if (c === "?") re += "[^/]";
     else re += c.replace(/[.+^${}()|[\]\\]/g, "\\$&");
   }
-  return new RegExp(`^${re}$`);
+  const compiled = new RegExp(`^${re}$`);
+  globCache.set(pattern, compiled);
+  return compiled;
+}
+
+function segmentGlobToRegExp(pattern: string): RegExp {
+  const cached = segmentGlobCache.get(pattern);
+  if (cached) return cached;
+  const compiled = new RegExp(`(?:^|/)${globToRegExp(pattern).source.slice(1)}`);
+  segmentGlobCache.set(pattern, compiled);
+  return compiled;
 }
 
 export function matches(path: string, patterns: readonly string[]): boolean {
@@ -50,9 +65,8 @@ export function matchesPath(filePath: string, patterns: readonly string[]): bool
   const normalized = filePath.replace(/\\/g, "/");
   const base = normalized.slice(normalized.lastIndexOf("/") + 1);
   return patterns.some((p) => {
-    const re = globToRegExp(p);
-    if (!p.includes("/")) return re.test(base);
-    return re.test(normalized) || new RegExp(`(?:^|/)${re.source.slice(1)}`).test(normalized);
+    if (!p.includes("/")) return globToRegExp(p).test(base);
+    return globToRegExp(p).test(normalized) || segmentGlobToRegExp(p).test(normalized);
   });
 }
 
@@ -86,9 +100,8 @@ export function listFiles(root: string, options: SyncOptions = {}): string[] {
       if (!f || seen.has(f)) return false;
       seen.add(f);
       if (matches(f, drop) && !matches(f, keep)) return false;
-      const full = join(root, f);
       // Keep symlinks as links; skip paths that no longer exist.
-      return existsSync(full) || lstatSync(full, { throwIfNoEntry: false })?.isSymbolicLink() === true;
+      return lstatSync(join(root, f), { throwIfNoEntry: false }) !== undefined;
     })
     .sort();
 }
