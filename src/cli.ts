@@ -23,6 +23,10 @@ Usage: agenthaul [--config <file>] <command> [args]
                                    run the configured checks on the check machine
   run [--skip-secret-scan] [--artifact <glob>]... [--out <dir>] [--timeout <min>] -- <command...>
                                    run any command in your working tree on a remote machine
+  controller init [dir]            scaffold the Cloudflare workspace controller
+  controller <status|up|hold|cancel> <name>
+  controller schedule <name> <ISO-time>
+  controller report <name> <busy|idle|unknown>
   workspace <status|up|suspend|watch>  manage a persistent workspace (watch requires idleCheck)
   probe <check|run|phone> [--require <cap>]...
                                    print what the job's machine offers (KVM, GPU, CPUs, memory, tools); exits 1 if a --require check fails
@@ -156,6 +160,7 @@ const commandFlags: Record<string, FlagSpec> = {
   "ios check": { values: iosJob, booleans: ["skip-secret-scan"] },
   "ios exec": { values: [...iosJob, "artifact"], booleans: ["skip-secret-scan"] },
   "ios init": { values: ["runner"], booleans: ["force"] },
+  controller: { config: false },
   "cache deploy": {
     values: [...cacheNames, "expire-days", "token", "account-id"],
     booleans: ["read-only", "write-env", "no-probe", "json"],
@@ -947,6 +952,13 @@ export async function main(argv: readonly string[]): Promise<number> {
   if (!command || command === "help" || one(args, "help") === "true") {
     process.stdout.write(`${HELP}\n`);
     return command || one(args, "help") === "true" ? 0 : 2;
+  }
+  if (command === "controller") {
+    if (args.rest.length) throw new Error("Unexpected controller arguments.");
+    const { controllerCommand } = await import("./controller.js");
+    const result = await controllerCommand(positional);
+    process.stdout.write(JSON.stringify(result) + "\n");
+    return 0;
   }
   if (command === "cache") {
     const [cacheSub, ...cacheRest] = positional;

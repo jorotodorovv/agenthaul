@@ -17,6 +17,10 @@ Flags for agenthaul itself go before `--`. Everything after `--` belongs to the 
 | `doctor [--json]` | Runs diagnostic checks covering config loading/validation (including unknown keys), masked provider credential presence, bounded-timeout provider reachability, workload capability compatibility, SQLite ledger health (WAL, schema, integrity), and MCP registration. Prints a human-readable pass/warn/fail table with one-line `Fix:` hints (or structured JSON with `--json`) and exits non-zero when any required check fails. Works even when `agenthaul.config.*` is missing or invalid. |
 | `check [--skip-secret-scan] [step...]` | Uploads the tree (tracked and untracked files, nothing gitignored, never `.env*`, keys or local settings, after scanning changed files for hardcoded secrets), runs `setup`, then each step. Prints one line per step and the failing log's tail; exits non-zero when any step fails. |
 | `run [--skip-secret-scan] [--artifact glob]... [--out dir] [--timeout min] -- <cmd>` | Scans changed files for secrets, runs any command in the uploaded tree, and copies matching files back (to `./agenthaul-artifacts` unless `--out` is set), even when the command fails. `--timeout` is in minutes and defaults to `run.timeoutMinutes`, else 30. |
+| `controller init [dir]` | Create a standalone [Cloudflare workspace controller](https://github.com/jorotodorovv/agenthaul/blob/main/assets/cloudflare-workspace/README.md) for existing Instabox VMs. |
+| `controller <status\|up\|hold\|cancel> <name>` | Inspect a registered VM, request a start, block automatic wakes, or cancel a timer. |
+| `controller schedule <name> <ISO-time>` | Schedule one wake for an idle-paused on-demand VM. |
+| `controller report <name> <busy\|idle\|unknown>` | Send a Linux VM heartbeat with a machine-specific credential. |
 | `workspace <status\|up\|suspend\|watch>` | Inspect, resume or explicitly suspend a persistent workspace. `watch` requires a configured idle probe. |
 | `probe <check\|run\|phone> [--require cap]...` | Reports what the machine actually offers: KVM, CPUs, memory, free disk, sudo, tools. |
 
