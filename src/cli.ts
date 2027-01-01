@@ -1120,13 +1120,14 @@ export async function main(argv: readonly string[]): Promise<number> {
     }
     return result.firstRun.status === "failed" ? 1 : 0;
   }
-  const { loadConfig, makeCtx, runCustomTool } = await import("./config.js");
+  const { loadConfig, makeCtx, releaseConfigSnapshot, runCustomTool } = await import("./config.js");
   const expectedHash = command === "mcp" ? process.env.AGENTHAUL_TRUSTED_CONFIG_HASH : undefined;
   const { config, root, file, configHash } = await loadConfig(
     one(args, "config"),
     process.cwd(),
     expectedHash !== undefined ? { expectedHash } : undefined,
   );
+  try {
   const ctx = makeCtx(root);
   const sub: Parsed = { ...args, positional };
   const configuredLedger = resolveConfiguredLedger(config, root);
@@ -1147,7 +1148,7 @@ export async function main(argv: readonly string[]): Promise<number> {
   }
 
   const { withUsagePolicy } = await import("./core/usage.js");
-  return withUsagePolicy({
+  return await withUsagePolicy({
     ...(!process.env.AGENTHAUL_RUN_SCOPE && config.usage),
     ...(configuredLedger ? { ledgerPath: configuredLedger } : {}),
   }, async () => {
@@ -1308,6 +1309,9 @@ export async function main(argv: readonly string[]): Promise<number> {
       throw new Error(`Unknown command: ${command}. Run \`agenthaul help\`.`);
   }
   });
+  } finally {
+    releaseConfigSnapshot(config);
+  }
 }
 
 // Run when executed directly (bin or `bun src/cli.ts`), not when imported by tests.

@@ -2,8 +2,10 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -652,7 +654,7 @@ function resolveRelativeModule(
   fromCanonicalFile: string,
   fromRelPath: string,
   spec: string,
-): { canonicalTarget: string; lexicalRel?: string } {
+): { canonicalTarget: string; canonicalRel: string; lexicalRel?: string } {
   const cleanSpec = spec.replace(/[?#].*$/, "");
   const rawTarget = resolve(dirname(fromCanonicalFile), cleanSpec);
   const lexRel = relative(canonicalRoot, rawTarget);
@@ -681,7 +683,9 @@ function resolveRelativeModule(
     throw new Error(`Relative import "${spec}" from "${fromRelPath}" resolves outside repository root.`);
   }
   const lexicalRel = relativeInsideRoot(canonicalRoot, matched);
-  return lexicalRel && lexicalRel !== canonicalRel ? { canonicalTarget, lexicalRel } : { canonicalTarget };
+  return lexicalRel && lexicalRel !== canonicalRel
+    ? { canonicalTarget, canonicalRel, lexicalRel }
+    : { canonicalTarget, canonicalRel };
 }
 
 interface ConfigDigestSnapshot {
@@ -691,6 +695,7 @@ interface ConfigDigestSnapshot {
   hash: string;
   files: string[];
   stagedFiles: Map<string, Buffer>;
+  stagedAliases: Map<string, string>;
 }
 
 function computeConfigDigestWithBytes(root: string, file: string): ConfigDigestSnapshot {
@@ -703,7 +708,7 @@ function computeConfigDigestWithBytes(root: string, file: string): ConfigDigestS
 
   const visited = new Map<string, { path: string; sha256: string }>();
   const stagedFiles = new Map<string, Buffer>();
-  const aliases = new Map<string, string[]>();
+  const stagedAliases = new Map<string, string>();
   const queued = new Set<string>([canonicalEntry]);
   const queue: string[] = [canonicalEntry];
   let hasEntry = false;
@@ -720,24 +725,13 @@ function computeConfigDigestWithBytes(root: string, file: string): ConfigDigestS
     const sha256 = createHash("sha256").update(bytes).digest("hex");
     visited.set(current, { path: currentRel, sha256 });
     stagedFiles.set(currentRel, bytes);
-    for (const aliasRel of aliases.get(current) ?? []) {
-      stagedFiles.set(aliasRel, bytes);
-    }
 
     if (SCANNABLE_EXTENSIONS.has(extname(current).toLowerCase())) {
       const specs = extractRelativeSpecifiers(bytes.toString("utf8"));
       for (const spec of specs) {
         const resolved = resolveRelativeModule(canonicalRoot, current, currentRel, spec);
-        if (resolved.lexicalRel) {
-          const existing = visited.get(resolved.canonicalTarget);
-          const existingBytes = existing ? stagedFiles.get(existing.path) : undefined;
-          if (existingBytes) {
-            stagedFiles.set(resolved.lexicalRel, existingBytes);
-          } else {
-            const list = aliases.get(resolved.canonicalTarget) ?? [];
-            list.push(resolved.lexicalRel);
-            aliases.set(resolved.canonicalTarget, list);
-          }
+        if (resolved.lexicalRel && !stagedAliases.has(resolved.lexicalRel)) {
+          stagedAliases.set(resolved.lexicalRel, resolved.canonicalRel);
         }
         if (!visited.has(resolved.canonicalTarget) && !queued.has(resolved.canonicalTarget)) {
           queued.add(resolved.canonicalTarget);
@@ -762,6 +756,7 @@ function computeConfigDigestWithBytes(root: string, file: string): ConfigDigestS
     hash,
     files: entries.map((entry) => entry.path),
     stagedFiles,
+    stagedAliases,
   };
 }
 
@@ -1067,34 +1062,160 @@ export function validateConfig(
   return config;
 }
 
-function writeStagedSnapshot(baseDir: string, digest: ConfigDigestSnapshot, linkRepoMetadata: boolean): string {
-  for (const [relPath, bytes] of digest.stagedFiles) {
-    const dest = join(baseDir, relPath);
-    mkdirSync(dirname(dest), { recursive: true, mode: 0o700 });
-    writeFileSync(dest, bytes, { mode: 0o600, flag: "wx" });
+const activeConfigSnapshots = new Set<string>();
+const configSnapshotDirs = new WeakMap<AgenthaulConfig, string>();
+let exitCleanupRegistered = false;
+
+function removeSnapshotDir(dir: string): void {
+  activeConfigSnapshots.delete(dir);
+  try {
+    rmSync(dir, { recursive: true, force: true });
+  } catch {
+    // Best-effort cleanup during exit or explicit release.
   }
-  if (linkRepoMetadata) {
-    const nodeModules = join(digest.canonicalRoot, "node_modules");
-    if (existsSync(nodeModules) && !existsSync(join(baseDir, "node_modules"))) {
+}
+
+function cleanupActiveConfigSnapshots(): void {
+  for (const dir of [...activeConfigSnapshots]) {
+    removeSnapshotDir(dir);
+  }
+}
+
+function trackConfigSnapshot(config: AgenthaulConfig, dir: string): void {
+  activeConfigSnapshots.add(dir);
+  configSnapshotDirs.set(config, dir);
+  if (!exitCleanupRegistered) {
+    exitCleanupRegistered = true;
+    process.once("exit", cleanupActiveConfigSnapshots);
+  }
+}
+
+/** Release any temporary staged snapshot directory kept alive for a loaded config's callbacks. */
+export function releaseConfigSnapshot(config: AgenthaulConfig): void {
+  const dir = configSnapshotDirs.get(config);
+  if (!dir) return;
+  configSnapshotDirs.delete(config);
+  removeSnapshotDir(dir);
+}
+
+function hasLexicalPath(path: string): boolean {
+  try {
+    lstatSync(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function ancestorResolutionDirs(canonicalRoot: string): string[] {
+  const ancestors: string[] = [];
+  let current = dirname(canonicalRoot);
+  while (current && current !== dirname(current)) {
+    if (existsSync(join(current, "node_modules")) || isFilePath(join(current, "package.json"))) {
+      ancestors.push(current);
+    }
+    current = dirname(current);
+  }
+  ancestors.reverse();
+  return ancestors;
+}
+
+function collectStagedDirs(digest: ConfigDigestSnapshot): string[] {
+  const dirs = new Set<string>([""]);
+  const addParents = (relPath: string) => {
+    let dir = dirname(relPath);
+    while (dir && dir !== "." && dir !== "/") {
+      dirs.add(dir);
+      const next = dirname(dir);
+      if (next === dir) break;
+      dir = next;
+    }
+  };
+  for (const relPath of digest.stagedFiles.keys()) addParents(relPath);
+  for (const aliasRel of digest.stagedAliases.keys()) addParents(aliasRel);
+  return [...dirs];
+}
+
+function linkOverlayEntries(srcDir: string, destDir: string): void {
+  let entries: string[] | undefined;
+  try {
+    entries = readdirSync(srcDir);
+  } catch {
+    entries = undefined;
+  }
+  if (entries) {
+    for (const entry of entries) {
+      if (entry === ".git") continue;
+      const dest = join(destDir, entry);
+      if (hasLexicalPath(dest)) continue;
       try {
-        symlinkSync(nodeModules, join(baseDir, "node_modules"));
+        symlinkSync(join(srcDir, entry), dest);
       } catch {
-        // Ignore symlink errors when repo has no accessible node_modules.
+        // Ignore transient entries or unsupported symlink targets.
       }
     }
-    for (const metaFile of ["package.json", "tsconfig.json"] as const) {
-      const src = join(digest.canonicalRoot, metaFile);
-      const dest = join(baseDir, metaFile);
-      if (isFilePath(src) && !existsSync(dest)) {
+    return;
+  }
+  for (const meta of ["node_modules", "package.json", "tsconfig.json"] as const) {
+    const src = join(srcDir, meta);
+    const dest = join(destDir, meta);
+    if (hasLexicalPath(src) && !hasLexicalPath(dest)) {
+      try {
+        symlinkSync(src, dest);
+      } catch {
+        // Best-effort fallback when directory listing is unavailable.
+      }
+    }
+  }
+}
+
+function writeStagedSnapshot(stageBase: string, digest: ConfigDigestSnapshot): string {
+  // Mirror ancestor node_modules/package.json directories above canonicalRoot so bare package
+  // resolution matches in-place execution in monorepos and nested packages.
+  let stageRoot = stageBase;
+  for (const ancestor of ancestorResolutionDirs(digest.canonicalRoot)) {
+    for (const meta of ["node_modules", "package.json"] as const) {
+      const src = join(ancestor, meta);
+      const dest = join(stageRoot, meta);
+      if (hasLexicalPath(src) && !hasLexicalPath(dest)) {
         try {
-          copyFileSync(src, dest);
+          symlinkSync(src, dest);
         } catch {
-          // Best-effort metadata copy for ESM/TS resolution.
+          // Best-effort ancestor link.
         }
       }
     }
+    stageRoot = join(stageRoot, "r");
+    mkdirSync(stageRoot, { mode: 0o700 });
   }
-  return join(baseDir, digest.configPath);
+
+  for (const [relPath, bytes] of digest.stagedFiles) {
+    const dest = join(stageRoot, relPath);
+    mkdirSync(dirname(dest), { recursive: true, mode: 0o700 });
+    writeFileSync(dest, bytes, { mode: 0o600, flag: "wx" });
+  }
+
+  // Stage symlink/lexical aliases as links to their staged canonical targets so relative imports
+  // inside the target resolve against the target's directory and share canonical module identity.
+  for (const [aliasRel, canonicalRel] of digest.stagedAliases) {
+    const aliasDest = join(stageRoot, aliasRel);
+    const targetDest = join(stageRoot, canonicalRel);
+    if (hasLexicalPath(aliasDest)) continue;
+    mkdirSync(dirname(aliasDest), { recursive: true, mode: 0o700 });
+    const linkTarget = relative(dirname(aliasDest), targetDest) || targetDest;
+    symlinkSync(linkTarget, aliasDest);
+  }
+
+  // Overlay non-staged sibling files and directories (e.g. data files read via import.meta.url,
+  // package-local node_modules, package.json, tsconfig.json) without shadowing hashed modules.
+  for (const relDir of collectStagedDirs(digest)) {
+    const srcDir = relDir ? join(digest.canonicalRoot, relDir) : digest.canonicalRoot;
+    const destDir = relDir ? join(stageRoot, relDir) : stageRoot;
+    mkdirSync(destDir, { recursive: true, mode: 0o700 });
+    linkOverlayEntries(srcDir, destDir);
+  }
+
+  return join(stageRoot, digest.configPath);
 }
 
 async function loadConfigFileInternal(
@@ -1114,29 +1235,15 @@ async function loadConfigFileInternal(
     return code === "EACCES" || code === "EROFS" || code === "EPERM";
   };
 
-  const stageVerifiedSnapshot = (digest: ConfigDigestSnapshot, prefix: string) => {
+  const stageVerifiedSnapshot = (digest: ConfigDigestSnapshot) => {
     configHash = digest.hash;
-    const localStage = join(digest.canonicalRoot, `${prefix}-${randomUUID()}`);
-    try {
-      mkdirSync(localStage, { mode: 0o700 });
-      tempDir = localStage;
-      importTarget = writeStagedSnapshot(localStage, digest, false);
-      return;
-    } catch (error) {
-      if (tempDir === localStage) {
-        rmSync(localStage, { recursive: true, force: true });
-        tempDir = undefined;
-      }
-      if (!isReadOnlyFsError(error)) throw error;
-    }
-
-    // Read-only repo fallback: stage the complete verified snapshot into tmpdir() so import()
-    // still executes only the exact hashed entry + transitive dependencies.
+    // Always stage outside the repository root (in tmpdir()) so neither ordinary loads nor
+    // long-lived workers ever introduce untracked files into git status / checkout dirty state.
     let tmpStage: string | undefined;
     try {
       tmpStage = mkdtempSync(join(tmpdir(), "agenthaul-cfg-"));
       tempDir = tmpStage;
-      importTarget = writeStagedSnapshot(tmpStage, digest, true);
+      importTarget = writeStagedSnapshot(tmpStage, digest);
       return;
     } catch (error) {
       if (tmpStage) {
@@ -1145,7 +1252,7 @@ async function loadConfigFileInternal(
       }
       if (!isReadOnlyFsError(error)) throw error;
       throw new Error(
-        `Unable to stage verified config snapshot for ${sourceName}: neither the repository root nor temporary directory is writable.`,
+        `Unable to stage verified config snapshot for ${sourceName}: temporary directory is not writable.`,
         { cause: error },
       );
     }
@@ -1156,7 +1263,7 @@ async function loadConfigFileInternal(
     if (digest.hash !== options.expectedHash) {
       throw new Error(`Config digest mismatch for ${sourceName}. Review changes and re-run \`agenthaul mcp trust\`.`);
     }
-    stageVerifiedSnapshot(digest, ".agenthaul-verified");
+    stageVerifiedSnapshot(digest);
   } else if (options?.captureDigest) {
     let digest: ConfigDigestSnapshot | undefined;
     try {
@@ -1165,7 +1272,7 @@ async function loadConfigFileInternal(
       digest = undefined;
     }
     if (digest) {
-      stageVerifiedSnapshot(digest, ".agenthaul-loaded");
+      stageVerifiedSnapshot(digest);
     } else if (options?.fresh) {
       const candidate = join(dirname(file), `.agenthaul-fresh-${randomUUID()}${extname(file) || ".mjs"}`);
       try {
@@ -1195,6 +1302,7 @@ async function loadConfigFileInternal(
     }
   }
 
+  let snapshotKept = false;
   try {
     const url = pathToFileURL(importTarget);
     if (queryFallback) {
@@ -1210,12 +1318,16 @@ async function loadConfigFileInternal(
       ...(options?.silent !== undefined ? { silent: options.silent } : {}),
       ...(options?.skipCapabilities !== undefined ? { skipCapabilities: options.skipCapabilities } : {}),
     });
+    if (tempDir) {
+      trackConfigSnapshot(config, tempDir);
+      snapshotKept = true;
+    }
     return { config, configHash };
   } finally {
     if (tempFile) {
       rmSync(tempFile, { force: true });
     }
-    if (tempDir) {
+    if (tempDir && !snapshotKept) {
       rmSync(tempDir, { recursive: true, force: true });
     }
   }

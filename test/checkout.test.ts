@@ -15,7 +15,7 @@ import {
   matchCheckout,
   sanitizeRemoteUrl,
 } from "../src/checkout.js";
-import { computeConfigDigest, loadConfig, makeCtx, type AgenthaulConfig } from "../src/config.js";
+import { computeConfigDigest, loadConfig, makeCtx, releaseConfigSnapshot, type AgenthaulConfig } from "../src/config.js";
 import type { Provider } from "../src/core/provider.js";
 import { readUsageLedger, withUsageLedger } from "../src/core/usage.js";
 import { createMcpServer } from "../src/mcp/server.js";
@@ -665,6 +665,143 @@ describe("MCP checkout identity & preflight assertions", () => {
         }
       } finally {
         chmodSync(repo, 0o755);
+      }
+    }
+  });
+
+  test("staged config preserves symlink alias resolution and module identity for ordinary and expectedHash loads", async () => {
+    const repo = gitRepo({
+      "sub/value.mjs": 'export const value = "nested-ok";\n',
+      "sub/dep.mjs": 'import { value } from "./value.mjs"; export const token = Symbol("dep"); export { value };\n',
+      "agenthaul.config.mjs": [
+        'import { token as t1, value as v1 } from "./alias.mjs";',
+        'import { token as t2, value as v2 } from "./sub/dep.mjs";',
+        'import { token as t3, value as v3 } from "./alias-again.mjs";',
+        'export default {',
+        '  tools: {',
+        '    check: { description: "check", run: () => ({ v1, v2, v3, same12: t1 === t2, same23: t2 === t3 }) },',
+        '  },',
+        '};',
+      ].join("\n") + "\n",
+    });
+    symlinkSync(join("sub", "dep.mjs"), join(repo, "alias.mjs"));
+    symlinkSync(join("sub", "dep.mjs"), join(repo, "alias-again.mjs"));
+
+    const digest = computeConfigDigest(repo, join(repo, "agenthaul.config.mjs"));
+    for (const opts of [undefined, { expectedHash: digest.hash }]) {
+      const loaded = await loadConfig(undefined, repo, opts);
+      try {
+        expect(loaded.configHash).toBe(digest.hash);
+        const out = await loaded.config.tools!.check!.run({}, makeCtx(repo));
+        expect(out).toEqual({ v1: "nested-ok", v2: "nested-ok", v3: "nested-ok", same12: true, same23: true });
+      } finally {
+        releaseConfigSnapshot(loaded.config);
+      }
+    }
+  });
+
+  test("staged config keeps clean git checkout dirty=false before, during async load, and afterward", async () => {
+    const statusFile = join(tempDir(), "git-status-during-load.txt");
+    const repo = gitRepo({
+      "agenthaul.config.mjs": [
+        'import { spawnSync } from "node:child_process";',
+        'import { writeFileSync } from "node:fs";',
+        'await new Promise((r) => setTimeout(r, 25));',
+        `const st = spawnSync("git", ["status", "--porcelain"], { cwd: ${JSON.stringify("")} || process.cwd(), encoding: "utf8" }).stdout;`,
+        `writeFileSync(${JSON.stringify(statusFile)}, st);`,
+        'export default {};',
+      ].join("\n") + "\n",
+    });
+    // Rewrite config with explicit repo cwd so git status inspects the repo regardless of process.cwd().
+    writeFileSync(
+      join(repo, "agenthaul.config.mjs"),
+      [
+        'import { spawnSync } from "node:child_process";',
+        'import { writeFileSync } from "node:fs";',
+        'await new Promise((r) => setTimeout(r, 25));',
+        `const st = spawnSync("git", ["status", "--porcelain"], { cwd: ${JSON.stringify(repo)}, encoding: "utf8" }).stdout;`,
+        `writeFileSync(${JSON.stringify(statusFile)}, st);`,
+        'export default {};',
+      ].join("\n") + "\n",
+    );
+    gitIn(repo, "add", "agenthaul.config.mjs");
+    gitIn(repo, "commit", "-m", "commit async config");
+
+    const digest = computeConfigDigest(repo, join(repo, "agenthaul.config.mjs"));
+    for (const opts of [undefined, { expectedHash: digest.hash }]) {
+      expect(inspectCheckout(repo).dirty).toBe(false);
+      const loaded = await loadConfig(undefined, repo, opts);
+      try {
+        expect(spawnSync("cat", [statusFile], { encoding: "utf8" }).stdout).toBe("");
+        expect(inspectCheckout(repo).dirty).toBe(false);
+      } finally {
+        releaseConfigSnapshot(loaded.config);
+      }
+      expect(inspectCheckout(repo).dirty).toBe(false);
+    }
+  });
+
+  test("staged config preserves import.meta.url sibling resources and nested package node_modules for ordinary and expectedHash loads", async () => {
+    const repo = gitRepo({
+      "packages/app/value.txt": "hello-resource",
+      "packages/app/node_modules/local-app-pkg/package.json": JSON.stringify({ name: "local-app-pkg", type: "module", main: "index.mjs" }),
+      "packages/app/node_modules/local-app-pkg/index.mjs": 'export const pkgVal = "from-nested-node-modules";\n',
+      "packages/app/agenthaul.config.mjs": [
+        'import { readFileSync } from "node:fs";',
+        'import { pkgVal } from "local-app-pkg";',
+        'const text = readFileSync(new URL("./value.txt", import.meta.url), "utf8").trim();',
+        'export default {',
+        '  tools: { inspect: { description: "inspect", run: () => ({ text, pkgVal }) } },',
+        '};',
+      ].join("\n") + "\n",
+    });
+
+    const configPath = join(repo, "packages", "app", "agenthaul.config.mjs");
+    const digest = computeConfigDigest(repo, configPath);
+    for (const opts of [undefined, { expectedHash: digest.hash }]) {
+      const loaded = await loadConfig(configPath, repo, opts);
+      try {
+        expect(loaded.configHash).toBe(digest.hash);
+        const out = await loaded.config.tools!.inspect!.run({}, makeCtx(repo));
+        expect(out).toEqual({ text: "hello-resource", pkgVal: "from-nested-node-modules" });
+      } finally {
+        releaseConfigSnapshot(loaded.config);
+      }
+    }
+  });
+
+  test("staged snapshot stays available for deferred dynamic imports inside config callbacks until released", async () => {
+    const repo = gitRepo({
+      "dep.mjs": 'export const secret = "staged-deferred-v1";\n',
+      "agenthaul.config.mjs": [
+        'export default {',
+        '  tools: {',
+        '    deferred: {',
+        '      description: "lazy import",',
+        '      run: async () => {',
+        '        const mod = await import("./dep.mjs");',
+        '        return { secret: mod.secret };',
+        '      },',
+        '    },',
+        '  },',
+        '};',
+      ].join("\n") + "\n",
+    });
+    const configPath = join(repo, "agenthaul.config.mjs");
+    const depPath = join(repo, "dep.mjs");
+
+    const digest = computeConfigDigest(repo, configPath);
+    for (const opts of [undefined, { expectedHash: digest.hash }]) {
+      writeFileSync(depPath, 'export const secret = "staged-deferred-v1";\n');
+      const loaded = await loadConfig(undefined, repo, opts);
+      try {
+        // Mutate disk dependency after loadConfig returns; deferred callback must still load the
+        // exact hashed snapshot bytes and keep the checkout's staged snapshot alive.
+        writeFileSync(depPath, 'export const secret = "mutated-after-load";\n');
+        const out = await loaded.config.tools!.deferred!.run({}, makeCtx(repo));
+        expect(out).toEqual({ secret: "staged-deferred-v1" });
+      } finally {
+        releaseConfigSnapshot(loaded.config);
       }
     }
   });
