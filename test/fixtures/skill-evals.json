@@ -76,6 +76,15 @@
       "expectedGuidance": ["agenthaul_publish", "references/pr-comment.md", "updateComment"]
     },
     {
+      "id": "should-evidence-manifest-run",
+      "shouldTrigger": true,
+      "category": "evidence",
+      "prompt": "Run our configured agenthaul evidence captures on the base and head refs, write the structured evidence manifest JSON, and upsert the comparison report on PR #123.",
+      "rationale": "Matches running configured paired base/head evidence captures, writing the manifest JSON, and upserting the PR report.",
+      "expectedSections": ["Evidence", "Custom Tools & MCP"],
+      "expectedGuidance": ["agenthaul evidence", "agenthaul_evidence", "--manifest-out", "evidence.captures"]
+    },
+    {
       "id": "should-reap-stale-vms",
       "shouldTrigger": true,
       "category": "cleanup-usage",
