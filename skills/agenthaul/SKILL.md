@@ -1,28 +1,28 @@
 ---
 name: agenthaul
-description: Use agenthaul via MCP or the CLI to run remote checks, commands, cloud Android phones, iOS simulators, and artifact uploads.
+description: Use agenthaul via MCP or the CLI to offload heavy remote checks, builds, and commands, run cloud Android phones (Maestro) and iOS simulators, and publish screenshots or artifacts to pull requests.
 ---
 
 # agenthaul
 
 Agenthaul exposes composable CLI commands and MCP tools backed by `agenthaul.config.*` (in the checkout root, `.agenthaul/`, or `tools/agenthaul/`). Global MCP mode requires a user trust grant (`agenthaul mcp trust`); never grant trust automatically. When connected via MCP, use the MCP tools rather than shelling out to the CLI.
 
-## Primitives
-
-### Setup (`init`)
+## Setup (`init`)
 - `agenthaul init --non-interactive --provider <instabox|freestyle|github-actions|codespaces|modal|ssh|codemagic> [--host <user@host>] [--preset <checks|t3os|phone|ios|gpu>] [--mode keep|extend|overwrite] [--no-run] [--json]` (`--provider ssh` requires `--host <user@host>` or `AGENTHAUL_INIT_SSH_HOST`)
 - Pass provider keys only via environment variables or `.env.local` (never on CLI argv; never echo values). Use `--write-env` to save them to `.env.local` (`0600`) with `.gitignore` protection.
 
-### Remote execution (`check`, `run`, `env`, `cache`)
+## Checks
 - `agenthaul check [--json] [step...]` / `agenthaul_check`: runs named steps, or `check.defaultSteps` when set (otherwise all configured steps). Human output is default; `--json` and `agenthaul_check` return structured `{ ok, logsDir, steps }` with per-step status, duration (`ms`), `log` path, and failing `tail`. Parallel runs queue cleanly on shared machines.
-- `agenthaul run [--artifact <glob>]... [--out <dir>] -- <command>` / `agenthaul_run`: uploads the tree, runs any command remotely, and copies matching artifacts back.
+- `agenthaul run -- <command>` (with optional `[--artifact <glob>]... [--out <dir>]`) / `agenthaul_run`: uploads the tree, runs any command remotely, and copies matching artifacts back.
 - Shared `env` (static map or `(ctx) => map`) and `forwardEnv` on `agenthaul.config.*` (plus per-job `check`/`run` `env` & `forwardEnv`) inject configuration and secrets for any cache or tool (Nx, sccache, Bazel, custom).
+
+## Remote Cache
 - Turborepo convenience: configuring `cache` injects `TURBO_API`/`TURBO_TEAM`/`TURBO_TOKEN` into `check` and `run` (skipping cleanly when the token is unset). Inspect or provision with `agenthaul cache status [--probe] [--json]` (`agenthaul_cache_status`), `agenthaul cache deploy`, or `agenthaul cache init`.
 
-### Persistent workspaces
+## Persistent workspaces
 - `agenthaul workspace <status|up|suspend|watch>` / `agenthaul_workspace`: `status` inspects without waking; `up` resumes; `suspend` checks agenthaul's queue and any configured `idleCheck` — wait for delegated and background work to finish first and leave the workspace running when another session may need it; `watch` requires an `idleCheck` that covers all work and suspends after sustained idle.
 
-### Android phone
+## Android phone
 - Lifecycle: `phone up [--snapshot <name[@ver]>] [--no-prepare] [--arg k=v]` / `agenthaul_phone_session({ action: "up"|"list"|"down" })`, `phone down <id>`, `phone image [--full]`, `phone pool list|clear`, `phone snapshot create|list|restore|delete` (`agenthaul_phone_snapshot`). Always destroy sessions when done.
 - Device actions (CLI or batched via `agenthaul_phone_act` / `phone.act(steps)`):
   - `phone install <id> <file.apk>` (`install` step): upload and install a local APK (CLI accepts any local path; MCP `agenthaul_phone_act` restricts paths to allowed files inside the workspace).
@@ -32,17 +32,7 @@ Agenthaul exposes composable CLI commands and MCP tools backed by `agenthaul.con
   - `phone logcat <id> [--filter <spec>] [--fail-on <text>]...`: read/check Android logs (`--filter ""` for all logs, or `phone.logcatFilter`; defaults to `ReactNativeJS:V`).
   - Stack conveniences: `phone expo-go <id>` (install matching Expo Go; requires a configured `phone.expoGo.sdk`, otherwise no-op), `phone maestro <id> [flow|dir] [out]` (`agenthaul_phone_maestro`), `phone verify` (`agenthaul_phone_verify`, single-call boot/reuse -> prepare -> act/Maestro -> logcat -> publish -> cleanup), `phone shard` (`agenthaul_phone_shard`, parallel sharding across phones).
 
-### iOS Simulator
-- `agenthaul ios run [--device <name>] [--url <url>] [--command <cmd>] [--flow <path>] [--out <dir>]` / `agenthaul_ios_run`: boots a simulator on a CI runner, installs configured `.app` (`buildCommand`/`appPath`/`appUrl`) or `expoGo`, optionally opens a URL, runs an arbitrary simulator command (`AGENTHAUL_IOS_UDID` set) and/or Maestro flows, and downloads artifacts.
-- `agenthaul ios check [step...]`, `agenthaul ios exec [--artifact <glob>]... -- <command>`, `agenthaul ios init` (starter CI workflows).
-
-### Publishing, maintenance & MCP
-- `agenthaul publish [--sink <name>] [--pr <n>] [--title <text>] [--prefix <path>] [--upload-only] [--markdown-file <path>] [file[::caption]...]` / `agenthaul_publish`: upload files to a sink, post/update (`updateComment: true`) custom Markdown, or generate a table.
-- `agenthaul probe <check|run|phone> [--require <cap>]` (`agenthaul_probe`), `agenthaul reap [--list|--all] [--json]` (`agenthaul_reap`), `agenthaul usage [--month YYYY-MM] [--json]` (`agenthaul_usage`), `agenthaul tool <name> [--json '{}']`, `agenthaul mcp init`.
-- Long-running MCP tools (`agenthaul_check`, `agenthaul_run`, `agenthaul_phone_verify`, `agenthaul_phone_session`, `agenthaul_phone_snapshot`, `agenthaul_phone_maestro`, `agenthaul_phone_shard`, `agenthaul_ios_run`, `agenthaul_workspace`; not `agenthaul_phone_act`) accept `async: true` and auto-detach after `waitSeconds` (max `120`), returning a `jobId` for `agenthaul_job({ action: "wait"|"cancel"|"list", id })`.
-
-## Worked examples
-
+### Worked examples
 Native APK verification from primitives:
 ```sh
 set -e
@@ -60,6 +50,19 @@ agenthaul phone verify .maestro/smoke.yaml --fail-on "Font loading failed" --out
 ```
 Optional flags: `--keep-on-failure` (leave VM up to inspect), `--reuse-phone` / `--phone <id>` (opt-in pooled reuse with state reset; disposable VMs are default).
 
-Custom PR report (layout example in [references/pr-comment.md](references/pr-comment.md) / MCP resource `agenthaul://skill/references/pr-comment.md`):
-1. Ensure a shareable sink is configured (or pass `--sink <name>`; without a configured sink, `localSink` writes local filesystem paths that PR readers cannot open), then upload selected files without posting (`agenthaul publish a.png b.png`, or add `--pr 123 --upload-only` for PR-scoped sinks such as `githubPrArtifactSink`).
-2. Verify the returned entries are shareable URLs, then compose Markdown with those URLs and post once (`agenthaul publish --pr 123 --markdown-file report.md`, or `agenthaul_publish({ pr: 123, markdown })`).
+## iOS Simulator
+- `agenthaul ios run [--device <name>] [--url <url>] [--command <cmd>] [--flow <path>] [--out <dir>]` / `agenthaul_ios_run`: boots a simulator on a CI runner, installs configured `.app` (`buildCommand`/`appPath`/`appUrl`) or `expoGo`, optionally opens a URL, runs an arbitrary simulator command (`AGENTHAUL_IOS_UDID` set) and/or Maestro flows, and downloads artifacts.
+- `agenthaul ios check [step...]`, `agenthaul ios exec [--artifact <glob>]... -- <command>`, `agenthaul ios init` (starter CI workflows).
+
+## Publishing
+- `agenthaul publish [--sink <name>] [--pr <n>] [--title <text>] [--prefix <path>] [--upload-only] [--markdown-file <path>] [file[::caption]...]` / `agenthaul_publish`: upload files to a sink, post/update (`updateComment: true`) custom Markdown, or generate a table.
+- Custom PR report (layout example in [references/pr-comment.md](references/pr-comment.md) / MCP resource `agenthaul://skill/references/pr-comment.md`):
+  1. Ensure a shareable sink is configured (or pass `--sink <name>`; without a configured sink, `localSink` writes local filesystem paths that PR readers cannot open), then upload selected files without posting (`agenthaul publish a.png b.png`, or add `--pr 123 --upload-only` for PR-scoped sinks such as `githubPrArtifactSink`).
+  2. Verify the returned entries are shareable URLs, then compose Markdown with those URLs and post once (`agenthaul publish --pr 123 --markdown-file report.md`, or `agenthaul_publish({ pr: 123, markdown })`).
+
+## Cleanup & Usage
+- `agenthaul probe <check|run|phone> [--require <cap>]` (`agenthaul_probe`), `agenthaul reap [--list|--all] [--json]` (`agenthaul_reap`), `agenthaul usage [--month YYYY-MM] [--json]` (`agenthaul_usage`).
+
+## Custom Tools & MCP
+- `agenthaul tool <name> [--json '{}']`, `agenthaul mcp init`.
+- Long-running MCP tools (`agenthaul_check`, `agenthaul_run`, `agenthaul_phone_verify`, `agenthaul_phone_session`, `agenthaul_phone_snapshot`, `agenthaul_phone_maestro`, `agenthaul_phone_shard`, `agenthaul_ios_run`, `agenthaul_workspace`; not `agenthaul_phone_act`) accept `async: true` and auto-detach after `waitSeconds` (max `120`), returning a `jobId` for `agenthaul_job({ action: "wait"|"cancel"|"list", id })`.
