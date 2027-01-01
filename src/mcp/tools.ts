@@ -50,7 +50,8 @@ export type RegisterTool = <T>(
   schema: z.ZodType<T>,
   handler: (args: T, callCtx: ToolCallContext) => Promise<McpToolResult>,
   supportsAsync?: boolean,
-  ui?: boolean,
+  ui?: boolean | "passthrough",
+  preload?: () => Promise<unknown>,
 ) => void;
 
 export const MAX_JOB_WAIT_SECONDS = 120;

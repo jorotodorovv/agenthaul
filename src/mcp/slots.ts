@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { type Database } from "../core/database.js";
+import { isProcessAlive } from "../core/proc.js";
 import { openLedger } from "../core/usage.js";
 import { trustedConfig } from "./workspace.js";
 
@@ -10,13 +11,7 @@ interface Slot {
 }
 
 export function alive(pid: number) {
-  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return (e as NodeJS.ErrnoException).code === "EPERM";
-  }
+  return isProcessAlive(pid);
 }
 
 export function startPool(db: Database, scope: string) {

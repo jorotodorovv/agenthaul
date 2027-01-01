@@ -1,4 +1,4 @@
-import { z } from "zod";
+import type { z } from "zod";
 
 /** Parse a JSON string and validate it against a Zod schema. */
 export function parseJson<T>(raw: string, schema: z.ZodType<T>, label = "JSON"): T {
@@ -6,7 +6,7 @@ export function parseJson<T>(raw: string, schema: z.ZodType<T>, label = "JSON"):
   try {
     data = JSON.parse(raw);
   } catch (error) {
-    throw new Error(`Invalid ${label}: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+    throw new Error(`Invalid ${label}: ${errorMessage(error)}`, { cause: error });
   }
   const result = schema.safeParse(data);
   if (!result.success) {
