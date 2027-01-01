@@ -25,7 +25,7 @@ export interface WorkspaceConfig {
   timeoutMinutes?: number;
 }
 
-export const workspaceActions = ["status", "up", "suspend", "watch"] as const;
+const workspaceActions = ["status", "up", "suspend", "watch"] as const;
 type Action = (typeof workspaceActions)[number];
 
 export interface WorkspaceOptions {

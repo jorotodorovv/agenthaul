@@ -1,16 +1,27 @@
 import { observer } from "../core/telemetry.js";
-import { randomUUID } from "node:crypto";
-import { raceAbort, sleepAbortable, throwIfAborted } from "./abort.js";
-import type { Provider } from "./provider.js";
+import { createHash, randomUUID } from "node:crypto";
+import { raceAbort, sleepAbortable, throwIfAborted, trackDisposal } from "./abort.js";
+import { isNotFound, ProviderError, type Provider } from "./provider.js";
+import { errorMessage } from "./json.js";
 import { exportsFor, quote } from "./shell.js";
 import { log } from "./log.js";
 import { cleanupScript, killScript, LineSplitter, parsePoll, pollScript, startScript, type JobLeaseFence } from "./jobs.js";
 import {
   consumeActiveSession,
+  markActiveSessionNeedsReap,
   recordUsageSession,
   registerActiveSession,
+  reserveUsage,
+  type UsageReservation,
   type UsageSessionMode,
 } from "./usage.js";
+import { acquireWithFallback, type FallbackAcquireOptions, type MachineSpecInput } from "./routing.js";
+
+/** Default hard lifetime applied to ephemeral machines when no explicit `lifetimeMinutes` is given. */
+export const DEFAULT_EPHEMERAL_LIFETIME_MINUTES = 60;
+
+/** Default hard lifetime applied to ephemeral probe machines when no explicit `lifetimeMinutes` is given. */
+export const DEFAULT_PROBE_LIFETIME_MINUTES = 15;
 
 /** Where a job's machine comes from. */
 export type MachineSpec = EphemeralSpec | PersistentSpec;
@@ -36,6 +47,11 @@ export interface PersistentSpec {
   };
   /** Queue parallel runs so only one uses the machine at a time. Default true. */
   queue?: boolean;
+  /**
+   * Maximum FIFO queue depth (active holder + waiting tickets) tolerated before spilling over
+   * to the next fallback spec. Only applies when fallback specs are configured.
+   */
+  maxQueueDepth?: number;
 }
 
 export const isPersistent = (spec: MachineSpec): spec is PersistentSpec => "persistent" in spec;
@@ -84,6 +100,7 @@ const prefix = (options: ShOptions) =>
 
 /** Optional session metadata passed to `Machine` for local usage ledger tracking. */
 export interface MachineSessionOptions {
+  reservation?: UsageReservation;
   sessionId?: string;
   purpose?: string;
   mode?: UsageSessionMode;
@@ -92,6 +109,10 @@ export interface MachineSessionOptions {
   attached?: boolean;
   /** True when `acquire()` woke this persistent machine from a paused/stopped state. */
   woke?: boolean;
+  /** The resolved `MachineSpec` that produced this machine, when created via `acquire()`. */
+  spec?: MachineSpec;
+  /** Defer publishing `observer.machine(...)` until the caller commits to this candidate. */
+  deferObserve?: boolean;
   /** Optional usage ledger file override. */
   ledgerPath?: string;
   /** Optional clock for deterministic tests. */
@@ -99,10 +120,16 @@ export interface MachineSessionOptions {
 }
 
 export interface AcquireOptions {
+  /** Expected runtime for admission. Defaults to the ephemeral lifetime or one persistent minute. */
+  estimatedMinutes?: number;
+  /** Defer publishing `observer.machine(...)` until the caller commits to this candidate. */
+  deferObserve?: boolean;
   /** Optional usage ledger file override. */
   ledgerPath?: string;
   /** Optional clock for deterministic tests. */
   now?: () => Date;
+  /** Optional abort signal; aborting during create triggers orphan reconciliation and late disposal. */
+  signal?: AbortSignal;
 }
 
 export interface AttachOptions extends AcquireOptions {
@@ -114,6 +141,7 @@ export interface AttachOptions extends AcquireOptions {
 export class Machine {
   #home: string | undefined;
   readonly #sessionId: string;
+  readonly #reservation: UsageReservation | undefined;
   readonly #purpose: string;
   readonly #mode: UsageSessionMode;
   readonly #startedAt: Date;
@@ -121,6 +149,8 @@ export class Machine {
   readonly #ledgerPath: string | undefined;
   readonly #now: () => Date;
   readonly woke: boolean;
+  /** The resolved `MachineSpec` that produced this machine, when created via `acquire()`. */
+  readonly spec: MachineSpec | undefined;
   #ended = false;
 
   constructor(
@@ -130,8 +160,9 @@ export class Machine {
     readonly owned: boolean,
     session: MachineSessionOptions = {},
   ) {
-    observer.getStore()?.machine(provider.name, id, owned);
+    if (!session.deferObserve) observer.getStore()?.machine(provider.name, id, owned);
     this.#now = session.now ?? (() => new Date());
+    this.#reservation = session.reservation;
     this.#sessionId = session.sessionId ?? randomUUID();
     this.#purpose = session.purpose ?? "session";
     this.#mode = session.mode ?? (owned ? "ephemeral" : "persistent");
@@ -139,6 +170,7 @@ export class Machine {
     this.#attached = session.attached === true;
     this.#ledgerPath = session.ledgerPath;
     this.woke = session.woke === true;
+    this.spec = session.spec;
   }
 
   /** Timestamp when this machine acquisition started. */
@@ -347,7 +379,7 @@ export class Machine {
       startedAt: this.#startedAt,
       endedAt: this.#now(),
       ...(this.#ledgerPath !== undefined ? { ledgerPath: this.#ledgerPath } : {}),
-    });
+    }, this.#reservation);
   }
 
   /** Delete the machine (a static SSH host is released instead). */
@@ -355,7 +387,7 @@ export class Machine {
     await this.provider.destroy(this.id);
     if (this.#ended) return;
     this.#ended = true;
-    const marker = consumeActiveSession(this.provider.name, this.id, this.#ledgerPath);
+    const marker = this.#attached ? consumeActiveSession(this.provider.name, this.id, this.#ledgerPath) : undefined;
     const sessionId = this.#attached && marker ? marker.sessionId : this.#sessionId;
     const startedAt = this.#attached && marker ? marker.startedAt : this.#startedAt;
     const purpose = this.#attached && marker ? marker.purpose : this.#purpose;
@@ -370,7 +402,7 @@ export class Machine {
       startedAt,
       endedAt: this.#now(),
       ...(this.#ledgerPath !== undefined ? { ledgerPath: this.#ledgerPath } : {}),
-    });
+    }, this.#reservation);
   }
 }
 
@@ -378,6 +410,70 @@ export const AGENTHAUL_LABEL = "agenthaul";
 export const CREATED_AT_LABEL = "agenthaul_created_at";
 export const EXPIRES_AT_LABEL = "agenthaul_expires_at";
 export const LIFETIME_MINUTES_LABEL = "agenthaul_lifetime_minutes";
+export const CREATE_ID_LABEL = "agenthaul_create_id";
+export const CREATE_SUFFIX_LABEL = "agenthaul_create_suffix";
+
+/** Derive a deterministic 8-hex-char suffix from a create ID (used for short display names like Codespaces). */
+export function createIdSuffix(createId: string): string {
+  return createHash("sha256").update(createId).digest("hex").slice(0, 8);
+}
+
+/** Whether a machine's labels match the given create ID (exact `agenthaul_create_id` or Codespaces suffix). */
+export function matchesCreateId(labels: Record<string, string>, createId: string): boolean {
+  if (!createId) return false;
+  const fullId = labels[CREATE_ID_LABEL];
+  if (fullId !== undefined) return fullId === createId;
+  const suffix = labels[CREATE_SUFFIX_LABEL];
+  return suffix !== undefined && suffix.toLowerCase() === createIdSuffix(createId);
+}
+
+function isAmbiguousCreateError(error: unknown): boolean {
+  return !(error instanceof ProviderError) || error.code === "timeout" || error.code === "unavailable" || error.code === "provider";
+}
+
+/**
+ * Reconcile orphaned machines left behind by an ambiguous or aborted `provider.create()` call.
+ * Lists machines matching `createId` and destroys each one; non-`not_found` destroy failures are
+ * marked `needsReap: true` in the local ledger and logged loudly. Never throws.
+ */
+export async function reconcileOrphanCreate(
+  provider: Provider,
+  createId: string,
+  options?: { ledgerPath?: string },
+): Promise<string[]> {
+  if (!createId || !provider.list) return [];
+  let listed;
+  try {
+    listed = await provider.list();
+  } catch (error) {
+    log(
+      `WARNING: failed to list ${provider.name} machines while reconciling partial create ${createId}: ${errorMessage(error)}. ` +
+        `Run \`agenthaul reap\` to clean up any orphaned machine.`,
+    );
+    return [];
+  }
+  const matches = listed.filter((m) => matchesCreateId(m.labels, createId));
+  const reconciled: string[] = [];
+  for (const m of matches) {
+    log(`Reconciling orphaned ${provider.name} machine ${m.id} from failed create ${createId}...`);
+    try {
+      await provider.destroy(m.id);
+      reconciled.push(m.id);
+    } catch (err) {
+      if (isNotFound(err)) {
+        reconciled.push(m.id);
+        continue;
+      }
+      const message = errorMessage(err);
+      markActiveSessionNeedsReap(provider.name, m.id, message, options?.ledgerPath);
+      log(
+        `WARNING: failed to destroy orphaned ${provider.name} machine ${m.id} from failed create ${createId}: ${message}. ` +
+          `Marked for reaping — run \`agenthaul reap\` to clean it up.`,
+      );
+    }
+  }
+  return reconciled;
+}
 
 /** Build consistent labels for an ephemeral machine (keys and values stay within 63 chars). */
 export function ephemeralLabels(
@@ -397,58 +493,155 @@ export function ephemeralLabels(
   return labels;
 }
 
-/** Get the machine a spec describes: boot a fresh one, or wake and attach to the persistent one. */
-export async function acquire(spec: MachineSpec, purpose: string, options: AcquireOptions = {}): Promise<Machine> {
+export type DestroyEphemeralResult = { ok: true } | { ok: false; error: unknown };
+
+/**
+ * Destroy an ephemeral machine cleanly. Treats `not_found` as success; on any other failure,
+ * marks the active session `needsReap: true` in the local ledger and logs a loud WARNING to stderr.
+ */
+export async function destroyEphemeral(
+  machine: Machine,
+  context?: string,
+  ledgerPath?: string,
+): Promise<DestroyEphemeralResult> {
+  try {
+    await machine.destroy();
+    return { ok: true };
+  } catch (error) {
+    if (isNotFound(error)) return { ok: true };
+    const message = errorMessage(error);
+    markActiveSessionNeedsReap(machine.provider.name, machine.id, message, ledgerPath);
+    const scope = context ? ` (${context})` : "";
+    log(
+      `WARNING: failed to destroy ephemeral ${machine.provider.name} machine ${machine.id}${scope}: ${message}. ` +
+        `Marked for reaping — run \`agenthaul reap\` to clean it up.`,
+    );
+    return { ok: false, error };
+  }
+}
+
+async function acquireSingle(spec: MachineSpec, purpose: string, options: AcquireOptions = {}): Promise<Machine> {
   const { provider } = spec;
   observer.getStore()?.admit(provider.name);
-  const now = options.now ?? (() => new Date());
-  const startedAt = now();
-  const sessionId = randomUUID();
+  throwIfAborted(options.signal);
+  const lifetimeMinutes = !isPersistent(spec) && spec.lifetimeMinutes !== undefined &&
+    Number.isFinite(spec.lifetimeMinutes) && spec.lifetimeMinutes > 0
+    ? spec.lifetimeMinutes : DEFAULT_EPHEMERAL_LIFETIME_MINUTES;
+  const estimatedMinutes = isPersistent(spec)
+    ? options.estimatedMinutes ?? 1
+    : Math.min(options.estimatedMinutes ?? lifetimeMinutes, lifetimeMinutes);
+  const reservation = reserveUsage({
+    provider: provider.name, purpose, estimatedMinutes,
+    ...(options.ledgerPath !== undefined ? { ledgerPath: options.ledgerPath } : {}),
+  });
+  try {
+    return await acquireReserved(spec, purpose, options, reservation, { lifetimeMinutes, estimatedMinutes });
+  } catch (error) {
+    reservation.release();
+    throw error;
+  }
+}
 
+async function acquireReserved(
+  spec: MachineSpec,
+  purpose: string,
+  options: AcquireOptions,
+  reservation: UsageReservation,
+  { lifetimeMinutes, estimatedMinutes }: { lifetimeMinutes: number; estimatedMinutes: number },
+): Promise<Machine> {
+  const { provider } = spec;
+  const startedAt = options.now?.() ?? new Date();
+  const { sessionId, ledgerPath } = reservation;
   if (!isPersistent(spec)) {
-    const labels = ephemeralLabels(
-      purpose,
-      {
-        ...(spec.lifetimeMinutes !== undefined ? { lifetimeMinutes: spec.lifetimeMinutes } : {}),
-        ...(spec.labels !== undefined ? { labels: spec.labels } : {}),
-      },
-      startedAt,
-    );
-    const id = await provider.create({
+    const createId = sessionId;
+    const labels: Record<string, string> = {
+      ...ephemeralLabels(
+        purpose,
+        {
+          lifetimeMinutes,
+          ...(spec.labels !== undefined ? { labels: spec.labels } : {}),
+        },
+        startedAt,
+      ),
+      [CREATE_ID_LABEL]: createId,
+    };
+    const reconcileOpts = { ledgerPath };
+    const createPromise = provider.create({
       ...(spec.from !== undefined ? { from: spec.from } : {}),
-      ...(spec.lifetimeMinutes !== undefined ? { lifetimeMinutes: spec.lifetimeMinutes } : {}),
+      lifetimeMinutes,
       labels,
+      idempotencyKey: createId,
     });
-    registerActiveSession({
-      sessionId,
-      provider: provider.name,
-      machineId: id,
-      purpose,
-      mode: "ephemeral",
-      startedAt: startedAt.toISOString(),
-      ...(spec.lifetimeMinutes !== undefined ? { lifetimeMinutes: spec.lifetimeMinutes } : {}),
-      ...(labels[EXPIRES_AT_LABEL] ? { expiresAt: labels[EXPIRES_AT_LABEL] } : {}),
-      ...(options.ledgerPath !== undefined ? { ledgerPath: options.ledgerPath } : {}),
-    });
+    let id: string;
+    try {
+      id = await raceAbort(createPromise, options.signal);
+    } catch (error) {
+      // Reconciliation can itself wait on provider I/O.
+      reservation.release();
+      if (options.signal?.aborted) {
+        await reconcileOrphanCreate(provider, createId, reconcileOpts);
+        const lateCleanup = createPromise.then(
+          async (lateId) => {
+            try {
+              await provider.destroy(lateId);
+            } catch (destroyError) {
+              if (isNotFound(destroyError)) return;
+              const msg = errorMessage(destroyError);
+              markActiveSessionNeedsReap(provider.name, lateId, msg, ledgerPath);
+              log(
+                `WARNING: failed to destroy late-created ${provider.name} machine ${lateId} after aborted create ${createId}: ${msg}. ` +
+                  `Marked for reaping — run \`agenthaul reap\` to clean it up.`,
+              );
+            }
+          },
+          async () => {
+            await reconcileOrphanCreate(provider, createId, reconcileOpts);
+          },
+        );
+        trackDisposal(lateCleanup);
+      } else if (isAmbiguousCreateError(error)) {
+        await reconcileOrphanCreate(provider, createId, reconcileOpts);
+      }
+      throw error;
+    }
+    try {
+      registerActiveSession({
+        sessionId, provider: provider.name, machineId: id, purpose, mode: "ephemeral",
+        startedAt: startedAt.toISOString(), lifetimeMinutes, estimatedMinutes, ledgerPath,
+        ...(labels[EXPIRES_AT_LABEL] ? { expiresAt: labels[EXPIRES_AT_LABEL] } : {}),
+      }, reservation);
+    } catch (error) {
+      await provider.destroy(id).catch(cleanup => {
+        markActiveSessionNeedsReap(provider.name, id, errorMessage(cleanup), ledgerPath);
+        log(`WARNING: failed to destroy ${provider.name} machine ${id} after registration failed.`);
+      });
+      throw error;
+    }
     return new Machine(provider, id, true, {
       sessionId,
       purpose,
       mode: "ephemeral",
       startedAt,
-      ...(options.ledgerPath !== undefined ? { ledgerPath: options.ledgerPath } : {}),
+      spec,
+      ledgerPath,
+      reservation,
+      ...(options.deferObserve !== undefined ? { deferObserve: options.deferObserve } : {}),
       ...(options.now !== undefined ? { now: options.now } : {}),
     });
   }
   const { id, name } = spec.persistent;
   if (!id && !name) throw new Error(`The persistent machine for ${purpose} needs an id or a name.`);
-  const info = await provider.lookup({
-    ...(id !== undefined ? { id } : {}),
-    ...(name !== undefined ? { name } : {}),
-  });
+  const info = await raceAbort(
+    provider.lookup({
+      ...(id !== undefined ? { id } : {}),
+      ...(name !== undefined ? { name } : {}),
+    }),
+    options.signal,
+  );
   const woke = info.state !== "running";
   if (woke) {
     log(`Waking ${provider.name} machine ${name ?? info.id}...`);
-    await provider.wake(info.id);
+    await raceAbort(provider.wake(info.id), options.signal);
   }
   return new Machine(provider, info.id, false, {
     sessionId,
@@ -456,9 +649,25 @@ export async function acquire(spec: MachineSpec, purpose: string, options: Acqui
     mode: "persistent",
     startedAt,
     woke,
-    ...(options.ledgerPath !== undefined ? { ledgerPath: options.ledgerPath } : {}),
+    spec,
+    ledgerPath,
+    reservation,
+    ...(options.deferObserve !== undefined ? { deferObserve: options.deferObserve } : {}),
     ...(options.now !== undefined ? { now: options.now } : {}),
   });
+}
+
+/**
+ * Get the machine a spec (or ordered fallback list) describes: boot a fresh one, or wake and
+ * attach to the persistent one. When given multiple specs, automatically falls back on
+ * `quota`/`unavailable` errors or when a persistent spec's queue depth exceeds `maxQueueDepth`.
+ */
+export async function acquire(
+  spec: MachineSpecInput,
+  purpose: string,
+  options: FallbackAcquireOptions = {},
+): Promise<Machine> {
+  return acquireWithFallback(spec, purpose, acquireSingle, options);
 }
 
 /** Attach to a machine by id (e.g. a phone booted by an earlier `phone up`). */

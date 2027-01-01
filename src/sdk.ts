@@ -32,8 +32,9 @@ export type Provider = ReturnType<typeof instabox | typeof freestyle | typeof mo
 export type Runner = ReturnType<typeof codemagic | typeof githubActions>;
 export type Sink = ReturnType<typeof githubBranchSink | typeof githubPrArtifactSink | typeof localSink | typeof s3Sink>;
 type Machine = (Omit<EphemeralSpec, "provider"> | Omit<PersistentSpec, "provider">) & { provider: Provider };
-export type CheckConfig = Omit<Runtime.CheckConfig, "machine"> & { machine: Machine };
-export type RunConfig = Omit<Runtime.RunConfig, "machine"> & { machine: Machine };
+type MachineInput = Machine | readonly Machine[];
+export type CheckConfig = Omit<Runtime.CheckConfig, "machine"> & { machine: MachineInput };
+export type RunConfig = Omit<Runtime.RunConfig, "machine"> & { machine: MachineInput };
 export type PhoneConfig = Omit<Runtime.PhoneConfig, "machine"> & { machine: Machine };
 export type IosConfig = Omit<Runtime.IosConfig, "runner" | "runners"> & { runner?: Runner; runners?: Record<string, Runner> };
 
@@ -61,7 +62,7 @@ export function defineTool(tool: CustomToolConfig): CustomToolConfig {
   return tool;
 }
 
-export interface AgenthaulConfig extends Pick<Runtime.AgenthaulConfig, "sync" | "usage" | "cache" | "evidence"> {
+export interface AgenthaulConfig extends Pick<Runtime.AgenthaulConfig, "sync" | "usage" | "cache" | "publish" | "evidence"> {
   workspace?: Omit<NonNullable<Runtime.AgenthaulConfig["workspace"]>, "machine"> & {
     machine: Omit<PersistentSpec, "provider"> & { provider: Provider };
   };

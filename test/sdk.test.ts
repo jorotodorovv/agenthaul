@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { z } from "zod";
 import { makeCtx, runCustomTool, validateConfig } from "../src/config.js";
+import { normalizeMachineSpecs } from "../src/core/routing.js";
 import { resolveSdk } from "../src/resolve-sdk.js";
 import * as sdk from "../src/sdk.js";
 import { listTools } from "./helpers.js";
@@ -18,6 +19,10 @@ test("SDK configs resolve built-ins and preserve callbacks and tool schemas", as
       artifacts: sdk.githubPrArtifactSink({ name: "Visual Evidence" }),
       files: sdk.localSink({ dir: "output" }),
     },
+    publish: {
+      allowOutsidePaths: ["../shared"],
+      secretScan: { gitleaks: "never" },
+    },
     tools: {
       echo: sdk.defineTool({
         description: "Echo a project value",
@@ -28,8 +33,8 @@ test("SDK configs resolve built-ins and preserve callbacks and tool schemas", as
   });
   const config = validateConfig(await resolveSdk(definition));
   expect(config.workspace?.machine.provider.suspend).toBeFunction();
-  expect(config.check?.machine.provider.name).toBe("instabox");
-  expect(config.run?.machine.provider.name).toBe("ssh");
+  expect(normalizeMachineSpecs(config.check!.machine)[0]!.provider.name).toBe("instabox");
+  expect(normalizeMachineSpecs(config.run!.machine)[0]!.provider.name).toBe("ssh");
   expect(config.phone?.machine.provider.name).toBe("freestyle");
   const ctx = makeCtx("/repo");
   expect(config.phone?.expoGo?.sdk(ctx)).toBe(ctx.root);
@@ -37,6 +42,7 @@ test("SDK configs resolve built-ins and preserve callbacks and tool schemas", as
   expect(config.sinks?.default?.put).toBeFunction();
   expect(config.sinks?.artifacts?.name).toBe("github-pr-artifact");
   expect(config.sinks?.artifacts?.publishPr).toBeFunction();
+  expect(config.publish).toEqual({ allowOutsidePaths: ["../shared"], secretScan: { gitleaks: "never" } });
   const tool = config.tools!.echo!;
   expect(await runCustomTool(tool, { message: "hi" }, ctx)).toEqual(["HI", "/repo", "function"]);
   await expect(runCustomTool(tool, {}, ctx)).rejects.toThrow("message");

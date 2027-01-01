@@ -6,7 +6,17 @@ import { z } from "zod";
 import { getProviderCapabilities } from "../capabilities.js";
 import { errorMessage } from "../core/json.js";
 import { log, sleep } from "../core/log.js";
-import { ProviderError, type ExecResult, type ImageStore, type ListedMachine, type MachineInfo, type MachineState, type Provider } from "../core/provider.js";
+import { CREATE_ID_LABEL, DEFAULT_EPHEMERAL_LIFETIME_MINUTES } from "../core/machine.js";
+import {
+  ProviderError,
+  recordCredentialPresence,
+  type ExecResult,
+  type ImageStore,
+  type ListedMachine,
+  type MachineInfo,
+  type MachineState,
+  type Provider,
+} from "../core/provider.js";
 import { bash, quote } from "../core/shell.js";
 
 export interface FreestyleOptions {
@@ -176,6 +186,32 @@ export function freestyle(options: FreestyleOptions = {}): Provider & { images: 
   };
   const vm = (id: string) => sdk().vms.ref(id);
 
+  async function list(): Promise<ListedMachine[]> {
+    const all: ListedMachine[] = [];
+    const limit = 100;
+    for (let offset = 0; ; ) {
+      const page = await run("VM list", () => sdk().vms.list({ limit, offset }));
+      for (const item of page.vms) {
+        const createdMs = item.createdAt ? Date.parse(item.createdAt) : Number.NaN;
+        const expiresAt =
+          item.ttlSeconds && item.ttlSeconds > 0 && Number.isFinite(createdMs)
+            ? new Date(createdMs + item.ttlSeconds * 1000).toISOString()
+            : undefined;
+        all.push({
+          id: item.id,
+          ...(item.slug ? { name: item.slug } : {}),
+          state: stateOf(item.state),
+          labels: item.metadata ?? {},
+          ...(item.createdAt ? { createdAt: item.createdAt } : {}),
+          ...(expiresAt ? { expiresAt } : {}),
+        });
+      }
+      offset += page.vms.length;
+      if (page.vms.length < limit || (page.totalCount !== undefined && offset >= page.totalCount)) break;
+    }
+    return all;
+  }
+
   const images: ImageStore = {
     async get(name) {
       try {
@@ -263,19 +299,43 @@ export function freestyle(options: FreestyleOptions = {}): Provider & { images: 
     images,
 
     async create(input) {
-      const created = await run(
-        "VM create",
-        () =>
-          sdk().vms.create({
-            snapshotId: input.from ?? options.snapshot ?? null,
-            ttlSeconds: input.lifetimeMinutes ? Math.round(input.lifetimeMinutes * 60) : null,
-            idleTimeoutSeconds: options.idleTimeoutMinutes ? Math.round(options.idleTimeoutMinutes * 60) : -1,
-            metadata: Object.fromEntries(Object.entries(input.labels).map(([k, v]) => [k.slice(0, 63), v.slice(0, 63)])),
-            firewall: { rules: [{ action: "allow", source: {}, destination: { public: true } }] },
-          }),
-        "rate_limit",
-      );
-      return created.vmId;
+      const lifetimeMinutes =
+        input.lifetimeMinutes !== undefined && Number.isFinite(input.lifetimeMinutes) && input.lifetimeMinutes > 0
+          ? input.lifetimeMinutes
+          : DEFAULT_EPHEMERAL_LIFETIME_MINUTES;
+      const createId = (input.idempotencyKey ?? input.labels[CREATE_ID_LABEL])?.trim().slice(0, 63);
+      const metadata = Object.fromEntries(Object.entries(input.labels).map(([k, v]) => [k.slice(0, 63), v.slice(0, 63)]));
+      if (createId) metadata[CREATE_ID_LABEL] = createId;
+      try {
+        const created = await run(
+          "VM create",
+          () =>
+            sdk().vms.create({
+              snapshotId: input.from ?? options.snapshot ?? null,
+              ttlSeconds: Math.max(1, Math.round(lifetimeMinutes * 60)),
+              idleTimeoutSeconds: options.idleTimeoutMinutes ? Math.round(options.idleTimeoutMinutes * 60) : -1,
+              metadata,
+              firewall: { rules: [{ action: "allow", source: {}, destination: { public: true } }] },
+            }),
+          "rate_limit",
+        );
+        return created.vmId;
+      } catch (error) {
+        if (createId && error instanceof ProviderError && (error.code === "timeout" || error.code === "unavailable")) {
+          try {
+            const existing = (await list()).find((m) => m.labels[CREATE_ID_LABEL] === createId);
+            if (existing) {
+              log(`Adopted existing Freestyle VM ${existing.id} after ambiguous create failure (create_id=${createId}).`);
+              return existing.id;
+            }
+          } catch (listError) {
+            log(
+              `WARNING: Freestyle VM create failed (${errorMessage(error)}) and lookup for create_id=${createId} also failed: ${errorMessage(listError)}.`,
+            );
+          }
+        }
+        throw error;
+      }
     },
 
     async lookup({ id, name }): Promise<MachineInfo> {
@@ -324,31 +384,14 @@ export function freestyle(options: FreestyleOptions = {}): Provider & { images: 
       }
     },
 
-    async list(): Promise<ListedMachine[]> {
-      const all: ListedMachine[] = [];
-      const limit = 100;
-      for (let offset = 0; ; ) {
-        const page = await run("VM list", () => sdk().vms.list({ limit, offset }));
-        for (const item of page.vms) {
-          const createdMs = item.createdAt ? Date.parse(item.createdAt) : Number.NaN;
-          const expiresAt =
-            item.ttlSeconds && item.ttlSeconds > 0 && Number.isFinite(createdMs)
-              ? new Date(createdMs + item.ttlSeconds * 1000).toISOString()
-              : undefined;
-          all.push({
-            id: item.id,
-            ...(item.slug ? { name: item.slug } : {}),
-            state: stateOf(item.state),
-            labels: item.metadata ?? {},
-            ...(item.createdAt ? { createdAt: item.createdAt } : {}),
-            ...(expiresAt ? { expiresAt } : {}),
-          });
-        }
-        offset += page.vms.length;
-        if (page.vms.length < limit || (page.totalCount !== undefined && offset >= page.totalCount)) break;
-      }
-      return all;
-    },
+    list,
   };
-  return provider;
+  return recordCredentialPresence(
+    provider,
+    {
+      explicit: { FREESTYLE_API_KEY: Boolean(options.apiKey?.trim()) },
+      ...(options.client ? { customClient: true } : {}),
+    },
+    [options.apiKey],
+  );
 }

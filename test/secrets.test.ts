@@ -11,6 +11,8 @@ import { withTempBranch } from "../src/core/runner.js";
 import {
   SecretScanError,
   assertNoSecrets,
+  assertNoSecretsInFiles,
+  assertNoSecretsInText,
   formatSecretFindings,
   isSecretScanEnabled,
   resolveSecretScanOptions,
@@ -18,6 +20,7 @@ import {
   scanFiles,
   shannonEntropy,
 } from "../src/core/secrets.js";
+import { isExcludedSecretPath } from "../src/core/sync.js";
 import { uploadTree } from "../src/core/workspace.js";
 import { runCheck } from "../src/presets/check.js";
 import { runRemote } from "../src/presets/run.js";
@@ -650,7 +653,7 @@ describe("pre-upload secret scan integration: uploadTree, check, run, CLI, and w
   });
 
   test("CLI --skip-secret-scan escape hatch bypasses the scanner on check and run", async () => {
-    const parsed = parseArgs(["check", "--skip-secret-scan", "test"], ["skip-secret-scan"]);
+    const parsed = parseArgs(["check", "--skip-secret-scan", "test"]);
     expect(parsed.positional).toEqual(["check", "test"]);
     expect(parsed.flags.get("skip-secret-scan")).toEqual(["true"]);
 
@@ -774,5 +777,110 @@ export default {
     const allowedText = JSON.stringify(allowed);
     expect(allowedText).toContain("skipped-scan");
     expect(allowedText).not.toContain(TOKENS.anthropic);
+  });
+
+  test("isExcludedSecretPath matches secret filenames and slash patterns on relative and absolute paths", () => {
+    expect(isExcludedSecretPath(".env.local")).toBe(true);
+    expect(isExcludedSecretPath("/repo/.env.local")).toBe(true);
+    expect(isExcludedSecretPath("/repo/apps/web/.env")).toBe(true);
+    expect(isExcludedSecretPath("/repo/prod.env")).toBe(true);
+    expect(isExcludedSecretPath("/repo/.claude/settings.local.json")).toBe(true);
+    expect(isExcludedSecretPath(".claude/settings.local.json")).toBe(true);
+    expect(isExcludedSecretPath("/repo/not.claude/settings.local.json")).toBe(false);
+    expect(isExcludedSecretPath("/home/user/.ssh/id_ed25519")).toBe(true);
+    expect(isExcludedSecretPath("/home/user/.ssh/id_rsa")).toBe(true);
+    expect(isExcludedSecretPath("/repo/server.pem")).toBe(true);
+    expect(isExcludedSecretPath("/repo/.env.example")).toBe(false);
+    expect(isExcludedSecretPath("/repo/.env.sample")).toBe(false);
+    expect(isExcludedSecretPath("/repo/.env.local", [".env.local"])).toBe(false);
+    expect(isExcludedSecretPath("/repo/shots/home.png")).toBe(false);
+  });
+
+  test("assertNoSecretsInFiles scans absolute paths and symlinks, skips genuine binaries and >2 MiB files, and redacts values", () => {
+    const dir = tempDir("agenthaul-secret-files-");
+    const secretFile = join(dir, "notes.txt");
+    const linkText = join(dir, "link.txt");
+    const linkFakePng = join(dir, "fake.png");
+    const cleanFile = join(dir, "clean.txt");
+    const binaryFile = join(dir, "real.dat");
+    const realPng = join(dir, "real.png");
+    const oversizedFile = join(dir, "huge.txt");
+
+    writeFileSync(secretFile, `token = "${TOKENS.anthropic}"\n`);
+    symlinkSync(secretFile, linkText);
+    symlinkSync(secretFile, linkFakePng);
+    writeFileSync(cleanFile, "hello world\n");
+    writeFileSync(binaryFile, Buffer.concat([Buffer.from([0x00, 0x01, 0x02]), Buffer.from(TOKENS.githubPat)]));
+    writeFileSync(realPng, TOKENS.githubPat);
+    writeFileSync(oversizedFile, `${TOKENS.githubPat}\n${"a".repeat(2 * 1024 * 1024 + 64)}`);
+
+    // Direct secret file throws redacted SecretScanError.
+    let err: unknown;
+    try {
+      assertNoSecretsInFiles([secretFile], { secretScan: { gitleaks: "never" } });
+    } catch (e) {
+      err = e;
+    }
+    expect(err).toBeInstanceOf(SecretScanError);
+    expect((err as Error).message).toContain("anthropic-api-key");
+    expect((err as Error).message).not.toContain(TOKENS.anthropic);
+
+    // Symlink to secret text file (even with .png link name) is NOT silently skipped.
+    expect(() => assertNoSecretsInFiles([linkText], { secretScan: { gitleaks: "never" } })).toThrow(SecretScanError);
+    expect(() => assertNoSecretsInFiles([linkFakePng], { secretScan: { gitleaks: "never" } })).toThrow(SecretScanError);
+
+    // Genuine binary files, NUL buffers, >2 MiB files, and clean text files are skipped/allowed.
+    expect(() =>
+      assertNoSecretsInFiles([cleanFile, binaryFile, realPng, oversizedFile], { secretScan: { gitleaks: "never" } }),
+    ).not.toThrow();
+
+    // Respects secretScan: false / { enabled: false }.
+    expect(() => assertNoSecretsInFiles([secretFile], { secretScan: false })).not.toThrow();
+    expect(() => assertNoSecretsInFiles([secretFile], { secretScan: { enabled: false } })).not.toThrow();
+
+    // allowPaths cannot be bypassed via symlink when target does not match allowPaths.
+    expect(() =>
+      assertNoSecretsInFiles([linkText], { secretScan: { allowPaths: ["link.txt"], gitleaks: "never" } }),
+    ).toThrow(SecretScanError);
+  });
+
+  test("assertNoSecretsInText detects secrets with redacted output and respects secretScan: false", () => {
+    const md = `## Report\n\nKey: \`${TOKENS.opensshKey}\`\nGitHub: ${TOKENS.githubPat}\n`;
+    let err: unknown;
+    try {
+      assertNoSecretsInText("markdown", md, { secretScan: { gitleaks: "never" } });
+    } catch (e) {
+      err = e;
+    }
+    expect(err).toBeInstanceOf(SecretScanError);
+    expect((err as Error).message).toContain("private-key");
+    expect((err as Error).message).toContain("github-token");
+    expect((err as Error).message).not.toContain(TOKENS.opensshKey);
+    expect((err as Error).message).not.toContain(TOKENS.githubPat);
+
+    expect(() => assertNoSecretsInText("markdown", "### Screenshots\nLooks good!\n", { secretScan: { gitleaks: "never" } })).not.toThrow();
+    expect(() => assertNoSecretsInText("markdown", md, { secretScan: false })).not.toThrow();
+  });
+
+  test("validateConfig validates publish config shape and rejects invalid values", () => {
+    expect(() =>
+      validateConfig(
+        {
+          publish: {
+            allowOutsidePaths: ["../shared-assets", "~/Pictures/shots"],
+            secretScan: { enabled: true, gitleaks: "never", allowRules: ["generic-high-entropy"] },
+          },
+        },
+        "publish-ok.ts",
+      ),
+    ).not.toThrow();
+
+    expect(() => validateConfig({ publish: { secretScan: false } }, "publish-off.ts")).not.toThrow();
+    expect(() => validateConfig({ publish: { allowOutsidePaths: [""] } }, "publish-empty.ts")).toThrow(
+      /Invalid publish-empty\.ts: publish\.allowOutsidePaths/,
+    );
+    expect(() => validateConfig({ publish: { secretScan: { allowPatterns: ["[bad"] } } }, "publish-re.ts")).toThrow(
+      /Invalid publish-re\.ts: publish\.secretScan/,
+    );
   });
 });

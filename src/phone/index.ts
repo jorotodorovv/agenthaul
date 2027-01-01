@@ -1,5 +1,6 @@
 export { Phone } from "./android/device.js";
 export { phoneUp, phoneAt, phoneVerify, phoneShard } from "./api.js";
+export { assertPhoneOwnership } from "./lifecycle/session.js";
 export {
   DEFAULT_SHARD_CONCURRENCY,
   MAX_SHARD_CONCURRENCY,
@@ -9,6 +10,7 @@ export {
   shardWork,
 } from "./shard.js";
 export type {
+  DurableShardOptions,
   PhoneShardOptions,
   PhoneShardResult,
   ShardCostSummary,
@@ -21,7 +23,8 @@ export { PhoneActStepSchema } from "./types.js";
 export { phoneDefaults, asUser } from "./defaults.js";
 export { packFlows } from "./maestro/runner.js";
 export { removePooledPhone, wasPooledPhoneDeleted } from "./store/pool.js";
-export type { PhoneActStep, PhoneActOptions, PhoneActResult, PhoneBootOptions, PhoneHealthResult, PhoneShot, PhoneUpOptions } from "./types.js";
+export type { PhoneActStep, PhoneActStepEvent, PhoneActOptions, PhoneActResult, PhoneBootOptions, PhoneHealthResult, PhoneShot, PhoneUpOptions } from "./types.js";
+export { withPhoneProgress } from "./timing/stages.js";
 export type { PhoneVerifyOptions, PhoneVerifyResult } from "./pool/verify.js";
 export { ensureImage, currentSnapshot, resolveImageExpoSdk, type SnapshotInfo } from "./lifecycle/image.js";
 export { normalizeExpoSdk, parseExpoGoStatus, type ExpoGoStatus, type NormalizedExpoSdk } from "./android/expo.js";

@@ -1,10 +1,12 @@
 # agenthaul
 
+[![M8ven Score](https://m8ven.ai/badge/mcp/jorotodorovv/agenthaul)](https://m8ven.ai/mcp/jorotodorovv/agenthaul?s=readme) [![npm](https://img.shields.io/npm/v/agenthaul)](https://www.npmjs.com/package/agenthaul) [![Docs](https://img.shields.io/badge/docs-mintlify-18E299)](https://agenthaul.mintlify.site/)
+
 Haul heavy dev work off your laptop. agenthaul uploads your working tree to a cloud machine, runs your checks there, boots a cloud Android phone for UI checks, and posts screenshots to your pull request. It's built for coding agents running in parallel, and works the same for people and CI.
 
 ```sh
 bunx agenthaul check typecheck test        # your repo's checks, on a remote machine
-bunx agenthaul run -- ./gradlew assembleDebug --artifact 'app/build/outputs/**/*.apk'
+bunx agenthaul run --artifact 'app/build/outputs/**/*.apk' -- ./gradlew assembleDebug
 vm=$(bunx agenthaul phone up)              # a cloud Android phone, in about 30 seconds
 bunx agenthaul phone open "$vm" exp://u.expo.dev/...
 bunx agenthaul phone shot "$vm" home.png
@@ -368,6 +370,8 @@ Run `bunx agenthaul usage` (even outside a repo, or with `--month YYYY-MM`, `--p
 ```ts
 export default defineConfig({
   usage: {
+    enforce: "hard",
+    maxConcurrent: 8,
     warnAt: 0.8,
     budgets: {
       freestyle: { limit: 200, unit: "vcpuHours", vcpus: 4 },
@@ -377,6 +381,8 @@ export default defineConfig({
   },
 });
 ```
+
+By default, the CLI and MCP reject work that would exceed a monthly budget and allow eight concurrent `check` and `run` calls combined. Set `usage.enforce` to `"warn"` to allow over-budget work. The concurrency cap still applies. See [Usage and budgets](docs/usage.mdx#how-admission-works) for estimates and shared ledger behavior.
 
 ## MCP Server & Custom Tools
 

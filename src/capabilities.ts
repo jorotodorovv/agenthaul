@@ -1,6 +1,9 @@
 import type { AgenthaulConfig } from "./config.js";
-import { isPersistent, type MachineSpec } from "./core/machine.js";
+import type { MachineSpec, PersistentSpec } from "./core/machine.js";
+import type { MachineSpecInput } from "./core/routing.js";
 import type { CapabilitySupport, Provider, ProviderCapabilities } from "./core/provider.js";
+
+const isPersistentSpec = (spec: MachineSpec): spec is PersistentSpec => "persistent" in spec;
 
 export interface RunnerCapabilities {
   macos: CapabilitySupport;
@@ -118,7 +121,7 @@ export function validateConfigCapabilities(config: AgenthaulConfig): {
     const caps = getProviderCapabilities(provider);
     const knownOrExplicit = provider.capabilities !== undefined || provider.name in PROVIDER_CAPABILITIES;
 
-    if (isPersistent(spec) && spec.persistent) {
+    if (isPersistentSpec(spec) && spec.persistent) {
       add({
         level: "error",
         path: "phone.machine",
@@ -153,32 +156,38 @@ export function validateConfigCapabilities(config: AgenthaulConfig): {
     }
   }
 
-  const persistentSections: ReadonlyArray<readonly [string, MachineSpec | undefined]> = [
+  const persistentSections: ReadonlyArray<readonly [string, MachineSpecInput | undefined]> = [
     ["check", config.check?.machine],
     ["run", config.run?.machine],
     ["workspace", config.workspace?.machine],
   ];
 
-  for (const [section, spec] of persistentSections) {
-    if (!spec || !isPersistent(spec) || !spec.persistent) continue;
-    const provider = spec.provider;
-    const caps = getProviderCapabilities(provider);
-    const knownOrExplicit = provider.capabilities !== undefined || provider.name in PROVIDER_CAPABILITIES;
+  for (const [section, specInput] of persistentSections) {
+    if (!specInput) continue;
+    const isList = Array.isArray(specInput);
+    const specs = Array.isArray(specInput) ? specInput : [specInput];
+    for (const [i, spec] of specs.entries()) {
+      if (!isPersistentSpec(spec) || !spec.persistent) continue;
+      const provider = spec.provider;
+      const caps = getProviderCapabilities(provider);
+      const knownOrExplicit = provider.capabilities !== undefined || provider.name in PROVIDER_CAPABILITIES;
+      const path = isList ? `${section}.machine[${i}].persistent` : `${section}.machine.persistent`;
 
-    if (caps.persistent === false) {
-      add({
-        level: "warning",
-        path: `${section}.machine.persistent`,
-        message: `Provider "${provider.name}" does not support persistent machines (terminated sandboxes cannot be restarted).`,
-        suggestion: "Use an ephemeral machine spec (omit `persistent`) and mount Modal Volumes for persistent caches, or use Instabox, Codespaces, or SSH.",
-      });
-    } else if (caps.persistent === "unknown" && knownOrExplicit) {
-      add({
-        level: "warning",
-        path: `${section}.machine.persistent`,
-        message: `Provider "${provider.name}" only supports persistent VMs on paid plans (free tier is ephemeral only).`,
-        suggestion: "Use an ephemeral machine spec with `lifetimeMinutes` on the free tier.",
-      });
+      if (caps.persistent === false) {
+        add({
+          level: "warning",
+          path,
+          message: `Provider "${provider.name}" does not support persistent machines (terminated sandboxes cannot be restarted).`,
+          suggestion: "Use an ephemeral machine spec (omit `persistent`) and mount Modal Volumes for persistent caches, or use Instabox, Codespaces, or SSH.",
+        });
+      } else if (caps.persistent === "unknown" && knownOrExplicit) {
+        add({
+          level: "warning",
+          path,
+          message: `Provider "${provider.name}" only supports persistent VMs on paid plans (free tier is ephemeral only).`,
+          suggestion: "Use an ephemeral machine spec with `lifetimeMinutes` on the free tier.",
+        });
+      }
     }
   }
 

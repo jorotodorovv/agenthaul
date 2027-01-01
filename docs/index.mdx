@@ -8,7 +8,7 @@ agenthaul uploads your working tree to a cloud machine, runs your checks there, 
 ```sh
 npx agenthaul init                         # zero to validated config + first run
 bunx agenthaul check typecheck test        # your repo's checks, on a remote machine
-bunx agenthaul run -- ./gradlew assembleDebug --artifact 'app/build/outputs/**/*.apk'
+bunx agenthaul run --artifact 'app/build/outputs/**/*.apk' -- ./gradlew assembleDebug
 vm=$(bunx agenthaul phone up)              # a cloud Android phone, in about 30 seconds
 bunx agenthaul phone shot "$vm" home.png
 bunx agenthaul publish --pr 123 home.png::"Home, dark mode"

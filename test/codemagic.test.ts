@@ -88,6 +88,19 @@ describe("codemagic runner", () => {
       },
     });
 
+    // Merges env and secretEnv into environment.variables (secretEnv takes precedence).
+    await runner.trigger({
+      ref: "feat/secrets",
+      workflow: "agenthaul-ios",
+      env: { AGENTHAUL_MODE: "ios", SHARED: "from-env" },
+      secretEnv: { API_TOKEN: "secret-val", SHARED: "from-secret" },
+    });
+    expect((calls[1]!.body as { environment: { variables: Record<string, string> } }).environment.variables).toEqual({
+      AGENTHAUL_MODE: "ios",
+      API_TOKEN: "secret-val",
+      SHARED: "from-secret",
+    });
+
     // Supports machine override, `_id`, `id`, and explicit build URL.
     const { calls: calls2, runner: runner2 } = fakeCodemagic(
       {

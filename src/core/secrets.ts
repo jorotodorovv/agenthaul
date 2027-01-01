@@ -1,11 +1,11 @@
-import { copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, extname, join, relative, resolve } from "node:path";
+import { basename, dirname, extname, join, relative, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { z } from "zod";
-import { tryParseJson } from "./json.js";
+import { errorMessage, tryParseJson } from "./json.js";
 import { log } from "./log.js";
-import { matches } from "./sync.js";
+import { matches, matchesPath } from "./sync.js";
 
 export interface SecretFinding {
   /** Repository-relative path of the file containing the potential secret. */
@@ -390,7 +390,7 @@ function compileAllowPatterns(patterns: readonly (string | RegExp)[] | undefined
     try {
       return new RegExp(p);
     } catch (error) {
-      throw new Error(`Invalid sync.secretScan.allowPatterns regex "${p}": ${error instanceof Error ? error.message : String(error)}`, {
+      throw new Error(`Invalid sync.secretScan.allowPatterns regex "${p}": ${errorMessage(error)}`, {
         cause: error,
       });
     }
@@ -525,16 +525,22 @@ function normalizeGitleaksMode(mode: SecretScanOptions["gitleaks"]): GitleaksMod
   return "never";
 }
 
-function runGitleaks(
-  root: string,
-  scannableFiles: readonly string[],
+interface StagedGitleaksFile {
+  stageRel: string;
+  srcPath: string;
+  reportFile: string;
+  lines: readonly string[];
+}
+
+function runGitleaksOnStaged(
+  staged: readonly StagedGitleaksFile[],
   options: SecretScanOptions,
   allowRules: ReadonlySet<string>,
   allowPatterns: readonly RegExp[],
-  fileLinesCache: ReadonlyMap<string, readonly string[]>,
+  configRoot?: string,
 ): SecretFinding[] {
   const mode = normalizeGitleaksMode(options.gitleaks);
-  if (mode === "never" || scannableFiles.length === 0) return [];
+  if (mode === "never" || staged.length === 0) return [];
 
   const bin = options.gitleaksPath ?? "gitleaks";
   // Probe availability before creating staging directories or hardlinking files.
@@ -557,20 +563,21 @@ function runGitleaks(
   const stageDir = mkdtempSync(join(tmpdir(), "agenthaul-gitleaks-src-"));
   const reportDir = mkdtempSync(join(tmpdir(), "agenthaul-gitleaks-out-"));
   const reportPath = join(reportDir, "report.json");
+  const stagedByRel = new Map<string, StagedGitleaksFile>();
 
   try {
     let stagedCount = 0;
-    for (const rel of scannableFiles) {
-      const src = join(root, rel);
-      const dst = resolve(stageDir, rel);
+    for (const entry of staged) {
+      const dst = resolve(stageDir, entry.stageRel);
       const check = relative(stageDir, dst);
       if (!check || check.startsWith("..")) continue;
       mkdirSync(dirname(dst), { recursive: true });
       try {
-        linkSync(src, dst);
+        linkSync(entry.srcPath, dst);
       } catch {
-        copyFileSync(src, dst);
+        copyFileSync(entry.srcPath, dst);
       }
+      stagedByRel.set(entry.stageRel.replace(/\\/g, "/"), entry);
       stagedCount++;
     }
     if (stagedCount === 0) return [];
@@ -589,9 +596,11 @@ function runGitleaks(
       "--exit-code",
       "1",
     ];
-    const repoGitleaksConfig = join(root, ".gitleaks.toml");
-    if (existsSync(repoGitleaksConfig)) {
-      args.push("--config", repoGitleaksConfig);
+    if (configRoot) {
+      const repoGitleaksConfig = join(configRoot, ".gitleaks.toml");
+      if (existsSync(repoGitleaksConfig)) {
+        args.push("--config", repoGitleaksConfig);
+      }
     }
 
     const res = spawnSync(bin, args, {
@@ -637,16 +646,17 @@ function runGitleaks(
     for (const item of parsed) {
       const normalizedFile = relative(stageDir, resolve(stageDir, item.File)).replace(/\\/g, "/");
       if (!normalizedFile || normalizedFile.startsWith("..")) continue;
-      if (options.allowPaths?.length && matches(normalizedFile, options.allowPaths)) continue;
+      const entry = stagedByRel.get(normalizedFile);
+      if (!entry) continue;
       const rule = item.RuleID?.trim() || "gitleaks";
       if (allowRules.has(rule)) continue;
       const lineNum = item.StartLine && item.StartLine > 0 ? item.StartLine : 1;
-      const lineText = fileLinesCache.get(normalizedFile)?.[lineNum - 1] ?? "";
+      const lineText = entry.lines[lineNum - 1] ?? "";
       if (lineText && INLINE_ALLOW_RE.test(lineText)) continue;
       if (allowPatterns.length && lineText && allowPatterns.some((re) => re.test(lineText))) continue;
 
       findings.push({
-        file: normalizedFile,
+        file: entry.reportFile,
         line: lineNum,
         rule,
         description: item.Description?.trim() || `Detected by gitleaks (${rule})`,
@@ -660,6 +670,21 @@ function runGitleaks(
   }
 }
 
+function mergeAndSortFindings(findings: SecretFinding[], gitleaksFindings: readonly SecretFinding[]): SecretFinding[] {
+  if (gitleaksFindings.length > 0) {
+    const seenLine = new Set(findings.map((f) => `${f.file}:${f.line}`));
+    for (const f of gitleaksFindings) {
+      const key = `${f.file}:${f.line}`;
+      if (!seenLine.has(key)) {
+        seenLine.add(key);
+        findings.push(f);
+      }
+    }
+  }
+  findings.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line || a.rule.localeCompare(b.rule));
+  return findings;
+}
+
 /**
  * Scan the given repository-relative `files` under `root` for hardcoded secrets.
  * Skips symlinks, binary files, oversized files, and allowlisted paths/patterns/rules.
@@ -671,8 +696,8 @@ export function scanFiles(root: string, files: readonly string[], options: Secre
   const allowPatterns = compileAllowPatterns(options.allowPatterns);
 
   const findings: SecretFinding[] = [];
-  const scannableFiles: string[] = [];
-  const fileLinesCache = new Map<string, readonly string[]>();
+  const staged: StagedGitleaksFile[] = [];
+  const useGitleaks = normalizeGitleaksMode(options.gitleaks) !== "never";
 
   for (const rel of files) {
     if (options.allowPaths?.length && matches(rel, options.allowPaths)) continue;
@@ -687,28 +712,88 @@ export function scanFiles(root: string, files: readonly string[], options: Secre
 
     const text = buf.toString("utf8");
     const lines = text.split(/\r?\n/);
-    scannableFiles.push(rel);
-    if (normalizeGitleaksMode(options.gitleaks) !== "never") {
-      fileLinesCache.set(rel, lines);
+    if (useGitleaks) {
+      staged.push({ stageRel: rel, srcPath: full, reportFile: rel, lines });
     }
 
     findings.push(...scanLines(rel, lines, allowRules, allowPatterns));
   }
 
-  const gitleaksFindings = runGitleaks(root, scannableFiles, options, allowRules, allowPatterns, fileLinesCache);
-  if (gitleaksFindings.length > 0) {
-    const seenLine = new Set(findings.map((f) => `${f.file}:${f.line}`));
-    for (const f of gitleaksFindings) {
-      const key = `${f.file}:${f.line}`;
-      if (!seenLine.has(key)) {
-        seenLine.add(key);
-        findings.push(f);
-      }
+  const gitleaksFindings = runGitleaksOnStaged(staged, options, allowRules, allowPatterns, root);
+  return mergeAndSortFindings(findings, gitleaksFindings);
+}
+
+/** Scan in-memory text under `label` and throw `SecretScanError` if any potential secrets are found. */
+export function assertNoSecretsInText(
+  label: string,
+  content: string,
+  config?: { secretScan?: SecretScanConfig | undefined },
+): void {
+  if (!isSecretScanEnabled(config) || !content) return;
+  const findings = scanContent(label, content, resolveSecretScanOptions(config));
+  if (findings.length > 0) throw new SecretScanError(findings);
+}
+
+/**
+ * Scan resolved/absolute file paths for hardcoded secrets without silently skipping symlinks.
+ * Still skips binary extensions (when both link and target are binary), NUL buffers, and files > 2 MiB.
+ * Throws `SecretScanError` with redacted values if any potential secrets are found.
+ */
+export function assertNoSecretsInFiles(
+  files: readonly string[],
+  config?: { secretScan?: SecretScanConfig | undefined },
+): void {
+  if (!isSecretScanEnabled(config) || files.length === 0) return;
+  const options = resolveSecretScanOptions(config);
+  if (options.enabled === false) return;
+
+  const allowRules = new Set(options.allowRules ?? []);
+  const allowPatterns = compileAllowPatterns(options.allowPatterns);
+  const findings: SecretFinding[] = [];
+  const staged: StagedGitleaksFile[] = [];
+  const useGitleaks = normalizeGitleaksMode(options.gitleaks) !== "never";
+
+  for (const file of files) {
+    const full = resolve(file);
+    const st = statSync(full, { throwIfNoEntry: false });
+    if (!st || !st.isFile() || st.size === 0 || st.size > MAX_SCAN_BYTES) continue;
+
+    let real = full;
+    try {
+      real = realpathSync(full);
+    } catch {
+      // Fall back to resolved path if realpath fails after stat succeeded.
     }
+
+    if (
+      options.allowPaths?.length &&
+      matchesPath(full, options.allowPaths) &&
+      (real === full || matchesPath(real, options.allowPaths))
+    ) {
+      continue;
+    }
+    if (
+      BINARY_EXTENSIONS.has(extname(full).toLowerCase()) &&
+      BINARY_EXTENSIONS.has(extname(real).toLowerCase())
+    ) {
+      continue;
+    }
+
+    const buf = readFileSync(full);
+    if (isBinaryBuffer(buf)) continue;
+
+    const text = buf.toString("utf8");
+    const lines = text.split(/\r?\n/);
+    if (useGitleaks) {
+      staged.push({ stageRel: join(String(staged.length), basename(real)), srcPath: real, reportFile: file, lines });
+    }
+
+    findings.push(...scanLines(file, lines, allowRules, allowPatterns));
   }
 
-  findings.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line || a.rule.localeCompare(b.rule));
-  return findings;
+  const gitleaksFindings = runGitleaksOnStaged(staged, options, allowRules, allowPatterns);
+  const merged = mergeAndSortFindings(findings, gitleaksFindings);
+  if (merged.length > 0) throw new SecretScanError(merged);
 }
 
 /** Run the pre-upload secret scanner and throw `SecretScanError` if any potential secrets are found. */

@@ -1,6 +1,12 @@
 import type { Machine } from "./host.js";
 import { z } from "zod";
 
+/** Default maximum number of concurrent cloud phones for sharded runs. */
+export const DEFAULT_SHARD_CONCURRENCY = 4;
+
+/** Hard upper bound on concurrent sharded phones to prevent accidental unbounded fan-out. */
+export const MAX_SHARD_CONCURRENCY = 32;
+
 export const PhoneActStepSchema = z.discriminatedUnion("action", [
   z.object({
     action: z.literal("open"),
@@ -57,9 +63,30 @@ export interface PhoneShot {
   caption?: string;
 }
 
+export interface PhoneActStepEvent {
+  index: number;
+  total: number;
+  step: PhoneActStep;
+  label: string;
+  status: "running" | "done" | "failed";
+  durationMs?: number;
+  error?: string;
+}
+
 export interface PhoneActOptions {
   /** Directory used for relative or unnamed screenshot paths. Defaults to a temp directory when unnamed. */
   outDir?: string;
+  /** Called before and after each step executes. */
+  onStep?: (event: PhoneActStepEvent) => void;
+  /** Called immediately after each `shot` step captures a PNG. */
+  onShot?: (shot: PhoneShot, index: number, total: number) => void;
+}
+
+export interface PhoneMaestroOptions {
+  /** Optional progress callback for Maestro flow/step lines. */
+  onProgress?: (message: string) => void;
+  /** Optional raw line callback from Maestro stdout/stderr. */
+  onLine?: (line: string) => void;
 }
 
 export interface PhoneActResult {

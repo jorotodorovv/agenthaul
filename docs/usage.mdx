@@ -46,6 +46,8 @@ bunx agenthaul usage --month 2026-11 --provider freestyle --json
 ```ts agenthaul.config.ts
 export default defineConfig({
   usage: {
+    enforce: "hard",
+    maxConcurrent: 8,
     warnAt: 0.8,
     budgets: {
       freestyle: { limit: 200, unit: "vcpuHours", vcpus: 4 },
@@ -57,6 +59,16 @@ export default defineConfig({
 ```
 
 `unit` is one of `vcpuHours`, `machineMinutes`, `phoneHours`, or `usd`. A custom provider budget with a `limit` needs a `unit`. `warnAt` is a fraction above 0 and up to 1, and defaults to `0.8`. It can also be set per provider inside a budget.
+
+## How admission works
+
+Before starting a machine or CI workflow, Agenthaul reserves its estimated cost against the provider's UTC monthly budget. The default `enforce: "hard"` rejects a request when the budget is exhausted or the request would exceed it. Use `enforce: "warn"` to allow the request and log a warning.
+
+Checks, commands and iOS workflows reserve their timeout in minutes, capped at the machine lifetime where applicable. Other acquisitions use the ephemeral lifetime or one minute for a persistent machine. Runner billing multipliers apply to machine-minutes. For example, a 10-minute workflow on a 10× runner needs 100 machine-minutes available. During execution, admission counts the larger of elapsed and estimated usage. When the session ends, only actual usage counts. The usage report shows elapsed usage. Reservations cannot stop a running job from exceeding its estimate.
+
+`maxConcurrent` limits the combined number of `check` and `run` calls across providers, including calls waiting for a persistent machine. It defaults to 8. Excess requests fail before provisioning, even in warning mode. This limit is independent of the FIFO machine queue and the separate phone limit.
+
+Use the same SQLite ledger and limits across processes for shared admission. Pending reservations renew during provisioning and expire after ten minutes without renewal. The next request also clears reservations left by dead local processes. JSONL coordinates pending requests only within a process. Disabling the ledger disables monthly admission and leaves only a process-local concurrency limit.
 
 ## Clean up expired machines
 

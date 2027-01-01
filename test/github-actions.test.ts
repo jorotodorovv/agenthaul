@@ -4,8 +4,13 @@ import { join } from "node:path";
 import { makeCtx, type IosConfig } from "../src/config.js";
 import { runLocal } from "../src/core/proc.js";
 import { RunnerError, type RunnerStatus } from "../src/core/runner.js";
+import { readUsageLedger, withUsageLedger } from "../src/core/usage.js";
 import { iosCheck, iosInit, iosRun } from "../src/presets/ios.js";
-import { githubActions, type GitHubActionsOptions } from "../src/runners/github-actions.js";
+import {
+  githubActions,
+  githubActionsBillingMultiplier,
+  type GitHubActionsOptions,
+} from "../src/runners/github-actions.js";
 import { gitRepo, tempDir } from "./helpers.js";
 
 interface RecordedCall {
@@ -371,6 +376,23 @@ describe("github-actions runner", () => {
 
     expect(() => runner.workflowTemplate!({ machine: "macos-latest; rm -rf /" })).toThrow(RunnerError);
 
+    const secretTpl = runner.workflowTemplate!({ secretNames: ["API_KEY", "STRIPE_SECRET", "API_KEY"] });
+    expect(secretTpl.content).toContain("          API_KEY: ${{ secrets.API_KEY }}");
+    expect(secretTpl.content).toContain("          STRIPE_SECRET: ${{ secrets.STRIPE_SECRET }}");
+    expect(secretTpl.content.match(/API_KEY: \$\{\{ secrets\.API_KEY \}\}/g)).toHaveLength(1);
+    for (const bad of ["BAD-NAME", "123BAD", "FOO; rm -rf /", "FOO\nBAR", "", "AGENTHAUL_OUT"]) {
+      const err = (() => {
+        try {
+          runner.workflowTemplate!({ secretNames: [bad] });
+          return undefined;
+        } catch (e: unknown) {
+          return e;
+        }
+      })();
+      expect(err).toBeInstanceOf(RunnerError);
+      expect((err as RunnerError).code).toBe("invalid");
+    }
+
     // Execute the embedded payload loader block from the rendered template to verify multiline + secret handling.
     const match = tpl.content.match(/- name: Load agenthaul payload[\s\S]*?run: \|\n([\s\S]*?)\n\n      - name: Run agenthaul/);
     expect(match).toBeTruthy();
@@ -378,32 +400,72 @@ describe("github-actions runner", () => {
       .split("\n")
       .map((line) => line.replace(/^ {10}/, ""))
       .join("\n");
+    expect(runLocal("bash", ["-n"], { input: script }).code).toBe(0);
 
-    const dir = tempDir();
-    const envFile = join(dir, "github_env");
-    writeFileSync(envFile, "");
+    const baseEnv = { ...process.env };
+    delete baseEnv.GITHUB_ACTIONS;
     const canary = "AGENTHAUL_CANARY_PAYLOAD_SECRET_42";
+    const canaryLine2 = "AGENTHAUL_CANARY_LINE_TWO_99";
+    const maestroCanary = "AGENTHAUL_MAESTRO_SECRET_LINE_1";
+    const maestroCanary2 = "AGENTHAUL_MAESTRO_SECRET_LINE_2";
+    const maestroB64 = Buffer.from(
+      JSON.stringify({ FLOW_TOKEN: `${maestroCanary}\n${maestroCanary2}`, FLOW_FLAG: "ok" }),
+      "utf8",
+    ).toString("base64");
     const payload = Buffer.from(
       JSON.stringify({
         AGENTHAUL_MODE: "cmd",
         AGENTHAUL_CMD: "echo line1\necho line2",
-        SECRET_KEY: canary,
+        SECRET_KEY: `${canary}\r\n${canaryLine2}`,
+        AGENTHAUL_MAESTRO_ENV_B64: maestroB64,
+        AGENTHAUL_SECRET_KEYS: "SECRET_KEY,AGENTHAUL_MAESTRO_ENV_B64",
       }),
       "utf8",
     ).toString("base64");
 
-    const proc = runLocal("bash", ["-c", script], {
-      env: { ...process.env, AGENTHAUL_PAYLOAD: payload, GITHUB_ENV: envFile },
-    });
-    expect(proc.code).toBe(0);
-    expect(proc.stdout.toString("utf8")).not.toContain(canary);
-    expect(proc.stderr).not.toContain(canary);
+    const forceNodePrefix = 'command() { if [ "$1" = "-v" ] && [ "$2" = "python3" ]; then return 1; fi; builtin command "$@"; }\n';
+    for (const branch of [
+      { name: "python", code: script },
+      { name: "node", code: forceNodePrefix + script },
+    ]) {
+      const dir = tempDir();
+      const envFile = join(dir, `github_env_${branch.name}`);
+      writeFileSync(envFile, "");
 
-    const written = readFileSync(envFile, "utf8");
-    expect(written).toContain("AGENTHAUL_MODE<<AGENTHAUL_EOF_");
-    expect(written).toContain("echo line1\necho line2");
-    expect(written).toContain(`SECRET_KEY<<AGENTHAUL_EOF_`);
-    expect(written).toContain(canary);
+      // Without GITHUB_ACTIONS=true, stdout must stay empty and never echo secrets.
+      const unmaskedProc = runLocal("bash", ["-c", branch.code], {
+        env: { ...baseEnv, AGENTHAUL_PAYLOAD: payload, GITHUB_ENV: envFile },
+      });
+      expect(unmaskedProc.code).toBe(0);
+      expect(unmaskedProc.stdout.toString("utf8")).toBe("");
+      expect(unmaskedProc.stderr).not.toContain(canary);
+      expect(unmaskedProc.stderr).not.toContain(maestroCanary);
+
+      const written = readFileSync(envFile, "utf8");
+      expect(written).toContain("AGENTHAUL_MODE<<AGENTHAUL_EOF_");
+      expect(written).toContain("echo line1\necho line2");
+      expect(written).toContain("SECRET_KEY<<AGENTHAUL_EOF_");
+      expect(written).toContain(canary);
+      expect(written).toContain(canaryLine2);
+
+      // Under GITHUB_ACTIONS=true, emit ::add-mask:: for each non-empty line of secret keys and nested Maestro env.
+      writeFileSync(envFile, "");
+      const maskedProc = runLocal("bash", ["-c", branch.code], {
+        env: { ...baseEnv, GITHUB_ACTIONS: "true", AGENTHAUL_PAYLOAD: payload, GITHUB_ENV: envFile },
+      });
+      expect(maskedProc.code).toBe(0);
+      const maskLines = maskedProc.stdout
+        .toString("utf8")
+        .split("\n")
+        .filter(Boolean);
+      expect(maskLines).toContain(`::add-mask::${canary}`);
+      expect(maskLines).toContain(`::add-mask::${canaryLine2}`);
+      expect(maskLines).toContain(`::add-mask::${maestroB64}`);
+      expect(maskLines).toContain(`::add-mask::${maestroCanary}`);
+      expect(maskLines).toContain(`::add-mask::${maestroCanary2}`);
+      expect(maskLines).toContain("::add-mask::ok");
+      expect(maskLines.some((l) => l.includes("AGENTHAUL_MODE") || l.includes("echo line1"))).toBe(false);
+    }
 
     // Check bash syntax of the runner script block in the generated workflow.
     const runMatch = tpl.content.match(/- name: Run agenthaul[\s\S]*?run: \|\n([\s\S]*?)\n\n      - name: Upload agenthaul artifacts/);
@@ -472,6 +534,310 @@ describe("github-actions runner", () => {
       .catch((e: unknown) => e);
     expect(invalidErr).toBeInstanceOf(RunnerError);
     expect((invalidErr as RunnerError).code).toBe("invalid");
+  });
+
+  test("refuses secretEnv by default without dispatching", async () => {
+    const canary = "SECRET_CANARY_DEFAULT_REFUSE_123";
+    const { runner, calls } = fakeGitHub((call) => {
+      if (call.method === "GET" && call.path === "/repos/acme/mobile") {
+        return json({ private: true });
+      }
+      return new Response(null, { status: 204 });
+    });
+
+    const err = await runner
+      .trigger({
+        ref: "main",
+        workflow: "agenthaul-ios.yml",
+        env: { AGENTHAUL_MODE: "ios" },
+        secretEnv: { API_TOKEN: canary },
+      })
+      .catch((e: unknown) => e);
+
+    expect(err).toBeInstanceOf(RunnerError);
+    expect((err as RunnerError).code).toBe("invalid");
+    expect((err as RunnerError).message).toContain("API_TOKEN");
+    expect((err as RunnerError).message).toContain("gh secret set");
+    expect((err as RunnerError).message).toContain("agenthaul ios init");
+    expect((err as RunnerError).message).toContain("workflowSecrets: true");
+    expect((err as RunnerError).message).toContain("allowDispatchSecrets: true");
+    expect((err as RunnerError).message).not.toContain(canary);
+    expect(calls.some((c) => c.method === "POST")).toBe(false);
+  });
+
+  test("always refuses dispatch secrets on public repos even when allowDispatchSecrets is true", async () => {
+    const canary = "SECRET_CANARY_PUBLIC_REPO_456";
+    for (const allowDispatchSecrets of [false, true]) {
+      const { runner, calls } = fakeGitHub(
+        (call) => {
+          if (call.method === "GET" && call.path === "/repos/acme/mobile") {
+            return json({ private: false });
+          }
+          return new Response(null, { status: 204 });
+        },
+        { allowDispatchSecrets },
+      );
+
+      const err = await runner
+        .trigger({
+          ref: "main",
+          workflow: "agenthaul-ios.yml",
+          env: { AGENTHAUL_MODE: "ios" },
+          secretEnv: { API_TOKEN: canary },
+        })
+        .catch((e: unknown) => e);
+
+      expect(err).toBeInstanceOf(RunnerError);
+      expect((err as RunnerError).code).toBe("invalid");
+      expect((err as RunnerError).message).toMatch(/public/i);
+      expect((err as RunnerError).message).toContain("acme/mobile");
+      expect((err as RunnerError).message).not.toContain(canary);
+      expect(calls.some((c) => c.method === "POST")).toBe(false);
+    }
+  });
+
+  test("fails closed when repo visibility lookup fails even when allowDispatchSecrets is true", async () => {
+    const tokenCanary = "ghp_VISIBILITY_TOKEN_CANARY_789";
+    const secretCanary = "SECRET_CANARY_UNKNOWN_VIS_789";
+    const failures: Array<() => Response | Promise<Response>> = [
+      () => json({ message: `server error ${tokenCanary}` }, 500),
+      () => json({ message: "forbidden" }, 403),
+      () => {
+        throw new Error(`network down with ${tokenCanary}`);
+      },
+      () => json({}),
+    ];
+
+    for (const failRepo of failures) {
+      const { runner, calls } = fakeGitHub(
+        (call) => {
+          if (call.method === "GET" && call.path === "/repos/acme/mobile") {
+            return failRepo();
+          }
+          return new Response(null, { status: 204 });
+        },
+        { token: tokenCanary, allowDispatchSecrets: true },
+      );
+
+      const err = await runner
+        .trigger({
+          ref: "main",
+          workflow: "agenthaul-ios.yml",
+          env: { AGENTHAUL_MODE: "ios" },
+          secretEnv: { API_TOKEN: secretCanary },
+        })
+        .catch((e: unknown) => e);
+
+      expect(err).toBeInstanceOf(RunnerError);
+      expect((err as RunnerError).code).toBe("invalid");
+      expect((err as RunnerError).message).toMatch(/visibility/i);
+      expect((err as RunnerError).message).not.toContain(secretCanary);
+      expect((err as RunnerError).message).not.toContain(tokenCanary);
+      expect(calls.some((c) => c.method === "POST")).toBe(false);
+    }
+  });
+
+  test("warns, masks, sets AGENTHAUL_SECRET_KEYS, and caches visibility on verified private repo with allowDispatchSecrets", async () => {
+    const canary = "SECRET_CANARY_PRIVATE_OPTIN_321";
+    let repoLookups = 0;
+    let lastRunId = "";
+    const dispatchedPayloads: Array<Record<string, string>> = [];
+
+    const { runner } = fakeGitHub(
+      (call) => {
+        if (call.method === "GET" && call.path === "/repos/acme/mobile") {
+          repoLookups++;
+          return json({ private: true });
+        }
+        if (call.method === "POST" && call.path.endsWith("/dispatches")) {
+          const body = call.body as { inputs: { run_id: string; payload: string } };
+          lastRunId = body.inputs.run_id;
+          dispatchedPayloads.push(
+            JSON.parse(Buffer.from(body.inputs.payload, "base64").toString("utf8")) as Record<string, string>,
+          );
+          return new Response(null, { status: 204 });
+        }
+        if (call.method === "GET" && call.path.endsWith("/runs")) {
+          return json({
+            workflow_runs: [
+              {
+                id: 900,
+                html_url: "https://github.com/acme/mobile/actions/runs/900",
+                status: "queued",
+                conclusion: null,
+                created_at: new Date().toISOString(),
+                display_title: `agenthaul ${lastRunId}`,
+                head_branch: "main",
+                event: "workflow_dispatch",
+              },
+            ],
+          });
+        }
+        return json({ message: "unexpected" }, 500);
+      },
+      { allowDispatchSecrets: true },
+    );
+
+    const origErr = process.stderr.write.bind(process.stderr);
+    const stderrChunks: string[] = [];
+    process.stderr.write = ((chunk: string | Uint8Array) => {
+      stderrChunks.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
+      return true;
+    }) as typeof process.stderr.write;
+
+    try {
+      await runner.trigger({
+        ref: "main",
+        workflow: "agenthaul-ios.yml",
+        env: { AGENTHAUL_MODE: "ios" },
+        secretEnv: { API_TOKEN: canary },
+      });
+      await runner.trigger({
+        ref: "main",
+        workflow: "agenthaul-ios.yml",
+        env: { AGENTHAUL_MODE: "ios" },
+        secretEnv: { API_TOKEN: canary, SECOND_KEY: "val-2" },
+      });
+    } finally {
+      process.stderr.write = origErr;
+    }
+
+    const stderrText = stderrChunks.join("");
+    expect(stderrText).toContain("WARNING:");
+    expect(stderrText).toContain("API_TOKEN");
+    expect(stderrText).toContain("acme/mobile");
+    expect(stderrText).not.toContain(canary);
+    expect(repoLookups).toBe(1);
+    expect(dispatchedPayloads[0]).toEqual({
+      AGENTHAUL_MODE: "ios",
+      API_TOKEN: canary,
+      AGENTHAUL_SECRET_KEYS: "API_TOKEN",
+    });
+    expect(dispatchedPayloads[1]).toEqual({
+      AGENTHAUL_MODE: "ios",
+      API_TOKEN: canary,
+      SECOND_KEY: "val-2",
+      AGENTHAUL_SECRET_KEYS: "API_TOKEN,SECOND_KEY",
+    });
+  });
+
+  test("omits secretEnv without visibility lookup when workflowSecrets is true and refuses leaked input.env secrets", async () => {
+    const leakedToken = "ghp_123456789012345678901234567890123456";
+    let dispatchedRunId = "";
+    let dispatchedPayload: Record<string, string> | undefined;
+    let repoLookups = 0;
+
+    const { runner, calls } = fakeGitHub(
+      (call) => {
+        if (call.method === "GET" && call.path === "/repos/acme/mobile") {
+          repoLookups++;
+          return json({ private: false });
+        }
+        if (call.method === "POST" && call.path.endsWith("/dispatches")) {
+          const body = call.body as { inputs: { run_id: string; payload: string } };
+          dispatchedRunId = body.inputs.run_id;
+          dispatchedPayload = JSON.parse(Buffer.from(body.inputs.payload, "base64").toString("utf8")) as Record<
+            string,
+            string
+          >;
+          return new Response(null, { status: 204 });
+        }
+        if (call.method === "GET" && call.path.endsWith("/runs")) {
+          return json({
+            workflow_runs: [
+              {
+                id: 777,
+                html_url: "https://github.com/acme/mobile/actions/runs/777",
+                status: "queued",
+                conclusion: null,
+                created_at: new Date().toISOString(),
+                display_title: `agenthaul ${dispatchedRunId}`,
+                head_branch: "main",
+                event: "workflow_dispatch",
+              },
+            ],
+          });
+        }
+        return json({ message: "unexpected" }, 500);
+      },
+      { workflowSecrets: true },
+    );
+
+    await runner.trigger({
+      ref: "main",
+      workflow: "agenthaul-ios.yml",
+      env: { AGENTHAUL_MODE: "ios" },
+      secretEnv: { PUBLIC_URL: "https://app.test", API_TOKEN: "should-be-omitted" },
+    });
+
+    expect(repoLookups).toBe(0);
+    expect(dispatchedPayload).toEqual({ AGENTHAUL_MODE: "ios" });
+    expect(dispatchedPayload?.PUBLIC_URL).toBeUndefined();
+    expect(dispatchedPayload?.API_TOKEN).toBeUndefined();
+
+    // Still refuses hardcoded secrets leaked directly in input.env.
+    const directErr = await runner
+      .trigger({
+        ref: "main",
+        workflow: "agenthaul-ios.yml",
+        env: { AGENTHAUL_MODE: "ios", LEAKED: leakedToken },
+      })
+      .catch((e: unknown) => e);
+    expect(directErr).toBeInstanceOf(RunnerError);
+    expect((directErr as RunnerError).code).toBe("invalid");
+    expect((directErr as RunnerError).message).toContain("LEAKED");
+    expect((directErr as RunnerError).message).not.toContain(leakedToken);
+
+    // Still refuses hardcoded secrets smuggled in base64 AGENTHAUL_MAESTRO_ENV_B64.
+    const maestroB64 = Buffer.from(JSON.stringify({ AUTH_HEADER: leakedToken }), "utf8").toString("base64");
+    const maestroErr = await runner
+      .trigger({
+        ref: "main",
+        workflow: "agenthaul-ios.yml",
+        env: { AGENTHAUL_MODE: "ios", AGENTHAUL_MAESTRO_ENV_B64: maestroB64 },
+      })
+      .catch((e: unknown) => e);
+    expect(maestroErr).toBeInstanceOf(RunnerError);
+    expect((maestroErr as RunnerError).code).toBe("invalid");
+    expect((maestroErr as RunnerError).message).toContain("AGENTHAUL_MAESTRO_ENV_B64");
+    expect((maestroErr as RunnerError).message).not.toContain(leakedToken);
+    expect(calls.filter((c) => c.method === "POST")).toHaveLength(1);
+  });
+
+  test("refuses leaked hardcoded secrets in input.env and AGENTHAUL_MAESTRO_ENV_B64 by default", async () => {
+    const leakedToken = "ghp_123456789012345678901234567890123456";
+    const { runner, calls } = fakeGitHub((call) => {
+      if (call.method === "GET" && call.path === "/repos/acme/mobile") {
+        return json({ private: true });
+      }
+      return new Response(null, { status: 204 });
+    });
+
+    const err1 = await runner
+      .trigger({
+        ref: "main",
+        workflow: "agenthaul-ios.yml",
+        env: { AGENTHAUL_MODE: "ios", SMUGGLED: leakedToken },
+      })
+      .catch((e: unknown) => e);
+    expect(err1).toBeInstanceOf(RunnerError);
+    expect((err1 as RunnerError).code).toBe("invalid");
+    expect((err1 as RunnerError).message).toContain("SMUGGLED");
+    expect((err1 as RunnerError).message).not.toContain(leakedToken);
+
+    const maestroB64 = Buffer.from(JSON.stringify({ MY_TOKEN: leakedToken }), "utf8").toString("base64");
+    const err2 = await runner
+      .trigger({
+        ref: "main",
+        workflow: "agenthaul-ios.yml",
+        env: { AGENTHAUL_MODE: "ios", AGENTHAUL_MAESTRO_ENV_B64: maestroB64 },
+      })
+      .catch((e: unknown) => e);
+    expect(err2).toBeInstanceOf(RunnerError);
+    expect((err2 as RunnerError).code).toBe("invalid");
+    expect((err2 as RunnerError).message).toContain("AGENTHAUL_MAESTRO_ENV_B64");
+    expect((err2 as RunnerError).message).not.toContain(leakedToken);
+    expect(calls.some((c) => c.method === "POST")).toBe(false);
   });
 
   test("end-to-end iosRun and iosCheck integration with mocked githubActions()", async () => {
@@ -550,7 +916,7 @@ describe("github-actions runner", () => {
         return new Response(cmdZip, { status: 200 });
       }
       return json({ message: `unhandled ${call.method} ${call.url}` }, 404);
-    });
+    }, { workflowSecrets: true });
 
     const repo = gitRepo({ "package.json": "{}" }, { ".env.local": "PUBLIC_URL=https://app.test\nSECRET_LOCAL=hidden\n" });
     const ctx = makeCtx(repo);
@@ -564,13 +930,19 @@ describe("github-actions runner", () => {
       forwardEnv: ["PUBLIC_URL"],
     };
 
-    // iosInit writes .github/workflows/agenthaul-ios.yml
+    // iosInit writes .github/workflows/agenthaul-ios.yml with secret bindings
     const init = iosInit(config, ctx);
     expect(init.written).toEqual([".github/workflows/agenthaul-ios.yml"]);
+    expect(readFileSync(join(repo, ".github/workflows/agenthaul-ios.yml"), "utf8")).toContain(
+      "PUBLIC_URL: ${{ secrets.PUBLIC_URL }}",
+    );
 
-    // iosRun runs on macos-latest, isolates secrets, and downloads screenshots
+    // iosRun runs on macos-latest, omits forwardEnv secrets from dispatch inputs, and downloads screenshots
+    const ledgerPath = join(tempDir(), "gha-usage.db");
     const iosOut = tempDir();
-    const runRes = await iosRun(config, ctx, { ref: "main", url: "exp://u.expo.dev/123", out: iosOut, pollMs: 1 });
+    const runRes = await withUsageLedger(ledgerPath, () =>
+      iosRun(config, ctx, { ref: "main", url: "exp://u.expo.dev/123", out: iosOut, pollMs: 1 }),
+    );
     expect(runRes.ok).toBe(true);
     expect(runRes.runner).toBe("github-actions");
     expect(runRes.status).toBe("succeeded");
@@ -580,22 +952,51 @@ describe("github-actions runner", () => {
     expect(dispatched[0]!.env.AGENTHAUL_IOS_DEVICE).toBe("iPhone 16");
     expect(dispatched[0]!.env.AGENTHAUL_IOS_EXPO_SDK).toBe("58");
     expect(dispatched[0]!.env.AGENTHAUL_IOS_OPEN_URL).toBe("exp://u.expo.dev/123");
-    expect(dispatched[0]!.env.PUBLIC_URL).toBe("https://app.test");
+    expect(dispatched[0]!.env.PUBLIC_URL).toBeUndefined();
     expect(dispatched[0]!.env.SECRET_LOCAL).toBeUndefined();
 
     // iosCheck runs cmd mode with ubuntu-latest machine override and downloads command.log
     const checkOut = tempDir();
-    const checkRes = await iosCheck(config, ctx, ["lint"], {
-      ref: "main",
-      machine: "ubuntu-latest",
-      out: checkOut,
-      pollMs: 1,
-    });
+    const checkRes = await withUsageLedger(ledgerPath, () =>
+      iosCheck(config, ctx, ["lint"], {
+        ref: "main",
+        machine: "ubuntu-latest",
+        out: checkOut,
+        pollMs: 1,
+      }),
+    );
     expect(checkRes.ok).toBe(true);
     expect(dispatched[1]!.machine).toBe("ubuntu-latest");
     expect(dispatched[1]!.env.AGENTHAUL_MODE).toBe("cmd");
     expect(dispatched[1]!.env.AGENTHAUL_CMD).toContain("bun run lint");
     expect(dispatched[1]!.env.AGENTHAUL_CMD).not.toContain("bun test");
     expect(readFileSync(join(checkOut, "command.log"), "utf8")).toContain("lint ok");
+
+    const { records } = readUsageLedger(ledgerPath);
+    expect(records).toHaveLength(2);
+    expect(records[0]).toMatchObject({ provider: "github-actions", billingMultiplier: 10 });
+    expect(records[1]).toMatchObject({ provider: "github-actions", billingMultiplier: 1 });
+  });
+
+  test("githubActionsBillingMultiplier and runner.billingMultiplier reflect OS tiers", () => {
+    expect(githubActionsBillingMultiplier()).toBe(10);
+    expect(githubActionsBillingMultiplier("")).toBe(10);
+    expect(githubActionsBillingMultiplier("macos-latest")).toBe(10);
+    expect(githubActionsBillingMultiplier("macos-15")).toBe(10);
+    expect(githubActionsBillingMultiplier("macOS-14-large")).toBe(10);
+    expect(githubActionsBillingMultiplier("windows-latest")).toBe(2);
+    expect(githubActionsBillingMultiplier("Windows-2022")).toBe(2);
+    expect(githubActionsBillingMultiplier("ubuntu-latest")).toBe(1);
+    expect(githubActionsBillingMultiplier("ubuntu-24.04")).toBe(1);
+    expect(githubActionsBillingMultiplier("self-hosted")).toBe(1);
+
+    const macDefault = githubActions();
+    expect(macDefault.billingMultiplier?.()).toBe(10);
+    expect(macDefault.billingMultiplier?.("windows-latest")).toBe(2);
+    expect(macDefault.billingMultiplier?.("ubuntu-latest")).toBe(1);
+
+    const linuxDefault = githubActions({ machine: "ubuntu-latest" });
+    expect(linuxDefault.billingMultiplier?.()).toBe(1);
+    expect(linuxDefault.billingMultiplier?.("macos-15")).toBe(10);
   });
 });

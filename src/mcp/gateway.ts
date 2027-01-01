@@ -3,6 +3,7 @@ import { Client } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { McpServer, ProtocolError } from "@modelcontextprotocol/server";
 import { type McpToolResult, packageVersion, registerSkills, runStdio } from "./server.js";
+import { registerUiResources } from "./progress-card.js";
 import { trustedConfig } from "./workspace.js";
 
 const info = { name: "agenthaul", version: packageVersion() };
@@ -19,17 +20,32 @@ export function worker(project: Project, maxPhones?: number, extra: Record<strin
   let client: Client | undefined;
   let ready: Promise<Client> | undefined;
   function start() {
-    if (trustedConfig(project.root)?.file !== project.file) throw new ProtocolError(-32602, "Project trust or config changed.");
+    const current = trustedConfig(project.root);
+    if (!current || current.file !== project.file || current.hash !== project.hash) {
+      throw new ProtocolError(-32602, "Project trust or config changed.");
+    }
     const next = new Client(info);
     client = next;
     next.onclose = () => { ready = undefined; };
-    const transport = new StdioClientTransport({ command: process.execPath, args, env: { ...env, ...extra }, cwd: project.root, maxBufferSize: 128 * 1024 * 1024 });
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args,
+      env: { ...env, ...extra, AGENTHAUL_TRUSTED_CONFIG_HASH: project.hash },
+      cwd: project.root,
+      maxBufferSize: 128 * 1024 * 1024,
+    });
     return next.connect(transport).then(() => next);
   }
   return {
     file: project.file,
+    hash: project.hash,
     connect: () => ready ??= start(),
-    close: () => client?.close(),
+    close: () => {
+      const current = client;
+      client = undefined;
+      ready = undefined;
+      return current?.close();
+    },
   };
 }
 
@@ -39,6 +55,7 @@ export function gateway(current: (call: boolean) => Promise<Client | undefined>,
 ) {
   const mcp = new McpServer(info, { capabilities: { tools: { listChanged: dynamic } } });
   registerSkills(mcp);
+  registerUiResources(mcp);
   const { server } = mcp;
   server.setRequestHandler("tools/list", async () => {
     const client = await current(false);
@@ -83,7 +100,7 @@ export async function serveWorkspace() {
     const change = (async () => {
       await changing;
       const selected = await select().catch(() => undefined);
-      if (selected?.file === active?.file) return;
+      if (selected?.file === active?.file && selected?.hash === active?.hash) return;
       await active?.close();
       active = selected && worker(selected);
       if (notify) await server.sendToolListChanged();

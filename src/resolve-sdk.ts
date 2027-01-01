@@ -3,10 +3,6 @@ import type { AgenthaulConfig, IosConfig, PhoneConfig } from "./config.js";
 import { validateGpuOption } from "./capabilities.js";
 import { localEnv } from "./core/env.js";
 import { errorMessage } from "./core/json.js";
-import { phoneAt } from "./phone/index.js";
-import { githubBranchSink, githubPrArtifactSink, localSink, s3Sink } from "./sinks/index.js";
-import { githubActions } from "./runners/github-actions.js";
-import { codemagic } from "./runners/codemagic.js";
 
 function unsupported(category: string): never {
   throw new Error(`Unsupported Agenthaul SDK ${category}. Update the agenthaul runtime.`);
@@ -72,17 +68,18 @@ async function provider(spec: SDK.Provider, root?: string) {
   }
 }
 
-function sink(spec: SDK.Sink) {
+async function sink(spec: SDK.Sink) {
+  const sinks = await import("./sinks/index.js");
   switch (spec.kind) {
-    case "github": return githubBranchSink(spec.options);
-    case "github-pr-artifact": return githubPrArtifactSink(spec.options);
-    case "local": return localSink(spec.options);
-    case "s3": return s3Sink(spec.options);
+    case "github": return sinks.githubBranchSink(spec.options);
+    case "github-pr-artifact": return sinks.githubPrArtifactSink(spec.options);
+    case "local": return sinks.localSink(spec.options);
+    case "s3": return sinks.s3Sink(spec.options);
     default: return unsupported("sink");
   }
 }
 
-function runner(spec: SDK.Runner, root?: string) {
+async function runner(spec: SDK.Runner, root?: string) {
   const env = (name: string) => (root ? localEnv(name, root) : undefined);
   switch (spec.kind) {
     case "github-actions": {
@@ -92,11 +89,13 @@ function runner(spec: SDK.Runner, root?: string) {
         (process.env.GH_TOKEN || undefined) ??
         env("GITHUB_TOKEN") ??
         env("GH_TOKEN");
+      const { githubActions } = await import("./runners/github-actions.js");
       return githubActions({ ...spec.options, ...(token !== undefined ? { token } : {}) });
     }
     case "codemagic": {
       const appId = spec.options.appId ?? env("CODEMAGIC_APP_ID");
       const apiToken = spec.options.apiToken ?? env("CODEMAGIC_API_TOKEN");
+      const { codemagic } = await import("./runners/codemagic.js");
       return codemagic({
         ...spec.options,
         ...(appId !== undefined ? { appId } : {}),
@@ -107,16 +106,27 @@ function runner(spec: SDK.Runner, root?: string) {
   }
 }
 
-function resolveIos({ runner: single, runners, ...rest }: SDK.IosConfig, root?: string): IosConfig {
+async function resolveIos({ runner: single, runners, ...rest }: SDK.IosConfig, root?: string): Promise<IosConfig> {
   return {
     ...rest,
-    ...(single && { runner: runner(single, root) }),
-    ...(runners && { runners: Object.fromEntries(Object.entries(runners).map(([key, spec]) => [key, runner(spec, root)])) }),
+    ...(single && { runner: await runner(single, root) }),
+    ...(runners && {
+      runners: Object.fromEntries(
+        await Promise.all(Object.entries(runners).map(async ([key, spec]) => [key, await runner(spec, root)] as const)),
+      ),
+    }),
   };
 }
 
-async function machine(spec: SDK.CheckConfig["machine"], root?: string) {
+async function machine(spec: SDK.PhoneConfig["machine"], root?: string) {
   return { ...spec, provider: await provider(spec.provider, root) };
+}
+
+async function machineInput(spec: SDK.CheckConfig["machine"], root?: string) {
+  if (Array.isArray(spec)) {
+    return Promise.all(spec.map((item) => machine(item, root)));
+  }
+  return machine(spec as SDK.PhoneConfig["machine"], root);
 }
 
 /** Resolve only the declared slots. Callbacks, schemas and user data remain opaque. */
@@ -130,11 +140,15 @@ export async function resolveSdk(raw: unknown, root?: string): Promise<unknown> 
     ...(workspace && { workspace: {
       ...workspace, machine: { ...workspace.machine, provider: await provider(workspace.machine.provider, root) },
     } }),
-    ...(check && { check: { ...check, machine: await machine(check.machine, root) } }),
-    ...(run && { run: { ...run, machine: await machine(run.machine, root) } }),
+    ...(check && { check: { ...check, machine: await machineInput(check.machine, root) } }),
+    ...(run && { run: { ...run, machine: await machineInput(run.machine, root) } }),
     ...(resolvedPhone && { phone: resolvedPhone }),
-    ...(ios && { ios: resolveIos(ios, root) }),
-    ...(sinks && { sinks: Object.fromEntries(Object.entries(sinks).map(([key, spec]) => [key, sink(spec)])) }),
+    ...(ios && { ios: await resolveIos(ios, root) }),
+    ...(sinks && {
+      sinks: Object.fromEntries(
+        await Promise.all(Object.entries(sinks).map(async ([key, spec]) => [key, await sink(spec)] as const)),
+      ),
+    }),
   };
   if (tools) {
     config.tools = {};
@@ -148,6 +162,7 @@ export async function resolveSdk(raw: unknown, root?: string): Promise<unknown> 
             phone: {
               async attach(id) {
                 if (!resolvedPhone) throw new Error("Configure a phone before calling ctx.phone.attach().");
+                const { phoneAt } = await import("./phone/index.js");
                 return phoneAt(resolvedPhone, ctx, id);
               },
             },

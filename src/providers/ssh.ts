@@ -12,8 +12,16 @@ import { tmpdir } from "node:os";
 import { join, posix } from "node:path";
 import { z } from "zod";
 import { getProviderCapabilities } from "../capabilities.js";
-import { ProviderError, type ExecResult, type ListedMachine, type MachineInfo, type Provider } from "../core/provider.js";
-import { tryParseJson } from "../core/json.js";
+import { DEFAULT_EPHEMERAL_LIFETIME_MINUTES } from "../core/machine.js";
+import {
+  ProviderError,
+  type ExecResult,
+  type ListedMachine,
+  type MachineInfo,
+  type Provider,
+  type ProviderReachability,
+} from "../core/provider.js";
+import { errorMessage, tryParseJson } from "../core/json.js";
 import { log } from "../core/log.js";
 import { quote as q } from "../core/shell.js";
 
@@ -145,17 +153,19 @@ export function ssh(options: SshOptions): Provider {
 
     async create(input) {
       const token = randomUUID();
-      const createdAt = new Date().toISOString();
-      const expiresAt =
+      const nowMs = Date.now();
+      const lifetimeMinutes =
         input.lifetimeMinutes !== undefined && Number.isFinite(input.lifetimeMinutes) && input.lifetimeMinutes > 0
-          ? new Date(Date.now() + Math.round(input.lifetimeMinutes * 60_000)).toISOString()
-          : undefined;
+          ? input.lifetimeMinutes
+          : DEFAULT_EPHEMERAL_LIFETIME_MINUTES;
+      const createdAt = new Date(nowMs).toISOString();
+      const expiresAt = new Date(nowMs + Math.round(lifetimeMinutes * 60_000)).toISOString();
       const meta = JSON.stringify({
         token,
         labels: input.labels,
         createdAt,
-        ...(expiresAt ? { expiresAt } : {}),
-        ...(input.lifetimeMinutes !== undefined ? { lifetimeMinutes: input.lifetimeMinutes } : {}),
+        expiresAt,
+        lifetimeMinutes,
       });
       for (const [id, h] of hosts) {
         let r;
@@ -266,6 +276,53 @@ export function ssh(options: SshOptions): Provider {
         }),
       );
       return entries.filter((m): m is ListedMachine => m !== undefined);
+    },
+
+    async checkReachability(
+      ref?: { id?: string; name?: string },
+      probeOptions?: { signal?: AbortSignal },
+    ): Promise<ProviderReachability> {
+      const signal = probeOptions?.signal;
+      const probeHost = async (id: string, h: SshHost): Promise<{ id: string; ok: boolean; error?: string }> => {
+        try {
+          const r = await run(h, "true", ...(signal ? [{ signal }] : []));
+          if (signal?.aborted) return { id, ok: false, error: `ssh to ${id} timed out` };
+          if (r.code !== 0) {
+            const detail = r.stderr.toString().trim() || `exit ${r.code ?? "null"}`;
+            return { id, ok: false, error: `ssh to ${id} failed: ${detail}` };
+          }
+          return { id, ok: true };
+        } catch (error) {
+          return { id, ok: false, error: errorMessage(error) };
+        }
+      };
+
+      if (ref) {
+        const h = ref.id ? hosts.get(ref.id) : options.hosts.find((x) => hostMatches(x, ref.name ?? ""));
+        if (!h) {
+          return { ok: false, error: `No host ${ref.id ?? ref.name ?? "(unknown)"} in this SSH pool` };
+        }
+        const res = await probeHost(hostId(h), h);
+        return res.ok
+          ? { ok: true, message: `reachable (${res.id})` }
+          : { ok: false, error: res.error ?? `ssh to ${res.id} unreachable` };
+      }
+
+      const results = await Promise.all([...hosts.entries()].map(([id, h]) => probeHost(id, h)));
+      const reachable = results.filter((r) => r.ok);
+      const unreachable = results.filter((r) => !r.ok);
+      if (reachable.length === 0) {
+        const details = unreachable.map((r) => r.error ?? `${r.id}: unreachable`).join("; ");
+        return { ok: false, error: `No SSH host reachable (${details})` };
+      }
+      const total = results.length;
+      const suffix = unreachable.length
+        ? `; ${unreachable.length} unreachable (${unreachable.map((r) => r.id).join(", ")})`
+        : "";
+      return {
+        ok: true,
+        message: `reachable (${reachable.length}/${total} host${total === 1 ? "" : "s"}${suffix})`,
+      };
     },
   };
 }

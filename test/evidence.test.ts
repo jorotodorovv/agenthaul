@@ -12,6 +12,7 @@ import {
   runEvidence,
   validateConfig,
 } from "../src/index.js";
+import { parseArgs } from "../src/cli.js";
 import { createMcpServer } from "../src/mcp/server.js";
 import { listTools } from "./helpers.js";
 
@@ -272,5 +273,44 @@ describe("evidence primitives", () => {
       expect(tools).toContain("agenthaul_evidence");
       expect(tools).toContain("agenthaul_publish");
     });
+  });
+
+  test("CLI parseArgs accepts evidence flags and publish --update/--marker, and validateConfig rejects unknown evidence keys", () => {
+    const ev = parseArgs([
+      "evidence",
+      "--pr", "123",
+      "--capture", "basket-bg",
+      "--capture", "checkout",
+      "--base", "origin/main",
+      "--head", "HEAD",
+      "--sink", "default",
+      "--title", "Evidence",
+      "--marker", "<!-- custom -->",
+      "--prefix", "pr-123/ev",
+      "--upload-only",
+      "--json",
+    ]);
+    expect(ev.positional).toEqual(["evidence"]);
+    expect(ev.flags.get("capture")).toEqual(["basket-bg", "checkout"]);
+    expect(ev.flags.get("upload-only")).toEqual(["true"]);
+    expect(ev.flags.get("json")).toEqual(["true"]);
+
+    const pub = parseArgs([
+      "publish",
+      "--pr", "123",
+      "--update",
+      "--marker", "<!-- my-evidence -->",
+      "--markdown-file", "report.md",
+    ]);
+    expect(pub.flags.get("update")).toEqual(["true"]);
+    expect(pub.flags.get("marker")).toEqual(["<!-- my-evidence -->"]);
+
+    expect(() =>
+      validateConfig({
+        evidence: {
+          captures: [{ name: "smoke", run: "true", unknownKey: true }],
+        },
+      }),
+    ).toThrow(/Unrecognized key/i);
   });
 });

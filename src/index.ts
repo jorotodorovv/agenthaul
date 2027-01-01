@@ -1,5 +1,5 @@
 export { defineConfig, defineTool, loadConfig, makeCtx, runCustomTool, validateConfig } from "./config.js";
-export type { AgenthaulConfig, CheckConfig, CustomToolConfig, EvidenceCapture, EvidenceConfig, IosConfig, PhoneConfig, RunConfig, Ctx } from "./config.js";
+export type { AgenthaulConfig, CheckConfig, CustomToolConfig, EvidenceCapture, EvidenceConfig, IosConfig, PhoneConfig, PublishConfig, RunConfig, Ctx } from "./config.js";
 export {
   PROVIDER_CAPABILITIES,
   RUNNER_CAPABILITIES,
@@ -9,6 +9,20 @@ export {
   validateGpuOption,
 } from "./capabilities.js";
 export type { CapabilityDiagnostic, RunnerCapabilities } from "./capabilities.js";
+export {
+  runDoctor,
+  formatDoctorReport,
+  maskSecret,
+  redactSecrets,
+} from "./doctor.js";
+export type {
+  DoctorCheck,
+  DoctorOptions,
+  DoctorReport,
+  DoctorStatus,
+  ReachabilityProbeResult,
+  ReachabilityTarget,
+} from "./doctor.js";
 export {
   runInit,
   INIT_PROVIDERS,
@@ -43,8 +57,26 @@ export type {
 } from "./init/index.js";
 
 export { workspace, type WorkspaceConfig, type WorkspaceOptions } from "./presets/workspace.js";
-export { acquire, attach, ephemeralLabels, AGENTHAUL_LABEL, CREATED_AT_LABEL, EXPIRES_AT_LABEL, LIFETIME_MINUTES_LABEL, Machine } from "./core/machine.js";
+export {
+  acquire,
+  attach,
+  destroyEphemeral,
+  ephemeralLabels,
+  createIdSuffix,
+  matchesCreateId,
+  reconcileOrphanCreate,
+  AGENTHAUL_LABEL,
+  CREATED_AT_LABEL,
+  EXPIRES_AT_LABEL,
+  LIFETIME_MINUTES_LABEL,
+  CREATE_ID_LABEL,
+  CREATE_SUFFIX_LABEL,
+  DEFAULT_EPHEMERAL_LIFETIME_MINUTES,
+  DEFAULT_PROBE_LIFETIME_MINUTES,
+  Machine,
+} from "./core/machine.js";
 export type {
+  DestroyEphemeralResult,
   MachineSpec,
   EphemeralSpec,
   PersistentSpec,
@@ -82,10 +114,41 @@ export type {
   WaitOptions,
   RefSyncOptions,
 } from "./core/runner.js";
-export { takeLease } from "./core/lease.js";
+export {
+  DEFAULT_FALLBACK_ERROR_CODES,
+  normalizeMachineSpecs,
+  matchesCapabilities,
+  routeSpecs,
+  isFallbackError,
+  acquireWithFallback,
+} from "./core/routing.js";
+export type {
+  MachineSpecInput,
+  CapabilityRequirements,
+  RouteOptions,
+  FallbackEvent,
+  FallbackAcquireOptions,
+} from "./core/routing.js";
+export { takeLease, queueDepth, queueDepthScript } from "./core/lease.js";
+export { JobStore, openJobStore } from "./core/job-store.js";
+export type {
+  JobUnitState,
+  JobUnit,
+  EnqueueInput,
+  ClaimOptions,
+  RenewOptions,
+  CompleteOptions,
+  FailOptions,
+  ExpireOptions,
+  ExpiredJobUnit,
+  JobCleanupRecord,
+  TicketPosition,
+} from "./core/job-store.js";
+export { LeaseQueue } from "./core/lease-queue.js";
+export type { LeaseQueueOptions, AcquireLeaseOptions, QueuedLease } from "./core/lease-queue.js";
 export { checkProbeRequirements, probe, type Capabilities, type ProbeRequirementFailure, type ProbeRequirementResult } from "./core/probe.js";
-export { reap, reapSpecs, specsFromConfig, resolveExpiry, formatReapTable, formatDuration } from "./core/reaper.js";
-export type { ReapOptions, ReapMachine, ReapError, ReapResult } from "./core/reaper.js";
+export { reap, reapSpecs, specsFromConfig, resolveExpiry, formatReapTable, formatDuration, startPeriodicReap } from "./core/reaper.js";
+export type { ReapOptions, ReapMachine, ReapError, ReapResult, PeriodicReapHandle } from "./core/reaper.js";
 export {
   USAGE_LEDGER_ENV,
   DEFAULT_WARN_AT,
@@ -94,12 +157,17 @@ export {
   UsageSessionModeSchema,
   UsageSessionOutcomeSchema,
   UsageRecordSchema,
+  ActiveSessionSchema,
   defaultLedgerPath,
   resolveLedgerPath,
   withUsageLedger,
+  withUsagePolicy,
+  reserveUsage,
   estimateUnits,
   registerActiveSession,
   listActiveSessions,
+  listReapableSessions,
+  markActiveSessionNeedsReap,
   consumeActiveSession,
   recordUsageSession,
   readUsageLedger,
@@ -115,6 +183,7 @@ export type {
   BudgetUnit,
   ProviderBudget,
   UsageConfig,
+  UsageReservation,
   UsageUnits,
   UsageSessionMode,
   UsageSessionOutcome,
@@ -129,11 +198,13 @@ export type {
   RecordUsageInput,
   SummarizeUsageOptions,
 } from "./core/usage.js";
-export { listFiles, tarball, DEFAULT_SECRET_PATTERNS, type SyncOptions } from "./core/sync.js";
+export { listFiles, tarball, DEFAULT_SECRET_PATTERNS, DEFAULT_ALLOWED, isExcludedSecretPath, type SyncOptions } from "./core/sync.js";
 export {
   scanContent,
   scanFiles,
   assertNoSecrets,
+  assertNoSecretsInFiles,
+  assertNoSecretsInText,
   formatSecretFindings,
   isSecretScanEnabled,
   resolveSecretScanOptions,
@@ -184,7 +255,7 @@ export {
 export type {
   PhoneActStep, PhoneActOptions, PhoneActResult, PhoneBootOptions, PhoneHealthResult, PhoneShot, PhoneUpOptions,
   PhoneVerifyOptions, PhoneVerifyResult,
-  PhoneShardOptions, PhoneShardResult, ShardCostSummary, ShardLegResult, ShardWorkOptions, ShardWorkOutcome, ShardWorkerContext,
+  DurableShardOptions, PhoneShardOptions, PhoneShardResult, ShardCostSummary, ShardLegResult, ShardWorkOptions, ShardWorkOutcome, ShardWorkerContext,
   SnapshotInfo, ExpoGoStatus, NormalizedExpoSdk, SnapshotHealthKey,
   SnapshotHealthRecord, SnapshotRecoveryOptions, PooledPhone, PoolCriteria, UiNode,
   NamedSnapshotRef, NamedSnapshotRecord, NamedSnapshotHealthStatus, SnapshotLibraryOptions,
@@ -220,6 +291,7 @@ export {
   type S3Options,
 } from "./sinks/index.js";
 export {
+  collectPublishArtifacts,
   upload,
   markdownTable,
   commentOnPr,
@@ -228,7 +300,10 @@ export {
   jobSummary,
   parseArtifactArg,
   type Artifact,
+  type CollectPublishArtifactsOptions,
   type Published,
+  type PublishFileInput,
+  type UploadOptions,
   type CommentOnPrOptions,
   type PublishPrArtifactOptions,
 } from "./reporters/index.js";

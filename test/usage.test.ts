@@ -13,6 +13,8 @@ import {
   formatUsageReport,
   formatUsageTable,
   listActiveSessions,
+  listReapableSessions,
+  markActiveSessionNeedsReap,
   parseMonth,
   readUsageLedger,
   recordUsageSession,
@@ -547,7 +549,8 @@ describe("monthly rollups, budgets, and formatting", () => {
       startedAt: overrides.startedAt,
       endedAt: overrides.endedAt,
       durationMs,
-      units: overrides.units ?? estimateUnits(overrides.provider, purpose, durationMs),
+      ...(overrides.billingMultiplier !== undefined ? { billingMultiplier: overrides.billingMultiplier } : {}),
+      units: overrides.units ?? estimateUnits(overrides.provider, purpose, durationMs, undefined, overrides.billingMultiplier),
     };
   };
 
@@ -702,6 +705,11 @@ describe("monthly rollups, budgets, and formatting", () => {
     expect(DEFAULT_PROVIDER_BUDGETS.modal?.limit).toBe(30);
     expect(DEFAULT_PROVIDER_BUDGETS.codemagic?.limit).toBe(500);
     expect(DEFAULT_PROVIDER_BUDGETS.codemagic?.unit).toBe("machineMinutes");
+    expect(DEFAULT_PROVIDER_BUDGETS["github-actions"]).toMatchObject({
+      label: "GitHub Free (private)",
+      limit: 2000,
+      unit: "machineMinutes",
+    });
 
     expect(() =>
       validateConfig(
@@ -711,6 +719,7 @@ describe("monthly rollups, budgets, and formatting", () => {
             warnAt: 0.75,
             budgets: {
               freestyle: { limit: 150 },
+              "github-actions": { limit: 3000 },
               mycloud: { limit: 100, unit: "machineMinutes" },
             },
           },
@@ -760,6 +769,154 @@ describe("monthly rollups, budgets, and formatting", () => {
     expect(report).toContain("WARN (88%)");
     expect(report).toContain("ssh");
     expect(report).toContain("unmetered");
+  });
+
+  test("applies billingMultiplier to GitHub Actions machineMinutes, budgets, and proration while keeping wall-clock durationMs", () => {
+    expect(estimateUnits("github-actions", "ios", 20 * 60_000).machineMinutes).toBe(20);
+    expect(estimateUnits("github-actions", "ios", 20 * 60_000, undefined, 1).machineMinutes).toBe(20);
+    expect(estimateUnits("github-actions", "ios", 20 * 60_000, undefined, 2).machineMinutes).toBe(40);
+    expect(estimateUnits("github-actions", "ios", 20 * 60_000, undefined, 10).machineMinutes).toBe(200);
+
+    const records: UsageRecord[] = [
+      makeRecord({
+        provider: "github-actions",
+        purpose: "ios",
+        startedAt: "2026-12-01T10:00:00.000Z",
+        endedAt: "2026-12-01T10:20:00.000Z",
+        billingMultiplier: 10,
+        units: estimateUnits("github-actions", "ios", 20 * 60_000, undefined, 10),
+      }),
+      makeRecord({
+        provider: "github-actions",
+        purpose: "check",
+        startedAt: "2026-12-02T10:00:00.000Z",
+        endedAt: "2026-12-02T10:20:00.000Z",
+        billingMultiplier: 2,
+        units: estimateUnits("github-actions", "check", 20 * 60_000, undefined, 2),
+      }),
+      makeRecord({
+        provider: "github-actions",
+        purpose: "check",
+        startedAt: "2026-12-03T10:00:00.000Z",
+        endedAt: "2026-12-03T10:20:00.000Z",
+        billingMultiplier: 1,
+        units: estimateUnits("github-actions", "check", 20 * 60_000, undefined, 1),
+      }),
+    ];
+
+    const summary = summarizeUsage({ records, month: "2026-12" });
+    expect(summary.totalDurationMs).toBe(60 * 60_000);
+    expect(summary.totalMachineMinutes).toBe(260);
+    const gha = summary.providers[0]!;
+    expect(gha.durationMs).toBe(60 * 60_000);
+    expect(gha.machineMinutes).toBe(260);
+    expect(gha.byPurpose.ios).toMatchObject({ sessions: 1, durationMs: 20 * 60_000, machineMinutes: 200 });
+    expect(gha.byPurpose.check).toMatchObject({ sessions: 2, durationMs: 40 * 60_000, machineMinutes: 60 });
+    expect(gha.budget).toMatchObject({ unit: "machineMinutes", used: 260, limit: 2000, status: "ok" });
+
+    // Warning threshold: 160m macOS @ 10x = 1600 / 2000 (80% -> warning).
+    const warn = summarizeUsage({
+      records: [
+        makeRecord({
+          provider: "github-actions",
+          purpose: "ios",
+          startedAt: "2026-12-05T00:00:00.000Z",
+          endedAt: "2026-12-05T02:40:00.000Z",
+          billingMultiplier: 10,
+          units: estimateUnits("github-actions", "ios", 160 * 60_000, undefined, 10),
+        }),
+      ],
+      month: "2026-12",
+    });
+    expect(warn.providers[0]?.budget).toMatchObject({ used: 1600, limit: 2000, percentUsed: 80, status: "warning" });
+
+    // Exceeded threshold: 200m macOS @ 10x = 2000 / 2000 (100% -> exceeded).
+    const exceeded = summarizeUsage({
+      records: [
+        makeRecord({
+          provider: "github-actions",
+          purpose: "ios",
+          startedAt: "2026-12-06T00:00:00.000Z",
+          endedAt: "2026-12-06T03:20:00.000Z",
+          billingMultiplier: 10,
+          units: estimateUnits("github-actions", "ios", 200 * 60_000, undefined, 10),
+        }),
+      ],
+      month: "2026-12",
+    });
+    expect(exceeded.providers[0]?.budget).toMatchObject({ used: 2000, limit: 2000, percentUsed: 100, status: "exceeded" });
+
+    // Month-boundary proration applies multiplier to each month's overlapping duration.
+    const spanning = makeRecord({
+      provider: "github-actions",
+      purpose: "ios",
+      startedAt: "2026-11-30T23:40:00.000Z",
+      endedAt: "2026-12-01T00:10:00.000Z",
+      billingMultiplier: 10,
+      units: estimateUnits("github-actions", "ios", 30 * 60_000, undefined, 10),
+    });
+    const nov = summarizeUsage({ records: [spanning], month: "2026-11" });
+    const dec = summarizeUsage({ records: [spanning], month: "2026-12" });
+    expect(nov.totalDurationMs).toBe(20 * 60_000);
+    expect(nov.totalMachineMinutes).toBe(200);
+    expect(dec.totalDurationMs).toBe(10 * 60_000);
+    expect(dec.totalMachineMinutes).toBe(100);
+  });
+
+  test("summarizeUsage merges active sessions by default across JSONL and SQLite, caps at expiry, deduplicates, and honors includeActive: false", () => {
+    for (const filename of ["usage.jsonl", "agenthaul.db"]) {
+      const ledgerPath = join(tempDir(), filename);
+      const now = new Date("2026-12-10T11:00:00.000Z");
+
+      // Active 10x session past expiry -> capped at expiresAt (20m * 10 = 200m, not 60m * 10).
+      registerActiveSession({
+        sessionId: "gha-active-1",
+        provider: "github-actions",
+        machineId: "run-1",
+        purpose: "ios",
+        mode: "ephemeral",
+        startedAt: "2026-12-10T10:00:00.000Z",
+        expiresAt: "2026-12-10T10:20:00.000Z",
+        billingMultiplier: 10,
+        ledgerPath,
+      });
+
+      // Active session whose terminal destroyed record already exists -> must not double count.
+      registerActiveSession({
+        sessionId: "gha-done-1",
+        provider: "github-actions",
+        machineId: "run-2",
+        purpose: "ios",
+        mode: "ephemeral",
+        startedAt: "2026-12-10T10:30:00.000Z",
+        expiresAt: "2026-12-10T11:15:00.000Z",
+        billingMultiplier: 10,
+        ledgerPath,
+      });
+      recordUsageSession({
+        sessionId: "gha-done-1",
+        provider: "github-actions",
+        machineId: "run-2",
+        purpose: "ios",
+        mode: "ephemeral",
+        outcome: "destroyed",
+        startedAt: "2026-12-10T10:30:00.000Z",
+        endedAt: "2026-12-10T10:35:00.000Z",
+        billingMultiplier: 10,
+        ledgerPath,
+      });
+
+      const summary = summarizeUsage({ ledgerPath, month: "2026-12", now });
+      expect(summary.totalSessions).toBe(2);
+      expect(summary.totalDurationMs).toBe(25 * 60_000);
+      expect(summary.totalMachineMinutes).toBe(250);
+      expect(summary.providers[0]?.budget).toMatchObject({ used: 250, limit: 2000, status: "ok" });
+
+      const excluded = summarizeUsage({ ledgerPath, month: "2026-12", now, includeActive: false });
+      expect(excluded.totalSessions).toBe(1);
+      expect(excluded.totalDurationMs).toBe(5 * 60_000);
+      expect(excluded.totalMachineMinutes).toBe(50);
+    }
   });
 });
 
@@ -842,6 +999,41 @@ export default {
       budget: { label: "Local quota", limit: 60, unit: "machineMinutes" },
     });
   });
+
+  test("includes active github-actions session with 10x multiplier in `agenthaul usage --json`", async () => {
+    const outsideDir = tempDir("agenthaul-active-usage-");
+    const ledgerPath = join(outsideDir, "usage.jsonl");
+    const month = new Date().toISOString().slice(0, 7);
+    const startedAt = new Date(Date.now() - 25 * 60_000).toISOString();
+    const expiresAt = new Date(Date.now() - 5 * 60_000).toISOString();
+    registerActiveSession({
+      sessionId: "cli-gha-active",
+      provider: "github-actions",
+      machineId: "run-cli-1",
+      purpose: "ios",
+      mode: "ephemeral",
+      startedAt,
+      expiresAt,
+      billingMultiplier: 10,
+      ledgerPath,
+    });
+
+    const jsonRes = await captureCli(["usage", "--ledger", ledgerPath, "--month", month, "--json"], outsideDir);
+    expect(jsonRes.code).toBe(0);
+    const parsed = JSON.parse(jsonRes.stdout) as {
+      totalSessions: number;
+      totalDurationMs: number;
+      totalMachineMinutes: number;
+      providers: Array<{ provider: string; budget?: { used: number; limit: number; unit: string } }>;
+    };
+    expect(parsed.totalSessions).toBe(1);
+    expect(parsed.totalDurationMs).toBe(20 * 60_000);
+    expect(parsed.totalMachineMinutes).toBe(200);
+    expect(parsed.providers[0]).toMatchObject({
+      provider: "github-actions",
+      budget: { used: 200, limit: 2000, unit: "machineMinutes" },
+    });
+  });
 });
 
 test("a shared ledger isolates checkouts even when provider and VM identifiers collide", async () => {
@@ -864,5 +1056,115 @@ test("a shared ledger isolates checkouts even when provider and VM identifiers c
   } finally {
     if (original === undefined) delete process.env.AGENTHAUL_INVENTORY_ROOT;
     else process.env.AGENTHAUL_INVENTORY_ROOT = original;
+  }
+});
+
+describe("markActiveSessionNeedsReap and listReapableSessions", () => {
+  test("updates existing marker, creates minimal marker when absent, redacts secrets, and works for JSONL and SQLite", () => {
+    for (const filename of ["usage.jsonl", "agenthaul.db"]) {
+      const ledgerPath = join(tempDir(), filename);
+      const nowMs = Date.parse("2026-12-10T12:00:00.000Z");
+
+      // Existing unexpired session -> updated with needsReap while preserving original metadata.
+      registerActiveSession({
+        sessionId: "existing-1",
+        provider: "freestyle",
+        machineId: "vm-existing",
+        purpose: "check",
+        mode: "ephemeral",
+        startedAt: "2026-12-10T11:50:00.000Z",
+        lifetimeMinutes: 60,
+        expiresAt: "2026-12-10T12:50:00.000Z",
+        ledgerPath,
+      });
+      markActiveSessionNeedsReap(
+        "freestyle",
+        "vm-existing",
+        "HTTP 500 Authorization: Bearer secret-tok-123 api_key=abc123 ghp_1234567890abcdef",
+        ledgerPath,
+      );
+
+      // Absent session -> creates minimal marker with needsReap: true.
+      markActiveSessionNeedsReap("modal", "sb-orphan", "https://u:p4ss@api.modal.com failed\nline2", ledgerPath);
+
+      // Healthy unexpired session -> must NOT appear in listReapableSessions.
+      registerActiveSession({
+        sessionId: "healthy-1",
+        provider: "instabox",
+        machineId: "m-healthy",
+        purpose: "run",
+        mode: "ephemeral",
+        startedAt: "2026-12-10T11:55:00.000Z",
+        expiresAt: "2026-12-10T12:55:00.000Z",
+        ledgerPath,
+      });
+
+      // Expired session -> MUST appear in listReapableSessions.
+      registerActiveSession({
+        sessionId: "expired-1",
+        provider: "codespaces",
+        machineId: "cs-old",
+        purpose: "check",
+        mode: "ephemeral",
+        startedAt: "2026-12-10T10:00:00.000Z",
+        expiresAt: "2026-12-10T11:00:00.000Z",
+        ledgerPath,
+      });
+
+      const all = listActiveSessions(ledgerPath);
+      const existing = all.find((s) => s.machineId === "vm-existing")!;
+      expect(existing).toMatchObject({
+        sessionId: "existing-1",
+        purpose: "check",
+        mode: "ephemeral",
+        startedAt: "2026-12-10T11:50:00.000Z",
+        lifetimeMinutes: 60,
+        expiresAt: "2026-12-10T12:50:00.000Z",
+        needsReap: true,
+      });
+      expect(existing.destroyFailedAt).toBeTruthy();
+      expect(existing.destroyError).not.toContain("secret-tok-123");
+      expect(existing.destroyError).not.toContain("abc123");
+      expect(existing.destroyError).not.toContain("ghp_1234567890abcdef");
+
+      const orphan = all.find((s) => s.machineId === "sb-orphan")!;
+      expect(orphan).toMatchObject({ provider: "modal", machineId: "sb-orphan", mode: "ephemeral", needsReap: true });
+      expect(orphan.destroyError).not.toContain("p4ss");
+      expect(orphan.destroyError).not.toContain("\n");
+
+      const reapableIds = listReapableSessions(ledgerPath, nowMs).map((s) => s.machineId).sort();
+      expect(reapableIds).toEqual(["cs-old", "sb-orphan", "vm-existing"]);
+    }
+
+    // Unwritable ledger path never throws.
+    const blocker = join(tempDir(), "not-a-dir");
+    writeFileSync(blocker, "x");
+    expect(() => markActiveSessionNeedsReap("freestyle", "vm-x", "boom", join(blocker, "agenthaul.db"))).not.toThrow();
+  });
+});
+
+test("CLI applies hard admission by default and emits warnings on explicit opt-out", async () => {
+  for (const warn of [false, true]) {
+    const dir = gitRepo({
+      "agenthaul.config.mjs": `
+        import { localProvider } from "${new URL("./helpers.ts", import.meta.url).href}";
+        export default {
+          run: { machine: { provider: localProvider(${JSON.stringify(tempDir())}) } },
+          usage: {
+            ledgerPath: "local.db", ${warn ? 'enforce: "warn",' : ""}
+            budgets: { local: { unit: "machineMinutes", limit: 1 } },
+          },
+        };`,
+    });
+    const args = ["run", "--", "echo allowed"];
+    if (warn) {
+      const result = await captureCli(args, dir);
+      expect(result.code).toBe(0);
+      expect(result.stderr).toContain("Warning: Monthly budget exhausted for local.");
+      expect(result.stdout).toContain("allowed");
+    } else {
+      await expect(captureCli(args, dir)).rejects.toThrow("Monthly budget exhausted for local.");
+    }
+    expect(readUsageLedger(join(dir, "local.db")).records).toHaveLength(warn ? 1 : 0);
   }
 });

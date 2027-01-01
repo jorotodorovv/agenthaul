@@ -3,7 +3,9 @@ title: "Commands"
 description: "Every agenthaul CLI command and flag."
 ---
 
-Run commands with `bunx agenthaul <command>` or `npx agenthaul <command>`. Progress goes to stderr and results to stdout, so `vm=$(agenthaul phone up)` works. Pass `--config <file>` before or after any command to use a config other than the `agenthaul.config.*` at the repository root. `agenthaul help` prints the usage text and `agenthaul version` (or `--version`) prints the installed version.
+Run commands with `bunx agenthaul <command>` or `npx agenthaul <command>`. Progress goes to stderr and results to stdout, so `vm=$(agenthaul phone up)` works. Pass `--config <file>` before or after a project command to use a config other than the `agenthaul.config.*` at the repository root. `agenthaul help` (or `-h`) prints the usage text and `agenthaul version` (or `--version` or `-v`) prints the installed version.
+
+Agenthaul rejects unknown flags and config keys. Boolean flags accept `=true` and `=false`. Use `--name=value` for values that start with a dash.
 
 Flags for agenthaul itself go before `--`. Everything after `--` belongs to the command you are running.
 
@@ -12,10 +14,11 @@ Flags for agenthaul itself go before `--`. Everything after `--` belongs to the 
 | Command | What it does |
 | --- | --- |
 | `init [--provider name] [--preset preset] [--mode keep\|extend\|overwrite] [--non-interactive] [--no-run] [--json]` | Interactive or non-interactive onboarding from zero to a validated config, gitignored `.env.local` key storage, and first smoke run. Works before `agenthaul.config.*` exists. |
+| `doctor [--json]` | Runs diagnostic checks covering config loading/validation (including unknown keys), masked provider credential presence, bounded-timeout provider reachability, workload capability compatibility, SQLite ledger health (WAL, schema, integrity), and MCP registration. Prints a human-readable pass/warn/fail table with one-line `Fix:` hints (or structured JSON with `--json`) and exits non-zero when any required check fails. Works even when `agenthaul.config.*` is missing or invalid. |
 | `check [--skip-secret-scan] [step...]` | Uploads the tree (tracked and untracked files, nothing gitignored, never `.env*`, keys or local settings, after scanning changed files for hardcoded secrets), runs `setup`, then each step. Prints one line per step and the failing log's tail; exits non-zero when any step fails. |
 | `run [--skip-secret-scan] [--artifact glob]... [--out dir] [--timeout min] -- <cmd>` | Scans changed files for secrets, runs any command in the uploaded tree, and copies matching files back (to `./agenthaul-artifacts` unless `--out` is set), even when the command fails. `--timeout` is in minutes and defaults to `run.timeoutMinutes`, else 30. |
 | `workspace <status\|up\|suspend\|watch>` | Inspect, resume or explicitly suspend a persistent workspace. `watch` requires a configured idle probe. |
-| `probe <check\|run\|phone>` | Reports what the machine actually offers: KVM, CPUs, memory, free disk, sudo, tools. |
+| `probe <check\|run\|phone> [--require cap]...` | Reports what the machine actually offers: KVM, CPUs, memory, free disk, sudo, tools. |
 
 ## Android phone
 
@@ -25,7 +28,7 @@ Flags for agenthaul itself go before `--`. Everything after `--` belongs to the 
 | `phone down <id>` | Deletes the phone. |
 | `phone verify [flow] [--pr n] [--sink name] [--title text] [--prefix path] [--fail-on text]... [--out dir] [--no-prepare] [--keep-on-failure] [--reuse-phone] [--phone id] [--reuse-scope scope] [--keep-phone] [--arg k=v]...` | Atomic verification: `phone up` (or opt-in reuse of a healthy running phone with state reset), `prepare`, Maestro, `logcat --fail-on`, `publish` (when `--pr` or `--sink` is set and screenshots exist), and guaranteed cleanup. Disposable by default; `--reuse-phone` reuses healthy phones in the project's managed bounded pool (and keeps newly booted phones in it after scrubbing state); `--phone <id>` explicitly targets a specific idle phone in that same project's managed reuse pool (disposable and interactive `phone up` VMs are never hijacked); `--keep-on-failure` preserves failed VMs for inspection. |
 | `phone shard [flow\|dir] [--flows a,b,...] [--concurrency n] [--snapshot name[@version]] [--leg-timeout sec] [--pr n] [--sink name] [--title text] [--prefix path] [--fail-on text]... [--out dir] [--no-prepare] [--arg k=v]... [--json]` | Shards Maestro flows across parallel disposable phones, one flow per phone, and prints a merged Markdown report (`--json` for the full result). `--concurrency` defaults to 4 (max 32). `--snapshot` pins one snapshot version for every leg. `--leg-timeout` fails a slow leg without stopping the others. With `--pr`, posts the merged report to the PR. Exits non-zero unless every leg passes. See [Shard flows across parallel phones](/docs/phone#shard-flows-across-parallel-phones). |
-| `phone pool [list\|clear] [--scope scope] [--all] [--json]` | Lists or destroys opt-in reusable phones in this project's bounded pool (`--all` forces removal of leased phones). |
+| `phone pool [list] [--scope scope] [--json]` / `phone pool clear [--scope scope] [--all] [--json]` | Lists or destroys opt-in reusable phones in this project's bounded pool (`--all` forces removal of leased phones). |
 | `phone open <id> <url>` | Opens an `exp://` or deep link in Expo Go (`--browser` for the default handler). |
 | `phone ui <id>` | Lists labels with tap points. Password fields read `[password]`. |
 | `phone tap <id> <label> [n] [--retries n] [--retry-delay-ms ms]` | Taps the nth exact match, waiting for it and dismissing "isn't responding" dialogs. Retries 5 times, 1000 ms apart, by default. |
@@ -78,7 +81,7 @@ See [Remote cache](/docs/cache).
 | `tool <name> [--json <json>]` | Runs a custom tool defined under `tools` in the config, with Zod validation. |
 | `mcp` | Start the stdio MCP server for the selected config. |
 | `mcp --global` | Select one trusted checkout from MCP roots or the launch directory. |
-| `mcp serve [--dashboard] [--port n] [--global] [--project name=path]... [--max-phones n] [--budgets file] [--retention-days n]` | Start the [shared HTTP server](/docs/mcp#shared-http-server) on loopback. Requires `AGENTHAUL_MCP_TOKEN`. |
+| `mcp serve [--dashboard] [--port n] [--global] [--project name=path]... [--max-phones n] [--max-runs n] [--budgets file] [--budget-mode hard\|warn] [--retention-days n]` | Start the [shared HTTP server](/docs/mcp#shared-http-server) on loopback. Requires `AGENTHAUL_MCP_TOKEN`. |
 | `mcp install`, `mcp status`, `mcp uninstall` | Manage the [user service](/docs/mcp#start-automatically) on Linux or macOS. |
 | `mcp trust` / `mcp untrust` | Grant or revoke access for this checkout, then reconnect global stdio or restart the HTTP server. |
 | `mcp init [--path file] [--command cmd] [--force]` | Writes or merges an `agenthaul` server entry into `.mcp.json` (`--path -` prints the JSON snippet). Works before `agenthaul.config.ts` exists. |

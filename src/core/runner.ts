@@ -33,8 +33,10 @@ export interface TriggerInput {
   ref: string;
   /** Workflow identifier (filename or workflow id in the CI platform). */
   workflow: string;
-  /** Inputs / environment variables passed to the workflow. */
+  /** Non-sensitive inputs / environment variables passed to the workflow. */
   env: Record<string, string>;
+  /** Sensitive env vars (e.g. from `forwardEnv`) kept off unmasked dispatch inputs by default. */
+  secretEnv?: Record<string, string>;
   /** Optional runner machine/stack override (e.g. `macos-latest`, `mac_mini_m2`). */
   machine?: string;
 }
@@ -81,8 +83,10 @@ export interface BatchRunner {
   downloadArtifact(runId: string, artifact: RunnerArtifact): Promise<Uint8Array>;
   /** Optional: fetch plain-text logs for the run. */
   logs?(id: string): Promise<string>;
+  /** Optional: billing multiplier for a runner machine label (e.g. macOS 10x, Windows 2x on GitHub Actions). */
+  billingMultiplier?(machine?: string): number;
   /** Optional: render a ready-to-commit CI workflow config file for `agenthaul ios init`. */
-  workflowTemplate?(options?: { workflow?: string; machine?: string }): WorkflowTemplate;
+  workflowTemplate?(options?: { workflow?: string; machine?: string; secretNames?: readonly string[] }): WorkflowTemplate;
 }
 
 export interface WaitOptions {

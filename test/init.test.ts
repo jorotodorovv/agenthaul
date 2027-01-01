@@ -6,6 +6,7 @@ import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { discoverConfig, loadConfig, loadConfigFile } from "../src/config.js";
+import { normalizeMachineSpecs } from "../src/core/routing.js";
 import { localEnv, parseEnvFile } from "../src/core/env.js";
 import {
   checkAndProtectGitignore,
@@ -461,7 +462,7 @@ describe("re-run behavior (keep, extend, overwrite)", () => {
     expect(res.status).toBe("extended");
     expect(res.section).toBe("phone");
     const loaded = await loadConfig(undefined, repo, { fresh: true });
-    expect(loaded.config.check?.machine.provider.name).toBe("instabox");
+    expect(normalizeMachineSpecs(loaded.config.check!.machine)[0]!.provider.name).toBe("instabox");
     expect(loaded.config.phone?.machine.provider.name).toBe("freestyle");
   });
 
@@ -488,8 +489,8 @@ describe("re-run behavior (keep, extend, overwrite)", () => {
     expect(res.status).toBe("extended");
     expect(res.section).toBe("run");
     const loaded = await loadConfig(undefined, repo, { fresh: true });
-    expect(loaded.config.check?.machine.provider.name).toBe("instabox");
-    expect(loaded.config.run?.machine.provider.name).toBe("modal");
+    expect(normalizeMachineSpecs(loaded.config.check!.machine)[0]!.provider.name).toBe("instabox");
+    expect(normalizeMachineSpecs(loaded.config.run!.machine)[0]!.provider.name).toBe("modal");
   });
 
   test("extend adds github-actions ios section and scaffolds workflow", async () => {

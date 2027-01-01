@@ -2,11 +2,12 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { z } from "zod";
 import { database, isDatabase, type Database } from "./database.js";
+import { expandTilde, isEnvDisabled } from "./env.js";
 import { errorMessage } from "./json.js";
-import { log } from "./log.js";
+import { formatTable, log } from "./log.js";
 
 /** Environment variable overriding the default local usage ledger path (`~/.agenthaul/agenthaul.db`). */
 export const USAGE_LEDGER_ENV = "AGENTHAUL_USAGE_LEDGER";
@@ -34,6 +35,10 @@ export interface ProviderBudget {
 }
 
 export interface UsageConfig {
+  /** Reject work over budget (default), or only warn. */
+  enforce?: "hard" | "warn";
+  /** Combined check and run capacity per ledger, including persistent machines. Default 8. */
+  maxConcurrent?: number;
   /** Override the local ledger path (relative paths resolve from repo root). Default `~/.agenthaul/agenthaul.db`. */
   ledgerPath?: string;
   /** Default warning threshold fraction (0..1] across providers. Default `0.8`. */
@@ -68,12 +73,13 @@ export const UsageRecordSchema = z.object({
   startedAt: z.string().min(1),
   endedAt: z.string().min(1),
   durationMs: z.number().int().nonnegative(),
+  billingMultiplier: z.number().positive().optional(),
   units: UsageUnitsSchema,
 });
 
 export type UsageRecord = z.infer<typeof UsageRecordSchema>;
 
-const ActiveSessionSchema = z.object({
+export const ActiveSessionSchema = z.object({
   version: z.literal(1),
   sessionId: z.string().min(1),
   provider: z.string().min(1),
@@ -81,8 +87,13 @@ const ActiveSessionSchema = z.object({
   purpose: z.string().min(1),
   mode: UsageSessionModeSchema,
   startedAt: z.string().min(1),
+  estimatedMinutes: z.number().positive().optional(),
   lifetimeMinutes: z.number().positive().optional(),
   expiresAt: z.string().min(1).optional(),
+  billingMultiplier: z.number().positive().optional(),
+  needsReap: z.boolean().optional(),
+  destroyFailedAt: z.string().min(1).optional(),
+  destroyError: z.string().min(1).optional(),
 });
 
 export type ActiveSession = z.infer<typeof ActiveSessionSchema>;
@@ -174,6 +185,13 @@ export const DEFAULT_PROVIDER_BUDGETS: Readonly<Record<string, ProviderBudget>> 
     warnAt: DEFAULT_WARN_AT,
     note: "500 macOS M2 build min/mo",
   },
+  "github-actions": {
+    label: "GitHub Free (private)",
+    limit: 2000,
+    unit: "machineMinutes",
+    warnAt: DEFAULT_WARN_AT,
+    note: "2,000 Linux min/mo on private repos (macOS 10x = 200m, Windows 2x = 1,000m; public repos unlimited)",
+  },
   instabox: {
     label: "Free tier",
     vcpus: 4,
@@ -185,30 +203,35 @@ export const DEFAULT_PROVIDER_BUDGETS: Readonly<Record<string, ProviderBudget>> 
   },
 };
 
-const DISABLED_LEDGER_VALUES = new Set(["", "0", "false", "off", "none"]);
-const ledgerScope = new AsyncLocalStorage<string>();
+const usageScope = new AsyncLocalStorage<UsageConfig>();
 const MONTH_RE = /^(\d{4})-(0[1-9]|1[0-2])$/;
+
+/** Resolve a project-relative ledger before a tool or preset changes directory. */
+export function projectUsagePolicy(config: UsageConfig | undefined, root: string): UsageConfig {
+  if (!config?.ledgerPath) return config ?? {};
+  return { ...config, ledgerPath: resolve(root, expandTilde(config.ledgerPath)) };
+}
+
+/** Scope policy to this invocation, including any detached work it starts. */
+export function withUsagePolicy<T>(config: UsageConfig, fn: () => T): T {
+  const ledgerPath = scopedLedgerPath();
+  return usageScope.run({ ...(ledgerPath && { ledgerPath }), ...config }, fn);
+}
 
 /** Run an async callback with a scoped ledger path override (used when `config.usage.ledgerPath` is set). */
 export function withUsageLedger<T>(ledgerPath: string | undefined, fn: () => T): T {
   if (!ledgerPath) return fn();
-  return ledgerScope.run(ledgerPath, fn);
+  return usageScope.run({ ...usageScope.getStore(), ledgerPath }, fn);
 }
 
 /** Return the currently active scoped ledger path from `withUsageLedger`, if any. */
 export function scopedLedgerPath(): string | undefined {
-  return ledgerScope.getStore();
+  return usageScope.getStore()?.ledgerPath;
 }
 
 /** Default path for the local usage ledger (`~/.agenthaul/agenthaul.db`). */
 export function defaultLedgerPath(): string {
   return join(homedir(), ".agenthaul", "agenthaul.db");
-}
-
-function expandTilde(path: string): string {
-  if (path === "~") return homedir();
-  if (path.startsWith("~/")) return join(homedir(), path.slice(2));
-  return path;
 }
 
 /**
@@ -217,11 +240,10 @@ function expandTilde(path: string): string {
  * Returns `undefined` when explicitly disabled via `AGENTHAUL_USAGE_LEDGER=off|none|0|false`.
  */
 export function resolveLedgerPath(explicit?: string): string | undefined {
-  const raw = explicit ?? ledgerScope.getStore() ?? process.env[USAGE_LEDGER_ENV];
+  const raw = explicit ?? scopedLedgerPath() ?? process.env[USAGE_LEDGER_ENV];
   if (raw !== undefined) {
-    const trimmed = raw.trim();
-    if (DISABLED_LEDGER_VALUES.has(trimmed.toLowerCase())) return undefined;
-    return expandTilde(trimmed);
+    if (isEnvDisabled(raw, true)) return undefined;
+    return expandTilde(raw.trim());
   }
   return defaultLedgerPath();
 }
@@ -244,6 +266,25 @@ function sanitizeIdentifier(value: string, fallback: string): string {
   }
   const stripped = cleaned.trim().slice(0, 128);
   return stripped || fallback;
+}
+
+/**
+ * Redact credentials, tokens, and control characters from an error string before persisting it
+ * in a local active session marker.
+ */
+function sanitizeErrorReason(value: string): string {
+  let text = value
+    .replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/\s:@]+):[^/\s@]+@/g, "$1@")
+    .replace(/\b(Bearer|Basic)\s+[^\s"']+/gi, "$1 [redacted]")
+    .replace(/\b((?:api[_-]?key|token|secret|password|passwd|auth(?:orization)?|credential)\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi, "$1[redacted]")
+    .replace(/\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|AKIA[0-9A-Z]{16}|(?:sk|ak|as)-[A-Za-z0-9_-]{8,})\b/g, "[redacted]");
+  let cleaned = "";
+  for (const ch of text) {
+    const code = ch.charCodeAt(0);
+    cleaned += code < 0x20 || code === 0x7f ? " " : ch;
+  }
+  const collapsed = cleaned.replace(/\s+/g, " ").trim().slice(0, 256);
+  return collapsed || "destroy failed";
 }
 
 const timingSchema = z.object({
@@ -306,12 +347,23 @@ function activeSessionFile(ledgerPath: string, provider: string, machineId: stri
   return join(dirname(ledgerPath), "sessions", `${key}.json`);
 }
 
+function normalizeBillingMultiplier(value: number | undefined): number | undefined {
+  return value !== undefined && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
 /** Compute estimated resource units for a single session duration. */
-export function estimateUnits(provider: string, purpose: string, durationMs: number, budget?: ProviderBudget): UsageUnits {
+export function estimateUnits(
+  provider: string,
+  purpose: string,
+  durationMs: number,
+  budget?: ProviderBudget,
+  billingMultiplier = 1,
+): UsageUnits {
   const safeMs = Math.max(0, Number.isFinite(durationMs) ? durationMs : 0);
   const hours = safeMs / 3_600_000;
   const effective = budget ?? DEFAULT_PROVIDER_BUDGETS[provider];
-  const machineMinutes = roundTo(safeMs / 60_000, 4);
+  const multiplier = normalizeBillingMultiplier(billingMultiplier) ?? 1;
+  const machineMinutes = roundTo((safeMs / 60_000) * multiplier, 4);
   const phoneHours = purpose === "phone" ? roundTo(hours, 6) : 0;
   const vcpuHours = effective?.vcpus !== undefined ? roundTo(hours * effective.vcpus, 6) : undefined;
   const estimatedUsd = effective?.usdPerHour !== undefined ? roundTo(hours * effective.usdPerHour, 6) : undefined;
@@ -323,7 +375,197 @@ export function estimateUnits(provider: string, purpose: string, durationMs: num
   };
 }
 
+const RESERVATION_TTL_MS = 10 * 60_000;
+const DEFAULT_MAX_CONCURRENT = 8;
+
+interface Estimate {
+  provider: string;
+  purpose: string;
+  estimatedMinutes: number;
+  billingMultiplier?: number;
+}
+
+interface PendingUsage extends Estimate {
+  id: string;
+  createdAt: number;
+  expiresAt: number;
+}
+
+export interface UsageReservation {
+  readonly sessionId: string;
+  readonly ledgerPath: string;
+  release(): void;
+}
+
+// JSONL has no cross-process transaction. Keep its read/check/insert synchronous.
+const localReservations = new Map<string, Map<string, PendingUsage>>();
+
+function isExecution(purpose: string) {
+  return purpose === "check" || purpose === "run";
+}
+
+function pruneReservations(db: Database, now: number) {
+  db.run("DELETE FROM budget_reservations WHERE expires_at<=?", now);
+  for (const { pid } of db.all<{ pid: number }>("SELECT DISTINCT pid FROM budget_reservations")) {
+    if (pid === process.pid) continue;
+    try {
+      process.kill(pid, 0);
+    } catch (error) {
+      // EPERM and other inconclusive probes must not evict a live owner.
+      if ((error as NodeJS.ErrnoException).code === "ESRCH") {
+        db.run("DELETE FROM budget_reservations WHERE pid=?", pid);
+      }
+    }
+  }
+}
+
+function checkBudget(
+  request: Estimate, policy: UsageConfig, now: number, ledgerPath: string,
+  active: ActiveSession[], pending: PendingUsage[], db?: Database,
+) {
+  const { provider } = request;
+  const { budget, override } = resolveProviderBudget(provider, policy);
+  if (!budget?.unit || budget.limit === undefined) return;
+  const { unit, limit } = budget;
+  const month = parseMonth(currentUtcMonth(new Date(now)));
+  const records = db
+    ? db.all<{ record: string }>("SELECT record FROM usage WHERE provider=? AND ended>=?", provider, month.startMs / 1000)
+        .map(row => UsageRecordSchema.parse(JSON.parse(row.record)))
+    : readUsageLedger(ledgerPath).records.filter(record => record.provider === provider);
+
+  // Compare before rounding for display, especially for short sessions and fractional limits.
+  function amount(purpose: string, minutes: number, multiplier = 1, record?: UsageRecord) {
+    const ratio = record?.durationMs ? minutes * 60_000 / record.durationMs : 0;
+    switch (unit) {
+      case "machineMinutes": return minutes * multiplier;
+      case "phoneHours": return purpose === "phone" ? minutes / 60 : 0;
+      case "vcpuHours": return override?.vcpus === undefined && record?.units.vcpuHours !== undefined
+        ? record.units.vcpuHours * ratio : minutes * (budget?.vcpus ?? 1) / 60;
+      case "usd": return override?.usdPerHour === undefined && record?.units.estimatedUsd !== undefined
+        ? record.units.estimatedUsd * ratio : minutes * (budget?.usdPerHour ?? 0) / 60;
+    }
+  }
+
+  // Preserve the estimate across promotion. Only the excess over elapsed
+  // usage is reserved, and reports keep showing actual elapsed time.
+  const estimates = new Map<string, number>();
+  for (const session of active) {
+    if (session.provider !== provider) continue;
+    records.push(activeSessionToUsageRecord(session, now));
+    if (session.estimatedMinutes !== undefined) {
+      const prior = Math.max(0, month.startMs - Date.parse(session.startedAt)) / 60_000;
+      estimates.set(session.sessionId, Math.max(0, session.estimatedMinutes - prior));
+    }
+  }
+  let used = 0;
+  for (const record of collapseSessions(records)) {
+    const elapsed = overlapDurationMs(record, month);
+    if (elapsed === undefined) continue;
+    const floor = record.outcome === "closed" ? estimates.get(record.sessionId) ?? 0 : 0;
+    used += amount(record.purpose, Math.max(floor, elapsed / 60_000), record.billingMultiplier, floor ? undefined : record);
+  }
+  for (const row of pending) {
+    if (row.provider !== provider) continue;
+    const prior = Math.max(0, month.startMs - row.createdAt) / 60_000;
+    const elapsed = (now - row.createdAt) / 60_000;
+    used += amount(row.purpose, Math.max(row.estimatedMinutes, elapsed) - prior, row.billingMultiplier);
+  }
+  const projected = used + amount(request.purpose, request.estimatedMinutes, request.billingMultiplier);
+  // Allow exact fits even when fractional units accumulate floating-point noise.
+  if (used >= limit || projected - limit > Number.EPSILON * limit * 4) {
+    const message = `Monthly budget exhausted for ${provider}. Projected ${unit}: ${Number(projected.toPrecision(8))} of ${limit}.`;
+    if (policy.enforce !== "warn") throw new Error(message);
+    log(`Warning: ${message}`);
+  } else if (projected >= limit * (budget.warnAt ?? DEFAULT_WARN_AT)) {
+    log(`Warning: ${provider} projected monthly usage is ${formatBudgetProgress(projected, limit, unit)}.`);
+  }
+}
+
+/** Claim capacity before any provider I/O. Persistent callers hold their own
+ * reservation until close, even when several calls share the same machine id. */
+export function reserveUsage(input: Estimate & { ledgerPath?: string }): UsageReservation {
+  if (!Number.isFinite(input.estimatedMinutes) || input.estimatedMinutes <= 0) {
+    throw new Error("Usage estimates must be positive finite minutes.");
+  }
+  const policy = usageScope.getStore() ?? {};
+  const path = resolveLedgerPath(input.ledgerPath);
+  const ledgerPath = path ? resolve(path) : "off";
+  const db = path && isDatabase(path) ? openLedger(ledgerPath) : undefined;
+  const sessionId = randomUUID();
+  if (!path && !isExecution(input.purpose)) return { sessionId, ledgerPath, release() {} };
+  const local = localReservations.get(ledgerPath) ?? new Map<string, PendingUsage>();
+  const provider = sanitizeIdentifier(input.provider, "unknown");
+  const purpose = sanitizeIdentifier(input.purpose, "session");
+  const billingMultiplier = normalizeBillingMultiplier(input.billingMultiplier) ?? 1;
+  function claim() {
+    const now = Date.now();
+    const row = {
+      id: sessionId, provider, purpose, estimatedMinutes: input.estimatedMinutes,
+      billingMultiplier, createdAt: now, expiresAt: now + RESERVATION_TTL_MS,
+    };
+    if (db) {
+      pruneReservations(db, now);
+    } else {
+      for (const [id, r] of local) if (r.expiresAt <= now) local.delete(id);
+    }
+    const pending = db
+      ? db.all<PendingUsage>(`SELECT id,provider,purpose,estimated_minutes AS estimatedMinutes,
+          multiplier AS billingMultiplier,created_at AS createdAt,expires_at AS expiresAt
+          FROM budget_reservations WHERE provider=? OR purpose IN ('check','run')`, provider)
+      : [...local.values()];
+    const active = db
+      ? db.all<{ record: string }>("SELECT record FROM active_sessions").map(r => ActiveSessionSchema.parse(JSON.parse(r.record)))
+      : listActiveSessions(ledgerPath);
+    if (isExecution(purpose)) {
+      const limit = policy.maxConcurrent ?? DEFAULT_MAX_CONCURRENT;
+      const count = pending.filter(r => isExecution(r.purpose)).length +
+        active.filter(s => isExecution(s.purpose) && (!s.expiresAt || Date.parse(s.expiresAt) > now)).length;
+      if (count >= limit) throw new Error(`Concurrent check/run limit reached (${limit}).`);
+    }
+    if (path) checkBudget(row, policy, now, ledgerPath, active, pending, db);
+    if (db) {
+      db.run("INSERT INTO budget_reservations VALUES(?,?,?,?,?,?,?,?)",
+        sessionId, provider, purpose, row.estimatedMinutes, billingMultiplier, process.pid, now, row.expiresAt);
+    } else {
+      local.set(sessionId, row);
+      localReservations.set(ledgerPath, local);
+    }
+  }
+  if (db) db.transaction(claim);
+  else claim();
+
+  const heartbeat = setInterval(() => {
+    const now = Date.now();
+    const expires = now + RESERVATION_TTL_MS;
+    try {
+      if (db) {
+        db.run("UPDATE budget_reservations SET expires_at=? WHERE id=? AND expires_at>?", expires, sessionId, now);
+      } else {
+        const row = local.get(sessionId);
+        if (row && row.expiresAt > now) row.expiresAt = expires;
+      }
+    } catch (error) {
+      log(`Warning: could not renew usage reservation: ${errorMessage(error)}`);
+    }
+  }, RESERVATION_TTL_MS / 3).unref();
+  let released = false;
+  return {
+    sessionId, ledgerPath,
+    release() {
+      if (released) return;
+      released = true;
+      clearInterval(heartbeat);
+      if (db) db.run("DELETE FROM budget_reservations WHERE id=?", sessionId);
+      else {
+        local.delete(sessionId);
+        if (!local.size) localReservations.delete(ledgerPath);
+      }
+    },
+  };
+}
+
 export interface RegisterActiveSessionInput {
+  estimatedMinutes?: number;
   sessionId: string;
   provider: string;
   machineId: string;
@@ -332,17 +574,20 @@ export interface RegisterActiveSessionInput {
   startedAt: string;
   lifetimeMinutes?: number;
   expiresAt?: string;
+  billingMultiplier?: number;
   ledgerPath?: string;
 }
 
 /**
  * Persist lightweight metadata for an active ephemeral machine so a separate process
  * (`agenthaul phone down` or `agenthaul reap`) can recover its original start time and sessionId.
- * Never stores secrets, env values, commands, or custom labels. Best-effort: never throws.
+ * Never stores secrets, env values, commands, or custom labels. Reserved SQLite
+ * sessions must promote atomically. Legacy standalone registration stays best-effort.
  */
-export function registerActiveSession(input: RegisterActiveSessionInput): void {
-  const ledgerPath = resolveLedgerPath(input.ledgerPath);
+export function registerActiveSession(input: RegisterActiveSessionInput, reservation?: UsageReservation): void {
+  const ledgerPath = resolveLedgerPath(reservation?.ledgerPath ?? input.ledgerPath);
   if (!ledgerPath) return;
+  const billingMultiplier = normalizeBillingMultiplier(input.billingMultiplier);
   const payload: ActiveSession = {
     version: 1,
     sessionId: sanitizeIdentifier(input.sessionId, randomUUID()),
@@ -351,21 +596,34 @@ export function registerActiveSession(input: RegisterActiveSessionInput): void {
     purpose: sanitizeIdentifier(input.purpose, "session"),
     mode: input.mode,
     startedAt: input.startedAt,
+    ...(input.estimatedMinutes !== undefined ? { estimatedMinutes: input.estimatedMinutes } : {}),
     ...(input.lifetimeMinutes !== undefined && Number.isFinite(input.lifetimeMinutes) && input.lifetimeMinutes > 0
       ? { lifetimeMinutes: input.lifetimeMinutes }
       : {}),
     ...(input.expiresAt ? { expiresAt: input.expiresAt } : {}),
+    ...(billingMultiplier !== undefined ? { billingMultiplier } : {}),
   };
   try {
     if (isDatabase(ledgerPath)) {
-      openLedger(ledgerPath).run("INSERT OR REPLACE INTO active_sessions VALUES(?,?,?,?)",inventoryAuthority(),payload.provider,payload.machineId,JSON.stringify(payload));
+      const db = openLedger(ledgerPath);
+      db.transaction(() => {
+        if (reservation && (reservation.sessionId !== payload.sessionId ||
+          !db.get("SELECT 1 FROM budget_reservations WHERE id=? AND expires_at>?", payload.sessionId, Date.now()))) {
+          throw new Error("Usage reservation expired during provisioning.");
+        }
+        db.run("INSERT OR REPLACE INTO active_sessions VALUES(?,?,?,?)",
+          inventoryAuthority(), payload.provider, payload.machineId, JSON.stringify(payload));
+        reservation?.release();
+      });
       return;
     }
     const file = activeSessionFile(ledgerPath, payload.provider, payload.machineId);
     mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
     writeFileSync(file, `${JSON.stringify(payload)}\n`, { encoding: "utf8", mode: 0o600 });
-  } catch {
-    // Best-effort only: never block acquire() on local ledger storage errors.
+    reservation?.release();
+  } catch (error) {
+    if (reservation && isDatabase(ledgerPath)) throw error;
+    reservation?.release();
   }
 }
 
@@ -415,20 +673,136 @@ export function listActiveSessions(ledgerPath?: string, localInventory = false):
   return sessions;
 }
 
+/**
+ * Mark an active ephemeral session as needing urgent reaping after a failed `destroy()`, or create
+ * a minimal marker when none exists locally. Redacts credentials from `reason`. Never throws.
+ */
+export function markActiveSessionNeedsReap(provider: string, machineId: string, reason: string, ledgerPath?: string): void {
+  const resolved = resolveLedgerPath(ledgerPath);
+  if (!resolved) return;
+  const cleanProvider = sanitizeIdentifier(provider, "unknown");
+  const cleanMachineId = sanitizeIdentifier(machineId, "unknown");
+  const destroyFailedAt = new Date().toISOString();
+  const destroyError = sanitizeErrorReason(reason);
+  const buildUpdated = (existing?: ActiveSession): ActiveSession =>
+    existing
+      ? {
+          ...existing,
+          needsReap: true,
+          destroyFailedAt,
+          destroyError,
+        }
+      : {
+          version: 1,
+          sessionId: randomUUID(),
+          provider: cleanProvider,
+          machineId: cleanMachineId,
+          purpose: "ephemeral",
+          mode: "ephemeral",
+          startedAt: destroyFailedAt,
+          needsReap: true,
+          destroyFailedAt,
+          destroyError,
+        };
+  try {
+    if (isDatabase(resolved)) {
+      const db = openLedger(resolved);
+      const authority = inventoryAuthority();
+      db.transaction(() => {
+        const row = db.get<{ record: string }>(
+          "SELECT record FROM active_sessions WHERE authority=? AND provider=? AND machine=?",
+          authority,
+          cleanProvider,
+          cleanMachineId,
+        );
+        let existing: ActiveSession | undefined;
+        if (row) {
+          try {
+            const parsed = ActiveSessionSchema.safeParse(JSON.parse(row.record));
+            if (parsed.success) existing = parsed.data;
+          } catch {
+            // Replace malformed row with a minimal marker.
+          }
+        }
+        const payload = buildUpdated(existing);
+        db.run(
+          "INSERT OR REPLACE INTO active_sessions VALUES(?,?,?,?)",
+          authority,
+          cleanProvider,
+          cleanMachineId,
+          JSON.stringify(payload),
+        );
+      });
+      return;
+    }
+    const file = activeSessionFile(resolved, cleanProvider, cleanMachineId);
+    let existing: ActiveSession | undefined;
+    if (existsSync(file)) {
+      try {
+        const parsed = ActiveSessionSchema.safeParse(JSON.parse(readFileSync(file, "utf8")));
+        if (parsed.success) existing = parsed.data;
+      } catch {
+        // Replace malformed marker file with a minimal marker.
+      }
+    }
+    const payload = buildUpdated(existing);
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+    writeFileSync(file, `${JSON.stringify(payload)}\n`, { encoding: "utf8", mode: 0o600 });
+  } catch {
+    // Best-effort only: never mask a destroy failure with a local ledger write error.
+  }
+}
+
+/**
+ * List active sessions that are eligible for reaping right now: either marked `needsReap: true`
+ * after a failed destroy or past their expiry timestamp.
+ */
+export function listReapableSessions(ledgerPath?: string, nowMs: number = Date.now()): ActiveSession[] {
+  return listActiveSessions(ledgerPath).filter((session) => {
+    if (session.needsReap === true) return true;
+    const expiresMs = session.expiresAt ? Date.parse(session.expiresAt) : Number.NaN;
+    if (Number.isFinite(expiresMs)) return expiresMs <= nowMs;
+    if (session.lifetimeMinutes !== undefined && Number.isFinite(session.lifetimeMinutes) && session.lifetimeMinutes > 0) {
+      const startedMs = Date.parse(session.startedAt);
+      if (Number.isFinite(startedMs)) {
+        return startedMs + Math.round(session.lifetimeMinutes * 60_000) <= nowMs;
+      }
+    }
+    return false;
+  });
+}
+
 /** Read and remove an active session marker if one exists for `(provider, machineId)`. Best-effort. */
-export function consumeActiveSession(provider: string, machineId: string, ledgerPath?: string, expectedSession?: string): ActiveSession | undefined {
+export function consumeActiveSession(
+  provider: string,
+  machineId: string,
+  ledgerPath?: string,
+  expectedSession?: string,
+  anyAuthority = false,
+): ActiveSession | undefined {
   const resolved = resolveLedgerPath(ledgerPath);
   if (!resolved) return undefined;
   const cleanProvider = sanitizeIdentifier(provider, "unknown");
   const cleanMachineId = sanitizeIdentifier(machineId, "unknown");
   if (isDatabase(resolved)) {
     try {
-      const row = openLedger(resolved).get<{ record: string }>(
+      const db = openLedger(resolved);
+      const row = db.get<{ record: string }>(
         `DELETE FROM active_sessions WHERE authority=? AND provider=? AND machine=?
           AND (? IS NULL OR json_extract(record,'$.sessionId')=?) RETURNING record`,
         inventoryAuthority(), cleanProvider, cleanMachineId, expectedSession ?? null, expectedSession ?? null,
       );
-      return row && ActiveSessionSchema.parse(JSON.parse(row.record));
+      if (row) return ActiveSessionSchema.parse(JSON.parse(row.record));
+      if (anyAuthority) {
+        const fallback = db.get<{ record: string }>(
+          `DELETE FROM active_sessions WHERE provider=? AND machine=?
+            AND json_extract(record,'$.needsReap')=1
+            AND (? IS NULL OR json_extract(record,'$.sessionId')=?) RETURNING record`,
+          cleanProvider, cleanMachineId, expectedSession ?? null, expectedSession ?? null,
+        );
+        return fallback && ActiveSessionSchema.parse(JSON.parse(fallback.record));
+      }
+      return undefined;
     } catch { return undefined; }
   }
   const file = activeSessionFile(resolved, cleanProvider, cleanMachineId);
@@ -450,6 +824,39 @@ export function consumeActiveSession(provider: string, machineId: string, ledger
   return session;
 }
 
+/** Synthesize an interim `"closed"` usage record for an active session marker, capped at expiry or `nowMs`. */
+export function activeSessionToUsageRecord(active: ActiveSession, nowMs: number = Date.now()): UsageRecord {
+  const startedMs = Date.parse(active.startedAt);
+  let expiresMs = active.expiresAt ? Date.parse(active.expiresAt) : Number.NaN;
+  if (
+    !Number.isFinite(expiresMs) &&
+    Number.isFinite(startedMs) &&
+    active.lifetimeMinutes !== undefined &&
+    Number.isFinite(active.lifetimeMinutes) &&
+    active.lifetimeMinutes > 0
+  ) {
+    expiresMs = startedMs + Math.round(active.lifetimeMinutes * 60_000);
+  }
+  const cappedMs = Number.isFinite(expiresMs) ? Math.min(nowMs, expiresMs) : nowMs;
+  const endedMs = Number.isFinite(startedMs) ? Math.max(startedMs, cappedMs) : cappedMs;
+  const durationMs = Number.isFinite(startedMs) ? Math.max(0, Math.round(endedMs - startedMs)) : 0;
+  const billingMultiplier = normalizeBillingMultiplier(active.billingMultiplier);
+  return {
+    version: 1,
+    sessionId: active.sessionId,
+    provider: active.provider,
+    machineId: active.machineId,
+    purpose: active.purpose,
+    mode: active.mode,
+    outcome: "closed",
+    startedAt: active.startedAt,
+    endedAt: new Date(endedMs).toISOString(),
+    durationMs,
+    ...(billingMultiplier !== undefined ? { billingMultiplier } : {}),
+    units: estimateUnits(active.provider, active.purpose, durationMs, undefined, billingMultiplier),
+  };
+}
+
 export interface RecordUsageInput {
   sessionId?: string;
   provider: string;
@@ -459,6 +866,7 @@ export interface RecordUsageInput {
   outcome: UsageSessionOutcome;
   startedAt: Date | string;
   endedAt?: Date | string;
+  billingMultiplier?: number;
   ledgerPath?: string;
 }
 
@@ -472,9 +880,12 @@ function toIsoDate(value: Date | string): Date {
  * Append a completed (or handed-off) machine session record to the local usage ledger.
  * Never stores secrets, env vars, commands, or custom labels. Best-effort: never throws.
  */
-export function recordUsageSession(input: RecordUsageInput): UsageRecord | undefined {
-  const ledgerPath = resolveLedgerPath(input.ledgerPath);
-  if (!ledgerPath) return undefined;
+export function recordUsageSession(input: RecordUsageInput, reservation?: UsageReservation): UsageRecord | undefined {
+  const ledgerPath = resolveLedgerPath(reservation?.ledgerPath ?? input.ledgerPath);
+  if (!ledgerPath) {
+    reservation?.release();
+    return undefined;
+  }
 
   const startDate = toIsoDate(input.startedAt);
   const endDate = toIsoDate(input.endedAt ?? new Date());
@@ -483,6 +894,7 @@ export function recordUsageSession(input: RecordUsageInput): UsageRecord | undef
   const machineId = sanitizeIdentifier(input.machineId, "unknown");
   const purpose = sanitizeIdentifier(input.purpose, "session");
   const sessionId = sanitizeIdentifier(input.sessionId ?? randomUUID(), randomUUID());
+  const billingMultiplier = normalizeBillingMultiplier(input.billingMultiplier);
 
   const record: UsageRecord = {
     version: 1,
@@ -495,26 +907,39 @@ export function recordUsageSession(input: RecordUsageInput): UsageRecord | undef
     startedAt: startDate.toISOString(),
     endedAt: endDate.toISOString(),
     durationMs,
-    units: estimateUnits(provider, purpose, durationMs),
+    ...(billingMultiplier !== undefined ? { billingMultiplier } : {}),
+    units: estimateUnits(provider, purpose, durationMs, undefined, billingMultiplier),
   };
 
   try {
     if (isDatabase(ledgerPath)) {
-      openLedger(ledgerPath).run("INSERT OR IGNORE INTO usage(record) VALUES(?)",JSON.stringify(record));
+      const db = openLedger(ledgerPath);
+      db.transaction(() => {
+        db.run("INSERT OR IGNORE INTO usage(record) VALUES(?)", JSON.stringify(record));
+        if (reservation && record.outcome !== "closed") {
+          db.run(`DELETE FROM active_sessions WHERE authority=? AND provider=? AND machine=?
+            AND json_extract(record,'$.sessionId')=?`, inventoryAuthority(), provider, machineId, sessionId);
+        }
+        reservation?.release();
+      });
       return record;
     }
     mkdirSync(dirname(ledgerPath), { recursive: true, mode: 0o700 });
+    if (reservation && record.outcome !== "closed") consumeActiveSession(provider, machineId, ledgerPath, sessionId);
     appendFileSync(ledgerPath, `${JSON.stringify(record)}\n`, { encoding: "utf8", mode: 0o600 });
     return record;
   } catch (error) {
     log(`Warning: could not write usage ledger (${ledgerPath}): ${errorMessage(error)}`);
     return undefined;
+  } finally {
+    reservation?.release();
   }
 }
 
 /** Read and validate records from a usage ledger, skipping blank or malformed lines. */
 export function readUsageLedger(ledgerPath?: string): { records: UsageRecord[]; skippedLines: number; ledgerPath: string } {
-  const resolved = resolveLedgerPath(ledgerPath) ?? defaultLedgerPath();
+  const resolved = resolveLedgerPath(ledgerPath);
+  if (!resolved) return { records: [], skippedLines: 0, ledgerPath: "off" };
   if (isDatabase(resolved)) {
     const db = openLedger(resolved);
     const records = db.all<{record:string}>("SELECT record FROM usage ORDER BY rowid").map(r=>UsageRecordSchema.parse(JSON.parse(r.record)));
@@ -692,6 +1117,8 @@ export interface SummarizeUsageOptions {
   now?: Date;
   /** Optional pre-loaded records (bypasses reading from disk; useful for unit tests). */
   records?: readonly UsageRecord[];
+  /** Include in-flight active session markers when reading from disk. Default `true` when `records` is omitted. */
+  includeActive?: boolean;
 }
 
 /** Roll up ledger records per provider and evaluate against default or configured free-tier budgets. */
@@ -707,10 +1134,17 @@ export function summarizeUsage(options: SummarizeUsageOptions = {}): UsageSummar
     rawRecords = options.records;
     ledgerPath = options.ledgerPath ?? resolveLedgerPath(options.config?.ledgerPath) ?? defaultLedgerPath();
   } else {
-    const loaded = readUsageLedger(options.ledgerPath ?? options.config?.ledgerPath);
-    rawRecords = loaded.records;
+    const explicitLedger = options.ledgerPath ?? options.config?.ledgerPath;
+    const loaded = readUsageLedger(explicitLedger);
     skippedLines = loaded.skippedLines;
     ledgerPath = loaded.ledgerPath;
+    if (options.includeActive !== false) {
+      const nowMs = (options.now ?? new Date()).getTime();
+      const activeRecords = listActiveSessions(explicitLedger).map((active) => activeSessionToUsageRecord(active, nowMs));
+      rawRecords = activeRecords.length > 0 ? [...loaded.records, ...activeRecords] : loaded.records;
+    } else {
+      rawRecords = loaded.records;
+    }
   }
 
   const collapsed = collapseSessions(rawRecords);
@@ -721,12 +1155,13 @@ export function summarizeUsage(options: SummarizeUsageOptions = {}): UsageSummar
     sessions: number;
     reapedSessions: number;
     durationMs: number;
+    billedDurationMs: number;
     phoneDurationMs: number;
     vcpuHoursSum: number;
     hasVcpuHours: boolean;
     estimatedUsdSum: number;
     hasEstimatedUsd: boolean;
-    byPurpose: Map<string, { sessions: number; durationMs: number; phoneDurationMs: number }>;
+    byPurpose: Map<string, { sessions: number; durationMs: number; billedDurationMs: number; phoneDurationMs: number }>;
   }
 
   const byProvider = new Map<string, ProviderAccumulator>();
@@ -754,6 +1189,7 @@ export function summarizeUsage(options: SummarizeUsageOptions = {}): UsageSummar
         sessions: 0,
         reapedSessions: 0,
         durationMs: 0,
+        billedDurationMs: 0,
         phoneDurationMs: 0,
         vcpuHoursSum: 0,
         hasVcpuHours: false,
@@ -764,9 +1200,13 @@ export function summarizeUsage(options: SummarizeUsageOptions = {}): UsageSummar
       byProvider.set(record.provider, acc);
     }
 
+    const multiplier = normalizeBillingMultiplier(record.billingMultiplier) ?? 1;
+    const billedDurationMs = effectiveDurationMs * multiplier;
+
     acc.sessions += 1;
     if (record.outcome === "reaped") acc.reapedSessions += 1;
     acc.durationMs += effectiveDurationMs;
+    acc.billedDurationMs += billedDurationMs;
     const isPhone = record.purpose === "phone";
     if (isPhone) acc.phoneDurationMs += effectiveDurationMs;
 
@@ -797,9 +1237,15 @@ export function summarizeUsage(options: SummarizeUsageOptions = {}): UsageSummar
       acc.hasEstimatedUsd = true;
     }
 
-    const pEntry = acc.byPurpose.get(record.purpose) ?? { sessions: 0, durationMs: 0, phoneDurationMs: 0 };
+    const pEntry = acc.byPurpose.get(record.purpose) ?? {
+      sessions: 0,
+      durationMs: 0,
+      billedDurationMs: 0,
+      phoneDurationMs: 0,
+    };
     pEntry.sessions += 1;
     pEntry.durationMs += effectiveDurationMs;
+    pEntry.billedDurationMs += billedDurationMs;
     if (isPhone) pEntry.phoneDurationMs += effectiveDurationMs;
     acc.byPurpose.set(record.purpose, pEntry);
   }
@@ -807,14 +1253,16 @@ export function summarizeUsage(options: SummarizeUsageOptions = {}): UsageSummar
   const providers: ProviderUsageSummary[] = [];
   let totalSessions = 0;
   let totalDurationMs = 0;
+  let totalBilledDurationMs = 0;
   let totalPhoneDurationMs = 0;
 
   for (const acc of byProvider.values()) {
     totalSessions += acc.sessions;
     totalDurationMs += acc.durationMs;
+    totalBilledDurationMs += acc.billedDurationMs;
     totalPhoneDurationMs += acc.phoneDurationMs;
 
-    const machineMinutes = roundTo(acc.durationMs / 60_000, 2);
+    const machineMinutes = roundTo(acc.billedDurationMs / 60_000, 2);
     const phoneHours = roundTo(acc.phoneDurationMs / 3_600_000, 3);
     const vcpuHours = acc.hasVcpuHours ? roundTo(acc.vcpuHoursSum, 3) : undefined;
     const estimatedUsd = acc.hasEstimatedUsd ? roundTo(acc.estimatedUsdSum, 4) : undefined;
@@ -824,7 +1272,7 @@ export function summarizeUsage(options: SummarizeUsageOptions = {}): UsageSummar
       byPurpose[purpose] = {
         sessions: entry.sessions,
         durationMs: entry.durationMs,
-        machineMinutes: roundTo(entry.durationMs / 60_000, 2),
+        machineMinutes: roundTo(entry.billedDurationMs / 60_000, 2),
         phoneHours: roundTo(entry.phoneDurationMs / 3_600_000, 3),
       };
     }
@@ -905,7 +1353,7 @@ export function summarizeUsage(options: SummarizeUsageOptions = {}): UsageSummar
     ledgerPath,
     totalSessions,
     totalDurationMs,
-    totalMachineMinutes: roundTo(totalDurationMs / 60_000, 2),
+    totalMachineMinutes: roundTo(totalBilledDurationMs / 60_000, 2),
     totalPhoneHours: roundTo(totalPhoneDurationMs / 3_600_000, 3),
     providers,
     warnings,
@@ -953,8 +1401,7 @@ export function formatUsageTable(summary: UsageSummary): string {
       formatStatusCell(p),
     ]),
   ];
-  const widths = (rows[0] ?? []).map((_, col) => Math.max(...rows.map((r) => (r[col] ?? "").length)));
-  return rows.map((r) => r.map((cell, col) => (col === widths.length - 1 ? cell : cell.padEnd(widths[col] ?? 0))).join("  ")).join("\n");
+  return formatTable(rows);
 }
 
 /** Format a complete human-readable usage report (header + table, or an empty-state message). */

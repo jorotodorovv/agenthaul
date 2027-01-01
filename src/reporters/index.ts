@@ -1,7 +1,10 @@
-import { appendFileSync, readFileSync } from "node:fs";
-import { basename } from "node:path";
+import { appendFileSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { z } from "zod";
+import { resolveWithHome } from "../core/env.js";
 import { GitHub, type GitHubOptions } from "../core/github.js";
+import { assertNoSecretsInFiles } from "../core/secrets.js";
+import { isExcludedSecretPath, type SyncOptions } from "../core/sync.js";
 import { githubPrArtifactSink, type GitHubPrArtifactOptions } from "../sinks/index.js";
 import {
   contentTypeOf,
@@ -22,6 +25,106 @@ export interface Artifact {
 
 export interface Published extends Artifact {
   url: string;
+}
+
+export type PublishFileInput = string | (Artifact & { caption?: string });
+
+export interface CollectPublishArtifactsOptions {
+  /** Reject paths and symlinks whose canonical target escapes `root` and all allowed external dirs. */
+  enforceContainment?: boolean;
+  /** Additional directories (relative to `root`, absolute, or `~/...`) permitted when containment is enforced. */
+  allowOutsidePaths?: readonly string[];
+  /** Session-owned temporary directories permitted when containment is enforced. */
+  allowedTempDirs?: readonly string[];
+  /** Sync options supplying secret allowlist overrides. */
+  sync?: SyncOptions;
+}
+
+export interface UploadOptions {
+  /** Sync options supplying secret path allowlist and content secret-scan settings. */
+  sync?: SyncOptions;
+}
+
+function tryRealpath(target: string): string | undefined {
+  try {
+    return realpathSync(target);
+  } catch {
+    return undefined;
+  }
+}
+
+function isWithinDir(candidate: string, allowedRoot: string): boolean {
+  const rel = relative(allowedRoot, candidate);
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
+/**
+ * Resolve explicit artifact entries and an optional directory into a deduplicated file list.
+ * Always rejects secret filenames (on both original and canonical symlink target paths).
+ * When `options.enforceContainment` is true, also rejects any path or symlink escaping `root`,
+ * `options.allowOutsidePaths`, and `options.allowedTempDirs`.
+ */
+export function collectPublishArtifacts(
+  root: string,
+  files: readonly PublishFileInput[] = [],
+  dir?: string,
+  options?: CollectPublishArtifactsOptions,
+): Artifact[] {
+  const canonicalRoot = tryRealpath(root) ?? resolve(root);
+  const allowedRoots: string[] = [canonicalRoot];
+  for (const p of options?.allowOutsidePaths ?? []) {
+    if (!p.trim()) continue;
+    const canonical = tryRealpath(resolveWithHome(p, root));
+    if (canonical) allowedRoots.push(canonical);
+  }
+  for (const d of options?.allowedTempDirs ?? []) {
+    if (!d.trim()) continue;
+    const canonical = tryRealpath(resolve(d));
+    if (canonical) allowedRoots.push(canonical);
+  }
+
+  const items = new Map<string, Artifact>();
+  const visitedDirs = new Set<string>();
+  const enforceContainment = options?.enforceContainment === true;
+  const allow = options?.sync?.allow;
+
+  function add(targetPath: string, description?: string, requireDir = false) {
+    const lstat = lstatSync(targetPath, { throwIfNoEntry: false });
+    if (!lstat) throw new Error(`File or directory not found: ${targetPath}`);
+    const realPath = tryRealpath(targetPath);
+    if (!realPath) throw new Error(`File or directory not found: ${targetPath}`);
+    if (enforceContainment && !allowedRoots.some((allowed) => isWithinDir(realPath, allowed))) {
+      throw new Error(
+        `Refusing to publish path outside workspace: ${targetPath} (configure publish.allowOutsidePaths to permit external directories).`,
+      );
+    }
+    const stat = statSync(realPath, { throwIfNoEntry: false });
+    if (!stat) throw new Error(`File or directory not found: ${targetPath}`);
+    if (stat.isDirectory()) {
+      if (visitedDirs.has(realPath)) return;
+      visitedDirs.add(realPath);
+      for (const name of readdirSync(targetPath).sort((a, b) => a.localeCompare(b))) {
+        if (!name.startsWith(".")) add(join(targetPath, name), description);
+      }
+    } else if (requireDir) {
+      throw new Error(`Not a directory: ${targetPath}`);
+    } else if (stat.isFile()) {
+      if (isExcludedSecretPath(targetPath, allow) || isExcludedSecretPath(realPath, allow)) {
+        throw new Error(`Refusing to publish excluded secret file: ${targetPath}`);
+      }
+      if (!items.has(realPath)) {
+        items.set(realPath, description === undefined ? { file: targetPath } : { file: targetPath, description });
+      }
+    }
+  }
+
+  for (const entry of files) {
+    const { file, description, caption }: Artifact & { caption?: string } =
+      typeof entry === "string" ? parseArtifactArg(entry) : entry;
+    add(resolve(root, file), description ?? caption);
+  }
+  if (dir) add(resolve(root, dir), undefined, true);
+  return [...items.values()];
 }
 
 /** `shot.png::Discover, dark` → file and caption. */
@@ -66,10 +169,23 @@ export async function upload(
   items: readonly Artifact[],
   prefix: string,
   context?: SinkPutContext,
+  options?: UploadOptions,
 ): Promise<Published[]> {
   if (sink.maxFiles !== undefined && items.length > sink.maxFiles) {
     throw new Error(`Sink "${sink.name}" accepts at most ${sink.maxFiles} files per publish (got ${items.length}).`);
   }
+  const allow = options?.sync?.allow;
+  for (const item of items) {
+    const resolved = resolve(item.file);
+    const real = tryRealpath(resolved);
+    if (isExcludedSecretPath(resolved, allow) || (real !== undefined && isExcludedSecretPath(real, allow))) {
+      throw new Error(`Refusing to upload excluded secret file: ${item.file}`);
+    }
+  }
+  assertNoSecretsInFiles(
+    items.map((item) => item.file),
+    options?.sync,
+  );
   const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\..+/, "").replace("T", "-");
   const out: Published[] = [];
   const used = new Set<string>();

@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { parseArgs, parsePositiveInt, rawAfter } from "../src/cli.js";
+import { main, parseArgs, parsePositiveInt } from "../src/cli.js";
 import { makeCtx, validateConfig, type CheckConfig } from "../src/config.js";
 import { expandHome, pickSteps, runCheck, statusLine, tail } from "../src/presets/check.js";
 import { hostId, hostMatches } from "../src/providers/ssh.js";
@@ -9,15 +10,113 @@ import { gitRepo, localProvider, tempDir } from "./helpers.js";
 
 describe("cli args", () => {
   test("flags, repeats, booleans and the rest after --", () => {
-    const p = parseArgs(["run", "--artifact", "a/*.png", "--artifact=b.txt", "--full", "--out", "o", "--", "echo", "--not-a-flag"], ["full"]);
+    const p = parseArgs(["run", "--artifact", "a/*.png", "--artifact=b.txt", "--skip-secret-scan", "--out", "o", "--", "echo", "--not-a-flag"]);
     expect(p.positional).toEqual(["run"]);
     expect(p.flags.get("artifact")).toEqual(["a/*.png", "b.txt"]);
-    expect(p.flags.get("full")).toEqual(["true"]);
+    expect(p.flags.get("skip-secret-scan")).toEqual(["true"]);
     expect(p.flags.get("out")).toEqual(["o"]);
     expect(p.rest).toEqual(["echo", "--not-a-flag"]);
   });
   test("a value flag without a value is an error", () => {
-    expect(() => parseArgs(["--sink"])).toThrow(/needs a value/);
+    expect(() => parseArgs(["publish", "--sink"])).toThrow(/needs a value/);
+  });
+  test("accepts command flags, aliases, and config before or after a command", () => {
+    const commands = [
+      "init --provider ssh --preset checks --section check --mode keep --format ts --env-file .env.local --machine vm --template t3os --repo repo --machine-type ubuntu --image image --gpu A100 --host host --user user --port 22 --identity-file file --snapshot snap --setup setup --step lint=true --non-interactive --yes --force --write-env --no-write-env --run --no-run --no-gitignore --json",
+      "check --skip-secret-scan test", "doctor --json", "probe check --require git --require sudo",
+      "run --timeout 5 --artifact file --out dir --skip-secret-scan -- true",
+      "usage --ledger path --month 2026-12 --provider custom --all --json", "reap --list --all --dry-run --json",
+      "publish --sink default --pr 1 --prefix path --title title --skip-secret-scan --upload-only file",
+      "publish --pr 1 --markdown-file report.md", "tool greet --json {}",
+      "workspace up", "workspace status", "workspace suspend", "workspace watch",
+      "phone up --snapshot snap --arg a=b --no-prepare", "phone down vm", "phone ui vm", "phone shot vm file",
+      "phone verify --snapshot a --arg a=b --pr 1 --sink s --title t --prefix p --fail-on fail --out dir --phone vm --reuse-scope scope --no-prepare --keep-on-failure --reuse-phone --keep-phone",
+      "phone shard --flows a,b --concurrency 2 --leg-timeout 60 --snapshot a --arg a=b --pr 1 --sink s --title t --prefix p --fail-on fail --out dir --no-prepare --json",
+      "phone pool --json", "phone pool list --scope s", "phone pool clear --scope s --all --json",
+      "phone snapshot --json", "phone snapshot create vm a --app app --description d --retention 3 --no-validate --json",
+      "phone snapshot list --no-quarantined --json", "phone snapshot restore a --prepare --arg k=v", "phone snapshot delete a --json",
+      "phone open vm url --browser", "phone tap vm -10 -20 --retries 2 --retry-delay-ms 10", "phone type-env vm VAR",
+      "phone maestro vm flow dir", "phone logcat vm --fail-on text", "phone image --full", "phone expo-go vm",
+      "ios run --device dev --url url --flow flow --ref ref --runner r --machine m --workflow w --out out --timeout 5 --skip-secret-scan",
+      "ios check --runner r --machine m --workflow w --ref ref --out out --timeout 5 --skip-secret-scan test",
+      "ios exec --runner r --machine m --workflow w --ref ref --out out --timeout 5 --skip-secret-scan --artifact file -- true",
+      "ios init --runner r --force", "cache status --probe --json", "cache init dir --name w --bucket b --team t --force",
+      "cache deploy --name w --bucket b --team a --team b --expire-days 3 --token t --account-id id --read-only --write-env --no-probe --json",
+      "mcp --max-phones 2", "mcp init --path - --command cmd --force",
+    ];
+    for (const command of commands) {
+      const args = command.split(" ");
+      expect(parseArgs(["--config", "config.ts", ...args]).flags.get("config")).toEqual(["config.ts"]);
+    }
+    for (const args of [
+      "mcp", "mcp --global", "mcp trust", "mcp untrust", "mcp serve --service", "mcp status", "mcp uninstall",
+      "mcp install --dashboard --port 80 --global --max-phones 1 --max-runs 2 --budgets b --budget-mode warn --retention-days 2",
+      "mcp serve --dashboard --port 0 --project a=. --project b=.. --max-phones 1 --max-runs 2 --budgets b --budget-mode warn --retention-days 2",
+    ]) expect(() => parseArgs(args.split(" "))).not.toThrow();
+    expect(parseArgs(["check", "--config=file.ts"]).flags.get("config")).toEqual(["file.ts"]);
+    expect(parseArgs(["-h"]).flags.get("help")).toEqual(["true"]);
+    expect(parseArgs(["-v"]).flags.get("version")).toEqual(["true"]);
+    expect(parseArgs(["tool", "echo", "--json", "{}"]).flags.get("json")).toEqual(["{}"]);
+    expect(parseArgs(["usage", "--json=true", "--all=false"]).flags.get("all")).toEqual(["false"]);
+  });
+
+  test("rejects unknown long and short flags before config loading or command side effects", async () => {
+    for (const command of [
+      "", "version", "help", "init", "doctor", "check", "run", "probe", "usage", "reap", "publish", "tool",
+      "workspace status", "workspace up", "workspace suspend", "workspace watch",
+      "phone up", "phone verify", "phone shard", "phone tap", "phone type", "phone adb", "phone down", "phone image",
+      "phone pool clear", "phone snapshot create", "phone snapshot restore", "phone snapshot list", "phone snapshot delete",
+      "ios run", "ios check", "ios exec", "ios init", "cache init", "cache deploy", "cache status",
+      "mcp", "mcp serve", "mcp install", "mcp status", "mcp uninstall", "mcp trust", "mcp untrust", "mcp init",
+    ]) {
+      for (const flag of ["--unknown", "-x"]) {
+        const args = command ? command.split(" ") : [];
+        await expect(main([...args, flag])).rejects.toThrow(`Unknown flag ${flag} for agenthaul${command && " " + command}. Run \`agenthaul help\`.`);
+      }
+    }
+  });
+
+  test("CLI exits nonzero and reports typos only on stderr", () => {
+    const result = spawnSync(process.execPath, [join(import.meta.dir, "../src/cli.ts"), "run", "--artifcat", "a"], { encoding: "utf8" });
+    expect(result.status).toBe(1);
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toContain("Unknown flag --artifcat for agenthaul run");
+  });
+
+  test("rejects flags from other commands, bad booleans and missing values", () => {
+    for (const args of [
+      "check --json", "run --full", "phone pool list --all", "phone snapshot restore --json",
+      "phone verify --concurrency 2", "ios check --device dev", "cache init --probe", "mcp status --global",
+      "mcp install --service", "mcp trust --config config.ts", "mcp serve --config config.ts", "reap --typo=true",
+    ]) expect(() => parseArgs(args.split(" "))).toThrow(/Unknown flag .*agenthaul help/);
+    expect(() => parseArgs(["usage", "--json=maybe"])).toThrow(/--json.*true or false/);
+    expect(() => parseArgs(["tool", "echo", "--json"])).toThrow(/--json needs a value/);
+    expect(() => parseArgs(["run", "--out", "--", "cmd"])).toThrow(/--out needs a value/);
+    expect(() => parseArgs(["usage", "--provider", "--all"])).toThrow(/--provider needs a value/);
+  });
+
+  test("preserves remote command, adb and type arguments without interpreting flags", () => {
+    const raw = ["--help", "--config", "-x", "--unknown", "--", "--version", "--json=maybe"];
+    for (const command of [["run"], ["ios", "exec"], ["workspace", "exec"]]) {
+      expect(parseArgs([...command, "--", ...raw]).rest).toEqual(raw);
+    }
+    for (const sub of ["adb", "type"]) {
+      const args = parseArgs(["phone", sub, "--config", "c.ts", "vm", ...raw]);
+      expect(args.flags).toEqual(new Map([["config", ["c.ts"]]]));
+      expect(args.positional).toEqual(["phone", sub, "vm"]);
+      expect(args.rest).toEqual(raw);
+      expect(parseArgs(["phone", sub, "vm", "--trailing-flag"]).rest).toEqual(["--trailing-flag"]);
+    }
+  });
+
+  test("reports the budget file, provider and misspelled field before daemon startup", async () => {
+    const file = join(tempDir(), "budgets.json");
+    writeFileSync(file, JSON.stringify({ custom: { limti: 10, unit: "usd" } }));
+    for (const action of ["serve", "install"]) {
+      await expect(main(["mcp", action, "--budgets", file])).rejects.toThrow(/--budgets file .*budgets.json.*usage\.budgets\.custom.*limti/);
+    }
+    writeFileSync(file, "{");
+    await expect(main(["mcp", "serve", "--budgets", file])).rejects.toThrow(/Invalid --budgets file .*budgets.json/);
   });
   test("parsePositiveInt rejects invalid numbers", () => {
     expect(parsePositiveInt("42", "--pr")).toBe(42);
@@ -101,15 +200,6 @@ describe("check helpers", () => {
     expect(statusLine("test", false, 61_000)).toBe("test       FAILED   61s");
     expect(tail("1\n2\n3\n4\n", 2)).toEqual(["3", "4"]);
     expect(expandHome({ A: "~/x", B: "/abs", C: "a~/b" }, "/home/u")).toEqual({ A: "/home/u/x", B: "/abs", C: "a~/b" });
-  });
-});
-
-describe("raw arguments", () => {
-  test("pass through untouched after the prefix", () => {
-    const argv = ["--config", "c.ts", "phone", "adb", "vm1", "shell", "pm", "list", "--user", "0", "--", "x"];
-    expect(rawAfter(argv, ["phone", "adb", "vm1"])).toEqual(["shell", "pm", "list", "--user", "0", "--", "x"]);
-    expect(rawAfter(["phone", "type", "vm1", "--x"], ["phone", "type", "vm1"])).toEqual(["--x"]);
-    expect(rawAfter(["phone"], ["phone", "type", "vm1"])).toEqual([]);
   });
 });
 

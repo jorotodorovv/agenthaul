@@ -3,6 +3,7 @@
 // build/lint/test checks on macOS (`mac_mini_m2`) or Linux (`linux_x2`). Zero extra packages.
 import { z } from "zod";
 import { errorMessage, parseJson, tryParseJson } from "../core/json.js";
+import { recordCredentialPresence } from "../core/provider.js";
 import {
   RunnerError,
   type BatchRunner,
@@ -350,12 +351,13 @@ export function codemagic(options: CodemagicOptions = {}): BatchRunner {
     return unwrapEnvelope(data);
   }
 
-  return {
+  const runner: BatchRunner = {
     name: NAME,
     defaultWorkflow,
 
     async trigger(input) {
       const appId = requireAppId();
+      const variables = input.secretEnv ? { ...input.env, ...input.secretEnv } : input.env;
       const data = await json(
         {
           method: "POST",
@@ -365,7 +367,7 @@ export function codemagic(options: CodemagicOptions = {}): BatchRunner {
             branch: input.ref,
             instance_type: input.machine ?? instanceType,
             environment: {
-              variables: input.env,
+              variables,
             },
           },
         },
@@ -508,4 +510,14 @@ export function codemagic(options: CodemagicOptions = {}): BatchRunner {
       return renderWorkflowTemplate(opts?.workflow ?? defaultWorkflow, opts?.machine ?? instanceType);
     },
   };
+  return recordCredentialPresence(
+    runner,
+    {
+      explicit: {
+        CODEMAGIC_APP_ID: Boolean(options.appId?.trim()),
+        CODEMAGIC_API_TOKEN: Boolean(options.apiToken?.trim()),
+      },
+    },
+    [options.apiToken],
+  );
 }

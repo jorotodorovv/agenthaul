@@ -26,7 +26,13 @@ async function launch(...repos: string[]) {
 }
 
 async function start(repos: string[], home = tempDir(), extra: string[] = []) {
-  const env = { ...process.env, HOME: home, AGENTHAUL_USAGE_LEDGER: join(home, "usage.jsonl"), AGENTHAUL_MCP_TOKEN: token };
+  const env = {
+    ...process.env,
+    HOME: home,
+    AGENTHAUL_USAGE_LEDGER: join(home, "usage.jsonl"),
+    AGENTHAUL_MCP_TOKEN: token,
+    AGENTHAUL_REAP_INTERVAL_MS: "0",
+  };
   for (const cwd of repos) {
     expect(spawnSync(process.execPath, [cli, "mcp", "trust"], { cwd, env }).status).toBe(0);
   }
@@ -263,7 +269,7 @@ test("daemon policy checks the shared ledger before provisioning", async () => {
   const repo = gitRepo({
     "agenthaul.config.mjs": `
     import { fakePhoneProvider } from "${new URL("./helpers.ts", import.meta.url).href}";
-    export default { usage:{ ledgerPath:"ignore.jsonl" },phone:{ machine:{ provider:fakePhoneProvider().provider,from:"snap" } } };`,
+    export default { usage:{ ledgerPath:"ignore.jsonl", enforce:"warn" },phone:{ machine:{ provider:fakePhoneProvider().provider,from:"snap" } } };`,
   });
   const daemon = await start([repo], home, ["--budgets", file]);
   try {
@@ -521,15 +527,46 @@ test("reap releases retained phone reservations for both interactive and keepOnF
   }
 }, 20000);
 
+test("HTTP daemon returns 403 after config modification and closes stale worker on re-trust", async () => {
+  const home = tempDir();
+  const repo = gitRepo({
+    "agenthaul.config.mjs": `export default { tools: { version: { description: "v", run: () => ({ v: 1 }) } } };`,
+  });
+  const daemon = await start([repo], home);
+  try {
+    const client = await daemon.connect();
+    expect(await tool(client, "agenthaul_tool_version")).toEqual({ v: 1 });
+
+    // Modify config on disk without re-trusting: HTTP immediately returns 403.
+    writeFileSync(
+      join(repo, "agenthaul.config.mjs"),
+      `export default { tools: { version: { description: "v", run: () => ({ v: 2 }) } } };`,
+    );
+    const modifiedRes = await fetch(daemon.url, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ jsonrpc: "2.0", id: 99, method: "tools/list" }),
+    });
+    expect(modifiedRes.status).toBe(403);
+
+    // Re-trust without restarting the daemon: stale worker is closed and call fails until restart.
+    const env = { ...process.env, HOME: home, AGENTHAUL_USAGE_LEDGER: join(home, "usage.jsonl"), AGENTHAUL_MCP_TOKEN: token };
+    expect(spawnSync(process.execPath, [cli, "mcp", "trust"], { cwd: repo, env }).status).toBe(0);
+    await expect(client.listTools()).rejects.toThrow(/Config changed\. Re-trust and restart the server\./);
+  } finally {
+    await daemon.close();
+  }
+}, 15000);
+
 test("iOS run preserves active usage when status polling fails without falsely closing the workflow", async () => {
   const home = tempDir();
   const budgets = join(home, "budgets.json");
   writeFileSync(budgets, JSON.stringify({ "flaky-ci": { limit: 0.01, unit: "machineMinutes" } }));
   const repo = gitRepo({
-    "agenthaul.config.mjs": `export default { ios: { runner: {
+    "agenthaul.config.mjs": `export default { ios: { timeoutMinutes: 0.01, runner: {
       name: "flaky-ci",
-      trigger: async () => ({ id: "ci-77" }),
-      status: async () => { await new Promise((r) => setTimeout(r, 650)); throw new Error("poll transport failed"); },
+      trigger: async () => { await new Promise((r) => setTimeout(r, 650)); return { id: "ci-77" }; },
+      status: async () => { throw new Error("poll transport failed"); },
       cancel: async () => {},
       artifacts: async () => [],
       downloadArtifact: async () => new Uint8Array(),
@@ -550,3 +587,238 @@ test("iOS run preserves active usage when status polling fails without falsely c
     await daemon.close();
   }
 }, 15000);
+
+test("cross-project HTTP clients cannot act, maestro, down, verify, or snapshot another project's phone", async () => {
+  const helpers = new URL("./helpers.ts", import.meta.url).href;
+  const config = `
+    import { fakePhoneProvider } from "${helpers}";
+    import { writeFileSync } from "node:fs";
+    const { provider } = fakePhoneProvider();
+    provider.destroy = async id => writeFileSync(id + ".destroyed", "");
+    export default { phone: { machine: { provider, from: "snap" } } };`;
+  const a = gitRepo({ "agenthaul.config.mjs": config });
+  const b = gitRepo({ "agenthaul.config.mjs": config });
+  const daemon = await launch(a, b);
+  try {
+    const owner = await daemon.connect(0);
+    const other = await daemon.connect(1);
+    const up = await tool(owner, "agenthaul_phone_session", { action: "up" });
+    const phoneId = String(up.id);
+
+    const attempts: Array<{ name: string; arguments: Record<string, unknown> }> = [
+      { name: "agenthaul_phone_act", arguments: { id: phoneId, steps: [{ action: "ui" }] } },
+      { name: "agenthaul_phone_maestro", arguments: { id: phoneId } },
+      { name: "agenthaul_phone_session", arguments: { action: "down", id: phoneId } },
+      { name: "agenthaul_phone_snapshot", arguments: { action: "create", phoneId, name: "stolen", validate: false } },
+      { name: "agenthaul_phone_verify", arguments: { phoneId, steps: [{ action: "ui" }] } },
+    ];
+    for (const attempt of attempts) {
+      const res = await other.callTool(attempt);
+      expect(res.isError).toBe(true);
+      const block = res.content[0];
+      if (block?.type !== "text") throw new Error("Missing tool result");
+      const body = JSON.parse(block.text) as { ok: boolean; error: string };
+      expect(body.ok).toBe(false);
+      expect(body.error).toContain("belongs to a different project");
+    }
+
+    expect(existsSync(join(a, `${phoneId}.destroyed`))).toBe(false);
+    expect(await tool(owner, "agenthaul_phone_session", { action: "list" })).toMatchObject({ ids: [phoneId] });
+    expect(await tool(owner, "agenthaul_phone_act", { id: phoneId, steps: [{ action: "ui" }] })).toMatchObject({ ok: true });
+    expect(await tool(owner, "agenthaul_phone_session", { action: "down", id: phoneId })).toMatchObject({ ok: true });
+    expect(existsSync(join(a, `${phoneId}.destroyed`))).toBe(true);
+  } finally {
+    await daemon.close();
+  }
+}, 15000);
+
+test("listen periodic reaper runs when enabled, protects persistent machines, and stops cleanly on close", async () => {
+  const home = tempDir();
+  const stateFile = join(home, "reap-state.json");
+  writeFileSync(stateFile, JSON.stringify({ listCalls: 0, destroyed: [] }));
+  const repo = gitRepo({
+    "agenthaul.config.mjs": `
+    import { readFileSync, writeFileSync } from "node:fs";
+    const stateFile = ${JSON.stringify(stateFile)};
+    const read = () => JSON.parse(readFileSync(stateFile, "utf8"));
+    const write = (s) => writeFileSync(stateFile, JSON.stringify(s));
+    const provider = {
+      name: "daemonfake",
+      maxExecMs: 60000,
+      async create() { return "vm-1"; },
+      async lookup({ id, name }) { return { id: id ?? name ?? "vm-persist", state: "running" }; },
+      async wake() {},
+      async exec() { return { code: 0, stdout: "", stderr: "", timedOut: false }; },
+      async write() {},
+      async read() { return new Uint8Array(); },
+      async list() {
+        const s = read();
+        s.listCalls += 1;
+        write(s);
+        return [
+          { id: "vm-exp", state: "running", labels: { agenthaul: "check" }, expiresAt: "2020-01-01T00:00:00.000Z" },
+          { id: "vm-persist", state: "running", labels: { agenthaul: "check" }, expiresAt: "2020-01-01T00:00:00.000Z" },
+        ];
+      },
+      async destroy(id) {
+        const s = read();
+        s.destroyed.push(id);
+        write(s);
+      },
+    };
+    export default {
+      check: { machine: { provider, persistent: { id: "vm-persist" } }, steps: { ok: "true" } },
+    };`,
+  });
+
+  const env = {
+    ...process.env,
+    HOME: home,
+    AGENTHAUL_USAGE_LEDGER: join(home, "agenthaul.db"),
+    AGENTHAUL_MCP_TOKEN: token,
+    AGENTHAUL_REAP_DISCOVER: "0",
+  };
+  expect(spawnSync(process.execPath, [cli, "mcp", "trust"], { cwd: repo, env }).status).toBe(0);
+  const httpModule = fileURLToPath(new URL("../src/mcp/http.ts", import.meta.url));
+  const script = `
+    import { readFileSync } from "node:fs";
+    import { listen } from ${JSON.stringify(httpModule)};
+    const stateFile = ${JSON.stringify(stateFile)};
+    const read = () => JSON.parse(readFileSync(stateFile, "utf8"));
+
+    const disabled = await listen({ port: 0, token: ${JSON.stringify(token)}, projects: [${JSON.stringify(`p=${repo}`)}], maxPhones: 1, reapIntervalMs: 0 });
+    await Bun.sleep(40);
+    await disabled.close();
+    const afterDisabled = read();
+
+    const enabled = await listen({ port: 0, token: ${JSON.stringify(token)}, projects: [${JSON.stringify(`p=${repo}`)}], maxPhones: 1, reapIntervalMs: 50 });
+    for (let i = 0; i < 40 && read().destroyed.length === 0; i++) await Bun.sleep(20);
+    await enabled.close();
+    const afterClose = read();
+    await Bun.sleep(80);
+    const afterWait = read();
+    console.log(JSON.stringify({ afterDisabled, afterClose, afterWait }));
+  `;
+  const run = spawnSync(process.execPath, ["-e", script], { env, encoding: "utf8" });
+  expect(run.status).toBe(0);
+  const parsed = JSON.parse(run.stdout.trim()) as {
+    afterDisabled: { listCalls: number; destroyed: string[] };
+    afterClose: { listCalls: number; destroyed: string[] };
+    afterWait: { listCalls: number; destroyed: string[] };
+  };
+  expect(parsed.afterDisabled.listCalls).toBe(0);
+  expect(parsed.afterClose.destroyed).toEqual(["vm-exp"]);
+  expect(parsed.afterWait.listCalls).toBe(parsed.afterClose.listCalls);
+}, 15000);
+
+test("HTTP daemon enforces billingMultiplier on active/thrown github-actions sessions in agenthaul_usage and admission", async () => {
+  const home = tempDir();
+  const budgets = join(home, "budgets.json");
+  // The 0.01m timeout fits exactly once at 10×. Delay dispatch so the active report reaches the limit.
+  writeFileSync(budgets, JSON.stringify({ "github-actions": { limit: 0.1, unit: "machineMinutes" } }));
+  const repo = gitRepo({
+    "agenthaul.config.mjs": `export default { ios: { timeoutMinutes: 0.01, runner: {
+      name: "github-actions",
+      billingMultiplier: () => 10,
+      trigger: async () => { await new Promise((r) => setTimeout(r, 700)); return { id: "gha-77" }; },
+      status: async () => { throw new Error("poll transport failed"); },
+      cancel: async () => {},
+      artifacts: async () => [],
+      downloadArtifact: async () => new Uint8Array(),
+    } } };`,
+  });
+  const daemon = await start([repo], home, ["--budgets", budgets]);
+  try {
+    const client = await daemon.connect();
+    const first = await tool(client, "agenthaul_ios_run", { ref: "main" });
+    expect(first).toMatchObject({ ok: false, status: "unknown", runner: "github-actions", id: "gha-77" });
+
+    const usage = (await tool(client, "agenthaul_usage", {})) as {
+      totalSessions: number;
+      totalMachineMinutes: number;
+      providers: Array<{ provider: string; status: string; budget?: { used: number; limit: number } }>;
+    };
+    expect(usage.totalSessions).toBe(1);
+    expect(usage.totalMachineMinutes).toBeGreaterThanOrEqual(0.1);
+    expect(usage.providers[0]).toMatchObject({
+      provider: "github-actions",
+      status: "exceeded",
+      budget: { limit: 0.1 },
+    });
+
+    const second = await client.callTool({ name: "agenthaul_ios_run", arguments: { ref: "main" } });
+    expect(second.isError).toBe(true);
+    expect(JSON.stringify(second.content)).toContain("budget exhausted");
+  } finally {
+    await daemon.close();
+  }
+}, 15000);
+
+test("HTTP warn mode still enforces a shared check/run cap across project workers", async () => {
+  const home = tempDir();
+  const file = join(home, "budgets.json");
+  writeFileSync(file, JSON.stringify({ local: { limit: 1, unit: "machineMinutes" } }));
+  const config = `
+    import { localProvider } from "${new URL("./helpers.ts", import.meta.url).href}";
+    const provider = localProvider(${JSON.stringify(home)});
+    provider.create = () => new Promise(() => {});
+    export default { check: { machine: { provider }, steps: { ok: "true" } } };`;
+  const repos = [gitRepo({ "agenthaul.config.mjs": config }), gitRepo({ "agenthaul.config.mjs": config })];
+  const daemon = await start(repos, home, ["--budgets", file, "--budget-mode", "warn", "--max-runs", "1"]);
+  try {
+    const [a, b] = await Promise.all([daemon.connect(), daemon.connect(1)]);
+    const { jobId } = await tool(a, "agenthaul_check", { async: true });
+    const db = openLedger(join(home, "usage.jsonl.db"));
+    expect(db.all("SELECT purpose FROM budget_reservations")).toEqual([{ purpose: "check" }]);
+    const denied = await b.callTool({ name: "agenthaul_run", arguments: { command: "true", waitSeconds: 1 } });
+    expect(JSON.stringify(denied.content)).toContain("Concurrent check/run limit");
+    await tool(a, "agenthaul_job", { action: "cancel", id: jobId });
+    expect(db.all("SELECT * FROM budget_reservations")).toEqual([]);
+  } finally {
+    await daemon.close();
+  }
+}, 15000);
+
+test("HTTP daemon routes agenthaul_progress_state to the owning worker and isolates cross-project queries", async () => {
+  const home = tempDir();
+  const config = `
+    import { localProvider } from "${new URL("./helpers.ts", import.meta.url).href}";
+    const provider = localProvider(${JSON.stringify(home)});
+    provider.create = () => new Promise(() => {});
+    export default { check: { machine: { provider }, steps: { ok: "true" } } };`;
+  const repoA = gitRepo({ "agenthaul.config.mjs": config });
+  const repoB = gitRepo({ "agenthaul.config.mjs": config });
+  const worktreeA = join(tempDir(), "wt-a");
+  expect(spawnSync("git", ["worktree", "add", "-b", "wt-progress-card", worktreeA], { cwd: repoA }).status).toBe(0);
+  const daemon = await start([repoA, repoB], home);
+  try {
+    expect(spawnSync(process.execPath, [cli, "mcp", "trust"], {
+      cwd: worktreeA,
+      env: { ...process.env, HOME: home, AGENTHAUL_USAGE_LEDGER: join(home, "usage.jsonl") },
+    }).status).toBe(0);
+    const [mainA, wtA, clientB] = await Promise.all([
+      daemon.connect(0),
+      daemon.connect(0, worktreeA),
+      daemon.connect(1),
+    ]);
+
+    const started = await tool(wtA, "agenthaul_check", { async: true });
+    const jobId = started.jobId as string;
+    expect(jobId).toBeTruthy();
+
+    // Another checkout of the same project can query the owning worktree worker's live progress state
+    const sameProjectState = await tool(mainA, "agenthaul_progress_state", { jobId });
+    expect(sameProjectState.ok).toBe(true);
+    expect((sameProjectState.state as { jobId?: string; status?: string })?.jobId).toBe(jobId);
+    expect((sameProjectState.state as { status?: string })?.status).toBe("running");
+
+    // A different project must never see project A's progress card state
+    const crossProjectState = await tool(clientB, "agenthaul_progress_state", { jobId });
+    expect(crossProjectState.ok).toBe(false);
+    expect(crossProjectState.state).toBeUndefined();
+
+    await tool(mainA, "agenthaul_job", { action: "cancel", id: jobId });
+  } finally {
+    await daemon.close();
+  }
+}, 20000);

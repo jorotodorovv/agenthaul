@@ -12,6 +12,9 @@ import type { Machine } from "./machine.js";
  * `<expiry> <token>` to the lease file and renews it via a short heartbeat TTL so a dead or
  * killed holder stops blocking the queue within ~90s instead of holding it for the full job timeout.
  */
+/** Runs on one shared machine wait in this queue, whatever command they are. */
+export const MACHINE_QUEUE = "machine";
+
 export const STALE_TICKET_SECONDS = 90;
 export const STALE_LEASE_SECONDS = 90;
 /** Heartbeat TTL for suspension reservations, renewed while suspension is in flight. */
@@ -447,6 +450,46 @@ if [ -d "$d" ]; then
   if [ "$state_rc" = 1 ]; then echo busy; exit 0; fi
   if [ "$state_rc" != 0 ]; then exit 1; fi
 fi`;
+}
+
+/** Read-only script that prints the current queue depth (active holder + non-stale waiters). */
+export function queueDepthScript(name: string): string {
+  return `set -e
+d="$HOME/.agenthaul/lease/"${quote(name)}
+if [ ! -d "$d" ]; then echo 0; exit 0; fi
+exec 9>"$d/lock"
+flock 9
+now=$(date +%s)
+held=0
+if [ -f "$d/lease" ]; then
+  read -r exp _ < "$d/lease" || true
+  if [[ "\${exp:-0}" =~ ^[0-9]+$ ]] && [ "\${exp:-0}" -gt "$now" ]; then held=1; fi
+fi
+if [ "$held" = 0 ] && [ -f "$d/suspend" ]; then
+  read -r sexp _ < "$d/suspend" || true
+  if [[ "\${sexp:-0}" =~ ^[0-9]+$ ]] && [ "\${sexp:-0}" -gt "$now" ]; then held=1; fi
+fi
+waiting=0
+if [ -d "$d/queue" ]; then
+  for f in "$d/queue"/*; do
+    [ -e "$f" ] || continue
+    m=$(stat -c %Y "$f" 2>/dev/null || echo "$now")
+    if [ $((now - m)) -le ${STALE_TICKET_SECONDS} ]; then
+      waiting=$((waiting + 1))
+    fi
+  done
+fi
+echo $((held + waiting))`;
+}
+
+/** Inspect the current FIFO queue depth (active holder + non-stale waiters) on a machine. */
+export async function queueDepth(machine: Machine, name: string): Promise<number> {
+  const r = await machine.sh(queueDepthScript(name), { timeoutMs: Math.min(30_000, machine.provider.maxExecMs) });
+  if (!r.ok) {
+    throw new Error(`Could not inspect queue depth for ${name} on ${machine.id}: ${(r.stderr || r.stdout).trim().slice(-200)}`);
+  }
+  const depth = Number.parseInt(r.stdout.trim(), 10);
+  return Number.isFinite(depth) && depth >= 0 ? depth : 0;
 }
 
 /**
