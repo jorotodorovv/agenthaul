@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.4.9](https://github.com/jorotodorovv/agenthaul/compare/v0.4.8...v0.4.9) (2026-12-31)
+
+
+### Features
+
+* **cli:** add agenthaul doctor diagnostic command ([#124](https://github.com/jorotodorovv/agenthaul/issues/124)) ([89169c1](https://github.com/jorotodorovv/agenthaul/commit/89169c13f465451169d839e2f7d47082d8764ce9))
+* **mcp:** add live MCP Apps progress card for tool runs ([#115](https://github.com/jorotodorovv/agenthaul/issues/115)) ([ec57cb3](https://github.com/jorotodorovv/agenthaul/commit/ec57cb350b47400c56adaca373b1dee986cb4c54))
+
+
+### Bug Fixes
+
+* **sqlite,workspace:** retry WAL open contention and stabilize heartbeat test ([3cb1444](https://github.com/jorotodorovv/agenthaul/commit/3cb1444c1086b7558d3d4e4f9dd7a1510acab48c))
+* **sqlite,workspace:** retry WAL open contention and stabilize heartbeat test ([e3eac1d](https://github.com/jorotodorovv/agenthaul/commit/e3eac1d5030fa5b549a803b18ff6d827244898d4)), closes [#111](https://github.com/jorotodorovv/agenthaul/issues/111) [#110](https://github.com/jorotodorovv/agenthaul/issues/110)
+
 ## [0.4.8](https://github.com/jorotodorovv/agenthaul/compare/v0.4.7...v0.4.8) (2026-12-29)
 
 
