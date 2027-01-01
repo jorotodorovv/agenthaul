@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import type { Ctx, IosConfig } from "../config.js";
 import { isLinuxRunnerMachine } from "../capabilities.js";
+import { errorMessage } from "../core/json.js";
 import { log, seconds } from "../core/log.js";
 import { runLocal } from "../core/proc.js";
 import { assertNoSecrets, scanContent } from "../core/secrets.js";
@@ -301,7 +302,7 @@ async function runBatchWorkflow(
     const files: string[] = [];
     const usedNames = new Set<string>();
     const artifacts = await runner.artifacts(triggered.id).catch((err: unknown) => {
-      log(`Warning: could not list artifacts for ${triggered.id}: ${err instanceof Error ? err.message : String(err)}`);
+      log(`Warning: could not list artifacts for ${triggered.id}: ${errorMessage(err)}`);
       return [];
     });
     if (artifacts.length > 0) {
@@ -318,7 +319,7 @@ async function runBatchWorkflow(
           files.push(...extractArtifact(bytes, target, uniqueName));
         }
       } catch (err) {
-        log(`Warning: could not download artifact ${art.name}: ${err instanceof Error ? err.message : String(err)}`);
+        log(`Warning: could not download artifact ${art.name}: ${errorMessage(err)}`);
       }
     }
 

@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { isEnvDisabled } from "../core/env.js";
 import { errorMessage } from "../core/json.js";
 import { log } from "../core/log.js";
 import type { Provider } from "../core/provider.js";
@@ -26,15 +27,9 @@ function isMissingModuleError(error: unknown): boolean {
   return /Cannot find (?:package|module)\b/i.test(errorMessage(error));
 }
 
-function isDisabled(raw: string | undefined): boolean {
-  if (raw === undefined) return false;
-  const normalized = raw.trim().toLowerCase();
-  return normalized === "0" || normalized === "false" || normalized === "off" || normalized === "none";
-}
-
 /** Whether automatic cross-provider discovery is enabled by `AGENTHAUL_REAP_DISCOVER`. */
 export function isReapDiscoveryEnabled(env: (name: string) => string | undefined = (name) => process.env[name]): boolean {
-  return !isDisabled(env("AGENTHAUL_REAP_DISCOVER"));
+  return !isEnvDisabled(env("AGENTHAUL_REAP_DISCOVER"));
 }
 
 /**

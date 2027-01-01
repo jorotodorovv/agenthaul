@@ -35,13 +35,9 @@ import type { DevicePlatform, MobileDevice } from "./platform.js";
 import { resolveNamedSnapshot } from "./lifecycle/snapshot-library.js";
 import { verifyDevice, type PhoneVerifyOptions, type PhoneVerifyResult } from "./pool/verify.js";
 import type { Phone } from "./android/device.js";
-import type { PhoneShot } from "./types.js";
+import { DEFAULT_SHARD_CONCURRENCY, MAX_SHARD_CONCURRENCY, type PhoneShot } from "./types.js";
 
-/** Default maximum number of concurrent cloud phones for sharded runs. */
-export const DEFAULT_SHARD_CONCURRENCY = 4;
-
-/** Hard upper bound on concurrent sharded phones to prevent accidental unbounded fan-out. */
-export const MAX_SHARD_CONCURRENCY = 32;
+export { DEFAULT_SHARD_CONCURRENCY, MAX_SHARD_CONCURRENCY };
 
 /** Maximum per-leg timeout in milliseconds accepted by Node's `setTimeout` (signed 32-bit int max). */
 const MAX_LEG_TIMEOUT_MS = 2_147_483_647;
