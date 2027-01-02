@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.1.4](https://github.com/jorotodorovv/agenthaul/compare/sdk-v0.1.3...sdk-v0.1.4) (2027-01-02)
+
+
+### Bug Fixes
+
+* **release:** share contracts across the runtime, SDK and dashboard ([c1729a0](https://github.com/jorotodorovv/agenthaul/commit/c1729a037853316ebf09d13610b3a73d25b99f94))
+* **release:** share contracts and route changes to dependent packages ([123189b](https://github.com/jorotodorovv/agenthaul/commit/123189b086fd4255283c18454d66d8f8b860cad6))
+* **sdk:** ship device matrix types and detect shared API changes ([7a0777d](https://github.com/jorotodorovv/agenthaul/commit/7a0777d3be0605c4502075d639c897ce6023f177))
+
 ## [0.1.3](https://github.com/jorotodorovv/agenthaul/compare/sdk-v0.1.2...sdk-v0.1.3) (2026-12-27)
 
 
