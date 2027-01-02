@@ -18,7 +18,7 @@ import {
 } from "../src/index.js";
 import { main as cliMain } from "../src/cli.js";
 import { createMcpServer } from "../src/mcp/server.js";
-import { listTools } from "./helpers.js";
+import { connectMcp, listTools } from "./helpers.js";
 
 function withTempDir(fn: (dir: string) => Promise<void> | void): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "agenthaul-evidence-test-"));
@@ -708,6 +708,387 @@ try {
       expect(standaloneRes.stdout).toContain("CAUGHT:abort-standalone");
       await new Promise((r) => setTimeout(r, 700));
       expect(existsSync(standaloneLeak)).toBe(false);
+    });
+  });
+
+  test("rejects whitespace-only capture names in validateConfig and runEvidence before side effects", async () => {
+    expect(() =>
+      validateConfig({
+        evidence: {
+          captures: [{ name: "   ", run: "echo 1" }],
+        },
+      }),
+    ).toThrow(/evidence\.captures\.0\.name/);
+
+    await withTempDir(async (dir) => {
+      let ran = false;
+      await expect(
+        runEvidence(
+          defineConfig({ evidence: { captures: [{ name: "   ", run: "echo 1" }] } }),
+          makeCtx(dir),
+          {
+            commandRunner: () => {
+              ran = true;
+            },
+            onProgress: () => {},
+          },
+        ),
+      ).rejects.toThrow(/capture name must not be empty/i);
+      expect(ran).toBe(false);
+    });
+  });
+
+  test("redacts forwarded credentials and secret patterns from failed capture diagnostics", async () => {
+    await withTempDir(async (dir) => {
+      const runGit = (...args: string[]) => {
+        const res = spawnSync("git", args, { cwd: dir, encoding: "utf8" });
+        if (res.status !== 0) throw new Error(`git ${args.join(" ")} failed: ${res.stderr}`);
+      };
+      runGit("init", "-b", "main");
+      runGit("config", "user.email", "test@example.com");
+      runGit("config", "user.name", "Test");
+      writeFileSync(join(dir, "f.txt"), "1\n");
+      runGit("add", "f.txt");
+      runGit("commit", "-m", "init");
+
+      const syntheticSecret = "my-super-synthetic-forwarded-secret-9988";
+      writeFileSync(join(dir, ".env.local"), `CUSTOM_CRED_VALUE=${syntheticSecret}\n`);
+      const config = defineConfig({
+        evidence: {
+          baseRef: "main",
+          forwardEnv: ["CUSTOM_CRED_VALUE"],
+          captures: [
+            {
+              name: "fail-cred",
+              run: 'echo "capture boom: $CUSTOM_CRED_VALUE" >&2; exit 2',
+            },
+          ],
+        },
+      });
+
+      let caught = "";
+      try {
+        await runEvidence(config, makeCtx(dir), { onProgress: () => {} });
+      } catch (err) {
+        caught = err instanceof Error ? err.message : String(err);
+      }
+      expect(caught).toContain("exit code 2");
+      expect(caught).toContain("[redacted]");
+      expect(caught).not.toContain(syntheticSecret);
+
+      // Secret patterns not in env (e.g. Slack token) are also suppressed/redacted.
+      const fakeSlack = ["xoxb", "1234567890", "abcdefghijklmno"].join("-");
+      const config2 = defineConfig({
+        evidence: {
+          baseRef: "main",
+          captures: [
+            {
+              name: "fail-pattern",
+              run: `echo "leaked ${fakeSlack}" >&2; exit 3`,
+            },
+          ],
+        },
+      });
+      let caught2 = "";
+      try {
+        await runEvidence(config2, makeCtx(dir), { onProgress: () => {} });
+      } catch (err) {
+        caught2 = err instanceof Error ? err.message : String(err);
+      }
+      expect(caught2).toContain("exit code 3");
+      expect(caught2).not.toContain(fakeSlack);
+    });
+  });
+
+  test("detects identical-byte timestamp-preserving head rewrites in a shared outDir while preserving caller files", async () => {
+    await withTempDir(async (dir) => {
+      const sharedOut = join(dir, "shared-out");
+      const fixtureDir = join(dir, "fixture");
+      const sinkDir = join(dir, "published");
+      mkdirSync(sharedOut, { recursive: true });
+      mkdirSync(fixtureDir, { recursive: true });
+
+      const callerFile = join(sharedOut, "screen.png");
+      writeFileSync(callerFile, "caller-original");
+      const callerTime = new Date("2025-01-01T00:00:00.000Z");
+      utimesSync(callerFile, callerTime, callerTime);
+
+      const fixtureTime = new Date("2026-06-01T12:00:00.000Z");
+      const config = defineConfig({
+        sinks: { default: localSink({ dir: sinkDir }) },
+        evidence: {
+          baseRef: "main",
+          outDir: sharedOut,
+          captures: [{ name: "shared-rewrite", run: "true" }],
+        },
+      });
+
+      const result = await runEvidence(config, makeCtx(dir), {
+        commandRunner: ({ outDir }) => {
+          const target = join(outDir, "screen.png");
+          writeFileSync(target, "identical-captured-bytes");
+          utimesSync(target, fixtureTime, fixtureTime);
+        },
+        onProgress: () => {},
+      });
+
+      expect(result.captures[0]!.pairs).toHaveLength(1);
+      const pair = result.captures[0]!.pairs[0]!;
+      expect(pair.baseUrl).toBeDefined();
+      expect(pair.headUrl).toBeDefined();
+      expect(readFileSync(pair.baseUrl!, "utf8")).toBe("identical-captured-bytes");
+      expect(readFileSync(pair.headUrl!, "utf8")).toBe("identical-captured-bytes");
+      // Caller-owned pre-existing file must be restored intact.
+      expect(readFileSync(callerFile, "utf8")).toBe("caller-original");
+    });
+  });
+
+  test("marks dirty live working tree in manifest/report and omits PR artifact commit_oid while ignoring capture outDir", async () => {
+    await withTempDir(async (dir) => {
+      const runGit = (...args: string[]) => {
+        const res = spawnSync("git", args, { cwd: dir, encoding: "utf8" });
+        if (res.status !== 0) throw new Error(`git ${args.join(" ")} failed: ${res.stderr}`);
+        return res.stdout.trim();
+      };
+      runGit("init", "-b", "main");
+      runGit("config", "user.email", "test@example.com");
+      runGit("config", "user.name", "Test");
+      writeFileSync(join(dir, "app.txt"), "v1\n");
+      runGit("add", "app.txt");
+      runGit("commit", "-m", "init");
+      const headSha = runGit("rev-parse", "HEAD");
+
+      const publishedBodies: Array<Record<string, unknown>> = [];
+      const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? "GET";
+        if (method === "GET" && url.endsWith("/pulls/91")) {
+          return new Response(
+            JSON.stringify({ head: { sha: headSha }, base: { repo: { id: 99 } } }),
+            { status: 200 },
+          );
+        }
+        if (method === "POST" && url.includes("/attachment-uploads")) {
+          return new Response(JSON.stringify({ upload_token: "tok" }), { status: 200 });
+        }
+        if (method === "POST" && url.includes("/user-attachments/assets")) {
+          return new Response(JSON.stringify({ url: "https://github.com/user-attachments/assets/dirty" }), { status: 201 });
+        }
+        if (method === "PUT" && url.includes("/pulls/91/artifacts/")) {
+          publishedBodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+          return new Response(
+            JSON.stringify({ number: 7, name: "Evidence", html_url: "https://github.com/o/r/pull/91/artifacts/7" }),
+            { status: 201 },
+          );
+        }
+        return new Response("not found", { status: 404 });
+      }) as typeof fetch;
+
+      const config = defineConfig({
+        sinks: { default: githubPrArtifactSink({ repo: "o/r", token: "tok", fetch: mockFetch }) },
+        evidence: {
+          baseRef: "main",
+          outDir: "evidence-out",
+          captures: [{ name: "dirty-check", run: 'cat app.txt > "$AGENTHAUL_EVIDENCE_OUT/app.png"' }],
+        },
+      });
+
+      // Untracked generated file inside configured outDir must NOT mark the repo dirty.
+      mkdirSync(join(dir, "evidence-out"), { recursive: true });
+      writeFileSync(join(dir, "evidence-out", "stale.log"), "generated\n");
+      const cleanRes = await runEvidence(config, makeCtx(dir), { pr: 91, onProgress: () => {} });
+      expect(cleanRes.manifest.dirty).toBeUndefined();
+      expect(cleanRes.manifest.commitSha).toBe(headSha);
+      expect(publishedBodies[0]!.commit_oid).toBe(headSha);
+
+      // Untracked source file outside outDir MUST mark the run dirty and omit commit_oid.
+      writeFileSync(join(dir, "new-source.ts"), "export const x = 1;\n");
+      const dirtyRes = await runEvidence(config, makeCtx(dir), { pr: 91, onProgress: () => {} });
+      expect(dirtyRes.manifest.dirty).toBe(true);
+      expect(dirtyRes.manifest.commitSha).toBe(`${headSha}-dirty`);
+      expect(dirtyRes.markdown).toContain("uncommitted working-tree changes");
+      expect(dirtyRes.markdown).toContain(`${headSha.slice(0, 7)}-dirty`);
+      expect(publishedBodies[1]!.commit_oid).toBeUndefined();
+    });
+  });
+
+  test("scans manifest metadata before manifestOut and in uploadOnly mode while honoring allow rules", async () => {
+    await withTempDir(async (dir) => {
+      const fakeToken = ["ghp_", "1234567890abcdefghijklmnopqrstuvwxyz"].join("");
+      const sinkDir = join(dir, "published");
+      const manifestOut = join(dir, "out", "manifest.json");
+      const config = defineConfig({
+        sinks: { default: localSink({ dir: sinkDir }) },
+        evidence: {
+          baseRef: "main",
+          captures: [{ name: "cmd-secret", run: `echo ${fakeToken}` }],
+        },
+      });
+
+      await expect(
+        runEvidence(config, makeCtx(dir), {
+          uploadOnly: true,
+          manifestOut,
+          commandRunner: ({ outDir, refRole }) => writeFileSync(join(outDir, "a.png"), refRole),
+          onProgress: () => {},
+        }),
+      ).rejects.toThrow(/secret/i);
+      expect(existsSync(manifestOut)).toBe(false);
+
+      // Explicitly allowing the rule lets uploadOnly + manifestOut succeed.
+      const allowed = await runEvidence(config, makeCtx(dir), {
+        uploadOnly: true,
+        manifestOut,
+        sync: { secretScan: { allowRules: ["github-token"] } },
+        commandRunner: ({ outDir, refRole }) => writeFileSync(join(outDir, "a.png"), refRole),
+        onProgress: () => {},
+      });
+      expect(allowed.manifestPath).toBe(manifestOut);
+      expect(existsSync(manifestOut)).toBe(true);
+    });
+  });
+
+  test("secret-scans upsert markers across commentOnPr, runEvidence, CLI publish, and MCP publish", async () => {
+    await withTempDir(async (dir) => {
+      const fakeToken = ["ghp_", "1234567890abcdefghijklmnopqrstuvwxyz"].join("");
+      const secretMarker = `<!-- marker:${fakeToken} -->`;
+
+      // commentOnPr rejects secret marker by default and allows when secretScan is disabled.
+      await expect(
+        commentOnPr(12, "clean body", { repo: "o/r", token: "tok", update: true, marker: secretMarker }),
+      ).rejects.toThrow(/secret/i);
+
+      let postedBody = "";
+      const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? "GET";
+        if (method === "GET" && url.includes("/comments")) {
+          return new Response(JSON.stringify([]), { status: 200 });
+        }
+        if (method === "POST" && url.includes("/comments")) {
+          postedBody = (JSON.parse(String(init?.body)) as { body: string }).body;
+          return new Response(JSON.stringify({ html_url: "https://github.com/o/r/pull/12#issuecomment-1" }), { status: 201 });
+        }
+        return new Response("not found", { status: 404 });
+      }) as typeof fetch;
+
+      const url = await commentOnPr(12, "clean body", {
+        repo: "o/r",
+        token: "tok",
+        fetch: mockFetch,
+        update: true,
+        marker: secretMarker,
+        sync: { secretScan: false },
+      });
+      expect(url).toContain("issuecomment-1");
+      expect(postedBody).toContain(secretMarker);
+
+      // runEvidence rejects secret marker before executing captures.
+      let ran = false;
+      const evConfig = defineConfig({
+        sinks: { default: localSink({ dir: join(dir, "published") }) },
+        evidence: { baseRef: "main", captures: [{ name: "smoke", run: "true" }] },
+      });
+      await expect(
+        runEvidence(evConfig, makeCtx(dir), {
+          pr: 12,
+          marker: secretMarker,
+          commandRunner: () => {
+            ran = true;
+          },
+          onProgress: () => {},
+        }),
+      ).rejects.toThrow(/secret/i);
+      expect(ran).toBe(false);
+
+      // CLI publish (--markdown-file and file upload) rejects secret marker.
+      const cfgPath = join(dir, "agenthaul.config.mjs");
+      writeFileSync(cfgPath, `export default { evidence: { captures: [{ name: "smoke", run: "true" }] } };\n`);
+      const mdPath = join(dir, "report.md");
+      writeFileSync(mdPath, "clean markdown\n");
+      const pngPath = join(dir, "shot.png");
+      writeFileSync(pngPath, "png");
+      await expect(
+        cliMain(["--config", cfgPath, "publish", "--pr", "1", "--update", "--marker", secretMarker, "--markdown-file", mdPath]),
+      ).rejects.toThrow(/secret/i);
+      await expect(
+        cliMain(["--config", cfgPath, "publish", "--pr", "1", "--update", "--marker", secretMarker, pngPath]),
+      ).rejects.toThrow(/secret/i);
+
+      // MCP agenthaul_publish rejects secret marker (and honors publish.secretScan allow rules).
+      const mcpServer = createMcpServer(evConfig, makeCtx(dir), {
+        github: { repo: "o/r", token: "tok", fetch: mockFetch },
+      });
+      const mcpClient = await connectMcp(mcpServer);
+      try {
+        const mcpRes = await mcpClient.callTool({
+          name: "agenthaul_publish",
+          arguments: {
+            pr: 12,
+            markdown: "clean body",
+            updateComment: true,
+            marker: secretMarker,
+          },
+        });
+        expect(mcpRes.isError).toBe(true);
+        const text = (mcpRes.content as Array<{ text?: string }>)[0]?.text ?? "";
+        expect(text).toMatch(/secret/i);
+      } finally {
+        await mcpClient.close();
+      }
+
+      const allowedServer = createMcpServer(
+        defineConfig({
+          ...evConfig,
+          publish: { secretScan: { allowRules: ["github-token"] } },
+        }),
+        makeCtx(dir),
+        { github: { repo: "o/r", token: "tok", fetch: mockFetch } },
+      );
+      const allowedClient = await connectMcp(allowedServer);
+      try {
+        const allowedRes = await allowedClient.callTool({
+          name: "agenthaul_publish",
+          arguments: {
+            pr: 12,
+            markdown: "clean body",
+            updateComment: true,
+            marker: secretMarker,
+          },
+        });
+        expect(allowedRes.isError).toBeFalsy();
+      } finally {
+        await allowedClient.close();
+      }
+    });
+  });
+
+  test("deduplicates repeated requested capture names while preserving first occurrence order", async () => {
+    await withTempDir(async (dir) => {
+      const sinkDir = join(dir, "published");
+      const config = defineConfig({
+        sinks: { default: localSink({ dir: sinkDir }) },
+        evidence: {
+          baseRef: "main",
+          captures: [
+            { name: "alpha", run: "true" },
+            { name: "beta", run: "true" },
+          ],
+        },
+      });
+      const ran: string[] = [];
+      const result = await runEvidence(config, makeCtx(dir), {
+        captures: ["beta", "alpha", "beta", "alpha"],
+        commandRunner: ({ captureName, refRole, outDir }) => {
+          ran.push(`${captureName}:${refRole}`);
+          writeFileSync(join(outDir, "shot.png"), `${captureName}:${refRole}`);
+        },
+        onProgress: () => {},
+      });
+
+      expect(ran).toEqual(["beta:base", "beta:head", "alpha:base", "alpha:head"]);
+      expect(result.captures.map((c) => c.name)).toEqual(["beta", "alpha"]);
+      expect(result.manifest.captures.map((c) => c.captureName)).toEqual(["beta", "alpha"]);
     });
   });
 });

@@ -87,6 +87,8 @@ export interface EvidenceManifest {
   createdAt: string;
   /** Primary git commit SHA (head commit) recorded for this run. */
   commitSha: string;
+  /** True when the live head working tree had uncommitted changes during capture. */
+  dirty?: boolean;
   /** Optional base git ref (for paired runs). */
   baseRef?: string;
   /** Optional base git commit SHA (for paired runs). */
@@ -168,6 +170,7 @@ export const EvidenceManifestSchema = z.strictObject({
   schemaVersion: z.literal(EVIDENCE_MANIFEST_SCHEMA_VERSION),
   createdAt: z.string().min(1),
   commitSha: z.string().min(1),
+  dirty: z.boolean().exactOptional(),
   baseRef: z.string().min(1).exactOptional(),
   baseCommitSha: z.string().min(1).exactOptional(),
   headRef: z.string().min(1).exactOptional(),
@@ -199,6 +202,7 @@ export interface EvidenceManifestCaptureInput {
 /** Input accepted by `createEvidenceManifest` for a single capture. */
 export interface SingleCaptureManifestInput extends EvidenceManifestCaptureInput {
   commitSha: string;
+  dirty?: boolean;
   baseRef?: string;
   baseCommitSha?: string;
   headRef?: string;
@@ -209,6 +213,7 @@ export interface SingleCaptureManifestInput extends EvidenceManifestCaptureInput
 /** Input accepted by `createEvidenceManifest` for one or more captures. */
 export interface MultiCaptureManifestInput {
   commitSha: string;
+  dirty?: boolean;
   baseRef?: string;
   baseCommitSha?: string;
   headRef?: string;
@@ -285,7 +290,7 @@ function roundCost(value: number): number {
 
 function aggregateCostEstimates(captures: readonly EvidenceManifestCapture[]): EvidenceCostEstimate | undefined {
   const costs = captures.map((c) => c.costEstimate).filter((c): c is EvidenceCostEstimate => c !== undefined);
-  if (!costs.length) return undefined;
+  if (!captures.length || costs.length !== captures.length) return undefined;
   if (costs.length === 1 && captures.length === 1) return costs[0];
 
   const usdValues = costs.map((c) => c.usd).filter((v): v is number => v !== undefined);
@@ -378,6 +383,7 @@ export function createEvidenceManifest(input: CreateEvidenceManifestInput): Evid
     schemaVersion: EVIDENCE_MANIFEST_SCHEMA_VERSION,
     createdAt: input.createdAt ?? new Date().toISOString(),
     commitSha,
+    ...(input.dirty ? { dirty: true } : {}),
     ...(input.baseRef?.trim() ? { baseRef: input.baseRef.trim() } : {}),
     ...(input.baseCommitSha?.trim() ? { baseCommitSha: input.baseCommitSha.trim() } : {}),
     ...(input.headRef?.trim() ? { headRef: input.headRef.trim() } : {}),
@@ -478,8 +484,12 @@ export function appendPairedCaptureSection(
   }
 }
 
-function formatCommitSha(sha: string): string {
-  return /^[0-9a-f]{12,40}$/i.test(sha) ? sha.slice(0, 7) : sha;
+function formatCommitSha(sha: string, dirty?: boolean): string {
+  const dirtyMatch = /^([0-9a-f]{12,40})-dirty$/i.exec(sha);
+  if (dirtyMatch?.[1]) return `${dirtyMatch[1].slice(0, 7)}-dirty`;
+  const base = /^[0-9a-f]{12,40}$/i.test(sha) ? sha.slice(0, 7) : sha;
+  if (dirty && !base.endsWith("-dirty")) return `${base}-dirty`;
+  return base;
 }
 
 function formatDurationMs(durationMs: number): string {
@@ -611,6 +621,9 @@ export function formatEvidenceManifestMarkdown(
   const lines: string[] = [
     `### ${escapeCell(title)}`,
     "",
+    ...(validated.dirty
+      ? ["_Includes uncommitted working-tree changes (not attributed to a clean commit)._", ""]
+      : []),
     `| ${headers.join(" | ")} |`,
     `| ${aligns.join(" | ")} |`,
   ];
@@ -620,7 +633,7 @@ export function formatEvidenceManifestMarkdown(
       capture.costEstimate ?? (validated.captures.length === 1 ? validated.costEstimate : undefined);
     const cells = [
       inlineCode(capture.captureName),
-      inlineCode(formatCommitSha(capture.commitSha)),
+      inlineCode(formatCommitSha(capture.commitSha, validated.dirty)),
       ...(hasDeviceOrViewport ? [escapeCell(formatDeviceViewport(capture.device, capture.viewport))] : []),
       inlineCode(capture.command),
       formatDurationMs(capture.durationMs),
@@ -640,6 +653,10 @@ export function formatEvidenceManifestMarkdown(
   }
 
   if (includeArtifacts) {
+    const headRefLabel =
+      validated.headRef !== undefined && validated.dirty && !validated.headRef.includes("dirty")
+        ? `${validated.headRef} (dirty)`
+        : validated.headRef;
     for (const capture of validated.captures) {
       if (capture.pairs.length > 0) {
         appendPairedCaptureSection(
@@ -647,7 +664,7 @@ export function formatEvidenceManifestMarkdown(
           { name: capture.captureName, pairs: capture.pairs },
           {
             ...(validated.baseRef !== undefined ? { baseRef: validated.baseRef } : {}),
-            ...(validated.headRef !== undefined ? { headRef: validated.headRef } : {}),
+            ...(headRefLabel !== undefined ? { headRef: headRefLabel } : {}),
           },
         );
       } else if (capture.artifacts.length > 0) {

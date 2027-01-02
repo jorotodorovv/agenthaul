@@ -118,6 +118,34 @@ describe("evidence manifest primitive", () => {
     ]);
   });
 
+  test("omits run-level costEstimate when any capture lacks a costEstimate", () => {
+    const manifest = createEvidenceManifest({
+      commitSha: "abc1234",
+      createdAt: "2026-12-30T00:00:00.000Z",
+      captures: [
+        {
+          captureName: "priced",
+          command: "echo priced",
+          durationMs: 1000,
+          costEstimate: { usd: 0.01 },
+          artifacts: [{ name: "a.png", url: "https://example.test/a.png" }],
+        },
+        {
+          captureName: "unpriced",
+          command: "echo unpriced",
+          durationMs: 2000,
+          artifacts: [{ name: "b.png", url: "https://example.test/b.png" }],
+        },
+      ],
+    });
+
+    expect(manifest.costEstimate).toBeUndefined();
+    const md = formatEvidenceManifestMarkdown(manifest);
+    expect(md).toContain("| `priced` | `abc1234` | `echo priced` | 1.0s | $0.0100 | 1 artifact |");
+    expect(md).toContain("| `unpriced` | `abc1234` | `echo unpriced` | 2.0s | — | 1 artifact |");
+    expect(md).not.toContain("Estimated cost:");
+  });
+
   test("serializes, parses, and writes structured JSON manifests with strict schema validation", async () => {
     const manifest = createEvidenceManifest({
       commitSha: "deadbeef1234",

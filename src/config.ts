@@ -956,7 +956,7 @@ function getConfigSchema(): z.ZodType {
         captures: z
           .array(
             z.strictObject({
-              name: z.string().min(1),
+              name: z.string().trim().min(1),
               run: z.string().min(1),
               outDir: z.string().min(1).optional(),
               env: z.record(z.string(), z.string()).optional(),
@@ -966,11 +966,11 @@ function getConfigSchema(): z.ZodType {
           )
           .min(1)
           .refine(
-            (captures) => new Set(captures.map((c) => c.name)).size === captures.length,
+            (captures) => new Set(captures.map((c) => c.name.trim())).size === captures.length,
             "evidence capture names must be unique",
           )
           .refine(
-            (captures) => new Set(captures.map((c) => safePath(c.name))).size === captures.length,
+            (captures) => new Set(captures.map((c) => safePath(c.name.trim()))).size === captures.length,
             "evidence capture names must remain unique after sink path normalization",
           ),
         outDir: z.string().min(1).optional(),

@@ -1,14 +1,28 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readSync, rmSync, statSync } from "node:fs";
+import {
+  closeSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readdirSync,
+  readSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  utimesSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { AgenthaulConfig, Ctx } from "../config.js";
 import type { GitHubOptions } from "../core/github.js";
 import { log } from "../core/log.js";
 import { git, runLocal } from "../core/proc.js";
-import { assertNoSecretsInText } from "../core/secrets.js";
+import { assertNoSecretsInText, scanContent } from "../core/secrets.js";
 import type { SyncOptions } from "../core/sync.js";
+import { redactSecrets } from "../doctor.js";
 import {
   jobSummary,
   publishPrReport,
@@ -22,6 +36,7 @@ import {
   appendPairedCaptureSection,
   createEvidenceManifest,
   formatEvidenceManifestMarkdown,
+  serializeEvidenceManifest,
   writeEvidenceManifest,
   type EvidenceCostEstimate,
   type EvidenceManifest,
@@ -258,7 +273,42 @@ function isProcessGroupAlive(pgid: number): boolean {
   }
 }
 
-function defaultCommandRunner(input: EvidenceCommandInput): Promise<void> {
+const SENSITIVE_ENV_KEY_RE =
+  /(?:secret|token|key|pass(?:word|wd)?|auth|cred(?:ential)?|cookie|session|private|dsn|cert)/i;
+const TRIVIAL_ENV_VALUE_RE = /^(?:true|false|null|none)$/i;
+
+function collectSensitiveEnvValues(
+  env: Record<string, string | undefined>,
+  extraKeys?: readonly string[],
+): string[] {
+  const extra = new Set(extraKeys ?? []);
+  const values: string[] = [];
+  for (const [key, value] of Object.entries(env)) {
+    if (!value || key.startsWith("AGENTHAUL_EVIDENCE_")) continue;
+    const trimmed = value.trim();
+    if (trimmed.length < 4 || TRIVIAL_ENV_VALUE_RE.test(trimmed)) continue;
+    if (extra.has(key) || SENSITIVE_ENV_KEY_RE.test(key)) {
+      values.push(value);
+      if (trimmed !== value) values.push(trimmed);
+    }
+  }
+  return values;
+}
+
+function sanitizeCaptureDiagnostic(raw: string, secretValues: readonly string[]): string {
+  if (!raw) return "";
+  const windowText = raw.length > 8192 ? raw.slice(-8192) : raw;
+  const redacted = redactSecrets(windowText, secretValues);
+  if (scanContent("capture diagnostic", redacted).length > 0) {
+    return "[capture output redacted: potential secret detected]";
+  }
+  return redacted.slice(-500);
+}
+
+function defaultCommandRunner(
+  input: EvidenceCommandInput,
+  extraSecretKeys?: readonly string[],
+): Promise<void> {
   return new Promise((resolvePromise, rejectPromise) => {
     if (input.signal?.aborted) {
       rejectPromise(input.signal.reason ?? new Error("Evidence capture aborted."));
@@ -380,7 +430,8 @@ function defaultCommandRunner(input: EvidenceCommandInput): Promise<void> {
       }
       const stderr = Buffer.concat(stderrChunks).toString("utf8").trim();
       const stdout = Buffer.concat(stdoutChunks).toString("utf8").trim();
-      const detail = (stderr || stdout).slice(-500);
+      const secretValues = collectSensitiveEnvValues(input.env, extraSecretKeys);
+      const detail = sanitizeCaptureDiagnostic(stderr || stdout, secretValues);
       const status = code !== null ? `exit code ${code}` : `signal ${signalName ?? "unknown"}`;
       rejectPromise(
         new Error(
@@ -392,8 +443,12 @@ function defaultCommandRunner(input: EvidenceCommandInput): Promise<void> {
 }
 
 interface FileSnapshot {
+  ino: bigint;
+  ctimeNs: bigint;
+  mtimeNs: bigint;
+  size: bigint;
+  atimeMs: number;
   mtimeMs: number;
-  size: number;
   sha256: string;
 }
 
@@ -416,10 +471,64 @@ function snapshotMediaDir(dir: string): Map<string, FileSnapshot> {
   const map = new Map<string, FileSnapshot>();
   for (const rel of collectEvidenceFiles(dir)) {
     const full = resolve(dir, rel);
-    const st = statSync(full);
-    map.set(rel, { mtimeMs: st.mtimeMs, size: st.size, sha256: hashFile(full) });
+    const st = statSync(full, { bigint: true });
+    const ms = statSync(full);
+    map.set(rel, {
+      ino: st.ino,
+      ctimeNs: st.ctimeNs,
+      mtimeNs: st.mtimeNs,
+      size: st.size,
+      atimeMs: ms.atimeMs,
+      mtimeMs: ms.mtimeMs,
+      sha256: hashFile(full),
+    });
   }
   return map;
+}
+
+function isFileModified(full: string, prev: FileSnapshot): boolean {
+  const st = statSync(full, { bigint: true });
+  return (
+    prev.ino !== st.ino ||
+    prev.ctimeNs !== st.ctimeNs ||
+    prev.mtimeNs !== st.mtimeNs ||
+    prev.size !== st.size ||
+    hashFile(full) !== prev.sha256
+  );
+}
+
+function backupMediaDir(sourceDir: string, snapshot: Map<string, FileSnapshot>, backupDir: string): void {
+  mkdirSync(backupDir, { recursive: true });
+  for (const [rel, snap] of snapshot) {
+    const src = resolve(sourceDir, rel);
+    const dst = resolve(backupDir, rel);
+    mkdirSync(dirname(dst), { recursive: true });
+    copyFileSync(src, dst);
+    utimesSync(dst, snap.atimeMs / 1000, snap.mtimeMs / 1000);
+  }
+}
+
+function restoreMediaDir(
+  sourceDir: string,
+  original: Map<string, FileSnapshot>,
+  backupDir: string | undefined,
+): void {
+  for (const rel of collectEvidenceFiles(sourceDir)) {
+    if (!original.has(rel)) {
+      rmSync(resolve(sourceDir, rel), { force: true });
+    }
+  }
+  if (!backupDir) return;
+  for (const [rel, snap] of original) {
+    const target = resolve(sourceDir, rel);
+    const backup = resolve(backupDir, rel);
+    if (!existsSync(backup)) continue;
+    if (!existsSync(target) || isFileModified(target, snap)) {
+      mkdirSync(dirname(target), { recursive: true });
+      copyFileSync(backup, target);
+      utimesSync(target, snap.atimeMs / 1000, snap.mtimeMs / 1000);
+    }
+  }
 }
 
 function stageNewMedia(
@@ -431,12 +540,9 @@ function stageNewMedia(
   mkdirSync(destDir, { recursive: true });
   for (const rel of collectEvidenceFiles(sourceDir)) {
     const full = resolve(sourceDir, rel);
-    const st = statSync(full);
     const prev = before.get(rel);
     const isNew = !prev;
-    const isModified =
-      prev !== undefined &&
-      (prev.mtimeMs !== st.mtimeMs || prev.size !== st.size || hashFile(full) !== prev.sha256);
+    const isModified = prev !== undefined && isFileModified(full, prev);
     if (isNew || isModified) {
       const target = resolve(destDir, rel);
       mkdirSync(dirname(target), { recursive: true });
@@ -446,6 +552,48 @@ function stageNewMedia(
       }
     }
   }
+}
+
+function canonicalPath(target: string): string {
+  try {
+    return realpathSync(target);
+  } catch {
+    return resolve(target);
+  }
+}
+
+function isSameOrWithinPath(candidate: string, parent: string): boolean {
+  const rel = relative(parent, candidate);
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
+function hasDirtyWorkingTree(root: string, excludedPaths: readonly string[]): boolean {
+  const res = runLocal("git", ["status", "--porcelain=v1", "--untracked-files=all", "-z"], { cwd: root });
+  const stdout = res.stdout.toString("utf8");
+  if (res.code !== 0 || !stdout) return false;
+  const gitTop = git(root, ["rev-parse", "--show-toplevel"], { allowFail: true }).trim();
+  const baseDir = canonicalPath(gitTop || root);
+  const canonicalExcludes = excludedPaths.map(canonicalPath);
+  const tokens = stdout.split("\0");
+  for (let i = 0; i < tokens.length; i++) {
+    const entry = tokens[i];
+    if (!entry || entry.length < 4) continue;
+    const x = entry[0] ?? " ";
+    const y = entry[1] ?? " ";
+    const relPath = entry.slice(3);
+    const pathsToCheck = [relPath];
+    if (x === "R" || x === "C" || y === "R" || y === "C") {
+      const origPath = tokens[++i];
+      if (origPath) pathsToCheck.push(origPath);
+    }
+    const allExcluded = pathsToCheck.every((p) => {
+      const absPath = canonicalPath(resolve(baseDir, p));
+      return canonicalExcludes.some((excluded) => isSameOrWithinPath(absPath, excluded));
+    });
+    if (allExcluded) continue;
+    return true;
+  }
+  return false;
 }
 
 function resolveWorktree(root: string, ref: string, worktrees: string[]): string {
@@ -504,11 +652,18 @@ export async function runEvidence(
   }
 
   const selected = selectCaptures(evidence.captures, options.captures);
+  for (const capture of selected) {
+    if (!capture.name.trim()) {
+      throw new Error("Evidence capture name must not be empty.");
+    }
+  }
   const baseRef = options.baseRef ?? evidence.baseRef ?? defaultBaseRef(ctx.root);
   const headRef = options.headRef ?? "HEAD";
   const sinkName = options.sink ?? evidence.sink ?? "default";
+  const usingDefaultLocalSink = !config.sinks?.[sinkName] && sinkName === "default";
+  const defaultLocalSinkDir = resolve(ctx.root, "agenthaul-published");
   const sink: Sink | undefined =
-    config.sinks?.[sinkName] ?? (sinkName === "default" ? localSink({ dir: resolve(ctx.root, "agenthaul-published") }) : undefined);
+    config.sinks?.[sinkName] ?? (usingDefaultLocalSink ? localSink({ dir: defaultLocalSinkDir }) : undefined);
   if (!sink) {
     throw new Error(`No sink named ${sinkName} in the config.`);
   }
@@ -522,7 +677,9 @@ export async function runEvidence(
   const prefix = options.prefix ?? (options.pr !== undefined ? `pr-${options.pr}/evidence` : "evidence");
   assertNoSecretsInText("evidence upload prefix", prefix, options.sync);
   assertNoSecretsInText("evidence capture names", selected.map((c) => c.name).join("\n"), options.sync);
-  const runner = options.commandRunner ?? defaultCommandRunner;
+  assertNoSecretsInText("evidence PR comment marker", marker, options.sync);
+  const runner: EvidenceCommandRunner =
+    options.commandRunner ?? ((input) => defaultCommandRunner(input, evidence.forwardEnv));
   const signal = options.signal;
   const emit = options.onProgress ?? ((msg: string) => log(msg));
   const checkAborted = () => {
@@ -532,7 +689,15 @@ export async function runEvidence(
   checkAborted();
   const baseCommitSha = resolveOptionalCommitSha(ctx.root, baseRef);
   const resolvedHeadCommitSha = resolveOptionalCommitSha(ctx.root, headRef);
-  const headCommitSha = resolvedHeadCommitSha ?? headRef;
+  const isLiveHeadCheckout = !options.headRef || options.headRef === "HEAD";
+  const canonicalRoot = canonicalPath(ctx.root);
+  const excludedOutputPaths = [
+    ...(evidence.outDir ? [resolve(ctx.root, evidence.outDir)] : []),
+    ...selected.flatMap((c) => (c.outDir ? [resolve(ctx.root, c.outDir)] : [])),
+    ...(options.manifestOut ? [resolve(ctx.root, options.manifestOut)] : []),
+    ...(usingDefaultLocalSink ? [defaultLocalSinkDir] : []),
+  ].filter((p) => canonicalPath(p) !== canonicalRoot);
+  let headDirty = false;
   const scratchRoot = mkdtempSync(join(tmpdir(), "agenthaul-evidence-out-"));
   const worktrees: string[] = [];
 
@@ -540,7 +705,7 @@ export async function runEvidence(
     const baseCwd = options.commandRunner ? ctx.root : resolveWorktree(ctx.root, baseCommitSha ?? baseRef, worktrees);
     checkAborted();
     const headCwd =
-      options.commandRunner || !options.headRef || options.headRef === "HEAD"
+      options.commandRunner || isLiveHeadCheckout
         ? ctx.root
         : resolveWorktree(ctx.root, resolvedHeadCommitSha ?? headRef, worktrees);
 
@@ -587,37 +752,58 @@ export async function runEvidence(
       mkdirSync(baseOutDir, { recursive: true });
       mkdirSync(headOutDir, { recursive: true });
 
+      const isSharedOutDir = configuredOutDir !== undefined && baseOutDir === headOutDir;
       const beforeBase = configuredOutDir ? snapshotMediaDir(baseOutDir) : undefined;
-      emit(`Running capture "${capture.name}" on base (${baseRef})...`);
-      await runner({
-        command: capture.run,
-        cwd: baseCwd,
-        env: buildCaptureEnv(ctx, evidence, capture, "base", baseRef, baseOutDir),
-        refRole: "base",
-        gitRef: baseRef,
-        captureName: capture.name,
-        outDir: baseOutDir,
-        ...(signal !== undefined ? { signal } : {}),
-      });
-      if (configuredOutDir && beforeBase) {
-        stageNewMedia(baseOutDir, beforeBase, stagedBaseDir, baseOutDir === headOutDir);
+      const backupDir =
+        isSharedOutDir && beforeBase && beforeBase.size > 0
+          ? join(scratchRoot, String(captureIndex), "backup")
+          : undefined;
+      if (backupDir && beforeBase) {
+        backupMediaDir(baseOutDir, beforeBase, backupDir);
       }
 
-      checkAborted();
-      const beforeHead = configuredOutDir ? snapshotMediaDir(headOutDir) : undefined;
-      emit(`Running capture "${capture.name}" on head (${headRef})...`);
-      await runner({
-        command: capture.run,
-        cwd: headCwd,
-        env: buildCaptureEnv(ctx, evidence, capture, "head", headRef, headOutDir),
-        refRole: "head",
-        gitRef: headRef,
-        captureName: capture.name,
-        outDir: headOutDir,
-        ...(signal !== undefined ? { signal } : {}),
-      });
-      if (configuredOutDir && beforeHead) {
-        stageNewMedia(headOutDir, beforeHead, stagedHeadDir, true);
+      try {
+        emit(`Running capture "${capture.name}" on base (${baseRef})...`);
+        await runner({
+          command: capture.run,
+          cwd: baseCwd,
+          env: buildCaptureEnv(ctx, evidence, capture, "base", baseRef, baseOutDir),
+          refRole: "base",
+          gitRef: baseRef,
+          captureName: capture.name,
+          outDir: baseOutDir,
+          ...(signal !== undefined ? { signal } : {}),
+        });
+        if (configuredOutDir && beforeBase) {
+          stageNewMedia(baseOutDir, beforeBase, stagedBaseDir, isSharedOutDir);
+        }
+        if (isSharedOutDir && beforeBase) {
+          restoreMediaDir(baseOutDir, beforeBase, backupDir);
+        }
+
+        checkAborted();
+        if (isLiveHeadCheckout && resolvedHeadCommitSha !== undefined && !headDirty) {
+          headDirty = hasDirtyWorkingTree(ctx.root, excludedOutputPaths);
+        }
+        const beforeHead = configuredOutDir ? snapshotMediaDir(headOutDir) : undefined;
+        emit(`Running capture "${capture.name}" on head (${headRef})...`);
+        await runner({
+          command: capture.run,
+          cwd: headCwd,
+          env: buildCaptureEnv(ctx, evidence, capture, "head", headRef, headOutDir),
+          refRole: "head",
+          gitRef: headRef,
+          captureName: capture.name,
+          outDir: headOutDir,
+          ...(signal !== undefined ? { signal } : {}),
+        });
+        if (configuredOutDir && beforeHead) {
+          stageNewMedia(headOutDir, beforeHead, stagedHeadDir, true);
+        }
+      } finally {
+        if (isSharedOutDir && beforeBase) {
+          restoreMediaDir(baseOutDir, beforeBase, backupDir);
+        }
       }
 
       checkAborted();
@@ -631,6 +817,12 @@ export async function runEvidence(
       assertNoSecretsInText("evidence artifact filenames", stagedFilenames.join("\n"), options.sync);
     }
 
+    const headCommitSha =
+      resolvedHeadCommitSha !== undefined
+        ? headDirty
+          ? `${resolvedHeadCommitSha}-dirty`
+          : resolvedHeadCommitSha
+        : headRef;
     const publishedCaptures: PublishedEvidenceCapture[] = [];
     const manifestCaptures: EvidenceManifestCaptureInput[] = [];
     for (const { capture, pairs, durationMs } of stagedCaptures) {
@@ -653,6 +845,7 @@ export async function runEvidence(
     checkAborted();
     const manifest = createEvidenceManifest({
       commitSha: headCommitSha,
+      ...(headDirty ? { dirty: true } : {}),
       baseRef,
       ...(baseCommitSha !== undefined ? { baseCommitSha } : {}),
       headRef,
@@ -660,20 +853,21 @@ export async function runEvidence(
       ...(options.notChecked !== undefined ? { notChecked: options.notChecked } : {}),
       captures: manifestCaptures,
     });
+    const manifestJson = serializeEvidenceManifest(manifest, { pretty: true });
+    const markdown = formatEvidenceManifestMarkdown(manifest, { title });
+    assertNoSecretsInText("evidence manifest", manifestJson, options.sync);
+    assertNoSecretsInText("evidence markdown", markdown, options.sync);
+
     const manifestPath =
       options.manifestOut !== undefined
         ? writeEvidenceManifest(resolve(ctx.root, options.manifestOut), manifest)
         : undefined;
-    const markdown = formatEvidenceManifestMarkdown(manifest, { title });
     let prCommentUrl: string | undefined;
     let prArtifactUrl: string | undefined;
     let artifactNumber: number | undefined;
     let artifactName: string | undefined;
     let created: boolean | undefined;
 
-    if (!options.uploadOnly) {
-      assertNoSecretsInText("evidence markdown", markdown, options.sync);
-    }
     if (options.pr !== undefined && !options.uploadOnly) {
       emit(
         sink.publishPr
@@ -688,9 +882,12 @@ export async function runEvidence(
           title,
           update: true,
           marker,
-          commitOid: resolvedHeadCommitSha ?? "",
+          commitOid: headDirty ? "" : (resolvedHeadCommitSha ?? ""),
         },
-        options.github,
+        {
+          ...options.github,
+          ...(options.sync !== undefined ? { sync: options.sync } : {}),
+        },
       );
       if (report.kind === "artifact") {
         prArtifactUrl = report.url;
@@ -728,6 +925,7 @@ export async function runEvidence(
 function selectCaptures(all: readonly EvidenceCapture[], requested?: readonly string[]): EvidenceCapture[] {
   if (!requested?.length) return [...all];
   const byName = new Map(all.map((c) => [c.name, c]));
+  const seen = new Set<string>();
   const out: EvidenceCapture[] = [];
   for (const name of requested) {
     const found = byName.get(name);
@@ -735,6 +933,8 @@ function selectCaptures(all: readonly EvidenceCapture[], requested?: readonly st
       const available = all.map((c) => c.name).join(", ");
       throw new Error(`Unknown evidence capture "${name}". Available captures: ${available}.`);
     }
+    if (seen.has(found.name)) continue;
+    seen.add(found.name);
     out.push(found);
   }
   return out;

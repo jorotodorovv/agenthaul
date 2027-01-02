@@ -708,17 +708,24 @@ export class McpServer extends SdkServer {
               import("../sinks/index.js"),
             ]);
           const title = args.title ?? "Screenshots";
-          const commentOptions = {
-            ...this.#options.github,
-            ...(args.updateComment ? { update: true, marker: args.marker ?? `<!-- agenthaul:publish:${title} -->` } : {}),
-          };
-          const sinkName = args.sink ?? "default";
-          const sink =
-            config.sinks?.[sinkName] ?? (sinkName === "default" ? localSink({ dir: resolve(ctx.root, "agenthaul-published") }) : undefined);
           const publishSync: SyncOptions | undefined =
             config.publish?.secretScan !== undefined
               ? { ...config.sync, secretScan: config.publish.secretScan }
               : config.sync;
+          const commentOptions = {
+            ...this.#options.github,
+            ...(publishSync !== undefined ? { sync: publishSync } : {}),
+            ...(args.updateComment ? { update: true, marker: args.marker ?? `<!-- agenthaul:publish:${title} -->` } : {}),
+          };
+          if (args.marker !== undefined) {
+            assertNoSecretsInText("PR comment marker", args.marker, publishSync);
+          }
+          if (commentOptions.marker !== undefined && commentOptions.marker !== args.marker) {
+            assertNoSecretsInText("PR comment marker", commentOptions.marker, publishSync);
+          }
+          const sinkName = args.sink ?? "default";
+          const sink =
+            config.sinks?.[sinkName] ?? (sinkName === "default" ? localSink({ dir: resolve(ctx.root, "agenthaul-published") }) : undefined);
           const reportFields = (report: Awaited<ReturnType<typeof publishPrReport>>) =>
             report.kind === "artifact"
               ? { prArtifactUrl: report.url, artifactNumber: report.number, artifactName: report.name, created: report.created }

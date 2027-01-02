@@ -1270,8 +1270,12 @@ export async function main(argv: readonly string[]): Promise<number> {
       }
       const sinkName = one(args, "sink") ?? "default";
       const sync = effectivePublishSync(config, sub);
+      if (marker !== undefined) {
+        assertNoSecretsInText("PR comment marker", marker, sync);
+      }
       const sink = config.sinks?.[sinkName] ?? (sinkName === "default" ? localSink({ dir: resolve(root, "agenthaul-published") }) : undefined);
       if (!sink) throw new Error(`No sink named ${sinkName} in the config.`);
+      const commentOptions = sync !== undefined ? { sync } : {};
       if (markdownFile !== undefined) {
         if (prNumber === undefined || positional.length) throw new Error("--markdown-file requires --pr and no files to upload.");
         const resolvedMd = resolve(markdownFile);
@@ -1291,6 +1295,7 @@ export async function main(argv: readonly string[]): Promise<number> {
         const result = await publishPrReport(
           sink,
           defined({ pr: prNumber, body, title: explicitTitle, update: update ? true : undefined, marker, type }),
+          commentOptions,
         );
         log(result.kind === "artifact" ? `Published PR artifact: ${result.url}` : `Commented: ${result.url}`);
         return 0;
@@ -1311,6 +1316,7 @@ export async function main(argv: readonly string[]): Promise<number> {
         const result = await publishPrReport(
           sink,
           defined({ pr: prNumber, body: table, title: explicitTitle, update: update ? true : undefined, marker }),
+          commentOptions,
         );
         log(result.kind === "artifact" ? `Published PR artifact: ${result.url}` : `Commented: ${result.url}`);
       }
