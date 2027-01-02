@@ -13,21 +13,9 @@ import {
   type RunnerStatus,
   type WorkflowTemplate,
 } from "../core/runner.js";
+import type { CodemagicOptions } from "../shared/sdk/integrations.js";
 
-export interface CodemagicOptions {
-  /** Codemagic application id. Default: `CODEMAGIC_APP_ID` from the environment. */
-  appId?: string | undefined;
-  /** Codemagic API token (`x-auth-token`). Default: `CODEMAGIC_API_TOKEN` (supports `fromEnv("CODEMAGIC_API_TOKEN")`). */
-  apiToken?: string | undefined;
-  /** Workflow id defined in `codemagic.yaml`. Default: `"agenthaul-ios"`. */
-  workflow?: string | undefined;
-  /** Codemagic machine instance type (e.g. `"mac_mini_m2"`, `"linux_x2"`). Default: `"mac_mini_m2"`. */
-  instanceType?: string | undefined;
-  /** Codemagic REST API base URL. Default: `"https://codemagic.io"`. */
-  apiUrl?: string | undefined;
-  /** For tests. */
-  fetch?: typeof fetch | undefined;
-}
+export type { CodemagicOptions } from "../shared/sdk/integrations.js";
 
 const NAME = "codemagic";
 const DEFAULT_WORKFLOW = "agenthaul-ios";

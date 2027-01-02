@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto";
 import { sleepAbortable, throwIfAborted } from "../core/abort.js";
-import type { PersistentSpec } from "../core/machine.js";
 import type { MachineInfo, MachineState, Provider } from "../core/provider.js";
 import {
   SUSPEND_RESERVATION_SECONDS,
@@ -14,16 +13,9 @@ import {
 } from "../core/lease.js";
 import { quote } from "../core/shell.js";
 import { MACHINE_QUEUE } from "./check.js";
+import type { WorkspaceConfig } from "../shared/sdk/config.js";
 
-export interface WorkspaceConfig {
-  machine: PersistentSpec;
-  /** Required for watch. Omit when the caller confirms external work has finished before suspend. */
-  idleCheck?: string;
-  /** Continuous idle time before watch suspends. Default 120 seconds. */
-  idleSeconds?: number;
-  /** Stop watching without suspending after this many minutes. Default 120. */
-  timeoutMinutes?: number;
-}
+export type { WorkspaceConfig } from "../shared/sdk/config.js";
 
 const workspaceActions = ["status", "up", "suspend", "watch"] as const;
 type Action = (typeof workspaceActions)[number];

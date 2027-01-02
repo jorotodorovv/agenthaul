@@ -37,7 +37,6 @@
   "include": [
     "src",
     "dashboard/src",
-    "sdk/check-api.ts",
     "test",
     "conformance",
     "examples"

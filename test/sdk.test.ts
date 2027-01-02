@@ -3,7 +3,7 @@ import { z } from "zod";
 import { makeCtx, runCustomTool, validateConfig } from "../src/config.js";
 import { normalizeMachineSpecs } from "../src/core/routing.js";
 import { resolveSdk } from "../src/resolve-sdk.js";
-import * as sdk from "../src/sdk.js";
+import * as sdk from "../src/shared/sdk/index.js";
 import { listTools } from "./helpers.js";
 import { createMcpServer } from "../src/mcp/server.js";
 
