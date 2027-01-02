@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, setSystemTime, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -383,41 +383,54 @@ describe("runCheck flake mode", () => {
       },
     };
 
-    // With timeoutMinutes = 0.03 (1.8s) and repeat = 3, each run sleeps 0.9s (total ~2.7s > 1.8s).
-    // A shared deadline would time out run 3, whereas a per-run budget gives every run a fresh 1.8s!
+    // With timeoutMinutes = 5 (300s >> 60s minStepTimeoutMs floor) and repeat = 3, advance the clock
+    // by 2 minutes after each run (4 minutes total elapsed before run 3 starts). A shared deadline
+    // would decay to ~180s on run 2 and 60s on run 3, whereas a per-run budget gives every run ~300s.
     const seenJobTimeouts: number[] = [];
-    const res = await runCheck(
-      {
-        machine: { provider: ephemeralProvider, lifetimeMinutes: 10 },
-        timeoutMinutes: 0.03,
-        steps: { test: 'sleep 0.9; echo "ok-$AGENTHAUL_CHECK_RUN"' },
-      },
-      makeCtx(root),
-      [],
-      {
-        logsDir: tempDir(),
-        repeat: 3,
-        onOutput: () => {},
-        onMachine: (m) => {
-          const origJob = m.job.bind(m);
-          m.job = ((script, opts) => {
-            if (opts?.name?.startsWith("check-r") && opts.timeoutMs !== undefined) {
-              seenJobTimeouts.push(opts.timeoutMs);
-            }
-            return origJob(script, opts);
-          }) as typeof m.job;
+    let fakeNow = Date.parse("2027-01-01T00:00:00.000Z");
+    setSystemTime(fakeNow);
+    let res: Awaited<ReturnType<typeof runCheck>>;
+    try {
+      res = await runCheck(
+        {
+          machine: { provider: ephemeralProvider, lifetimeMinutes: 10 },
+          timeoutMinutes: 5,
+          steps: { test: 'echo "ok-$AGENTHAUL_CHECK_RUN"' },
         },
-      },
-    );
+        makeCtx(root),
+        [],
+        {
+          logsDir: tempDir(),
+          repeat: 3,
+          onOutput: () => {},
+          onMachine: (m) => {
+            const origJob = m.job.bind(m);
+            m.job = (async (script, opts) => {
+              if (opts?.name?.startsWith("check-r") && opts.timeoutMs !== undefined) {
+                seenJobTimeouts.push(opts.timeoutMs);
+              }
+              const out = await origJob(script, opts);
+              if (opts?.name?.startsWith("check-r")) {
+                fakeNow += 120_000;
+                setSystemTime(fakeNow);
+              }
+              return out;
+            }) as typeof m.job;
+          },
+        },
+      );
+    } finally {
+      setSystemTime();
+    }
 
     expect(res.ok).toBe(true);
     expect(res.summary.passed).toBe(3);
     expect(res.summary.failed).toBe(0);
     expect(res.summary.flaky).toBe(false);
     expect(seenJobTimeouts).toHaveLength(3);
-    // Every run gets a fresh ~1800ms budget rather than decaying toward 0 after earlier runs.
+    // Every run gets nearly the full 5-minute (300,000 ms) budget rather than decaying toward the 60s floor.
     for (const t of seenJobTimeouts) {
-      expect(t).toBeGreaterThanOrEqual(1_700);
+      expect(t).toBeGreaterThanOrEqual(290_000);
     }
     // Ephemeral lifetime must cover the full repeated batch (at least defaultLifetime >= 30).
     expect(seenLifetimes[0]).toBeGreaterThanOrEqual(30);
@@ -563,6 +576,61 @@ describe("MCP agenthaul_check flake mode", () => {
         arguments: { repeat: 0 },
       });
       expect(invalid.isError).toBe(true);
+    } finally {
+      await client.close();
+    }
+  });
+
+  test("omits passing run output and caps total failing run output in MCP summary while preserving logsDir", async () => {
+    const root = gitRepo({ "README.md": "hello\n" });
+    const home = tempDir();
+    const provider = localProvider(home);
+    const server = createMcpServer(
+      {
+        check: {
+          machine: { provider, persistent: { name: "local" }, queue: false },
+          steps: {
+            test: [
+              'i=1; while [ "$i" -le 180 ]; do echo "run-$AGENTHAUL_CHECK_RUN-line-$i-$(printf %080d 0)"; i=$((i+1)); done',
+              'if [ "$AGENTHAUL_CHECK_RUN" -eq 1 ]; then echo "pass-tail"; exit 0; fi',
+              'echo "fail-tail-$AGENTHAUL_CHECK_RUN"; exit 1',
+            ].join("; "),
+          },
+        },
+      },
+      makeCtx(root),
+      { handleSignals: false },
+    );
+
+    const client = await connectMcp(server);
+    try {
+      const res = await client.callTool({
+        name: "agenthaul_check",
+        arguments: { repeat: 5, failOnFlaky: true },
+      });
+      expect(res.isError).toBe(true);
+      const body = JSON.parse((res.content as { type: "text"; text: string }[])[0]!.text) as {
+        ok: boolean;
+        summary: Omit<CheckSummary, "runs"> & { runs: Array<Omit<CheckRunResult, "output"> & { output?: string }> };
+      };
+      expect(body.summary.runs).toHaveLength(5);
+
+      // Passing run omits output while keeping logsDir pointing to the full disk log.
+      const passingRun = body.summary.runs[0]!;
+      expect(passingRun.ok).toBe(true);
+      expect(passingRun.output).toBeUndefined();
+      expect(existsSync(join(passingRun.logsDir, "test.log"))).toBe(true);
+
+      // Failing runs share a 16 KiB total UTF-8 output budget while keeping logsDir and their failure tails.
+      let totalFailingBytes = 0;
+      for (const run of body.summary.runs.slice(1)) {
+        expect(run.ok).toBe(false);
+        expect(existsSync(join(run.logsDir, "test.log"))).toBe(true);
+        expect(run.output).toBeDefined();
+        expect(run.output).toContain(`fail-tail-${run.run}`);
+        totalFailingBytes += Buffer.byteLength(run.output!, "utf8");
+      }
+      expect(totalFailingBytes).toBeLessThanOrEqual(16_384);
     } finally {
       await client.close();
     }
