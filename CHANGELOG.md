@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.4.11](https://github.com/jorotodorovv/agenthaul/compare/v0.4.10...v0.4.11) (2027-01-02)
+
+
+### Features
+
+* **control-plane:** add Cloudflare Worker + SQLite DO dashboard and sync service ([6d58165](https://github.com/jorotodorovv/agenthaul/commit/6d581650bf8bc200d1c8c749886478107cd10989))
+* **mcp:** add `agenthaul mcp connect` stdio-to-HTTP bridge ([5ff152a](https://github.com/jorotodorovv/agenthaul/commit/5ff152af672fa1b5e1391a91fb35fe7e1a203b28))
+
+
+### Bug Fixes
+
+* **release:** share contracts across the runtime, SDK and dashboard ([c1729a0](https://github.com/jorotodorovv/agenthaul/commit/c1729a037853316ebf09d13610b3a73d25b99f94))
+* **release:** share contracts and route changes to dependent packages ([123189b](https://github.com/jorotodorovv/agenthaul/commit/123189b086fd4255283c18454d66d8f8b860cad6))
+* **sdk:** ship device matrix types and detect shared API changes ([7a0777d](https://github.com/jorotodorovv/agenthaul/commit/7a0777d3be0605c4502075d639c897ce6023f177))
+
 ## [0.4.10](https://github.com/jorotodorovv/agenthaul/compare/v0.4.9...v0.4.10) (2027-01-02)
 
 
