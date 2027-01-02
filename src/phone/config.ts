@@ -1,8 +1,49 @@
 import { z } from "zod";
 import type { Ctx, MachineSpec } from "./host.js";
 import type { Phone } from "./android/device.js";
+import type { MobileDevice } from "./platform.js";
+
+const screen = z.strictObject({
+  width: z.int().positive(),
+  height: z.int().positive(),
+  density: z.int().min(72),
+});
+
+export interface DeviceProfile {
+  apiLevel?: number;
+  screen?: z.infer<typeof screen>;
+  locale?: string;
+  fontScale?: number;
+}
+
+type Capture = (device: MobileDevice, ctx: Ctx & {
+  flow: string;
+  profile: DeviceProfile;
+  outDir: string;
+  signal: AbortSignal;
+}) => Promise<readonly string[]>;
+
+export const matrixSchema = z.strictObject({
+  apiLevels: z.array(z.int().positive()).min(1).readonly().exactOptional(),
+  screens: z.array(screen).min(1).readonly().exactOptional(),
+  locales: z.array(z.string().transform((value, ctx) => {
+    try {
+      return new Intl.Locale(value).toString();
+    } catch {
+      ctx.addIssue({ code: "custom", message: "Expected a BCP 47 locale" });
+      return z.NEVER;
+    }
+  })).min(1).readonly().exactOptional(),
+  fontScales: z.array(z.number().positive()).min(1).readonly().exactOptional(),
+  snapshot: z.string().min(1).exactOptional(),
+  flows: z.array(z.string().min(1)).min(1).readonly().exactOptional(),
+  full: z.boolean().exactOptional(),
+  capture: z.custom<Capture>((v) => typeof v === "function", "Expected a capture function").exactOptional(),
+}).refine((m) => m.apiLevels || m.screens || m.locales || m.fontScales, "Set at least one device axis");
 
 export interface PhoneConfig {
+  /** Opt-in phone shard matrix. By default run the first flow across all configured profiles. */
+  matrix?: z.infer<typeof matrixSchema>;
   machine: MachineSpec;
   /** Exact local variable names allowed for phone type-env and typeEnv actions. Defaults to none. */
   typeEnvAllowlist?: readonly string[];
@@ -102,6 +143,7 @@ export interface PhoneConfig {
 export function phoneConfigSchema<M extends z.ZodType, H extends z.ZodType>(machine: M, hook: H) {
   return z.strictObject({
     machine,
+    matrix: matrixSchema.optional(),
     typeEnvAllowlist: z.array(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/, "Expected an environment variable name")).optional(),
     avd: z.string().optional(),
     sdkDir: z.string().optional(),

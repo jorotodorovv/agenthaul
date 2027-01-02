@@ -3,7 +3,8 @@ import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { type Ctx, errorMessage, type Machine, joinArgv, quote, log, sleep } from "../host.js";
-import type { PhoneConfig } from "../config.js";
+import { waitScript } from "./boot.js";
+import type { DeviceProfile, PhoneConfig } from "../config.js";
 import type { MobileDevice } from "../platform.js";
 import { anrButton, findNode, formatNodes, parseUiDump, splitAt, type UiNode } from "./ui.js";
 import {
@@ -85,6 +86,43 @@ export class Phone implements MobileDevice {
     return { ok: r.ok, code: r.code, stdout: r.stdout, stderr: r.stderr, output: r.output };
   }
 
+  /** Apply display overrides only after restoring the baseline. Android API is fixed by the image. */
+  async applyProfile({ apiLevel, screen, locale, fontScale }: DeviceProfile): Promise<void> {
+    const commands = ["set -e", `a=${quote(this.adb)}`];
+    if (apiLevel !== undefined) {
+      commands.push(`actual=$("$a" shell getprop ro.build.version.sdk)
+[ "$actual" = ${quote(String(apiLevel))} ] || { echo "Expected API ${quote(String(apiLevel))}, got $actual" >&2; exit 1; }`);
+    }
+    if (locale) {
+      const tag = quote(locale);
+      commands.push(`if [ "$("$a" shell getprop persist.sys.locale)" != ${tag} ]; then
+  "$a" shell settings put system system_locales ${tag}
+  "$a" shell su 0 setprop persist.sys.locale ${tag}
+  "$a" shell su 0 stop
+  sleep 5
+  "$a" shell su 0 start
+  (set +e
+${waitScript(this.adb, 120)}
+  )
+  [ "$("$a" shell getprop persist.sys.locale)" = ${tag} ] || { echo "Locale did not change" >&2; exit 1; }
+fi`);
+    }
+    if (screen) {
+      const size = quote(`${screen.width}x${screen.height}`);
+      const dpi = quote(String(screen.density));
+      commands.push(`"$a" shell wm size ${size}
+"$a" shell wm density ${dpi}
+[ "$("$a" shell wm size | tail -1 | awk '{print $NF}')" = ${size} ] || { echo "Screen size did not change" >&2; exit 1; }
+[ "$("$a" shell wm density | tail -1 | awk '{print $NF}')" = ${dpi} ] || { echo "Density did not change" >&2; exit 1; }`);
+    }
+    if (fontScale !== undefined) {
+      const scale = quote(String(fontScale));
+      commands.push(`"$a" shell settings put system font_scale ${scale}
+[ "$("$a" shell settings get system font_scale)" = ${scale} ] || { echo "Font scale did not change" >&2; exit 1; }`);
+    }
+    await this.machine.must(commands.join("\n"), { timeoutMs: 180_000 });
+  }
+
   /** Dismiss any visible Android ANR ("isn't responding" / "keeps stopping") dialog(s). Returns how many were dismissed. */
   async dismissAnr(options: { attempts?: number; delayMs?: number } = {}): Promise<number> {
     const attempts = options.attempts ?? 3;
@@ -144,7 +182,7 @@ sudo -n rm -f "$avd_dir"/*.lock >/dev/null 2>&1 || rm -f "$avd_dir"/*.lock >/dev
   /** Reload a saved Quick Boot snapshot inside a running emulator so its RAM/disk return to the captured baseline. */
   async restoreQuickBootSnapshot(name: string): Promise<void> {
     const load = await this.adbRun(["emu", "avd", "snapshot", "load", name], 60_000);
-    if (!load.ok) {
+    if (!load.ok || /^KO:/m.test(load.output)) {
       const detail = load.stderr.trim() || load.stdout.trim() || `exit ${load.code ?? "null"}`;
       throw new Error(`Failed to reload emulator Quick Boot snapshot "${name}": ${detail}`);
     }

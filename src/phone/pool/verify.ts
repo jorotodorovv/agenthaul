@@ -50,6 +50,8 @@ import type { PhoneActResult, PhoneActStep, PhoneActStepEvent, PhoneShot } from 
 export interface PhoneVerifyOptions<D extends MobileDevice = Phone> {
   /** Maestro flow file or directory (relative to repo root). */
   flow?: string;
+  /** A custom capture replaces Maestro and returns local screenshot paths. */
+  capture?: (device: D, outDir: string) => Promise<readonly string[]>;
   /** Optional batched `phone.act` steps to execute before Maestro (or standalone when `flow` is omitted). */
   steps?: readonly PhoneActStep[];
   /** Pull request number to comment uploaded screenshots on. */
@@ -130,18 +132,22 @@ export interface PhoneVerifyResult {
   error?: string;
 }
 
-function resolvePhoneAndSinks(
+export function resolvePhoneInputs(
   config: PhoneConfig | AgenthaulConfig,
-  optionsSinks?: Record<string, Sink>,
-  optionsUsage?: UsageConfig,
-): { phoneConfig: PhoneConfig; sinks: Record<string, Sink> | undefined; usage: UsageConfig | undefined } {
-  if ("machine" in config) {
-    return { phoneConfig: config, sinks: optionsSinks, usage: optionsUsage };
+  ctx: Ctx,
+  options: Pick<PhoneVerifyOptions, "pr" | "sink" | "sinks" | "usage">,
+) {
+  const phoneConfig = "machine" in config ? config : config.phone;
+  if (!phoneConfig) throw new Error("Missing phone config (phone: {...} in agenthaul.config.ts).");
+  const sinks = options.sinks ?? ("machine" in config ? undefined : config.sinks);
+  const usage = options.usage ?? ("machine" in config ? undefined : config.usage);
+  let sink: Sink | undefined;
+  if (options.pr !== undefined || options.sink !== undefined) {
+    const name = options.sink ?? "default";
+    sink = sinks?.[name] ?? (name === "default" ? localSink({ dir: resolve(ctx.root, "agenthaul-published") }) : undefined);
+    if (!sink) throw new Error(`No sink named ${name} in the config.`);
   }
-  if (!config.phone) {
-    throw new Error("Missing phone config (phone: {...} in agenthaul.config.ts).");
-  }
-  return { phoneConfig: config.phone, sinks: optionsSinks ?? config.sinks, usage: optionsUsage ?? config.usage };
+  return { phoneConfig, sink, usage };
 }
 
 interface AcquiredPhone<D extends MobileDevice> {
@@ -365,30 +371,22 @@ export async function verifyDevice<D extends MobileDevice>(
 ): Promise<PhoneVerifyResult> {
   const { signal } = options;
   throwIfAborted(signal);
-  const { phoneConfig, sinks, usage } = resolvePhoneAndSinks(config, options.sinks, options.usage);
+  const { phoneConfig, sink, usage } = resolvePhoneInputs(config, ctx, options);
 
   return withEffectiveUsagePolicy(usage, async () => {
-    return verifyDeviceScoped(platform, phoneConfig, sinks, usage, ctx, options);
+    return verifyDeviceScoped(platform, phoneConfig, sink, usage, ctx, options);
   });
 }
 
 async function verifyDeviceScoped<D extends MobileDevice>(
   platform: DevicePlatform<D>,
   phoneConfig: PhoneConfig,
-  sinks: Record<string, Sink> | undefined,
+  sink: Sink | undefined,
   usage: UsageConfig | undefined,
   ctx: Ctx,
   options: PhoneVerifyOptions<D>,
 ): Promise<PhoneVerifyResult> {
   const { signal } = options;
-
-  const wantPublish = options.pr !== undefined || options.sink !== undefined;
-  let sink: Sink | undefined;
-  if (wantPublish) {
-    const sinkName = options.sink ?? "default";
-    sink = sinks?.[sinkName] ?? (sinkName === "default" ? localSink({ dir: resolve(ctx.root, "agenthaul-published") }) : undefined);
-    if (!sink) throw new Error(`No sink named ${sinkName} in the config.`);
-  }
 
   const lifetimeMinutes = "lifetimeMinutes" in phoneConfig.machine && phoneConfig.machine.lifetimeMinutes
     ? phoneConfig.machine.lifetimeMinutes
@@ -467,22 +465,27 @@ async function verifyDeviceScoped<D extends MobileDevice>(
       ok &&
       (options.flow !== undefined ||
         (!options.steps?.length && (phoneConfig.maestro !== undefined || existsSync(defaultMaestroPath))));
-    if (shouldRunMaestro) {
+    let files: readonly string[] = [];
+    if (ok && options.capture) {
+      throwIfAborted(signal);
+      files = await raceAbort(options.capture(phone, outDir), signal);
+    } else if (shouldRunMaestro) {
       throwIfAborted(signal);
       phoneProgress("Running Maestro flows...");
       maestro = await raceAbort(phone.maestro(options.flow, outDir), signal);
-      for (const file of maestro.files) {
-        if (!seenPaths.has(file)) {
-          seenPaths.add(file);
-          const shot: PhoneShot = { path: file, bytes: new Uint8Array(readFileSync(file)) };
-          shots.push(shot);
-          options.onShot?.(shot);
-        }
-      }
+      files = maestro.files;
       if (maestro.code !== 0) {
         ok = false;
         errors.push(`Maestro exited with code ${maestro.code ?? "null"}.`);
       }
+    }
+    for (const file of files) {
+      const path = resolve(outDir, file);
+      if (seenPaths.has(path)) continue;
+      seenPaths.add(path);
+      const shot: PhoneShot = { path, bytes: new Uint8Array(readFileSync(path)) };
+      shots.push(shot);
+      options.onShot?.(shot);
     }
 
     let logcat: { text: string; hits: string[] } | undefined;
