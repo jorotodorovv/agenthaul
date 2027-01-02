@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { assertCheckout, type CheckoutExpectation } from "../checkout.js";
 import type { CheckConfig, Ctx } from "../config.js";
 import { raceResource, raceSettled, throwIfAborted } from "../core/abort.js";
 import { resolveCacheEnv, type TurboCacheConfig } from "../core/cache.js";
@@ -172,10 +173,20 @@ export async function runCheck(
     onProgress?: (message: string) => void;
     signal?: AbortSignal;
     onMachine?: (machine: Machine) => void;
+    expectedCheckout?: CheckoutExpectation;
+    configFile?: string;
+    configHash?: string | null;
   } = {},
 ): Promise<CheckResult> {
   const { signal, onMachine, onProgress } = options;
   throwIfAborted(signal);
+  if (options.expectedCheckout) {
+    assertCheckout(ctx.root, options.expectedCheckout, {
+      ...(options.configFile !== undefined ? { configFile: options.configFile } : {}),
+      ...(options.configHash !== undefined ? { configHash: options.configHash } : {}),
+      action: "check",
+    });
+  }
   const writeOut = options.onOutput ?? ((text: string) => process.stdout.write(text));
   const steps = pickSteps(config, requested);
   const timeoutMinutes = config.timeoutMinutes ?? 30;

@@ -1,6 +1,20 @@
 import { createHash, randomUUID } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import {
+  copyFileSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { z } from "zod";
 import { validateConfigCapabilities } from "./capabilities.js";
@@ -646,7 +660,7 @@ function resolveRelativeModule(
   fromCanonicalFile: string,
   fromRelPath: string,
   spec: string,
-): string {
+): { canonicalTarget: string; canonicalRel: string; lexicalRel?: string } {
   const cleanSpec = spec.replace(/[?#].*$/, "");
   const rawTarget = resolve(dirname(fromCanonicalFile), cleanSpec);
   const lexRel = relative(canonicalRoot, rawTarget);
@@ -670,16 +684,27 @@ function resolveRelativeModule(
   }
 
   const canonicalTarget = realpathSync(matched);
-  if (!relativeInsideRoot(canonicalRoot, canonicalTarget)) {
+  const canonicalRel = relativeInsideRoot(canonicalRoot, canonicalTarget);
+  if (!canonicalRel) {
     throw new Error(`Relative import "${spec}" from "${fromRelPath}" resolves outside repository root.`);
   }
-  return canonicalTarget;
+  const lexicalRel = relativeInsideRoot(canonicalRoot, matched);
+  return lexicalRel && lexicalRel !== canonicalRel
+    ? { canonicalTarget, canonicalRel, lexicalRel }
+    : { canonicalTarget, canonicalRel };
 }
 
-function computeConfigDigestWithBytes(
-  root: string,
-  file: string,
-): { canonicalFile: string; configPath: string; hash: string; files: string[]; entryBytes: Buffer } {
+interface ConfigDigestSnapshot {
+  canonicalRoot: string;
+  canonicalFile: string;
+  configPath: string;
+  hash: string;
+  files: string[];
+  stagedFiles: Map<string, Buffer>;
+  stagedAliases: Map<string, string>;
+}
+
+function computeConfigDigestWithBytes(root: string, file: string): ConfigDigestSnapshot {
   const canonicalRoot = realpathSync(root);
   const canonicalEntry = realpathSync(file);
   const configPath = relativeInsideRoot(canonicalRoot, canonicalEntry);
@@ -688,9 +713,11 @@ function computeConfigDigestWithBytes(
   }
 
   const visited = new Map<string, { path: string; sha256: string }>();
+  const stagedFiles = new Map<string, Buffer>();
+  const stagedAliases = new Map<string, string>();
   const queued = new Set<string>([canonicalEntry]);
   const queue: string[] = [canonicalEntry];
-  let entryBytes: Buffer | undefined;
+  let hasEntry = false;
 
   while (queue.length > 0) {
     const current = queue.shift();
@@ -700,23 +727,27 @@ function computeConfigDigestWithBytes(
       throw new Error(`Config dependency ${current} resolves outside repository root ${canonicalRoot}.`);
     }
     const bytes = readFileSync(current);
-    if (current === canonicalEntry) entryBytes = bytes;
+    if (current === canonicalEntry) hasEntry = true;
     const sha256 = createHash("sha256").update(bytes).digest("hex");
     visited.set(current, { path: currentRel, sha256 });
+    stagedFiles.set(currentRel, bytes);
 
     if (SCANNABLE_EXTENSIONS.has(extname(current).toLowerCase())) {
       const specs = extractRelativeSpecifiers(bytes.toString("utf8"));
       for (const spec of specs) {
-        const target = resolveRelativeModule(canonicalRoot, current, currentRel, spec);
-        if (!visited.has(target) && !queued.has(target)) {
-          queued.add(target);
-          queue.push(target);
+        const resolved = resolveRelativeModule(canonicalRoot, current, currentRel, spec);
+        if (resolved.lexicalRel && !stagedAliases.has(resolved.lexicalRel)) {
+          stagedAliases.set(resolved.lexicalRel, resolved.canonicalRel);
+        }
+        if (!visited.has(resolved.canonicalTarget) && !queued.has(resolved.canonicalTarget)) {
+          queued.add(resolved.canonicalTarget);
+          queue.push(resolved.canonicalTarget);
         }
       }
     }
   }
 
-  if (!entryBytes) {
+  if (!hasEntry) {
     throw new Error(`Unable to read config file ${file}.`);
   }
 
@@ -725,11 +756,13 @@ function computeConfigDigestWithBytes(
     .update(JSON.stringify({ configPath, files: entries }))
     .digest("hex");
   return {
+    canonicalRoot,
     canonicalFile: canonicalEntry,
     configPath,
     hash,
     files: entries.map((entry) => entry.path),
-    entryBytes,
+    stagedFiles,
+    stagedAliases,
   };
 }
 
@@ -1041,34 +1074,282 @@ export function validateConfig(
   return config;
 }
 
-/** Load and validate a specific config file relative to `root` (even outside a git checkout). */
-export async function loadConfigFile(
+const activeConfigSnapshots = new Set<string>();
+const configSnapshotDirs = new WeakMap<AgenthaulConfig, string>();
+let exitCleanupRegistered = false;
+
+function removeSnapshotDir(dir: string): void {
+  activeConfigSnapshots.delete(dir);
+  try {
+    rmSync(dir, { recursive: true, force: true });
+  } catch {
+    // Best-effort cleanup during exit or explicit release.
+  }
+}
+
+function cleanupActiveConfigSnapshots(): void {
+  for (const dir of [...activeConfigSnapshots]) {
+    removeSnapshotDir(dir);
+  }
+}
+
+function trackConfigSnapshot(config: AgenthaulConfig, dir: string): void {
+  activeConfigSnapshots.add(dir);
+  configSnapshotDirs.set(config, dir);
+  if (!exitCleanupRegistered) {
+    exitCleanupRegistered = true;
+    process.once("exit", cleanupActiveConfigSnapshots);
+  }
+}
+
+/** Release any temporary staged snapshot directory kept alive for a loaded config's callbacks. */
+export function releaseConfigSnapshot(config: AgenthaulConfig): void {
+  const dir = configSnapshotDirs.get(config);
+  if (!dir) return;
+  configSnapshotDirs.delete(config);
+  removeSnapshotDir(dir);
+}
+
+function hasLexicalPath(path: string): boolean {
+  try {
+    lstatSync(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function ancestorResolutionDirs(canonicalRoot: string): string[] {
+  const ancestors: string[] = [];
+  let current = dirname(canonicalRoot);
+  while (current && current !== dirname(current)) {
+    if (existsSync(join(current, "node_modules")) || isFilePath(join(current, "package.json"))) {
+      ancestors.push(current);
+    }
+    current = dirname(current);
+  }
+  ancestors.reverse();
+  return ancestors;
+}
+
+function collectStagedDirs(digest: ConfigDigestSnapshot): string[] {
+  const dirs = new Set<string>([""]);
+  const addParents = (relPath: string) => {
+    let dir = dirname(relPath);
+    while (dir && dir !== "." && dir !== "/") {
+      dirs.add(dir);
+      const next = dirname(dir);
+      if (next === dir) break;
+      dir = next;
+    }
+  };
+  for (const relPath of digest.stagedFiles.keys()) addParents(relPath);
+  for (const aliasRel of digest.stagedAliases.keys()) addParents(aliasRel);
+  return [...dirs];
+}
+
+function linkOverlayEntries(srcDir: string, destDir: string): void {
+  let entries: string[] | undefined;
+  try {
+    entries = readdirSync(srcDir);
+  } catch {
+    entries = undefined;
+  }
+  if (entries) {
+    for (const entry of entries) {
+      if (entry === ".git") continue;
+      const dest = join(destDir, entry);
+      if (hasLexicalPath(dest)) continue;
+      try {
+        symlinkSync(join(srcDir, entry), dest);
+      } catch {
+        // Ignore transient entries or unsupported symlink targets.
+      }
+    }
+    return;
+  }
+  for (const meta of ["node_modules", "package.json", "tsconfig.json"] as const) {
+    const src = join(srcDir, meta);
+    const dest = join(destDir, meta);
+    if (hasLexicalPath(src) && !hasLexicalPath(dest)) {
+      try {
+        symlinkSync(src, dest);
+      } catch {
+        // Best-effort fallback when directory listing is unavailable.
+      }
+    }
+  }
+}
+
+function canonicalizeWithMissingTail(candidatePath: string): string {
+  const abs = resolve(candidatePath);
+  const missing: string[] = [];
+  let current = abs;
+  while (true) {
+    try {
+      const real = realpathSync(current);
+      return missing.length > 0 ? join(real, ...missing.reverse()) : real;
+    } catch {
+      const parent = dirname(current);
+      if (parent === current) return abs;
+      missing.push(basename(current));
+      current = parent;
+    }
+  }
+}
+
+function isInsideCanonicalRoot(canonicalRoot: string, candidatePath: string): boolean {
+  const target = canonicalizeWithMissingTail(candidatePath);
+  const rel = relative(canonicalRoot, target);
+  return rel === "" || (!rel.startsWith(`..${sep}`) && rel !== ".." && !isAbsolute(rel));
+}
+
+function resolveSnapshotStageParent(canonicalRoot: string): string | undefined {
+  const envTmp = tmpdir();
+  if (!isInsideCanonicalRoot(canonicalRoot, envTmp)) {
+    return envTmp;
+  }
+  const xdgCache = process.env.XDG_CACHE_HOME?.trim();
+  const fallbacks = [
+    ...(xdgCache ? [join(xdgCache, "agenthaul")] : []),
+    join(homedir(), ".cache", "agenthaul"),
+    ...(process.platform !== "win32" ? ["/tmp"] : []),
+  ];
+  for (const dir of fallbacks) {
+    if (isInsideCanonicalRoot(canonicalRoot, dir)) continue;
+    try {
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      return dir;
+    } catch {
+      // Try next candidate outside repository root.
+    }
+  }
+  return undefined;
+}
+
+function writeStagedSnapshot(stageBase: string, digest: ConfigDigestSnapshot): string {
+  // Mirror ancestor node_modules/package.json directories above canonicalRoot so bare package
+  // resolution matches in-place execution in monorepos and nested packages.
+  let stageRoot = stageBase;
+  for (const ancestor of ancestorResolutionDirs(digest.canonicalRoot)) {
+    for (const meta of ["node_modules", "package.json"] as const) {
+      const src = join(ancestor, meta);
+      const dest = join(stageRoot, meta);
+      if (hasLexicalPath(src) && !hasLexicalPath(dest)) {
+        try {
+          symlinkSync(src, dest);
+        } catch {
+          // Best-effort ancestor link.
+        }
+      }
+    }
+    stageRoot = join(stageRoot, "r");
+    mkdirSync(stageRoot, { mode: 0o700 });
+  }
+
+  for (const [relPath, bytes] of digest.stagedFiles) {
+    const dest = join(stageRoot, relPath);
+    mkdirSync(dirname(dest), { recursive: true, mode: 0o700 });
+    writeFileSync(dest, bytes, { mode: 0o600, flag: "wx" });
+  }
+
+  // Stage symlink/lexical aliases as links to their staged canonical targets so relative imports
+  // inside the target resolve against the target's directory and share canonical module identity.
+  for (const [aliasRel, canonicalRel] of digest.stagedAliases) {
+    const aliasDest = join(stageRoot, aliasRel);
+    const targetDest = join(stageRoot, canonicalRel);
+    if (hasLexicalPath(aliasDest)) continue;
+    mkdirSync(dirname(aliasDest), { recursive: true, mode: 0o700 });
+    const linkTarget = relative(dirname(aliasDest), targetDest) || targetDest;
+    symlinkSync(linkTarget, aliasDest);
+  }
+
+  // Overlay non-staged sibling files and directories (e.g. data files read via import.meta.url,
+  // package-local node_modules, package.json, tsconfig.json) without shadowing hashed modules.
+  for (const relDir of collectStagedDirs(digest)) {
+    const srcDir = relDir ? join(digest.canonicalRoot, relDir) : digest.canonicalRoot;
+    const destDir = relDir ? join(stageRoot, relDir) : stageRoot;
+    mkdirSync(destDir, { recursive: true, mode: 0o700 });
+    linkOverlayEntries(srcDir, destDir);
+  }
+
+  return join(stageRoot, digest.configPath);
+}
+
+async function loadConfigFileInternal(
   file: string,
   root: string,
-  options?: { fresh?: boolean; silent?: boolean; skipCapabilities?: boolean; sourceName?: string; expectedHash?: string },
-): Promise<AgenthaulConfig> {
+  options?: { fresh?: boolean; silent?: boolean; skipCapabilities?: boolean; sourceName?: string; expectedHash?: string; captureDigest?: boolean },
+): Promise<{ config: AgenthaulConfig; configHash: string | null }> {
   const sourceName = options?.sourceName ?? file;
   let importTarget = file;
   let tempFile: string | undefined;
+  let tempDir: string | undefined;
   let queryFallback = false;
+  let configHash: string | null = null;
+
+  const isReadOnlyFsError = (error: unknown): boolean => {
+    const code = (error as { code?: unknown } | null)?.code;
+    return code === "EACCES" || code === "EROFS" || code === "EPERM";
+  };
+
+  const stageVerifiedSnapshot = (digest: ConfigDigestSnapshot) => {
+    configHash = digest.hash;
+    // Always stage outside the repository root so neither ordinary loads nor long-lived workers
+    // ever introduce untracked files into git status / checkout dirty state (even if TMPDIR
+    // points inside the checkout).
+    const stageParent = resolveSnapshotStageParent(digest.canonicalRoot);
+    if (!stageParent) {
+      throw new Error(
+        `Unable to stage verified config snapshot for ${sourceName}: no writable temporary directory outside repository root.`,
+      );
+    }
+    let tmpStage: string | undefined;
+    try {
+      tmpStage = mkdtempSync(join(stageParent, "agenthaul-cfg-"));
+      tempDir = tmpStage;
+      importTarget = writeStagedSnapshot(tmpStage, digest);
+      return;
+    } catch (error) {
+      if (tmpStage) {
+        rmSync(tmpStage, { recursive: true, force: true });
+        tempDir = undefined;
+      }
+      if (!isReadOnlyFsError(error)) throw error;
+      throw new Error(
+        `Unable to stage verified config snapshot for ${sourceName}: temporary directory is not writable.`,
+        { cause: error },
+      );
+    }
+  };
 
   if (options?.expectedHash !== undefined) {
     const digest = computeConfigDigestWithBytes(root, file);
     if (digest.hash !== options.expectedHash) {
       throw new Error(`Config digest mismatch for ${sourceName}. Review changes and re-run \`agenthaul mcp trust\`.`);
     }
-    const candidate = join(dirname(digest.canonicalFile), `.agenthaul-verified-${randomUUID()}${extname(digest.canonicalFile) || ".mjs"}`);
+    stageVerifiedSnapshot(digest);
+  } else if (options?.captureDigest) {
+    let digest: ConfigDigestSnapshot | undefined;
     try {
-      writeFileSync(candidate, digest.entryBytes, { mode: 0o600, flag: "wx" });
-      importTarget = candidate;
-      tempFile = candidate;
-    } catch (error) {
-      const code = (error as { code?: unknown } | null)?.code;
-      if (code === "EACCES" || code === "EROFS") {
-        importTarget = digest.canonicalFile;
-        queryFallback = Boolean(options?.fresh);
-      } else {
-        throw error;
+      digest = computeConfigDigestWithBytes(root, file);
+    } catch {
+      digest = undefined;
+    }
+    if (digest) {
+      stageVerifiedSnapshot(digest);
+    } else if (options?.fresh) {
+      const candidate = join(dirname(file), `.agenthaul-fresh-${randomUUID()}${extname(file) || ".mjs"}`);
+      try {
+        copyFileSync(file, candidate);
+        importTarget = candidate;
+        tempFile = candidate;
+      } catch (error) {
+        if (isReadOnlyFsError(error)) {
+          queryFallback = true;
+        } else {
+          throw error;
+        }
       }
     }
   } else if (options?.fresh) {
@@ -1078,8 +1359,7 @@ export async function loadConfigFile(
       importTarget = candidate;
       tempFile = candidate;
     } catch (error) {
-      const code = (error as { code?: unknown } | null)?.code;
-      if (code === "EACCES" || code === "EROFS") {
+      if (isReadOnlyFsError(error)) {
         queryFallback = true;
       } else {
         throw error;
@@ -1087,6 +1367,7 @@ export async function loadConfigFile(
     }
   }
 
+  let snapshotKept = false;
   try {
     const url = pathToFileURL(importTarget);
     if (queryFallback) {
@@ -1098,15 +1379,33 @@ export async function loadConfigFile(
       typeof mod.default === "object" && mod.default !== null && "agenthaulSdk" in mod.default
         ? await (await import("./resolve-sdk.js")).resolveSdk(mod.default, root)
         : mod.default;
-    return validateConfig(resolved, sourceName, {
+    const config = validateConfig(resolved, sourceName, {
       ...(options?.silent !== undefined ? { silent: options.silent } : {}),
       ...(options?.skipCapabilities !== undefined ? { skipCapabilities: options.skipCapabilities } : {}),
     });
+    if (tempDir) {
+      trackConfigSnapshot(config, tempDir);
+      snapshotKept = true;
+    }
+    return { config, configHash };
   } finally {
     if (tempFile) {
       rmSync(tempFile, { force: true });
     }
+    if (tempDir && !snapshotKept) {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
   }
+}
+
+/** Load and validate a specific config file relative to `root` (even outside a git checkout). */
+export async function loadConfigFile(
+  file: string,
+  root: string,
+  options?: { fresh?: boolean; silent?: boolean; skipCapabilities?: boolean; sourceName?: string; expectedHash?: string },
+): Promise<AgenthaulConfig> {
+  const { config } = await loadConfigFileInternal(file, root, options);
+  return config;
 }
 
 /** Validate proposed config source text using a sibling temp file before modifying `targetFile`. */
@@ -1135,12 +1434,13 @@ export async function validateConfigSource(
 export async function loadConfig(
   explicit?: string,
   cwd: string = process.cwd(),
-  options?: { fresh?: boolean; expectedHash?: string },
-): Promise<{ config: AgenthaulConfig; root: string; file: string }> {
+  options?: { fresh?: boolean; silent?: boolean; skipCapabilities?: boolean; expectedHash?: string },
+): Promise<{ config: AgenthaulConfig; root: string; file: string; configHash: string | null }> {
   const root = repoRoot(cwd);
   const file = explicit ? resolve(cwd, explicit) : discoverConfig(root);
   if (!file || !existsSync(file)) {
     throw new Error(`No agenthaul config found. Create ${CONFIG_FILES[0]} at ${root}, or pass --config <file>.`);
   }
-  return { config: await loadConfigFile(file, root, options), root, file };
+  const { config, configHash } = await loadConfigFileInternal(file, root, { ...options, captureDigest: true });
+  return { config, root, file, configHash };
 }

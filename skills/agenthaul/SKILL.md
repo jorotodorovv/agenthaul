@@ -65,4 +65,5 @@ Optional flags: `--keep-on-failure` (leave VM up to inspect), `--reuse-phone` / 
 
 ## Custom Tools & MCP
 - `agenthaul tool <name> [--json '{}']`, `agenthaul mcp init`.
+- `agenthaul_checkout` (read-only) inspects the selected local checkout (`root`, `mainRoot`, `repo`, `remote`, `worktree`, `branch`, `commit`, `dirty`, `configPath`, `configHash`) before uploading or leasing a machine. Pass optional `expectedCheckout` (for example `{ root, branch }`) to `agenthaul_check`, `agenthaul_run`, `agenthaul_workspace`, `agenthaul_phone_*`, `agenthaul_ios_run`, `agenthaul_probe`, or `agenthaul_publish` to fail before any acquisition or upload on a mismatch.
 - Long-running MCP tools (`agenthaul_check`, `agenthaul_run`, `agenthaul_phone_verify`, `agenthaul_phone_session`, `agenthaul_phone_snapshot`, `agenthaul_phone_maestro`, `agenthaul_phone_shard`, `agenthaul_ios_run`, `agenthaul_workspace`; not `agenthaul_phone_act`) accept `async: true` and auto-detach after `waitSeconds` (max `120`), returning a `jobId` for `agenthaul_job({ action: "wait"|"cancel"|"list", id })`.

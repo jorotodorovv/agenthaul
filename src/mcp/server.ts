@@ -5,6 +5,7 @@ import type { Readable, Writable } from "node:stream";
 import { McpServer as SdkServer, type Server, type ServerContext } from "@modelcontextprotocol/server";
 import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
 import { z } from "zod";
+import { checkCheckout, inspectCheckout, type CheckoutExpectation, type InspectCheckoutOptions } from "../checkout.js";
 import type { AgenthaulConfig, Ctx } from "../config.js";
 import { raceAbort } from "../core/abort.js";
 import { resolveWithHome } from "../core/env.js";
@@ -26,7 +27,7 @@ import {
   type ProgressStructuredEvent,
 } from "./progress-card.js";
 import {
-  jsonText, MAX_JOB_WAIT_SECONDS, toolFields, type McpToolResult, type ProgressReporter, type RemoteRun, type ToolCallContext,
+  checkoutMismatchResult, jsonText, MAX_JOB_WAIT_SECONDS, toolFields, type McpToolResult, type ProgressReporter, type RemoteRun, type ToolCallContext,
 } from "./tools.js";
 
 const DEFAULT_JOB_WAIT_SECONDS = 60;
@@ -179,6 +180,10 @@ export interface McpServerOptions {
   github?: GitHubOptions;
   /** Optional `fetch` implementation forwarded to `probeCache` in `agenthaul_cache_status`. */
   cacheFetch?: typeof fetch;
+  /** Optional explicit config file path loaded for this checkout (used by `agenthaul_checkout`). */
+  configFile?: string;
+  /** Optional SHA-256 digest of the exact config bytes loaded by this worker. */
+  configHash?: string | null;
   /** Optional progress card tracker instance (primarily for tests). */
   progressCards?: ProgressCardTracker;
 }
@@ -200,6 +205,7 @@ export async function runStdio(server: Server, { input, output, handleSignals = 
 }
 
 export class McpServer extends SdkServer {
+  readonly #root: string;
   readonly #options: McpServerOptions;
   readonly #usage: UsageConfig;
   readonly #syncWaitMs: number;
@@ -214,6 +220,7 @@ export class McpServer extends SdkServer {
 
   constructor(config: AgenthaulConfig, ctx: Ctx, options: McpServerOptions = {}) {
     super({ name: "agenthaul", version: options.version ?? packageVersion() });
+    this.#root = ctx.root;
     this.#options = options;
     this.#progressCards = options.progressCards ?? new ProgressCardTracker();
     // HTTP workers all use the daemon's ledger and policy. A checkout must not
@@ -350,6 +357,13 @@ export class McpServer extends SdkServer {
     return jsonText({ ok: true, ...this.#jobSnapshot(job) });
   }
 
+  #checkoutInspectOptions(): InspectCheckoutOptions {
+    return {
+      ...(this.#options.configFile !== undefined ? { configFile: this.#options.configFile } : {}),
+      ...(this.#options.configHash !== undefined ? { configHash: this.#options.configHash } : {}),
+    };
+  }
+
   #register<T>(
     name: string,
     description: string,
@@ -358,6 +372,7 @@ export class McpServer extends SdkServer {
     supportsAsync = false,
     ui: boolean | "passthrough" = true,
     preload?: () => Promise<unknown>,
+    annotations?: { readOnlyHint?: boolean; idempotentHint?: boolean; openWorldHint?: boolean },
   ): void {
     const advertiseUi = ui !== false;
     const trackCard = ui === true;
@@ -369,10 +384,21 @@ export class McpServer extends SdkServer {
         ? `${description} Automatically detaches into a background job after \`waitSeconds\` (default ${defaultWaitLabel}, max ${MAX_JOB_WAIT_SECONDS}s) and returns \`{ status: "running", jobId }\` to avoid MCP client RPC timeouts (e.g. 180s). Pass \`async: true\` to return a \`jobId\` immediately and poll with \`agenthaul_job\` instead of falling back to the CLI.`
         : description,
       inputSchema: schema,
+      ...(annotations !== undefined ? { annotations } : {}),
       ...(advertiseUi ? { _meta: PROGRESS_CARD_TOOL_META } : {}),
     }, async (args, { mcpReq }) => {
       const { signal } = mcpReq;
       signal.throwIfAborted();
+      if (!name.startsWith("agenthaul_tool_") && args && typeof args === "object" && "expectedCheckout" in args) {
+        const expectedCheckout = (args as { expectedCheckout?: CheckoutExpectation }).expectedCheckout;
+        if (expectedCheckout !== undefined) {
+          const check = checkCheckout(this.#root, expectedCheckout, {
+            ...this.#checkoutInspectOptions(),
+            action: name,
+          });
+          if (!check.ok) return checkoutMismatchResult(check.error);
+        }
+      }
       const progress = reportProgress(mcpReq, name, this.#options);
       try {
         const [{ withUsagePolicy }] = await Promise.all([
@@ -445,7 +471,7 @@ export class McpServer extends SdkServer {
 
   #registerTools(config: AgenthaulConfig, ctx: Ctx): void {
     const fields = toolFields(Math.round(this.#syncWaitMs / 1000));
-    const { text, strings, publishFields, waitSeconds, asyncFields } = fields;
+    const { text, strings, publishFields, checkoutFields, waitSeconds, asyncFields } = fields;
     const sharedEnv =
       config.env !== undefined || config.forwardEnv !== undefined
         ? { ...(config.env !== undefined ? { env: config.env } : {}), ...(config.forwardEnv !== undefined ? { forwardEnv: config.forwardEnv } : {}) }
@@ -454,6 +480,21 @@ export class McpServer extends SdkServer {
       const sync = skipSecretScan ? { ...config.sync, secretScan: false } : config.sync;
       return { ...(sync && { sync }), ...(config.cache && { cache: config.cache }), ...(sharedEnv && { sharedEnv }) };
     };
+
+    this.#register(
+      "agenthaul_checkout",
+      "Inspect the selected local checkout identity (root, mainRoot, repo, remote, worktree, branch, commit, dirty state, configPath, configHash) before running remote work. Read-only; never acquires a machine or uploads files.",
+      z.object({ ...checkoutFields }),
+      async () =>
+        jsonText({
+          ok: true,
+          ...inspectCheckout(ctx.root, this.#checkoutInspectOptions()),
+        }),
+      false,
+      true,
+      undefined,
+      { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
+    );
 
     const ws = config.workspace;
     if (ws) {
@@ -464,7 +505,7 @@ export class McpServer extends SdkServer {
           (ws.idleCheck
             ? "suspend checks the queue and idle probe. Use watch with async: true to suspend after sustained idle."
             : "Only call suspend after confirming all external tasks have finished. Agenthaul checks its own queue."),
-        z.object({ action: z.enum(ws.idleCheck ? WORKSPACE_ACTIONS : ["status", "up", "suspend"] as const), ...asyncFields }),
+        z.object({ action: z.enum(ws.idleCheck ? WORKSPACE_ACTIONS : ["status", "up", "suspend"] as const), ...checkoutFields, ...asyncFields }),
         async ({ action }, { progress, signal, onRemote }) => {
           const { workspace } = wsMod ?? await import("../presets/workspace.js");
           let remote: RemoteRun | undefined;
@@ -494,6 +535,7 @@ export class McpServer extends SdkServer {
       const checkSchema = z.object({
         steps: strings.exactOptional(),
         skipSecretScan: z.boolean().optional(),
+        ...checkoutFields,
         ...asyncFields,
       });
       this.#register(
@@ -534,6 +576,7 @@ export class McpServer extends SdkServer {
         out: text.exactOptional(),
         timeoutMinutes: z.number().int().positive().optional(),
         skipSecretScan: z.boolean().optional(),
+        ...checkoutFields,
         ...asyncFields,
       });
       this.#register(
@@ -544,9 +587,10 @@ export class McpServer extends SdkServer {
           const { runRemote } = runMod ?? await import("../presets/run.js");
           progress.emit("Starting remote command...");
           const lines: string[] = [];
+          const { expectedCheckout: _expectedCheckout, ...runArgs } = args;
           const code = await runRemote(runMachine, ctx, {
             ...syncOptions(args.skipSecretScan),
-            ...args,
+            ...runArgs,
             timeoutMinutes: args.timeoutMinutes ?? config.run?.timeoutMinutes ?? 30,
             ...(config.run?.env !== undefined ? { env: config.run.env } : {}),
             ...(config.run?.forwardEnv !== undefined ? { forwardEnv: config.run.forwardEnv } : {}),
@@ -583,13 +627,15 @@ export class McpServer extends SdkServer {
         flow: z.string().exactOptional(),
         out: text.exactOptional(),
         timeoutMinutes: z.number().positive().exactOptional(),
+        ...checkoutFields,
         ...asyncFields,
       }), async (args, job) => {
         const { iosRun } = iosMod ?? await import("../presets/ios.js");
         let remote: RemoteRun | undefined;
         try {
+          const { expectedCheckout: _expectedCheckout, ...iosArgs } = args;
           const result = await iosRun(ios, ctx, {
-            ...args, ...syncOptions(), signal: job.signal,
+            ...iosArgs, ...syncOptions(), signal: job.signal,
             onProgress: job.progress.emit,
             onTriggered(runner, id) {
               remote = { runner, id };
@@ -696,6 +742,7 @@ export class McpServer extends SdkServer {
           .boolean()
           .optional()
           .describe("Upload files and return their URLs without posting a PR comment or PR artifact yet (useful with githubPrArtifactSink before posting custom markdown)."),
+        ...checkoutFields,
       });
       this.#register(
         "agenthaul_publish",
@@ -846,6 +893,7 @@ export class McpServer extends SdkServer {
         z.object({
           job: z.enum(probeJobs),
           require: z.array(z.string()).optional(),
+          ...checkoutFields,
         }),
         async ({ job, require: requirements }, { progress, signal }) => {
           const spec = machines[job];

@@ -1,6 +1,23 @@
 export { defineConfig, defineTool, loadConfig, makeCtx, runCustomTool, validateConfig } from "./config.js";
 export type { AgenthaulConfig, CheckConfig, CustomToolConfig, IosConfig, PhoneConfig, PublishConfig, RunConfig, Ctx } from "./config.js";
 export {
+  CheckoutExpectationSchema,
+  CheckoutMismatchError,
+  assertCheckout,
+  checkCheckout,
+  inspectCheckout,
+  matchCheckout,
+  sanitizeRemoteUrl,
+} from "./checkout.js";
+export type {
+  AssertCheckoutOptions,
+  CheckoutCheckResult,
+  CheckoutExpectation,
+  CheckoutIdentity,
+  CheckoutMismatch,
+  InspectCheckoutOptions,
+} from "./checkout.js";
+export {
   PROVIDER_CAPABILITIES,
   RUNNER_CAPABILITIES,
   formatCapabilityMatrix,
