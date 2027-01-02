@@ -19,8 +19,8 @@ Usage: agenthaul [--config <file>] <command> [args]
   init [--provider <name>] [--preset <preset>] [--mode <keep|extend|overwrite>] [--non-interactive] [--no-run] [--json]
                                    interactive (or flag-driven) setup from zero to first successful run
   doctor [--json]                  run diagnostic checks (config, credentials, reachability, capabilities, ledger, MCP)
-  check [--skip-secret-scan] [--json] [step...]
-                                   run the configured checks on the check machine (--json for structured output)
+  check [--repeat <n>] [--fail-on-flaky] [--skip-secret-scan] [--json] [step...]
+                                   run the configured checks on the check machine (--repeat N for flake mode, --json for structured output)
   run [--skip-secret-scan] [--artifact <glob>]... [--out <dir>] [--timeout <min>] -- <command...>
                                    run any command in your working tree on a remote machine
   controller init [dir]            scaffold the Cloudflare workspace controller
@@ -131,7 +131,7 @@ const commandFlags: Record<string, FlagSpec> = {
     ],
     booleans: ["non-interactive", "yes", "force", "write-env", "no-write-env", "run", "no-run", "no-gitignore", "json"],
   },
-  check: { booleans: ["skip-secret-scan", "json"] },
+  check: { values: ["repeat"], booleans: ["skip-secret-scan", "fail-on-flaky", "json"] },
   doctor: { booleans: ["json"] },
   run: { values: ["artifact", "out", "timeout"], booleans: ["skip-secret-scan"] },
   probe: { values: ["require"] },
@@ -1175,19 +1175,31 @@ export async function main(argv: readonly string[]): Promise<number> {
     case "cache":
       return cacheStatus(config, ctx, sub);
     case "check": {
+      const repeat = optInt(sub, "repeat") ?? 1;
+      const failOnFlakyRaw = one(sub, "fail-on-flaky");
+      const failOnFlaky = failOnFlakyRaw === undefined ? true : failOnFlakyRaw === "true";
+      const asJson = hasFlag(sub, "json");
       await autoReapIfNeeded(config, root, configuredLedger);
       const { runCheck } = await import("./presets/check.js");
-      const asJson = hasFlag(sub, "json");
       const r = await withCliSignal((signal) =>
         runCheck(need(config.check, "check config"), ctx, positional, defined({
           sync: effectiveSync(config, sub),
           cache: config.cache,
           sharedEnv,
-          onOutput: asJson ? () => {} : undefined,
+          repeat,
+          failOnFlaky,
+          onOutput: asJson ? (text: string) => process.stderr.write(text) : undefined,
           signal,
         })),
       );
-      if (asJson) writeJson({ ok: r.ok, logsDir: r.logs, steps: r.steps });
+      if (asJson) {
+        writeJson({
+          ok: r.ok,
+          logsDir: r.logs,
+          steps: r.steps,
+          summary: r.summary,
+        });
+      }
       return r.ok ? 0 : 1;
     }
     case "run": {

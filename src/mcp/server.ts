@@ -16,6 +16,7 @@ import { isNotFound } from "../core/provider.js";
 import type { SyncOptions } from "../core/sync.js";
 import { observer } from "../core/telemetry.js";
 import type { UsageConfig } from "../core/usage.js";
+import type { CheckSummary } from "../presets/check.js";
 import { PhoneTools } from "./phone.js";
 import {
   PROGRESS_CARD_TOOL_META,
@@ -34,7 +35,45 @@ const DEFAULT_SYNC_WAIT_SECONDS = 120;
 const MAX_RETAINED_FINISHED_JOBS = 50;
 const MAX_JOB_RECENT_EVENTS = 20;
 const JOB_CANCEL_WAIT_MS = 5_000;
+const MAX_MCP_CHECK_SUMMARY_OUTPUT_BYTES = 16_384;
+const MCP_OUTPUT_TRUNCATION_MARKER = "... (truncated)\n";
 const WORKSPACE_ACTIONS = ["status", "up", "suspend", "watch"] as const;
+
+function truncateUtf8Tail(text: string, maxBytes: number): string {
+  if (maxBytes <= 0) return "";
+  const buf = Buffer.from(text, "utf8");
+  if (buf.byteLength <= maxBytes) return text;
+  const markerBytes = Buffer.byteLength(MCP_OUTPUT_TRUNCATION_MARKER, "utf8");
+  const includeMarker = maxBytes > markerBytes;
+  const keepBytes = includeMarker ? maxBytes - markerBytes : maxBytes;
+  let start = buf.byteLength - keepBytes;
+  while (start < buf.byteLength) {
+    const byte = buf[start];
+    if (byte === undefined || (byte & 0b1100_0000) !== 0b1000_0000) break;
+    start++;
+  }
+  const tailText = buf.subarray(start).toString("utf8");
+  return includeMarker ? `${MCP_OUTPUT_TRUNCATION_MARKER}${tailText}` : tailText;
+}
+
+function compactCheckSummaryForMcp(summary: CheckSummary, maxFailingOutputBytes = MAX_MCP_CHECK_SUMMARY_OUTPUT_BYTES) {
+  let remainingBudget = maxFailingOutputBytes;
+  let remainingFailing = summary.runs.filter((run) => !run.ok && run.output.length > 0).length;
+  return {
+    ...summary,
+    runs: summary.runs.map((run) => {
+      const { output, ...rest } = run;
+      if (run.ok) return rest;
+      if (output.length === 0) return { ...rest, output: "" };
+      const perRunBudget = remainingFailing > 0 ? Math.floor(remainingBudget / remainingFailing) : 0;
+      remainingFailing = Math.max(0, remainingFailing - 1);
+      if (perRunBudget <= 0) return rest;
+      const bounded = truncateUtf8Tail(output, perRunBudget);
+      remainingBudget = Math.max(0, remainingBudget - Buffer.byteLength(bounded, "utf8"));
+      return { ...rest, output: bounded };
+    }),
+  };
+}
 
 export { packageVersion };
 
@@ -494,18 +533,27 @@ export class McpServer extends SdkServer {
       const checkSchema = z.object({
         steps: strings.exactOptional(),
         skipSecretScan: z.boolean().optional(),
+        repeat: z.number().int().positive().optional().describe("Repeat the check N times to measure pass rate and detect flakes (default 1)."),
+        failOnFlaky: z.boolean().optional().describe("Fail when flaky (some runs pass and some fail). Default true; set false to allow eventual pass when at least one run passes."),
         ...asyncFields,
       });
       this.#register(
         "agenthaul_check",
-        `Run configured repository checks remotely (${Object.keys(checkConfig.steps).join(", ")}). Prefer \`async: true\` for multi-step or cold-cache runs.`,
+        `Run configured repository checks remotely (${Object.keys(checkConfig.steps).join(", ")}). Supports flake mode via \`repeat\` and \`failOnFlaky\`. Prefer \`async: true\` for multi-step or cold-cache runs.`,
         checkSchema,
         async (args, { progress, ...job }) => {
           const { runCheck } = checkMod ?? await import("../presets/check.js");
+          const repeat = args.repeat ?? 1;
           const stepList = (args.steps?.length ? args.steps : (checkConfig.defaultSteps ?? Object.keys(checkConfig.steps))).join(", ");
-          progress.emit(`Starting remote check (${stepList})...`);
+          progress.emit(
+            repeat > 1
+              ? `Starting remote check (${stepList}, repeat ${repeat}x)...`
+              : `Starting remote check (${stepList})...`,
+          );
           const r = await runCheck(checkConfig, ctx, args.steps ?? [], {
             ...syncOptions(args.skipSecretScan),
+            ...(args.repeat !== undefined ? { repeat: args.repeat } : {}),
+            ...(args.failOnFlaky !== undefined ? { failOnFlaky: args.failOnFlaky } : {}),
             ...job,
             onProgress: progress.emit,
             onOutput: (output) => {
@@ -517,7 +565,10 @@ export class McpServer extends SdkServer {
               }
             },
           });
-          return jsonText({ ok: r.ok, steps: r.steps, logsDir: r.logs }, !r.ok);
+          return jsonText(
+            { ok: r.ok, steps: r.steps, logsDir: r.logs, summary: compactCheckSummaryForMcp(r.summary) },
+            !r.ok,
+          );
         },
         true,
         true,
