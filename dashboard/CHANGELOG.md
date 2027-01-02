@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.1.5](https://github.com/jorotodorovv/agenthaul/compare/dashboard-v0.1.4...dashboard-v0.1.5) (2027-01-02)
+
+
+### Features
+
+* **control-plane:** add Cloudflare Worker + SQLite DO dashboard and sync service ([6d58165](https://github.com/jorotodorovv/agenthaul/commit/6d581650bf8bc200d1c8c749886478107cd10989))
+* **control-plane:** add optional Cloudflare Worker + SQLite DO dashboard and sync service ([29fcf68](https://github.com/jorotodorovv/agenthaul/commit/29fcf6894f521d8584331ad2c31f57e119536b1c))
+
+
+### Bug Fixes
+
+* **release:** share contracts across the runtime, SDK and dashboard ([c1729a0](https://github.com/jorotodorovv/agenthaul/commit/c1729a037853316ebf09d13610b3a73d25b99f94))
+* **release:** share contracts and route changes to dependent packages ([123189b](https://github.com/jorotodorovv/agenthaul/commit/123189b086fd4255283c18454d66d8f8b860cad6))
+
 ## [0.1.4](https://github.com/jorotodorovv/agenthaul/compare/dashboard-v0.1.3...dashboard-v0.1.4) (2026-12-29)
 
 

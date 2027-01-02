@@ -1,6 +1,6 @@
 {
   "name": "@agenthaul/dashboard",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "Optional local dashboard and searchable run history for Agenthaul MCP",
   "type": "module",
   "license": "MIT",
