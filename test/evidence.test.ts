@@ -142,8 +142,9 @@ describe("evidence primitives", () => {
       ]);
       expect(first.captures).toHaveLength(1);
       expect(first.captures[0]!.pairs).toHaveLength(1);
-      expect(first.captures[0]!.pairs[0]!.baseUrl).toContain("pr-123/evidence/basket-bg/base");
-      expect(first.captures[0]!.pairs[0]!.headUrl).toContain("pr-123/evidence/basket-bg/head");
+      expect(first.prefix).toMatch(/^pr-123\/evidence\/[0-9a-f-]+$/);
+      expect(first.captures[0]!.pairs[0]!.baseUrl).toContain(`${first.prefix}/basket-bg/base`);
+      expect(first.captures[0]!.pairs[0]!.headUrl).toContain(`${first.prefix}/basket-bg/head`);
       expect(first.prCommentUrl).toBe("https://github.com/o/r/pull/123#issuecomment-100");
       expect(comments).toHaveLength(1);
       expect(comments[0]!.body).toContain("<!-- agenthaul:evidence -->");
@@ -312,5 +313,126 @@ describe("evidence primitives", () => {
         },
       }),
     ).toThrow(/Unrecognized key/i);
+  });
+
+  test("runEvidence assigns a unique upload namespace per run so rapid runs never overwrite earlier uploads", async () => {
+    await withTempDir(async (dir) => {
+      const sinkDir = join(dir, "published");
+      const config = defineConfig({
+        sinks: { default: localSink({ dir: sinkDir }) },
+        evidence: {
+          baseRef: "main",
+          captures: [{ name: "basket", run: "true" }],
+        },
+      });
+      let runNumber = 0;
+      const runner = ({ refRole, outDir }: { refRole: "base" | "head"; outDir: string }) => {
+        writeFileSync(join(outDir, "screen.png"), `run-${runNumber}-${refRole}`);
+      };
+
+      runNumber = 1;
+      const first = await runEvidence(config, makeCtx(dir), {
+        prefix: "pr-96/evidence",
+        commandRunner: runner,
+        onProgress: () => {},
+      });
+      runNumber = 2;
+      const second = await runEvidence(config, makeCtx(dir), {
+        prefix: "pr-96/evidence",
+        commandRunner: runner,
+        onProgress: () => {},
+      });
+
+      expect(first.prefix).not.toBe(second.prefix);
+      expect(first.captures[0]!.pairs[0]!.baseUrl).not.toBe(second.captures[0]!.pairs[0]!.baseUrl);
+      expect(first.captures[0]!.pairs[0]!.headUrl).not.toBe(second.captures[0]!.pairs[0]!.headUrl);
+      expect(readFileSync(first.captures[0]!.pairs[0]!.baseUrl!, "utf8")).toBe("run-1-base");
+      expect(readFileSync(first.captures[0]!.pairs[0]!.headUrl!, "utf8")).toBe("run-1-head");
+      expect(readFileSync(second.captures[0]!.pairs[0]!.baseUrl!, "utf8")).toBe("run-2-base");
+      expect(readFileSync(second.captures[0]!.pairs[0]!.headUrl!, "utf8")).toBe("run-2-head");
+    });
+  });
+
+  test("runEvidence forwards config.sync.secretScan settings to both base and head uploads", async () => {
+    await withTempDir(async (dir) => {
+      const sinkDir = join(dir, "published");
+      const synthToken = ["ghp", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"].join("_");
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg"><text>${synthToken}</text></svg>`;
+      const runner = ({ outDir }: { outDir: string }) => {
+        writeFileSync(join(outDir, "diagram.svg"), svg);
+      };
+
+      // Default scanning rejects secret-bearing SVG captures.
+      const defaultConfig = defineConfig({
+        sinks: { default: localSink({ dir: sinkDir }) },
+        sync: { secretScan: { gitleaks: "never" } },
+        evidence: { baseRef: "main", captures: [{ name: "svg-cap", run: "true" }] },
+      });
+      await expect(
+        runEvidence(defaultConfig, makeCtx(dir), { commandRunner: runner, onProgress: () => {} }),
+      ).rejects.toThrow(/github-token/);
+
+      // Configured allowPatterns exception permits both base and head SVG uploads.
+      const allowedConfig = defineConfig({
+        sinks: { default: localSink({ dir: sinkDir }) },
+        sync: { secretScan: { gitleaks: "never", allowPatterns: [synthToken] } },
+        evidence: { baseRef: "main", captures: [{ name: "svg-cap", run: "true" }] },
+      });
+      const allowed = await runEvidence(allowedConfig, makeCtx(dir), { commandRunner: runner, onProgress: () => {} });
+      expect(allowed.captures[0]!.pairs[0]!.baseUrl).toBeDefined();
+      expect(allowed.captures[0]!.pairs[0]!.headUrl).toBeDefined();
+
+      // secretScan: false also reaches both uploads.
+      const disabledConfig = defineConfig({
+        sinks: { default: localSink({ dir: sinkDir }) },
+        sync: { secretScan: false },
+        evidence: { baseRef: "main", captures: [{ name: "svg-cap", run: "true" }] },
+      });
+      const disabled = await runEvidence(disabledConfig, makeCtx(dir), { commandRunner: runner, onProgress: () => {} });
+      expect(disabled.captures[0]!.pairs[0]!.baseUrl).toBeDefined();
+      expect(disabled.captures[0]!.pairs[0]!.headUrl).toBeDefined();
+    });
+  });
+
+  test("runEvidence paginates past 100 PR comments before creating a new evidence comment", async () => {
+    await withTempDir(async (dir) => {
+      const sinkDir = join(dir, "published");
+      const page1 = Array.from({ length: 100 }, (_, i) => ({ id: i + 1, body: `comment ${i + 1}` }));
+      const page2 = [{ id: 101, body: "old evidence\n<!-- agenthaul:evidence -->" }];
+      let patchedId: number | undefined;
+      let posted = false;
+
+      const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? "GET";
+        if (method === "GET" && url.includes("/issues/123/comments")) {
+          const page = Number(new URL(url).searchParams.get("page") ?? "1");
+          return new Response(JSON.stringify(page === 1 ? page1 : page === 2 ? page2 : []), { status: 200 });
+        }
+        if (method === "PATCH" && url.includes("/issues/comments/")) {
+          patchedId = Number(url.split("/").pop());
+          return new Response(JSON.stringify({ html_url: `https://github.com/o/r/pull/123#issuecomment-${patchedId}` }), { status: 200 });
+        }
+        if (method === "POST" && url.endsWith("/issues/123/comments")) {
+          posted = true;
+          return new Response(JSON.stringify({ html_url: "https://github.com/o/r/pull/123#issuecomment-999" }), { status: 201 });
+        }
+        return new Response("not found", { status: 404 });
+      }) as typeof fetch;
+
+      const config = defineConfig({
+        sinks: { default: localSink({ dir: sinkDir }) },
+        evidence: { baseRef: "main", captures: [{ name: "cap", run: "true" }] },
+      });
+      const res = await runEvidence(config, makeCtx(dir), {
+        pr: 123,
+        github: { repo: "o/r", token: "tok", fetch: mockFetch },
+        commandRunner: ({ outDir }) => writeFileSync(join(outDir, "shot.png"), "png"),
+        onProgress: () => {},
+      });
+      expect(patchedId).toBe(101);
+      expect(posted).toBe(false);
+      expect(res.prCommentUrl).toBe("https://github.com/o/r/pull/123#issuecomment-101");
+    });
   });
 });

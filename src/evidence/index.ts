@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
@@ -12,9 +13,10 @@ import {
   upload,
   type Artifact,
   type Published,
+  type UploadOptions,
 } from "../reporters/index.js";
 import { localSink } from "../sinks/index.js";
-import { contentTypeOf, type Sink } from "../sinks/types.js";
+import { contentTypeOf, safePath, type Sink } from "../sinks/types.js";
 
 /** An opaque capture unit defined by the consumer. */
 export interface EvidenceCapture {
@@ -384,6 +386,11 @@ export async function runEvidence(
     throw new Error("No evidence captures configured. Add `evidence: { captures: [...] }` to agenthaul.config.*.");
   }
 
+  const normalizedNames = new Set(evidence.captures.map((c) => safePath(c.name)));
+  if (normalizedNames.size !== evidence.captures.length) {
+    throw new Error("Evidence capture names must be unique after sink path normalization.");
+  }
+
   const selected = selectCaptures(evidence.captures, options.captures);
   const baseRef = options.baseRef ?? evidence.baseRef ?? defaultBaseRef(ctx.root);
   const headRef = options.headRef ?? "HEAD";
@@ -396,7 +403,9 @@ export async function runEvidence(
 
   const title = options.title ?? evidence.title ?? "Evidence";
   const marker = options.marker ?? DEFAULT_EVIDENCE_MARKER;
-  const prefix = options.prefix ?? (options.pr !== undefined ? `pr-${options.pr}/evidence` : "evidence");
+  const basePrefix = options.prefix ?? (options.pr !== undefined ? `pr-${options.pr}/evidence` : "evidence");
+  const prefix = `${basePrefix}/${randomUUID()}`;
+  const uploadOptions: UploadOptions | undefined = config.sync ? { sync: config.sync } : undefined;
   const runner = options.commandRunner ?? defaultCommandRunner;
   const signal = options.signal;
   const emit = options.onProgress ?? ((msg: string) => log(msg));
@@ -493,7 +502,7 @@ export async function runEvidence(
 
       checkAborted();
       const pairs = pairByFilename(stagedBaseDir, stagedHeadDir);
-      const publishedPairs = await uploadPairs(sink, pairs, `${prefix}/${capture.name}`, options.pr);
+      const publishedPairs = await uploadPairs(sink, pairs, `${prefix}/${capture.name}`, options.pr, uploadOptions, signal);
       publishedCaptures.push({ name: capture.name, pairs: publishedPairs });
     }
 
@@ -573,6 +582,8 @@ async function uploadPairs(
   pairs: readonly EvidencePair[],
   prefix: string,
   pr?: number,
+  uploadOptions?: UploadOptions,
+  signal?: AbortSignal,
 ): Promise<PublishedEvidencePair[]> {
   const baseArtifacts: Array<{ idx: number; artifact: Artifact }> = [];
   const headArtifacts: Array<{ idx: number; artifact: Artifact }> = [];
@@ -582,20 +593,24 @@ async function uploadPairs(
   }
 
   const context = pr !== undefined ? { pr } : undefined;
+  signal?.throwIfAborted();
   const basePublished: Published[] = baseArtifacts.length
     ? await upload(
         sink,
         baseArtifacts.map((b) => b.artifact),
         `${prefix}/base`,
         context,
+        uploadOptions,
       )
     : [];
+  signal?.throwIfAborted();
   const headPublished: Published[] = headArtifacts.length
     ? await upload(
         sink,
         headArtifacts.map((h) => h.artifact),
         `${prefix}/head`,
         context,
+        uploadOptions,
       )
     : [];
 

@@ -218,13 +218,19 @@ export async function commentOnPr(pr: number, body: string, options: CommentOnPr
   if (options.update) {
     const marker = options.marker ?? "<!-- agenthaul:screenshots -->";
     const taggedBody = body.includes(marker) ? body : `${body}\n${marker}`;
-    const comments = await gh.request(
-      "GET",
-      `/repos/{repo}/issues/${pr}/comments?per_page=100`,
-      undefined,
-      { schema: PrCommentListSchema },
-    );
-    const existing = comments?.findLast((c) => typeof c.body === "string" && c.body.includes(marker));
+    let existing: { id: number; body?: string | null | undefined } | undefined;
+    for (let page = 1; ; page++) {
+      const comments = await gh.request(
+        "GET",
+        `/repos/{repo}/issues/${pr}/comments?per_page=100&page=${page}`,
+        undefined,
+        { schema: PrCommentListSchema },
+      );
+      if (!comments?.length) break;
+      const match = comments.findLast((c) => typeof c.body === "string" && c.body.includes(marker));
+      if (match) existing = match;
+      if (comments.length < 100) break;
+    }
     if (existing) {
       const updated = await gh.request(
         "PATCH",
