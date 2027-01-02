@@ -41,6 +41,8 @@ Status: **v0.1** / **v0.2** / **v0.4** shipped, **next** (linked to a live open 
 | Persistent machine with a fair on-machine queue shared by laptops and CI | v0.1 | vmbridge capacity rules (turns per vCPU, memory, disk) as a model for scale-out |
 | Durable SQLite job store, FIFO lease queue, and crash-resume for multi-leg runs | v0.4 | Local SQLite (`~/.agenthaul/agenthaul.db`) |
 | Persistent workspace lifecycle (`workspace`) with explicit and idle-based suspension | v0.4 | Provider pause/suspend APIs |
+| [Cloudflare workspace controller](../assets/cloudflare-workspace/README.md) for existing Instabox VMs | Implemented | Workers, Durable Objects, scheduled wake, activity leases and manual holds |
+| [PR event subscriptions and recovery of interrupted agent tasks](research/resilient-workspaces.md) | later | GitHub webhooks and agent-specific recovery |
 | Guided zero-to-first-run setup (`agenthaul init`) | v0.4 | Provider presets, `.env.local`, capability validation |
 | Git-aware upload that never sends `.env*`, keys or local settings | v0.1 | Sandcastle's "secrets only via env" stance |
 | Provider-enforced hard lifetimes (with default ephemeral caps), so crashed runs still clean up | v0.1 (`v0.4` defaults) | Expo's 115-minute session cap |

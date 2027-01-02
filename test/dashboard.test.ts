@@ -195,8 +195,9 @@ describe("dashboard RunStore analytics, usage breakdown, and detailed search", (
     const ledger = join(dir, "agenthaul.db");
     const db = openLedger(ledger);
     const store = new RunStore(db, "scope-gha", dashboardHost);
-    const month = dashboardHost.currentUtcMonth();
-    const base = Date.parse(`${month}-10T10:00:00.000Z`);
+    const now = new Date();
+    const base = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - 15, 10, 0, 0);
+    const month = new Date(base).toISOString().slice(0, 7);
 
     registerActiveSession({
       sessionId: "gha-act",

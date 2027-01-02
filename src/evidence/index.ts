@@ -275,30 +275,47 @@ function isProcessGroupAlive(pgid: number): boolean {
 
 const SENSITIVE_ENV_KEY_RE =
   /(?:secret|token|key|pass(?:word|wd)?|auth|cred(?:ential)?|cookie|session|private|dsn|cert)/i;
+const AMBIENT_NON_SECRET_ENV_KEY_RE = /^(?:XDG_SESSION_|DBUS_SESSION_|SESSION_MANAGER$|COLORTERM$)/i;
 const TRIVIAL_ENV_VALUE_RE = /^(?:true|false|null|none)$/i;
+
+interface CollectedEnvSecrets {
+  redactValues: string[];
+  suppressValues: string[];
+}
 
 function collectSensitiveEnvValues(
   env: Record<string, string | undefined>,
   extraKeys?: readonly string[],
-): string[] {
+): CollectedEnvSecrets {
   const extra = new Set(extraKeys ?? []);
-  const values: string[] = [];
+  const redactValues: string[] = [];
+  const suppressValues: string[] = [];
   for (const [key, value] of Object.entries(env)) {
     if (!value || key.startsWith("AGENTHAUL_EVIDENCE_")) continue;
-    const trimmed = value.trim();
-    if (trimmed.length < 4 || TRIVIAL_ENV_VALUE_RE.test(trimmed)) continue;
-    if (extra.has(key) || SENSITIVE_ENV_KEY_RE.test(key)) {
-      values.push(value);
-      if (trimmed !== value) values.push(trimmed);
+    const isExplicit = extra.has(key);
+    if (!isExplicit && (AMBIENT_NON_SECRET_ENV_KEY_RE.test(key) || !SENSITIVE_ENV_KEY_RE.test(key))) {
+      continue;
     }
+    const trimmed = value.trim();
+    if (!trimmed) continue;
+    if (trimmed.length < 4 || TRIVIAL_ENV_VALUE_RE.test(trimmed)) {
+      suppressValues.push(value);
+      if (trimmed !== value) suppressValues.push(trimmed);
+      continue;
+    }
+    redactValues.push(value);
+    if (trimmed !== value) redactValues.push(trimmed);
   }
-  return values;
+  return { redactValues, suppressValues };
 }
 
-function sanitizeCaptureDiagnostic(raw: string, secretValues: readonly string[]): string {
+function sanitizeCaptureDiagnostic(raw: string, secrets: CollectedEnvSecrets): string {
   if (!raw) return "";
   const windowText = raw.length > 8192 ? raw.slice(-8192) : raw;
-  const redacted = redactSecrets(windowText, secretValues);
+  if (secrets.suppressValues.some((val) => windowText.includes(val))) {
+    return "[capture output redacted: potential secret detected]";
+  }
+  const redacted = redactSecrets(windowText, secrets.redactValues);
   if (scanContent("capture diagnostic", redacted).length > 0) {
     return "[capture output redacted: potential secret detected]";
   }
@@ -567,13 +584,24 @@ function isSameOrWithinPath(candidate: string, parent: string): boolean {
   return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
 }
 
-function hasDirtyWorkingTree(root: string, excludedPaths: readonly string[]): boolean {
+interface DirtyCheckExclusions {
+  /** Configured capture output dirs where untracked media files are ignored (tracked or non-media source files are never ignored). */
+  mediaOutputDirs: readonly string[];
+  /** Exact generated output file paths (such as `manifestOut`) ignored when untracked. */
+  untrackedFiles: readonly string[];
+  /** Dedicated sink directories (such as default `agenthaul-published`) ignored when untracked. */
+  untrackedDirs: readonly string[];
+}
+
+function hasDirtyWorkingTree(root: string, exclusions: DirtyCheckExclusions): boolean {
   const res = runLocal("git", ["status", "--porcelain=v1", "--untracked-files=all", "-z"], { cwd: root });
   const stdout = res.stdout.toString("utf8");
   if (res.code !== 0 || !stdout) return false;
   const gitTop = git(root, ["rev-parse", "--show-toplevel"], { allowFail: true }).trim();
   const baseDir = canonicalPath(gitTop || root);
-  const canonicalExcludes = excludedPaths.map(canonicalPath);
+  const canonicalMediaDirs = exclusions.mediaOutputDirs.map(canonicalPath);
+  const canonicalUntrackedFiles = new Set(exclusions.untrackedFiles.map(canonicalPath));
+  const canonicalUntrackedDirs = exclusions.untrackedDirs.map(canonicalPath);
   const tokens = stdout.split("\0");
   for (let i = 0; i < tokens.length; i++) {
     const entry = tokens[i];
@@ -581,16 +609,19 @@ function hasDirtyWorkingTree(root: string, excludedPaths: readonly string[]): bo
     const x = entry[0] ?? " ";
     const y = entry[1] ?? " ";
     const relPath = entry.slice(3);
-    const pathsToCheck = [relPath];
     if (x === "R" || x === "C" || y === "R" || y === "C") {
-      const origPath = tokens[++i];
-      if (origPath) pathsToCheck.push(origPath);
+      i++;
     }
-    const allExcluded = pathsToCheck.every((p) => {
-      const absPath = canonicalPath(resolve(baseDir, p));
-      return canonicalExcludes.some((excluded) => isSameOrWithinPath(absPath, excluded));
-    });
-    if (allExcluded) continue;
+    // Any tracked/staged change (including inside a configured output directory) is a dirty working tree.
+    if (x !== "?" || y !== "?") {
+      return true;
+    }
+    const absPath = canonicalPath(resolve(baseDir, relPath));
+    if (canonicalUntrackedFiles.has(absPath)) continue;
+    if (canonicalUntrackedDirs.some((dir) => isSameOrWithinPath(absPath, dir))) continue;
+    if (isMediaFile(absPath) && canonicalMediaDirs.some((dir) => isSameOrWithinPath(absPath, dir))) {
+      continue;
+    }
     return true;
   }
   return false;
@@ -691,12 +722,14 @@ export async function runEvidence(
   const resolvedHeadCommitSha = resolveOptionalCommitSha(ctx.root, headRef);
   const isLiveHeadCheckout = !options.headRef || options.headRef === "HEAD";
   const canonicalRoot = canonicalPath(ctx.root);
-  const excludedOutputPaths = [
-    ...(evidence.outDir ? [resolve(ctx.root, evidence.outDir)] : []),
-    ...selected.flatMap((c) => (c.outDir ? [resolve(ctx.root, c.outDir)] : [])),
-    ...(options.manifestOut ? [resolve(ctx.root, options.manifestOut)] : []),
-    ...(usingDefaultLocalSink ? [defaultLocalSinkDir] : []),
-  ].filter((p) => canonicalPath(p) !== canonicalRoot);
+  const dirtyExclusions: DirtyCheckExclusions = {
+    mediaOutputDirs: [
+      ...(evidence.outDir ? [resolve(ctx.root, evidence.outDir)] : []),
+      ...selected.flatMap((c) => (c.outDir ? [resolve(ctx.root, c.outDir)] : [])),
+    ].filter((p) => canonicalPath(p) !== canonicalRoot),
+    untrackedFiles: options.manifestOut ? [resolve(ctx.root, options.manifestOut)] : [],
+    untrackedDirs: usingDefaultLocalSink && canonicalPath(defaultLocalSinkDir) !== canonicalRoot ? [defaultLocalSinkDir] : [],
+  };
   let headDirty = false;
   const scratchRoot = mkdtempSync(join(tmpdir(), "agenthaul-evidence-out-"));
   const worktrees: string[] = [];
@@ -783,7 +816,7 @@ export async function runEvidence(
 
         checkAborted();
         if (isLiveHeadCheckout && resolvedHeadCommitSha !== undefined && !headDirty) {
-          headDirty = hasDirtyWorkingTree(ctx.root, excludedOutputPaths);
+          headDirty = hasDirtyWorkingTree(ctx.root, dirtyExclusions);
         }
         const beforeHead = configuredOutDir ? snapshotMediaDir(headOutDir) : undefined;
         emit(`Running capture "${capture.name}" on head (${headRef})...`);

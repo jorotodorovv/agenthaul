@@ -17,7 +17,7 @@ import type { EvidenceConfig } from "./evidence/index.js";
 export type { EvidenceCapture, EvidenceConfig } from "./evidence/index.js";
 import { safePath, type Sink } from "./sinks/types.js";
 import type { TurboCacheConfig } from "./core/cache.js";
-import { localEnv } from "./core/env.js";
+import { localEnv, type EnvConfig } from "./core/env.js";
 import { repoRoot } from "./core/proc.js";
 import type { UsageConfig } from "./core/usage.js";
 
@@ -39,8 +39,8 @@ export interface CheckConfig {
   defaultSteps?: string[];
   /** Variable names forwarded from this machine (environment or .env.local) to the steps. */
   forwardEnv?: string[];
-  /** Extra environment for the steps. `~/` is expanded to the remote home. */
-  env?: Record<string, string>;
+  /** Extra environment for the steps (static map or `(ctx) => map`). `~/` is expanded to the remote home. */
+  env?: EnvConfig;
   /** Run independent steps concurrently on the machine. Default false. */
   parallel?: boolean;
   /** Upper bound for one run, and for how long it holds a shared machine. Default 30. */
@@ -54,6 +54,8 @@ export interface RunConfig {
   timeoutMinutes?: number;
   /** Variable names forwarded from this machine to the command. */
   forwardEnv?: string[];
+  /** Extra environment for the command (static map or `(ctx) => map`). `~/` is expanded to the remote home. */
+  env?: EnvConfig;
 }
 
 export interface IosConfig {
@@ -163,6 +165,10 @@ export interface AgenthaulConfig {
   publish?: PublishConfig;
   /** Opaque paired-capture definitions for `agenthaul evidence` / `agenthaul_evidence`. */
   evidence?: EvidenceConfig;
+  /** Shared environment variables injected into `check` and `run` jobs (static map or `(ctx) => map`; e.g. Nx, sccache, custom caches). */
+  env?: EnvConfig;
+  /** Variable names forwarded from this machine (environment or `.env.local`) into `check` and `run` jobs. */
+  forwardEnv?: string[];
   /** Turborepo Remote Cache settings, automatically injected into `check` and `run` jobs. */
   cache?: TurboCacheConfig;
   /** Upload filter and pre-upload secret scan settings, on top of .gitignore and the built-in secret patterns. */
@@ -886,6 +892,9 @@ function getConfigSchema(): z.ZodType {
     gitleaksPath: z.string().min(1).optional(),
   });
   const SecretScanConfigSchema = validateBranch(value => typeof value === "boolean" ? z.boolean() : SecretScanOptionsSchema);
+  const EnvConfigSchema = validateBranch((v) =>
+    typeof v === "function" ? FnSchema : z.record(z.string(), z.string()),
+  );
 
   cachedConfigSchema = z.strictObject({
     workspace: z.strictObject({
@@ -901,7 +910,7 @@ function getConfigSchema(): z.ZodType {
         steps: z.record(z.string(), z.string()),
         defaultSteps: z.array(z.string()).optional(),
         forwardEnv: z.array(z.string()).optional(),
-        env: z.record(z.string(), z.string()).optional(),
+        env: EnvConfigSchema.optional(),
         parallel: z.boolean().optional(),
         timeoutMinutes: z.number().positive().optional(),
         tailLines: z.number().int().positive().optional(),
@@ -912,6 +921,7 @@ function getConfigSchema(): z.ZodType {
         machine: MachineSpecInputSchema,
         timeoutMinutes: z.number().positive().optional(),
         forwardEnv: z.array(z.string()).optional(),
+        env: EnvConfigSchema.optional(),
       })
       .optional(),
     phone: phoneConfigSchema(MachineSpecSchema, FnSchema).optional(),
@@ -981,6 +991,8 @@ function getConfigSchema(): z.ZodType {
         setup: z.string().optional(),
       })
       .optional(),
+    env: EnvConfigSchema.optional(),
+    forwardEnv: z.array(z.string()).optional(),
     cache: z
       .strictObject({
         url: z

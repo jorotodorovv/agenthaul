@@ -797,6 +797,42 @@ try {
       }
       expect(caught2).toContain("exit code 3");
       expect(caught2).not.toContain(fakeSlack);
+
+      // Short (<4 chars) and literal ("true") forwarded credentials are also never leaked.
+      writeFileSync(join(dir, ".env.local"), "SHORT_PIN=x9\nBOOL_CRED=true\n");
+      const config3 = defineConfig({
+        evidence: {
+          baseRef: "main",
+          forwardEnv: ["SHORT_PIN", "BOOL_CRED"],
+          captures: [
+            {
+              name: "fail-short",
+              run: 'echo "pin=$SHORT_PIN" >&2; exit 4',
+            },
+            {
+              name: "fail-bool",
+              run: 'echo "flag=$BOOL_CRED" >&2; exit 5',
+            },
+          ],
+        },
+      });
+      let caught3 = "";
+      try {
+        await runEvidence(config3, makeCtx(dir), { captures: ["fail-short"], onProgress: () => {} });
+      } catch (err) {
+        caught3 = err instanceof Error ? err.message : String(err);
+      }
+      expect(caught3).toContain("exit code 4");
+      expect(caught3).not.toContain("x9");
+
+      let caught4 = "";
+      try {
+        await runEvidence(config3, makeCtx(dir), { captures: ["fail-bool"], onProgress: () => {} });
+      } catch (err) {
+        caught4 = err instanceof Error ? err.message : String(err);
+      }
+      expect(caught4).toContain("exit code 5");
+      expect(caught4).not.toContain("true");
     });
   });
 
@@ -854,7 +890,9 @@ try {
       runGit("config", "user.email", "test@example.com");
       runGit("config", "user.name", "Test");
       writeFileSync(join(dir, "app.txt"), "v1\n");
-      runGit("add", "app.txt");
+      mkdirSync(join(dir, "evidence-out"), { recursive: true });
+      writeFileSync(join(dir, "evidence-out", "tracked.ts"), "export const v = 1;\n");
+      runGit("add", "app.txt", "evidence-out/tracked.ts");
       runGit("commit", "-m", "init");
       const headSha = runGit("rev-parse", "HEAD");
 
@@ -893,13 +931,30 @@ try {
         },
       });
 
-      // Untracked generated file inside configured outDir must NOT mark the repo dirty.
+      // Untracked generated media file inside configured outDir must NOT mark the repo dirty.
       mkdirSync(join(dir, "evidence-out"), { recursive: true });
-      writeFileSync(join(dir, "evidence-out", "stale.log"), "generated\n");
+      writeFileSync(join(dir, "evidence-out", "stale.png"), "generated\n");
       const cleanRes = await runEvidence(config, makeCtx(dir), { pr: 91, onProgress: () => {} });
       expect(cleanRes.manifest.dirty).toBeUndefined();
       expect(cleanRes.manifest.commitSha).toBe(headSha);
       expect(publishedBodies[0]!.commit_oid).toBe(headSha);
+
+      // Untracked source file inside configured outDir MUST still mark the run dirty and omit commit_oid.
+      const sourceInOutDir = join(dir, "evidence-out", "helper.ts");
+      writeFileSync(sourceInOutDir, "export const y = 2;\n");
+      const dirtyInOutDirRes = await runEvidence(config, makeCtx(dir), { pr: 91, onProgress: () => {} });
+      expect(dirtyInOutDirRes.manifest.dirty).toBe(true);
+      expect(dirtyInOutDirRes.manifest.commitSha).toBe(`${headSha}-dirty`);
+      expect(publishedBodies[1]!.commit_oid).toBeUndefined();
+      rmSync(sourceInOutDir, { force: true });
+
+      // Modified tracked source file inside configured outDir MUST mark the run dirty.
+      writeFileSync(join(dir, "evidence-out", "tracked.ts"), "export const v = 2;\n");
+      const dirtyTrackedRes = await runEvidence(config, makeCtx(dir), { pr: 91, onProgress: () => {} });
+      expect(dirtyTrackedRes.manifest.dirty).toBe(true);
+      expect(dirtyTrackedRes.manifest.commitSha).toBe(`${headSha}-dirty`);
+      expect(publishedBodies[2]!.commit_oid).toBeUndefined();
+      writeFileSync(join(dir, "evidence-out", "tracked.ts"), "export const v = 1;\n");
 
       // Untracked source file outside outDir MUST mark the run dirty and omit commit_oid.
       writeFileSync(join(dir, "new-source.ts"), "export const x = 1;\n");
@@ -908,7 +963,7 @@ try {
       expect(dirtyRes.manifest.commitSha).toBe(`${headSha}-dirty`);
       expect(dirtyRes.markdown).toContain("uncommitted working-tree changes");
       expect(dirtyRes.markdown).toContain(`${headSha.slice(0, 7)}-dirty`);
-      expect(publishedBodies[1]!.commit_oid).toBeUndefined();
+      expect(publishedBodies[3]!.commit_oid).toBeUndefined();
     });
   });
 

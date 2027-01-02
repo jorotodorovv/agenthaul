@@ -26,11 +26,11 @@ export function resolveWithHome(value: string, base: string): string {
 }
 
 /** Collect defined environment variables named in `names` via `read`. */
-export function collectEnv(names: readonly string[] | undefined, read: (name: string) => string | undefined): Record<string, string> {
+function collectEnv(names: readonly string[] | undefined, read: (name: string) => string | undefined): Record<string, string> {
   const out: Record<string, string> = {};
   for (const name of names ?? []) {
     const value = read(name);
-    if (value !== undefined) out[name] = value;
+    if (value !== undefined) Object.defineProperty(out, name, { value, enumerable: true, writable: true, configurable: true });
   }
   return out;
 }
@@ -91,6 +91,36 @@ export function localEnv(name: string, root: string, env: NodeJS.ProcessEnv = pr
     if (value) return value;
   }
   return undefined;
+}
+
+export type EnvConfig =
+  | Record<string, string>
+  | ((ctx: { root: string; env(name: string): string | undefined }) => Record<string, string> | undefined);
+
+export interface EnvSource {
+  env?: EnvConfig;
+  forwardEnv?: readonly string[];
+}
+
+/** `~/x` → `<home>/x`, for paths in env values. */
+export function expandHome(env: Record<string, string>, home: string): Record<string, string> {
+  return Object.fromEntries(Object.entries(env).map(([k, v]) => [k, v.startsWith("~/") ? `${home}/${v.slice(2)}` : v]));
+}
+
+/** Resolve ordered env/forwardEnv layers into one map (expanding `~/` only on non-forwarded env entries). */
+export function resolveJobEnv(
+  ctx: { root: string; env(name: string): string | undefined },
+  sources: readonly (EnvSource | undefined)[],
+  options: { base?: Record<string, string>; home?: string } = {},
+): Record<string, string> {
+  let out: Record<string, string> = { ...options.base };
+  for (const src of sources) {
+    if (!src) continue;
+    const resolved = typeof src.env === "function" ? src.env(ctx) : src.env;
+    if (resolved) out = { ...out, ...(options.home ? expandHome(resolved, options.home) : resolved) };
+    out = { ...out, ...collectEnv(src.forwardEnv, ctx.env) };
+  }
+  return out;
 }
 
 /**
