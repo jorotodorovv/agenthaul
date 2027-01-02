@@ -350,7 +350,8 @@ export async function createNamedSnapshot(
         signal,
       );
       const saveRes = await raceAbort(phone.adbRun(["emu", "avd", "snapshot", "save", quickBoot], 120_000), signal);
-      if (!saveRes.ok) {
+      // Some emulator consoles print KO on stdout but adb still exits zero.
+      if (!saveRes.ok || /^KO:/m.test(saveRes.output)) {
         const detail = saveRes.stderr.trim() || saveRes.stdout.trim() || `exit ${saveRes.code ?? "null"}`;
         throw new Error(`Failed to save emulator Quick Boot state "${quickBoot}" for snapshot "${name}": ${detail}`);
       }
@@ -556,13 +557,14 @@ export function resolveNamedSnapshot(
   config: PhoneConfig,
   ctx: Ctx,
   ref: string | NamedSnapshotRef,
-  options: SnapshotLibraryOptions = {},
+  options: SnapshotLibraryOptions & { apiLevel?: number } = {},
 ): NamedSnapshotRecord {
   const parsed = typeof ref === "string" ? parseSnapshotRef(ref) : ref;
   validateSnapshotName(parsed.name);
   const projectKey = projectIsolationKey(ctx.root);
   const provider = config.machine.provider.name;
 
+  const compatible = (r: NamedSnapshotRecord) => options.apiLevel === undefined || r.apiLevel === String(options.apiLevel);
   if (parsed.version !== undefined) {
     const raw = getNamedSnapshotRecord(
       { projectKey, provider, name: parsed.name, version: parsed.version },
@@ -571,6 +573,7 @@ export function resolveNamedSnapshot(
     if (!raw) {
       throw new Error(`Snapshot "${parsed.name}@${parsed.version}" not found.`);
     }
+    if (!compatible(raw)) throw new Error(`Snapshot "${parsed.name}@${parsed.version}" does not match API ${options.apiLevel}.`);
     const record = enrichWithHealth(raw, options.ledgerPath);
     if (record.healthStatus === "quarantined" || isSnapshotQuarantined(namedSnapshotHealthKey(record), options)) {
       throw new Error(
@@ -586,9 +589,9 @@ export function resolveNamedSnapshot(
     name: parsed.name,
     includeQuarantined: true,
     ...options,
-  });
+  }).filter(compatible);
   if (!all.length) {
-    throw new Error(`Snapshot "${parsed.name}" not found.`);
+    throw new Error(`Snapshot "${parsed.name}" not found${options.apiLevel ? ` for API ${options.apiLevel}` : ""}.`);
   }
   const healthy = all.find(
     (r) => r.healthStatus !== "quarantined" && !isSnapshotQuarantined(namedSnapshotHealthKey(r), options),

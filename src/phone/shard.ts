@@ -1,6 +1,6 @@
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join, relative, resolve } from "node:path";
+import { basename, join, relative, resolve, sep } from "node:path";
 import {
   type AgenthaulConfig,
   type Ctx,
@@ -12,9 +12,7 @@ import {
   isDatabase,
   type JobStore,
   jobSummary,
-  localSink,
   log,
-  type Machine,
   openJobStore,
   type ProviderBudget,
   type Published,
@@ -22,7 +20,6 @@ import {
   raceAbort,
   readUsageLedger,
   resolveLedgerPath,
-  type Sink,
   sleepAbortable,
   throwIfAborted,
   upload,
@@ -30,10 +27,10 @@ import {
   type Artifact,
   type UsageConfig,
 } from "./host.js";
-import type { PhoneConfig } from "./config.js";
+import { matrixSchema, type DeviceProfile, type PhoneConfig } from "./config.js";
 import type { DevicePlatform, MobileDevice } from "./platform.js";
 import { resolveNamedSnapshot } from "./lifecycle/snapshot-library.js";
-import { verifyDevice, type PhoneVerifyOptions, type PhoneVerifyResult } from "./pool/verify.js";
+import { resolvePhoneInputs, verifyDevice, type PhoneVerifyOptions, type PhoneVerifyResult } from "./pool/verify.js";
 import type { Phone } from "./android/device.js";
 import { DEFAULT_SHARD_CONCURRENCY, MAX_SHARD_CONCURRENCY, type PhoneShot } from "./types.js";
 
@@ -507,6 +504,10 @@ export function discoverMaestroFlows(root: string, target?: string, flows?: read
 }
 
 export interface ShardLegResult {
+  /** Original flow and device settings for a matrix cell. The id also includes its profile. */
+  flow?: string;
+  profile?: DeviceProfile;
+  snapshot?: string;
   /** Flow path or shard item identifier. */
   id: string;
   ok: boolean;
@@ -558,48 +559,27 @@ export interface PhoneShardResult {
   prArtifactUrl?: string;
 }
 
-export interface PhoneShardOptions<D extends MobileDevice = Phone> {
-  /** Maestro flow directory or single flow file (relative to repo root). Default `phone.maestro.dir` or `.maestro`. */
+export interface PhoneShardOptions<D extends MobileDevice = Phone> extends Pick<PhoneVerifyOptions<D>,
+  "pr" | "sink" | "prefix" | "out" | "failOn" | "logcatFilter" | "skipPrepare" | "args" | "sinks" | "onProgress" | "onMachine" | "signal"
+> {
+  /** Expand phone.matrix into one isolated leg per selected flow and device profile. */
+  matrix?: boolean;
+  /** Internal MCP quota reservation after expansion. Returns the number of slots acquired. */
+  reserveSlots?: (requested: number) => number;
+  /** Single flow, directory, or configured capture ID. Defaults to `phone.maestro.dir` or `.maestro` for file discovery. */
   flow?: string;
-  /** Explicit list of Maestro flow files to shard (overrides directory discovery). */
+  /** Explicit list of flow files or configured capture IDs. Overrides discovery and smoke selection. */
   flows?: readonly string[];
   /** Maximum concurrent cloud phones. Default `4` (capped at `32`). */
   concurrency?: number;
-  /**
-   * Optional named snapshot to restore on every leg (`<name>` or `<name>@<version>`, e.g. `logged-in` or `logged-in@2`).
-   * Resolved and pinned to a single version before launching legs so every leg starts from identical device state.
-   */
+  /** Named snapshot, pinned once before fan-out (once per API for a matrix). */
   snapshot?: string;
   /** Optional per-leg timeout in milliseconds. Timed-out legs fail in isolation. */
   legTimeoutMs?: number;
-  /** Pull request number to comment the merged report on. */
-  pr?: number;
-  /** Sink name from `sinks` (defaults to `"default"` when `pr` is set). */
-  sink?: string;
-  /** Markdown report title. Default `"Phone Shard Report"`. */
+  /** Merged Markdown report title. */
   title?: string;
-  /** Upload prefix when publishing. Default `pr-<n>` when `pr` is set, else `"uploads"`. */
-  prefix?: string;
-  /** Substrings in logcat that fail a leg. */
-  failOn?: readonly string[];
-  /** Override `adb logcat -s` filter spec (empty string reads all logs). */
-  logcatFilter?: string;
-  /** Local output directory for per-leg screenshots and artifacts. Default: a temporary directory. */
-  out?: string;
-  /** Skip `phone.prepare` hook even when configured. Default false. */
-  skipPrepare?: boolean;
-  /** Optional key-value arguments forwarded to `phone.prepare(phone, { ...ctx, args })`. */
-  args?: Record<string, string>;
-  /** Sinks map used when `config` is a `PhoneConfig` instead of an `AgenthaulConfig`. */
-  sinks?: Record<string, Sink>;
   /** Usage config used for cost estimation when `config` is a `PhoneConfig`. */
   usage?: UsageConfig;
-  /** Optional progress callback. */
-  onProgress?: (message: string) => void;
-  /** Abort the entire sharded run and tear down all leased phones. */
-  signal?: AbortSignal;
-  /** Called as soon as any leg acquires an ephemeral machine. */
-  onMachine?: (machine: Machine) => void;
   /** Internal hook called when a shard worker slot finishes all of its assigned legs (e.g. to release MCP slots early). */
   onShardDone?: (shardIndex: number) => void;
   /** Optional durable run ID for SQLite crash-resume. Re-running with the same `runId` skips completed legs. */
@@ -622,28 +602,80 @@ export interface PhoneShardOptions<D extends MobileDevice = Phone> {
   ) => Promise<PhoneVerifyResult>;
 }
 
+interface ShardItem {
+  flow: string;
+  profile?: DeviceProfile;
+  snapshot?: string;
+  avd?: string;
+  quickBoot?: string | false;
+}
+
+function profileLabel({ apiLevel, screen, locale, fontScale }: DeviceProfile): string {
+  return [
+    apiLevel && `API ${apiLevel}`,
+    screen && `${screen.width}×${screen.height} @${screen.density}`,
+    locale,
+    fontScale && `font ×${fontScale}`,
+  ].filter(Boolean).join(" · ");
+}
+
+function planShards(config: PhoneConfig, ctx: Ctx, options: Pick<PhoneShardOptions, "matrix" | "flow" | "flows" | "snapshot">) {
+  if (options.matrix && !config.matrix) throw new Error("Missing phone.matrix config.");
+  const matrix = options.matrix ? matrixSchema.parse(config.matrix) : undefined;
+  const selected = options.flows ?? (options.flow === undefined ? matrix?.flows : undefined);
+  let flows: readonly string[];
+  if (matrix?.capture) {
+    flows = selected ?? (options.flow ? [options.flow] : []);
+    if (!flows.length || flows.some((id) => !matrix.flows?.includes(id))) {
+      throw new Error("Select capture IDs from phone.matrix.flows.");
+    }
+  } else {
+    flows = discoverMaestroFlows(ctx.root, options.flow ?? config.maestro?.dir, selected);
+  }
+  if (matrix && !matrix.full && !options.flows) flows = flows.slice(0, 1);
+
+  const ref = options.snapshot ?? matrix?.snapshot;
+  if (!ref && (matrix?.apiLevels?.length ?? 0) > 1) {
+    throw new Error("Multiple API levels require a named snapshot with versions for each API.");
+  }
+  const profiles: Omit<ShardItem, "flow">[] = [];
+  for (const apiLevel of matrix?.apiLevels ?? [undefined]) {
+    const baseline = ref !== undefined
+      ? resolveNamedSnapshot(config, ctx, ref, apiLevel === undefined ? {} : { apiLevel })
+      : undefined;
+    const pinned = baseline ? { snapshot: `${baseline.name}@${baseline.version}` } : {};
+    if (!matrix) {
+      profiles.push(pinned);
+      continue;
+    }
+    for (const screen of matrix.screens ?? [undefined]) {
+      for (const locale of matrix.locales ?? [undefined]) {
+        for (const fontScale of matrix.fontScales ?? [undefined]) {
+          const profile: DeviceProfile = {
+            ...(apiLevel !== undefined && { apiLevel }),
+            ...(screen && { screen }),
+            ...(locale && { locale }),
+            ...(fontScale !== undefined && { fontScale }),
+          };
+          profiles.push({
+            profile, ...pinned,
+            ...(baseline && { avd: baseline.avd, quickBoot: baseline.quickBoot ?? false }),
+          });
+        }
+      }
+    }
+  }
+  const items = flows.flatMap((flow) => profiles.map((settings): ShardItem => ({ flow, ...settings })));
+  if (matrix && new Set(items.map((item) => JSON.stringify(item))).size !== items.length) {
+    throw new Error("Duplicate flow or device profile in phone matrix.");
+  }
+  return { items, capture: matrix?.capture };
+}
+
 function sanitizeLegDir(flow: string, index: number): string {
   const stem = basename(flow).replace(/\.ya?ml$/i, "");
   const clean = stem.replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "");
   return `${String(index + 1).padStart(2, "0")}-${clean || "flow"}`;
-}
-
-function resolveShardInputs(
-  config: PhoneConfig | AgenthaulConfig,
-  optionsSinks?: Record<string, Sink>,
-  optionsUsage?: UsageConfig,
-): { phoneConfig: PhoneConfig; sinks: Record<string, Sink> | undefined; usage: UsageConfig | undefined } {
-  if ("machine" in config) {
-    return { phoneConfig: config, sinks: optionsSinks, usage: optionsUsage };
-  }
-  if (!config.phone) {
-    throw new Error("Missing phone config (phone: {...} in agenthaul.config.ts).");
-  }
-  return {
-    phoneConfig: config.phone,
-    sinks: optionsSinks ?? config.sinks,
-    usage: optionsUsage ?? config.usage,
-  };
 }
 
 function roundTo(value: number, decimals: number): number {
@@ -661,6 +693,35 @@ function formatMs(ms: number): string {
 
 function escapeCell(text: string): string {
   return text.replace(/\|/g, "\\|").replace(/\r?\n/g, " ").trim();
+}
+
+function matrixGallery(legs: ShardLegResult[], outDir: string): string[] {
+  const columns = new Set<string>();
+  const rows = new Map<string, Map<string, string>>();
+  for (const { profile, id, flow, shots, published, maestro, outDir: dir } of legs) {
+    if (!profile) continue;
+    const column = profileLabel(profile);
+    columns.add(column);
+    for (const shot of shots) {
+      // Maestro prefixes artifacts with a different run timestamp on each VM.
+      const path = relative(dir, shot.path).split(sep).join("/");
+      const screen = maestro ? path.replace(/^\d{4}-\d{2}-\d{2}_\d{6}\//, "") : path;
+      const row = `${flow ?? id} / ${screen}`;
+      const cells = rows.get(row) ?? new Map<string, string>();
+      const url = published?.find((p) => p.file === shot.path)?.url
+        ?? relative(outDir, shot.path).split(sep).map(encodeURIComponent).join("/");
+      cells.set(column, `![${column}](<${url.replaceAll("|", "%7C").replaceAll(">", "%3E")}>)`);
+      rows.set(row, cells);
+    }
+  }
+  if (!rows.size) return [];
+  const tableRow = (cells: string[]) => `| ${cells.join(" | ")} |`;
+  return [
+    tableRow(["Screen", ...columns]),
+    tableRow(Array<string>(columns.size + 1).fill("---")),
+    ...Array.from(rows, ([name, cells]) => tableRow([escapeCell(name), ...Array.from(columns, (c) => cells.get(c) ?? "—")])),
+    "",
+  ];
 }
 
 /**
@@ -690,6 +751,7 @@ export function formatShardReport(
   lines.push(summaryParts.join(" · "));
   lines.push("");
 
+  lines.push(...matrixGallery(result.legs, result.outDir));
   lines.push("| Flow | Status | Duration | Phone | Evidence | Notes |");
   lines.push("| --- | --- | --- | --- | --- | --- |");
   for (const leg of result.legs) {
@@ -704,8 +766,9 @@ export function formatShardReport(
       evidence = `${leg.shots.length} screenshot(s)`;
     }
     const notes = leg.error ? escapeCell(leg.error) : "-";
+    const baseline = leg.snapshot && !result.snapshot ? `<br>\`${leg.snapshot}\`` : "";
     lines.push(
-      `| \`${escapeCell(leg.id)}\` | ${status} | ${formatMs(leg.durationMs)} | ${phone} | ${evidence} | ${notes} |`,
+      `| \`${escapeCell(leg.id)}\`${baseline} | ${status} | ${formatMs(leg.durationMs)} | ${phone} | ${evidence} | ${notes} |`,
     );
   }
 
@@ -726,27 +789,18 @@ export async function shardDeviceFlows<D extends MobileDevice>(
   const { signal } = options;
   throwIfAborted(signal);
 
-  const { phoneConfig, sinks, usage } = resolveShardInputs(config, options.sinks, options.usage);
-  const concurrency = normalizeConcurrency(options.concurrency);
+  const { phoneConfig, sink } = resolvePhoneInputs(config, ctx, options);
+  const usage = options.usage ?? ("machine" in config ? undefined : config.usage);
+  const requested = normalizeConcurrency(options.concurrency);
   const legTimeoutMs = normalizeLegTimeoutMs(options.legTimeoutMs);
-  const flows = discoverMaestroFlows(ctx.root, options.flow ?? phoneConfig.maestro?.dir, options.flows);
-
-  const wantPublish = options.pr !== undefined || options.sink !== undefined;
-  let sink: Sink | undefined;
-  if (wantPublish) {
-    const sinkName = options.sink ?? "default";
-    sink = sinks?.[sinkName] ?? (sinkName === "default" ? localSink({ dir: resolve(ctx.root, "agenthaul-published") }) : undefined);
-    if (!sink) throw new Error(`No sink named ${sinkName} in the config.`);
-  }
-
-  // Resolve and pin a named snapshot once up front before booting any phones so every leg
-  // (including injected runners) receives the exact same version and missing/quarantined snapshots fail fast.
-  let pinnedSnapshot: string | undefined;
-  if (options.snapshot !== undefined) {
-    const resolved = resolveNamedSnapshot(phoneConfig, ctx, options.snapshot);
-    pinnedSnapshot = `${resolved.name}@${resolved.version}`;
-  }
-
+  const { items, capture } = planShards(phoneConfig, ctx, options);
+  const slots = Math.min(requested, items.length);
+  const concurrency = options.reserveSlots ? Math.min(slots, normalizeConcurrency(options.reserveSlots(slots))) : slots;
+  const unit = options.matrix ? "leg" : "flow";
+  const identities = items.map(({ flow, profile, snapshot }) => profile
+    ? { id: `${flow} [${profileLabel(profile)}]`, flow, profile, ...(snapshot && { snapshot }) }
+    : { id: flow });
+  const pinnedSnapshot = items.every((item) => item.snapshot === items[0]?.snapshot) ? items[0]?.snapshot : undefined;
   const outDir = options.out ? resolve(options.out) : mkdtempSync(join(tmpdir(), "agenthaul-phone-shard-"));
   mkdirSync(outDir, { recursive: true });
 
@@ -754,7 +808,7 @@ export async function shardDeviceFlows<D extends MobileDevice>(
   const providerBudget: ProviderBudget | undefined = usage?.budgets?.[providerName];
   const runLegFn = options.runLeg ?? ((_flow, legCfg, legCtx, legOpts) => verifyDevice(platform, legCfg, legCtx, legOpts));
 
-  safeNotify(() => options.onProgress?.(`Sharding ${flows.length} flow(s) across up to ${Math.min(concurrency, flows.length)} phone(s)...`));
+  safeNotify(() => options.onProgress?.(`Sharding ${items.length} ${unit}(s) across up to ${concurrency} phone(s)...`));
   const suiteStarted = Date.now();
 
   const acquiredMachineIds = new Map<number, string>();
@@ -762,19 +816,27 @@ export async function shardDeviceFlows<D extends MobileDevice>(
   const seenSessions = new Set<string>();
   const acquiredSessions: Array<{ legIndex: number; provider: string; machineId: string; startedAtIso: string }> = [];
 
+  const legDirs = items.map(({ flow }, index) => join(outDir, sanitizeLegDir(flow, index)));
   const outcomes = await shardWork(
-    flows,
-    async (flow, workerCtx) => {
-      const legOutDir = join(outDir, sanitizeLegDir(flow, workerCtx.index));
+    items,
+    async (item, workerCtx) => {
+      const { flow, profile, snapshot } = item;
+      const dir = legDirs[workerCtx.index] as string;
+      // Maestro enumerates every PNG in its output directory, including old runs.
+      const legOutDir = profile && existsSync(dir) ? mkdtempSync(`${dir}-`) : dir;
+      legDirs[workerCtx.index] = legOutDir;
       mkdirSync(legOutDir, { recursive: true });
 
       const legOptions: PhoneVerifyOptions<D> = {
         flow,
         out: legOutDir,
-        ...(pinnedSnapshot !== undefined ? { snapshot: pinnedSnapshot } : {}),
+        ...(snapshot !== undefined ? { snapshot } : {}),
+        ...(capture && profile && {
+          capture: (device: D) => capture(device, { ...ctx, flow, profile, outDir: legOutDir, signal: workerCtx.signal }),
+        }),
         ...(options.failOn !== undefined ? { failOn: options.failOn } : {}),
         ...(options.logcatFilter !== undefined ? { logcatFilter: options.logcatFilter } : {}),
-        ...(options.skipPrepare !== undefined ? { skipPrepare: options.skipPrepare } : {}),
+        ...(!profile && options.skipPrepare !== undefined ? { skipPrepare: options.skipPrepare } : {}),
         ...(options.args !== undefined ? { args: options.args } : {}),
         signal: workerCtx.signal,
         onMachine: (machine) => {
@@ -796,21 +858,31 @@ export async function shardDeviceFlows<D extends MobileDevice>(
           safeNotify(() => options.onMachine?.(machine));
         },
         ...(options.onProgress
-          ? { onProgress: (msg: string) => safeNotify(() => options.onProgress?.(`[${flow}] ${msg}`)) }
+          ? { onProgress: (msg: string) => safeNotify(() => options.onProgress?.(`[${identities[workerCtx.index]?.id}] ${msg}`)) }
           : {}),
       };
 
+      // Profile setup is mandatory even when the caller skips the consumer's prepare hook.
+      const legConfig: PhoneConfig = profile ? {
+        ...phoneConfig,
+        ...(item.avd && { avd: item.avd, quickBoot: item.quickBoot ?? false }),
+        async prepare(phone, prepareCtx) {
+          await phone.applyProfile(profile);
+          throwIfAborted(workerCtx.signal);
+          if (!options.skipPrepare) await phoneConfig.prepare?.(phone, prepareCtx);
+        },
+      } : phoneConfig;
       const started = Date.now();
       let res: PhoneVerifyResult;
       try {
-        res = await withDisposalDrain(() => runLegFn(flow, phoneConfig, ctx, legOptions));
+        res = await withDisposalDrain(() => runLegFn(flow, legConfig, ctx, legOptions));
       } finally {
         legVerifyDurations.set(workerCtx.index, Math.max(0, Date.now() - started));
       }
       const durationMs = legVerifyDurations.get(workerCtx.index) ?? Math.max(0, Date.now() - started);
       const machineId = acquiredMachineIds.get(workerCtx.index) ?? res.machineId;
       const leg: ShardLegResult = {
-        id: flow,
+        ...identities[workerCtx.index] ?? { id: flow },
         ok: res.ok,
         durationMs,
         provider: providerName,
@@ -868,17 +940,19 @@ export async function shardDeviceFlows<D extends MobileDevice>(
                   })(),
                 ),
               runId: options.runId,
+              // Preserve existing flow-only keys. A matrix resume must match the complete grid size too.
+              itemKey: (item, index) => options.matrix ? JSON.stringify([items.length, item]) : identities[index]?.id ?? "",
               ...(options.claimTtlMs !== undefined ? { claimTtlMs: options.claimTtlMs } : {}),
               ...(options.onExpiredClaim !== undefined ? { onExpiredClaim: options.onExpiredClaim } : {}),
             },
           }
         : {}),
       onLegStart: (index, shardIndex) => {
-        safeNotify(() => options.onProgress?.(`Starting flow ${index + 1}/${flows.length} on shard #${shardIndex + 1}: ${flows[index]}`));
+        safeNotify(() => options.onProgress?.(`Starting ${unit} ${index + 1}/${items.length} on shard #${shardIndex + 1}: ${identities[index]?.id}`));
       },
       onLegEnd: (index, workerOk, leg) => {
         const ok = workerOk && (leg?.ok ?? false);
-        safeNotify(() => options.onProgress?.(`Finished flow ${index + 1}/${flows.length} (${ok ? "pass" : "fail"}): ${flows[index]}`));
+        safeNotify(() => options.onProgress?.(`Finished ${unit} ${index + 1}/${items.length} (${ok ? "pass" : "fail"}): ${identities[index]?.id}`));
       },
       ...(options.onShardDone !== undefined ? { onWorkerDone: options.onShardDone } : {}),
     },
@@ -916,12 +990,12 @@ export async function shardDeviceFlows<D extends MobileDevice>(
     const machineId = acquiredMachineIds.get(index);
     const verifyDurationMs = legVerifyDurations.get(index) ?? outcome.durationMs;
     return {
-      id: outcome.item,
+      ...identities[index] ?? { id: outcome.item.flow },
       ok: false,
       durationMs: verifyDurationMs,
       provider: providerName,
       ...(machineId !== undefined ? { machineId } : {}),
-      outDir: join(outDir, sanitizeLegDir(outcome.item, index)),
+      outDir: legDirs[index] as string,
       shots: [],
       ...(outcome.error !== undefined ? { error: outcome.error } : {}),
       ...(outcome.timedOut ? { timedOut: true } : {}),
@@ -1019,7 +1093,7 @@ export async function shardDeviceFlows<D extends MobileDevice>(
     passed,
     failed,
     cancelled: cancelledCount,
-    concurrency: Math.min(concurrency, flows.length),
+    concurrency,
     ...(pinnedSnapshot !== undefined ? { snapshot: pinnedSnapshot } : {}),
     wallClockMs,
     outDir,
@@ -1028,8 +1102,13 @@ export async function shardDeviceFlows<D extends MobileDevice>(
     ...(allPublished.length > 0 ? { published: allPublished } : {}),
   };
 
-  const title = options.title ?? "Phone Shard Report";
+  const title = options.title ?? (options.matrix ? "Phone Matrix Report" : "Phone Shard Report");
   const reportMarkdown = formatShardReport(baseResult, title);
+  if (options.matrix) {
+    const reportPath = join(outDir, "matrix.md");
+    writeFileSync(reportPath, reportMarkdown);
+    log(`Matrix report: ${reportPath}`);
+  }
 
   let prCommentUrl: string | undefined;
   let prArtifactUrl: string | undefined;

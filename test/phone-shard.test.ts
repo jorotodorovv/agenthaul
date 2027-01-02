@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { readFileSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -17,7 +17,8 @@ import {
   withUsageLedger,
   type AgenthaulConfig,
   type Ctx,
-  type ImageStore,
+  quarantineNamedSnapshot,
+  resolveNamedSnapshot,
   type Machine,
   type PhoneConfig,
   type PhoneVerifyResult,
@@ -37,32 +38,37 @@ function makeTempProject(flows: Record<string, string>): string {
   return dir;
 }
 
-function fakeProvider(name = "modal"): Provider {
-  return {
-    name,
-    maxExecMs: 60_000,
-    async create() {
-      throw new Error("create should not be called when runLeg is injected");
+function snapshotProvider(name = "fake-phone") {
+  let api = 35;
+  let seq = 0;
+  const createdFrom: Array<{ id: string; from?: string }> = [];
+  const base = fakePhoneProvider({
+    maestroShots: ["detail/first.png", "second.png"],
+    onExec: (_, script) => script.includes("ro.product.model")
+      ? { code: 0, stdout: `api=${api}\nmodel=Pixel\nlocale=en-US\n`, stderr: "", timedOut: false }
+      : undefined,
+  });
+  const provider: Provider = {
+    ...base.provider, name,
+    images: {
+      async get() { return undefined; },
+      async save() {},
+      async stage(_, label) { return { id: `snap-${++seq}`, label }; },
+      async remove() {},
     },
-    async lookup() {
-      throw new Error("lookup not implemented in test stub");
+    async create(input) {
+      const id = await base.provider.create(input);
+      createdFrom.push({ id, ...(input.from !== undefined ? { from: input.from } : {}) });
+      return id;
     },
-    async wake() {},
-    async exec() {
-      return { code: 0, stdout: "", stderr: "", timedOut: false };
-    },
-    async write() {},
-    async read() {
-      return new Uint8Array();
-    },
-    async destroy() {},
   };
+  return { ...base, provider, createdFrom, setApi(level: number) { api = level; } };
 }
 
 function makeConfig(providerName = "modal"): AgenthaulConfig {
   const phone: PhoneConfig = {
     machine: {
-      provider: fakeProvider(providerName),
+      provider: { ...fakePhoneProvider().provider, name: providerName, async create() { throw new Error("Unexpected VM"); } },
     },
     maestro: { dir: ".maestro" },
   };
@@ -281,43 +287,7 @@ describe("phoneShard", () => {
     const sink = localSink({ dir: publishDir });
 
     // Seed a named snapshot for provider "modal" so injected runners also get pinned snapshot resolution.
-    const base = fakePhoneProvider();
-    let snapSeq = 0;
-    const staged = new Map<string, { id: string; label: string }>();
-    const modalImages: ImageStore = {
-      async get(name: string) {
-        for (const s of staged.values()) {
-          if (s.label === name) return { id: s.id, label: s.label };
-        }
-        return undefined;
-      },
-      async save(_m, _n, label) {
-        const id = `snap-${++snapSeq}`;
-        staged.set(id, { id, label });
-      },
-      async stage(_m, label) {
-        const id = `snap-${++snapSeq}`;
-        staged.set(id, { id, label });
-        return { id, label };
-      },
-      async remove(id) {
-        staged.delete(id);
-      },
-    };
-    const modalSeedProvider: Provider = {
-      ...base.provider,
-      name: "modal",
-      images: modalImages,
-      async exec(id, script, opts) {
-        if (script.includes("ro.build.version.sdk")) {
-          return { code: 0, stdout: "api=35\nmodel=Pixel_8\nlocale=en-US\nsize=1073741824\n", stderr: "", timedOut: false };
-        }
-        if (script.includes("snapshot.pb")) {
-          return { code: 0, stdout: "yes\n", stderr: "", timedOut: false };
-        }
-        return base.provider.exec(id, script, opts);
-      },
-    };
+    const { provider: modalSeedProvider } = snapshotProvider("modal");
     const seedPhoneConfig: PhoneConfig = { machine: { provider: modalSeedProvider, from: "base-img", lifetimeMinutes: 10 } };
 
     const seenSnapshots: Array<string | undefined> = [];
@@ -486,56 +456,7 @@ describe("phoneShard", () => {
     });
     const ledgerPath = join(root, "agenthaul.db");
 
-    const base = fakePhoneProvider();
-    let snapSeq = 0;
-    const staged = new Map<string, { id: string; label: string }>();
-    const createdFrom: Array<{ id: string; from?: string }> = [];
-    const destroyedIds: string[] = [];
-
-    const images: ImageStore = {
-      async get(name: string) {
-        for (const s of staged.values()) {
-          if (s.label === name) return { id: s.id, label: s.label };
-        }
-        return undefined;
-      },
-      async save(_machineId: string, _name: string, label: string) {
-        const id = `snap-${++snapSeq}`;
-        staged.set(id, { id, label });
-      },
-      async stage(_machineId: string, label: string) {
-        const id = `snap-${++snapSeq}`;
-        staged.set(id, { id, label });
-        return { id, label };
-      },
-      async remove(id: string) {
-        staged.delete(id);
-      },
-    };
-
-    const provider: Provider = {
-      ...base.provider,
-      images,
-      async create(input) {
-        const id = await base.provider.create(input);
-        createdFrom.push({ id, ...(input.from !== undefined ? { from: input.from } : {}) });
-        return id;
-      },
-      async destroy(id) {
-        destroyedIds.push(id);
-        return base.provider.destroy(id);
-      },
-      async exec(id, script, opts) {
-        if (script.includes("ro.build.version.sdk")) {
-          return { code: 0, stdout: "api=35\nmodel=Pixel_8\nlocale=en-US\nsize=1073741824\n", stderr: "", timedOut: false };
-        }
-        if (script.includes("snapshot.pb")) {
-          return { code: 0, stdout: "yes\n", stderr: "", timedOut: false };
-        }
-        return base.provider.exec(id, script, opts);
-      },
-    };
-
+    const { provider, createdFrom, destroyed: destroyedIds } = snapshotProvider();
     const phoneConfig: PhoneConfig = {
       machine: { provider, from: "base-img", lifetimeMinutes: 10 },
       maestro: { dir: ".maestro" },
@@ -793,6 +714,140 @@ describe("phoneShard", () => {
       // After both settle, the slot is released so a subsequent shard succeeds.
       const afterRes = await client.callTool({ name: "agenthaul_phone_shard", arguments: { concurrency: 1 } });
       expect(afterRes.isError).not.toBe(true);
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+});
+
+describe("device matrix", () => {
+  const screens = [{ width: 720, height: 1280, density: 320 }, { width: 1080, height: 2160, density: 420 }];
+  const locales = ["en-US", "bg-BG"];
+
+  test("pins one compatible version per API, applies axes before preparation, and merges one smoke flow", async () => {
+    const root = makeTempProject({ ".maestro/b.yaml": "", ".maestro/a.yaml": "" });
+    const ctx = makeCtx(root);
+    const fake = snapshotProvider();
+    const config: PhoneConfig = {
+      machine: { provider: fake.provider, from: "base" },
+      matrix: { apiLevels: [31, 35], screens, locales, fontScales: [1.15], snapshot: "baseline" },
+    };
+    await withUsageLedger(join(root, "usage.db"), async () => {
+      for (const level of [31, 35, 31]) {
+        fake.setApi(level);
+        const seed = await phoneUp({ ...config, avd: `device-${level}` }, ctx);
+        await createNamedSnapshot({ ...config, avd: `device-${level}` }, ctx, seed, "baseline", { validate: false });
+        await seed.machine.destroy();
+      }
+      quarantineNamedSnapshot(resolveNamedSnapshot(config, ctx, "baseline@3"), "test");
+      await expect(phoneShard(config, ctx, { matrix: true, snapshot: "baseline@1" })).rejects.toThrow(/API 35/);
+      expect(fake.created).toHaveLength(3);
+      fake.scripts.length = 0;
+      let prepared = 0;
+      config.prepare = () => { prepared++; };
+      const result = await phoneShard(config, ctx, { matrix: true, concurrency: 2 });
+      expect(result.passed).toBe(8);
+      expect(result.legs.map((l) => l.profile)).toEqual([31, 35].flatMap((apiLevel) =>
+        screens.flatMap((screen) => locales.map((locale) => ({ apiLevel, screen, locale, fontScale: 1.15 })))));
+      expect(result.legs.every((leg) => leg.flow === ".maestro/a.yaml")).toBe(true);
+      expect(new Set(result.legs.map((leg) => leg.id)).size).toBe(8);
+      expect(new Set(result.legs.map((leg) => leg.outDir)).size).toBe(8);
+      expect(fake.createdFrom.slice(3).map((vm) => vm.from).sort()).toEqual([...Array(4).fill("snap-1"), ...Array(4).fill("snap-2")]);
+      expect(result.legs.map((leg) => leg.snapshot)).toEqual([...Array(4).fill("baseline@1"), ...Array(4).fill("baseline@2")]);
+      expect(prepared).toBe(8);
+      expect(fake.scripts.filter((s) => s.includes("wm size 720x1280") && s.includes("wm density 320"))).toHaveLength(4);
+      expect(fake.scripts.filter((s) => s.includes("setprop persist.sys.locale bg-BG") && s.includes("font_scale 1.15"))).toHaveLength(4);
+      expect(fake.scripts.filter((s) => s.includes("-avd device-31"))).toHaveLength(4);
+      expect(fake.destroyed.sort()).toEqual(fake.created.sort());
+      expect(readFileSync(join(result.outDir, "matrix.md"), "utf8")).toBe(result.reportMarkdown);
+      const row = result.reportMarkdown.split("\n").find((line) => line.startsWith("| .maestro/a.yaml / detail/first.png"));
+      expect(row?.match(/!\[/g)).toHaveLength(8);
+      expect(row).toContain("08-a/detail/first.png");
+    });
+  });
+
+  test("full cross accepts opaque capture IDs, keeps failed columns and aligns published screens by path", async () => {
+    const ctx = makeCtx(makeTempProject({}));
+    const fake = fakePhoneProvider();
+    const config: PhoneConfig = {
+      machine: { provider: fake.provider, from: "base" },
+      prepare() { throw new Error("should be skipped"); },
+      matrix: {
+        full: true, flows: ["one", "two"], fontScales: [1, 1.5],
+        async capture(device, { flow, profile, outDir }) {
+          if (flow === "two" && profile.fontScale === 1) throw new Error("capture failed");
+          const names = profile.fontScale === 1 ? ["a", "b"] : ["b"];
+          for (const name of names) await device.shot(join(outDir, name + ".png"));
+          return names.map((name) => name + ".png");
+        },
+      },
+    };
+    const result = await phoneShard(config, ctx, {
+      matrix: true, skipPrepare: true, sink: "default", sinks: { default: localSink({ dir: join(ctx.root, "published") }) },
+    });
+    expect(result.total).toBe(4);
+    expect(result.passed).toBe(3);
+    expect(result.legs[2]).toMatchObject({ flow: "two", profile: { fontScale: 1 }, error: expect.stringContaining("capture failed") });
+    expect(result.reportMarkdown).toMatch(/\| one \/ a.png \| .*01-one.* \| — \|/);
+    expect(result.reportMarkdown).toMatch(/\| one \/ b.png \| .*01-one.* \| .*02-one.* \|/);
+    expect(result.reportMarkdown).toMatch(/\| two \/ b.png \| — \| .*04-two.* \|/);
+    expect(fake.scripts.filter((s) => s.includes("settings put system font_scale"))).toHaveLength(4);
+    expect(fake.scripts.some((s) => s.includes("maestro test"))).toBe(false);
+    expect(fake.destroyed.sort()).toEqual(fake.created.sort());
+    await expect(phoneShard(config, ctx, { matrix: true, flow: "unknown" })).rejects.toThrow(/capture IDs/);
+  });
+
+  test("aligns timestamped Maestro artifacts and rejects a changed grid on durable resume", async () => {
+    const ctx = makeCtx(makeTempProject({ ".maestro/a.yaml": "" }));
+    const config = { ...makeConfig().phone!, matrix: { locales } };
+    let calls = 0;
+    const run = () => phoneShard(config, ctx, {
+      matrix: true, runId: "matrix", out: join(ctx.root, "shots"),
+      async runLeg(_, _config, _ctx, { out }) {
+        const path = join(out!, `2027-01-02_11090${calls++}`, "a", "takeScreenshot", "one.png");
+        return { ok: true, outDir: out!, maestro: { code: 0, files: [path] }, shots: [{ path, bytes: new Uint8Array() }] };
+      },
+    });
+    await withUsageLedger(join(ctx.root, "usage.db"), async () => {
+      await run();
+      const resumed = await run();
+      expect(calls).toBe(2);
+      expect(resumed.reportMarkdown).toMatch(/one.png \| .*110900.* \| .*110901/);
+      config.matrix.locales = ["en-US"];
+      await expect(run()).rejects.toThrow(/item mismatch/);
+    });
+  });
+
+  test("rejects bad axes and incompatible baselines before leasing a phone", async () => {
+    const ctx = makeCtx(makeTempProject({ ".maestro/a.yaml": "" }));
+    const fake = fakePhoneProvider();
+    const machine = { provider: fake.provider, from: "base" };
+    for (const matrix of [
+      {}, { screens: [] }, { locales: ["en-US; exit"] }, { fontScales: [0] }, { apiLevels: [31, 35] },
+      { locales: ["en-US", "en-us"] }, { screens: [{ width: -1, height: 1, density: 300 }] },
+    ]) {
+      await expect(phoneShard({ machine, matrix }, ctx, { matrix: true })).rejects.toThrow();
+    }
+    expect(fake.created).toHaveLength(0);
+  });
+
+  test("MCP reserves slots for profiles of a single flow and isolates profile setup failures", async () => {
+    const ctx = makeCtx(makeTempProject({ ".maestro/a.yaml": "" }));
+    const fake = fakePhoneProvider({
+      onExec: (_, script) => script.includes("settings put system font_scale 1.5")
+        ? { code: 1, stdout: "", stderr: "profile rejected", timedOut: false } : undefined,
+    });
+    const phone = { machine: { provider: fake.provider, from: "base" }, matrix: { fontScales: [1, 1.5, 2] } };
+    const server = createMcpServer({ phone }, ctx, { handleSignals: false, maxPhones: 2 });
+    const client = await connectMcp(server);
+    try {
+      const result = await client.callTool({ name: "agenthaul_phone_shard", arguments: { matrix: true } });
+      expect(result.isError).toBe(true);
+      const payload = JSON.parse((result.content as Array<{ text: string }>)[0]!.text);
+      expect(payload).toMatchObject({ total: 3, passed: 2, concurrency: 2 });
+      expect(payload.legs[1].error).toContain("profile rejected");
+      expect(fake.destroyed.sort()).toEqual(fake.created.sort());
     } finally {
       await client.close();
       await server.close();

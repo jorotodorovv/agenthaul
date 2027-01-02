@@ -39,8 +39,8 @@ Usage: agenthaul [--config <file>] <command> [args]
                                    boot a cloud phone (running phone.prepare unless --no-prepare); prints its id
   phone verify [flow] [--snapshot <name[@version]>] [--pr <n>] [--sink <name>] [--title <text>] [--prefix <path>] [--fail-on <text>]... [--logcat-filter <spec>] [--out <dir>] [--no-prepare] [--keep-on-failure] [--reuse-phone] [--phone <id>] [--reuse-scope <scope>] [--keep-phone] [--arg key=value]...
                                    atomic flow: boot (or opt-in reuse), prepare, Maestro, logcat, publish, and cleanup
-  phone shard [flow|dir] [--flows <a,b,...>] [--concurrency <n>] [--snapshot <name[@version]>] [--leg-timeout <sec>] [--pr <n>] [--sink <name>] [--title <text>] [--prefix <path>] [--fail-on <text>]... [--logcat-filter <spec>] [--out <dir>] [--no-prepare] [--arg key=value]... [--json]
-                                   shard Maestro flows across parallel cloud phones (one flow per phone) with a merged report
+  phone shard [flow|dir] [--matrix] [--flows <a,b,...>] [--concurrency <n>] [--snapshot <name[@version]>] [--leg-timeout <sec>] [--pr <n>] [--sink <name>] [--title <text>] [--prefix <path>] [--fail-on <text>]... [--logcat-filter <spec>] [--out <dir>] [--no-prepare] [--arg key=value]... [--json]
+                                   shard flows across cloud phones, optionally across phone.matrix profiles
   phone pool [list] [--scope <scope>] [--json]
   phone pool clear [--scope <scope>] [--all] [--json]
                                    inspect or destroy opt-in reusable phones for this project
@@ -145,7 +145,7 @@ const commandFlags: Record<string, FlagSpec> = {
     values: [...phoneFlow, "phone", "reuse-scope"],
     booleans: ["no-prepare", "keep-on-failure", "reuse-phone", "keep-phone"],
   },
-  "phone shard": { values: [...phoneFlow, "flows", "concurrency", "leg-timeout"], booleans: ["no-prepare", "json"] },
+  "phone shard": { values: [...phoneFlow, "flows", "concurrency", "leg-timeout"], booleans: ["no-prepare", "json", "matrix"] },
   "phone pool list": { values: ["scope"], booleans: ["json"] },
   "phone pool clear": { values: ["scope"], booleans: ["all", "json"] },
   "phone snapshot create": { values: ["app", "description", "retention"], booleans: ["no-validate", "json"] },
@@ -386,6 +386,7 @@ async function phone(config: AgenthaulConfig, ctx: Ctx, args: Parsed): Promise<n
       phoneMod.phoneShard(config, ctx, defined({
         flow: id,
         flows,
+        matrix: optFlag(args, "matrix"),
         concurrency: optInt(args, "concurrency"),
         legTimeoutMs: legTimeout !== undefined ? legTimeout * 1000 : undefined,
         ...phonePublishOpts(),
