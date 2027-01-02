@@ -44,6 +44,8 @@ import type { PhoneActResult, PhoneActStep, PhoneActStepEvent, PhoneShot } from 
 export interface PhoneVerifyOptions<D extends MobileDevice = Phone> {
   /** Maestro flow file or directory (relative to repo root). */
   flow?: string;
+  /** A custom capture replaces Maestro and returns local screenshot paths. */
+  capture?: (device: D, outDir: string) => Promise<readonly string[]>;
   /** Optional batched `phone.act` steps to execute before Maestro (or standalone when `flow` is omitted). */
   steps?: readonly PhoneActStep[];
   /** Pull request number to comment uploaded screenshots on. */
@@ -54,8 +56,10 @@ export interface PhoneVerifyOptions<D extends MobileDevice = Phone> {
   title?: string;
   /** Upload prefix when publishing. Default `pr-<n>` when `pr` is set, else `"uploads"`. */
   prefix?: string;
-  /** Substrings in React Native logcat that fail verification. */
+  /** Substrings in logcat that fail verification. */
   failOn?: readonly string[];
+  /** Override `adb logcat -s` filter spec (empty string reads all logs). */
+  logcatFilter?: string;
   /** Local output directory for screenshots and Maestro artifacts. Default: a temporary directory. */
   out?: string;
   /** Skip `phone.prepare` hook even when configured. Default false. */
@@ -117,17 +121,21 @@ export interface PhoneVerifyResult {
   error?: string;
 }
 
-function resolvePhoneAndSinks(
+export function resolvePhoneInputs(
   config: PhoneConfig | AgenthaulConfig,
-  optionsSinks?: Record<string, Sink>,
-): { phoneConfig: PhoneConfig; sinks: Record<string, Sink> | undefined } {
-  if ("machine" in config) {
-    return { phoneConfig: config, sinks: optionsSinks };
+  ctx: Ctx,
+  options: Pick<PhoneVerifyOptions, "pr" | "sink" | "sinks">,
+) {
+  const phoneConfig = "machine" in config ? config : config.phone;
+  if (!phoneConfig) throw new Error("Missing phone config (phone: {...} in agenthaul.config.ts).");
+  const sinks = options.sinks ?? ("machine" in config ? undefined : config.sinks);
+  let sink: Sink | undefined;
+  if (options.pr !== undefined || options.sink !== undefined) {
+    const name = options.sink ?? "default";
+    sink = sinks?.[name] ?? (name === "default" ? localSink({ dir: resolve(ctx.root, "agenthaul-published") }) : undefined);
+    if (!sink) throw new Error(`No sink named ${name} in the config.`);
   }
-  if (!config.phone) {
-    throw new Error("Missing phone config (phone: {...} in agenthaul.config.ts).");
-  }
-  return { phoneConfig: config.phone, sinks: optionsSinks ?? config.sinks };
+  return { phoneConfig, sink };
 }
 
 interface AcquiredPhone<D extends MobileDevice> {
@@ -177,43 +185,76 @@ async function acquireForVerify<D extends MobileDevice>(
   const criteria = platform.poolCriteria(phoneConfig, ctx, reuseScope ?? "default", snapshotCriteriaSlug);
   const bounds = reuseBounds(phoneConfig);
 
-  // Explicit phoneId reuse: require an existing managed pool record in this shared ledger,
-  // enforce project/scope/AVD/snapshot/SDK/expiry checks, acquire exclusive lease, health-check, and reset state.
-  if (phoneId) {
-    const existingTracked = resolveTrackedPhone?.(phoneId);
-    const claimed = await timed("phone reuse", () => claimExplicitPhone(phoneId, criteria), () => ({ reason: "reused" }));
+  const retireClaimed = async (
+    id: string,
+    claimed: { leaseId: string; entry: PooledPhone },
+    retire: boolean,
+    phone: D | undefined,
+    tracked: boolean,
+    kind: "explicit" | "pooled",
+  ) => {
+    const released = releasePooledPhone(id, claimed.leaseId, { retire });
+    if (released.shouldDestroy) {
+      const removeOpts = released.retiringOwnerId !== undefined ? { retiringOwnerId: released.retiringOwnerId } : {};
+      if (phone) {
+        try {
+          await phone.machine.destroy();
+          removePooledPhone(id, removeOpts);
+          options.onPhoneDestroyed?.(id);
+        } catch (destroyError) {
+          if (isNotFound(destroyError)) {
+            removePooledPhone(id, removeOpts);
+            options.onPhoneDestroyed?.(id);
+          } else {
+            if (released.retiringOwnerId !== undefined) releaseRetirementClaim(id, released.retiringOwnerId);
+            log(`Could not destroy retired ${kind} phone ${id}: ${errorMessage(destroyError)}`);
+          }
+        }
+      } else {
+        const entryToDestroy = released.entry ?? {
+          ...claimed.entry,
+          ...(released.retiringOwnerId !== undefined ? { retiringOwnerId: released.retiringOwnerId } : {}),
+        };
+        for (const destroyedId of await destroyRetiredPhones(phoneConfig, [entryToDestroy])) options.onPhoneDestroyed?.(destroyedId);
+      }
+    } else if (phone && !tracked) {
+      await phone.machine.close().catch(() => {});
+    }
+  };
+
+  const prepareClaimed = async (
+    id: string,
+    claimed: { leaseId: string; entry: PooledPhone },
+    explicit: boolean,
+  ): Promise<AcquiredPhone<D>> => {
     let phone: D | undefined;
     let tracked = false;
     try {
-      if (existingTracked) {
-        phone = existingTracked;
+      const existing = resolveTrackedPhone?.(id);
+      if (existing) {
+        phone = existing;
         tracked = true;
       } else {
-        phone = await raceResource(attachDevice(platform, phoneConfig, ctx, phoneId), signal, (p) => p.machine.close());
+        phone = await raceResource(attachDevice(platform, phoneConfig, ctx, id), signal, (p) => p.machine.close());
       }
       const currentPhone = phone;
-      const health = await raceAbort(
-        timed("phone health", () => currentPhone.healthCheck(), (h) => ({ failed: !h.ok, ...(h.ok ? {} : { reason: "unhealthy" as const }) })),
-        signal,
-      );
-      if (!health.ok) {
-        throw new Error(`Phone ${phoneId} is unhealthy (${health.reason ?? "unknown"}) and cannot be reused.`);
-      }
+      const checkHealth = () =>
+        raceAbort(
+          timed("phone health", () => currentPhone.healthCheck(), (h) => ({ failed: !h.ok, ...(h.ok ? {} : { reason: "unhealthy" as const }) })),
+          signal,
+        );
+      const health = await checkHealth();
+      if (!health.ok) throw new Error(`Phone ${id} is unhealthy (${health.reason ?? "unknown"}) and cannot be reused.`);
       if (resolvedNamed?.quickBoot) {
         if (!currentPhone.restoreQuickBootSnapshot) {
-          throw new Error(
-            `Phone ${phoneId} does not support restoring Quick Boot snapshot "${resolvedNamed.name}@${resolvedNamed.version}" in place.`,
-          );
+          throw new Error(`Phone ${id} does not support restoring Quick Boot snapshot "${resolvedNamed.name}@${resolvedNamed.version}" in place.`);
         }
         const qbName = resolvedNamed.quickBoot;
         const restoreQb = currentPhone.restoreQuickBootSnapshot.bind(currentPhone);
         await raceAbort(timed("Quick Boot", () => restoreQb(qbName)), signal);
-        const restoredHealth = await raceAbort(
-          timed("phone health", () => currentPhone.healthCheck(), (h) => ({ failed: !h.ok, ...(h.ok ? {} : { reason: "unhealthy" as const }) })),
-          signal,
-        );
+        const restoredHealth = await checkHealth();
         if (!restoredHealth.ok) {
-          throw new Error(`Phone ${phoneId} is unhealthy after restoring snapshot "${resolvedNamed.name}@${resolvedNamed.version}" (${restoredHealth.reason ?? "unknown"}).`);
+          throw new Error(`Phone ${id} is unhealthy after restoring snapshot "${resolvedNamed.name}@${resolvedNamed.version}" (${restoredHealth.reason ?? "unknown"}).`);
         }
       } else {
         await raceAbort(timed("phone reset", () => currentPhone.resetState()), signal);
@@ -222,43 +263,23 @@ async function acquireForVerify<D extends MobileDevice>(
       return {
         phone: currentPhone,
         reused: true,
-        pooled: claimed.entry.managed,
-        explicit: true,
+        pooled: explicit ? claimed.entry.managed : true,
+        explicit,
         leaseId: claimed.leaseId,
         entry: claimed.entry,
         tracked,
       };
     } catch (error) {
-      const released = releasePooledPhone(phoneId, claimed.leaseId, { retire: claimed.entry.managed });
-      if (released.shouldDestroy) {
-        const removeOpts = released.retiringOwnerId !== undefined ? { retiringOwnerId: released.retiringOwnerId } : {};
-        if (phone) {
-          try {
-            await phone.machine.destroy();
-            removePooledPhone(phoneId, removeOpts);
-            options.onPhoneDestroyed?.(phoneId);
-          } catch (destroyError) {
-            if (isNotFound(destroyError)) {
-              removePooledPhone(phoneId, removeOpts);
-              options.onPhoneDestroyed?.(phoneId);
-            } else {
-              if (released.retiringOwnerId !== undefined) releaseRetirementClaim(phoneId, released.retiringOwnerId);
-              log(`Could not destroy retired explicit phone ${phoneId}: ${errorMessage(destroyError)}`);
-            }
-          }
-        } else {
-          const entryToDestroy = released.entry ?? {
-            ...claimed.entry,
-            ...(released.retiringOwnerId !== undefined ? { retiringOwnerId: released.retiringOwnerId } : {}),
-          };
-          const destroyedIds = await destroyRetiredPhones(phoneConfig, [entryToDestroy]);
-          for (const id of destroyedIds) options.onPhoneDestroyed?.(id);
-        }
-      } else if (phone && !tracked) {
-        await phone.machine.close().catch(() => {});
-      }
+      await retireClaimed(id, claimed, explicit ? claimed.entry.managed : true, phone, tracked, explicit ? "explicit" : "pooled");
       throw error;
     }
+  };
+
+  // Explicit phoneId reuse: require an existing managed pool record in this shared ledger,
+  // enforce project/scope/AVD/snapshot/SDK/expiry checks, acquire exclusive lease, health-check, and reset state.
+  if (phoneId) {
+    const claimed = await timed("phone reuse", () => claimExplicitPhone(phoneId, criteria), () => ({ reason: "reused" }));
+    return prepareClaimed(phoneId, claimed, true);
   }
 
   // Opt-in pool reuse: try healthy idle phone(s) from this trusted project first.
@@ -267,99 +288,16 @@ async function acquireForVerify<D extends MobileDevice>(
       throwIfAborted(signal);
       const { claimed, retired } = claimPooledPhone(criteria);
       if (retired.length) {
-        const destroyedIds = await destroyRetiredPhones(phoneConfig, retired);
-        for (const id of destroyedIds) options.onPhoneDestroyed?.(id);
+        for (const id of await destroyRetiredPhones(phoneConfig, retired)) options.onPhoneDestroyed?.(id);
       }
       if (!claimed) break;
-
-      const candidateId = claimed.entry.machineId;
-      let phone: D | undefined;
-      let tracked = false;
-      const retireCandidate = async () => {
-        const released = releasePooledPhone(candidateId, claimed.leaseId, { retire: true });
-        if (!released.shouldDestroy) return;
-        const removeOpts = released.retiringOwnerId !== undefined ? { retiringOwnerId: released.retiringOwnerId } : {};
-        if (phone) {
-          try {
-            await phone.machine.destroy();
-            removePooledPhone(candidateId, removeOpts);
-            options.onPhoneDestroyed?.(candidateId);
-          } catch (destroyError) {
-            if (isNotFound(destroyError)) {
-              removePooledPhone(candidateId, removeOpts);
-              options.onPhoneDestroyed?.(candidateId);
-            } else {
-              if (released.retiringOwnerId !== undefined) releaseRetirementClaim(candidateId, released.retiringOwnerId);
-              log(`Could not destroy retired pooled phone ${candidateId}: ${errorMessage(destroyError)}`);
-            }
-          }
-        } else {
-          const entryToDestroy = released.entry ?? {
-            ...claimed.entry,
-            ...(released.retiringOwnerId !== undefined ? { retiringOwnerId: released.retiringOwnerId } : {}),
-          };
-          const destroyedIds = await destroyRetiredPhones(phoneConfig, [entryToDestroy]);
-          for (const id of destroyedIds) options.onPhoneDestroyed?.(id);
-        }
-      };
-
       try {
-        const existing = resolveTrackedPhone?.(candidateId);
-        if (existing) {
-          phone = existing;
-          tracked = true;
-        } else {
-          phone = await raceResource(attachDevice(platform, phoneConfig, ctx, candidateId), signal, (p) => p.machine.close());
-        }
-        const currentPhone = phone;
-        const health = await raceAbort(
-          timed("phone health", () => currentPhone.healthCheck(), (h) => ({ failed: !h.ok, ...(h.ok ? {} : { reason: "unhealthy" as const }) })),
-          signal,
-        );
-        if (!health.ok) {
-          log(`Retiring unhealthy pooled phone ${candidateId} (${health.reason ?? "unhealthy"}).`);
-          await retireCandidate();
-          continue;
-        }
-        if (resolvedNamed?.quickBoot) {
-          if (!currentPhone.restoreQuickBootSnapshot) {
-            log(`Retiring pooled phone ${candidateId}: platform does not support restoring Quick Boot snapshot in place.`);
-            await retireCandidate();
-            continue;
-          }
-          const qbName = resolvedNamed.quickBoot;
-          const restoreQb = currentPhone.restoreQuickBootSnapshot.bind(currentPhone);
-          await raceAbort(timed("Quick Boot", () => restoreQb(qbName)), signal);
-          const restoredHealth = await raceAbort(
-            timed("phone health", () => currentPhone.healthCheck(), (h) => ({ failed: !h.ok, ...(h.ok ? {} : { reason: "unhealthy" as const }) })),
-            signal,
-          );
-          if (!restoredHealth.ok) {
-            log(`Retiring pooled phone ${candidateId}: unhealthy after restoring snapshot "${resolvedNamed.name}@${resolvedNamed.version}" (${restoredHealth.reason ?? "unhealthy"}).`);
-            await retireCandidate();
-            continue;
-          }
-        } else {
-          await raceAbort(timed("phone reset", () => currentPhone.resetState()), signal);
-        }
-        await raceAbort(currentPhone.installConfiguredApp(), signal);
+        const prepared = await prepareClaimed(claimed.entry.machineId, claimed, false);
         await timed("phone reuse", () => Promise.resolve(), () => ({ reason: "reused" }));
-        return {
-          phone: currentPhone,
-          reused: true,
-          pooled: true,
-          explicit: false,
-          leaseId: claimed.leaseId,
-          entry: claimed.entry,
-          tracked,
-        };
+        return prepared;
       } catch (error) {
-        if (signal?.aborted) {
-          await retireCandidate();
-          throw error;
-        }
-        log(`Pooled phone ${candidateId} failed reuse checks (${errorMessage(error)}); retiring and trying another.`);
-        await retireCandidate();
+        if (signal?.aborted) throw error;
+        log(`Pooled phone ${claimed.entry.machineId} failed reuse checks (${errorMessage(error)}); retiring and trying another.`);
       }
     }
   }
@@ -414,16 +352,7 @@ export async function verifyDevice<D extends MobileDevice>(
 ): Promise<PhoneVerifyResult> {
   const { signal } = options;
   throwIfAborted(signal);
-  const { phoneConfig, sinks } = resolvePhoneAndSinks(config, options.sinks);
-
-  const wantPublish = options.pr !== undefined || options.sink !== undefined;
-  let sink: Sink | undefined;
-  if (wantPublish) {
-    const sinkName = options.sink ?? "default";
-    sink = sinks?.[sinkName] ?? (sinkName === "default" ? localSink({ dir: resolve(ctx.root, "agenthaul-published") }) : undefined);
-    if (!sink) throw new Error(`No sink named ${sinkName} in the config.`);
-  }
-
+  const { phoneConfig, sink } = resolvePhoneInputs(config, ctx, options);
   const outDir = options.out ? resolve(options.out) : mkdtempSync(join(tmpdir(), "agenthaul-phone-verify-"));
   mkdirSync(outDir, { recursive: true });
 
@@ -484,29 +413,37 @@ export async function verifyDevice<D extends MobileDevice>(
       ok &&
       (options.flow !== undefined ||
         (!options.steps?.length && (phoneConfig.maestro !== undefined || existsSync(defaultMaestroPath))));
-    if (shouldRunMaestro) {
+    let files: readonly string[] = [];
+    if (ok && options.capture) {
+      throwIfAborted(signal);
+      files = await raceAbort(options.capture(phone, outDir), signal);
+    } else if (shouldRunMaestro) {
       throwIfAborted(signal);
       phoneProgress("Running Maestro flows...");
       maestro = await raceAbort(phone.maestro(options.flow, outDir), signal);
-      for (const file of maestro.files) {
-        if (!seenPaths.has(file)) {
-          seenPaths.add(file);
-          const shot: PhoneShot = { path: file, bytes: new Uint8Array(readFileSync(file)) };
-          shots.push(shot);
-          options.onShot?.(shot);
-        }
-      }
+      files = maestro.files;
       if (maestro.code !== 0) {
         ok = false;
         errors.push(`Maestro exited with code ${maestro.code ?? "null"}.`);
       }
     }
+    for (const file of files) {
+      const path = resolve(outDir, file);
+      if (seenPaths.has(path)) continue;
+      seenPaths.add(path);
+      const shot: PhoneShot = { path, bytes: new Uint8Array(readFileSync(path)) };
+      shots.push(shot);
+      options.onShot?.(shot);
+    }
 
     let logcat: { text: string; hits: string[] } | undefined;
     if (options.failOn?.length) {
       throwIfAborted(signal);
-      phoneProgress("Checking React Native logcat...");
-      logcat = await raceAbort(timed("logcat", () => phone.readLogs(options.failOn), (r) => ({ failed: r.hits.length > 0 })), signal);
+      phoneProgress("Checking logcat...");
+      logcat = await raceAbort(
+        timed("logcat", () => phone.readLogs(options.failOn, options.logcatFilter), (r) => ({ failed: r.hits.length > 0 })),
+        signal,
+      );
       if (logcat.hits.length) {
         ok = false;
         errors.push(`Found ${logcat.hits.length} logcat line(s) matching failOn.`);

@@ -7,10 +7,29 @@ import { asUser } from "../defaults.js";
 import type { PhoneBootOptions } from "../types.js";
 import type { Phone } from "./device.js";
 
+function formatBootOutcome(outcome: ReturnType<typeof bootOutcome>): string {
+  const parts: string[] = [outcome.reason ?? "boot failed"];
+  if (outcome.adbMs !== undefined) parts.push(`adb ${(outcome.adbMs / 1000).toFixed(1)}s`);
+  if (outcome.androidMs !== undefined) parts.push(`android ${(outcome.androidMs / 1000).toFixed(1)}s`);
+  if (outcome.networkMs !== undefined) parts.push(`network ${(outcome.networkMs / 1000).toFixed(1)}s`);
+  if (outcome.unlockMs !== undefined) parts.push(`unlock ${(outcome.unlockMs / 1000).toFixed(1)}s`);
+  return parts.join(", ");
+}
+
 async function bootDiagnostics(phone: Phone): Promise<string> {
   const script = `a=${quote(phone.adb)}
 printf '=== adb devices ===\\n'
-timeout 10 "$a" devices -l 2>&1 || true
+timeout 5 "$a" devices -l 2>&1 || true
+printf '=== boot probes ===\\n'
+prop_rc=0
+prop_out="$(timeout 5 "$a" shell getprop sys.boot_completed 2>&1)" || prop_rc=$?
+printf 'getprop sys.boot_completed (exit %s): %s\\n' "$prop_rc" "$(printf '%s' "$prop_out" | tr -d '\\r')"
+pm_rc=0
+pm_out="$(timeout 5 "$a" shell pm path android 2>&1)" || pm_rc=$?
+printf 'pm path android (exit %s): %s\\n' "$pm_rc" "$(printf '%s' "$pm_out" | tr -d '\\r')"
+ping_rc=0
+ping_out="$(timeout 6 "$a" shell timeout 5 ping -c 1 -W 2 dns.google 2>&1)" || ping_rc=$?
+printf 'ping -c 1 -W 2 dns.google (exit %s): %s\\n' "$ping_rc" "$(printf '%s' "$ping_out" | tr -d '\\r')"
 printf '=== emulator log ===\\n'
 log_out=""
 if command -v journalctl >/dev/null && [ -d /run/systemd/system ]; then
@@ -24,7 +43,7 @@ else
   printf '(no emulator log found)\\n'
 fi`;
   try {
-    const r = await phone.machine.sh(script, { timeoutMs: 20_000 });
+    const r = await phone.machine.sh(script, { timeoutMs: 30_000 });
     return r.output.trim();
   } catch (error) {
     return `(could not collect boot diagnostics: ${errorMessage(error)})`;
@@ -149,8 +168,9 @@ export async function bootEmulator(phone: Phone, signal: AbortSignal | undefined
       }
       if (options.skipColdFallback) {
         const why = qb.stderr.trim() || reason;
+        const summary = formatBootOutcome(outcome);
         const diag = await bootDiagnostics(phone);
-        throw new Error(diag ? `Quick Boot failed (${reason}): ${why}\n${diag}` : `Quick Boot failed (${reason}): ${why}`);
+        throw new Error(diag ? `Quick Boot failed (${summary}): ${why}\n${diag}` : `Quick Boot failed (${summary}): ${why}`);
       }
       log(`Quick Boot failed (${reason}). Cold booting.`);
       await raceAbort(timed("emulator stop", () => phone.stopEmulator()), signal);
@@ -177,8 +197,9 @@ export async function bootEmulator(phone: Phone, signal: AbortSignal | undefined
   throwIfAborted(signal);
   if (!cold.ok) {
     const why = cold.stderr.trim() || (cold.timedOut ? `timed out after ${bootTimeoutSeconds}s` : `exit ${cold.code}`);
+    const summary = formatBootOutcome(bootOutcome(cold));
     const diag = await bootDiagnostics(phone);
-    throw new Error(diag ? `Phone did not boot: ${why}\n${diag}` : `Phone did not boot: ${why}`);
+    throw new Error(diag ? `Phone did not boot: ${why} (${summary})\n${diag}` : `Phone did not boot: ${why} (${summary})`);
   }
   await raceAbort(timed("boot UI", () => phone.dismissAnr()), signal);
 }

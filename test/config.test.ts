@@ -68,9 +68,12 @@ describe("strict config keys", () => {
   test("preserves extension objects and permits user-defined record keys", () => {
     const sink = { name: "store", put: fn, extraMethod: fn };
     const config = validateConfig({
+      env: () => ({ SCCACHE_DIR: "~/.cache/sccache" }),
+      forwardEnv: ["CACHE_TOKEN"],
       workspace: { machine: { ...persistent, queue: false }, idleSeconds: 30 },
       check: { machine: { provider, labels: { label: "a" } }, steps: { build: "true" }, env: { KEY: "value" } },
-      phone: { machine, prepare: fn, image: { ...image, recovery: { quarantineThreshold: 2 } } },
+      run: { machine, env: { RUN_KEY: "1" } },
+      phone: { machine, logcatFilter: "MyApp:V", prepare: fn, image: { ...image, recovery: { quarantineThreshold: 2 } } },
       ios: { runners: { custom: runner }, defaultRunner: "custom", checks: { lint: "true" } },
       sinks: { custom: sink },
       usage: { budgets: { custom: { limit: 1, unit: "usd", warnAt: 0.8 } } },
@@ -79,5 +82,14 @@ describe("strict config keys", () => {
     expect(normalizeMachineSpecs(config.check!.machine)[0]!.provider).toBe(provider);
     expect(config.sinks?.custom).toBe(sink);
     expect(config.ios?.runners?.custom).toBe(runner);
+    expect(config.forwardEnv).toEqual(["CACHE_TOKEN"]);
+    expect(config.phone?.logcatFilter).toBe("MyApp:V");
+  });
+
+  test("rejects invalid shared env, forwardEnv, and logcatFilter types", () => {
+    expect(() => validateConfig({ env: "bad" }, "test.ts")).toThrow(/Invalid test\.ts: env/);
+    expect(() => validateConfig({ forwardEnv: [123] }, "test.ts")).toThrow(/Invalid test\.ts: forwardEnv/);
+    expect(() => validateConfig({ run: { machine, env: 42 } }, "test.ts")).toThrow(/Invalid test\.ts: run\.env/);
+    expect(() => validateConfig({ phone: { machine, logcatFilter: 123 } }, "test.ts")).toThrow(/Invalid test\.ts: phone\.logcatFilter/);
   });
 });

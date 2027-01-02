@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.4.10](https://github.com/jorotodorovv/agenthaul/compare/v0.4.9...v0.4.10) (2027-01-02)
+
+
+### Features
+
+* **controller:** add Cloudflare workspace control for Instabox ([9c917ae](https://github.com/jorotodorovv/agenthaul/commit/9c917ae4e1fa1a77f4fe2d6ebe4488024e9643d8))
+* **phone:** add device matrix runs to phone shard ([#66](https://github.com/jorotodorovv/agenthaul/issues/66)) ([9e72d2c](https://github.com/jorotodorovv/agenthaul/commit/9e72d2cf0a6ab4cc9a233f176f7efc410c281b9c))
+* **phone:** add device matrix runs to phone shard ([#66](https://github.com/jorotodorovv/agenthaul/issues/66)) ([1a8555e](https://github.com/jorotodorovv/agenthaul/commit/1a8555ef54c1ab12a0d60929dff1fb5cf833298c))
+
+
+### Bug Fixes
+
+* **controller:** harden lease release, alarm re-arm, and retry cooldown ([6265711](https://github.com/jorotodorovv/agenthaul/commit/62657114a5ea8c3b1351c6a5fb00a80b38bf9405))
+* **phone,env,skill:** address CodeRabbit review findings ([349abe7](https://github.com/jorotodorovv/agenthaul/commit/349abe7be90eb671cff889ef1db3e9828baffac6))
+* **phone:** record sharded timings, surface boot probes, cap network wait, and retry boot failures ([2ca5786](https://github.com/jorotodorovv/agenthaul/commit/2ca5786408432ffc3ce32bd28d10c29f2ff2b647))
+* **phone:** record sharded timings, surface boot probes, cap network wait, and retry boot failures ([a26476c](https://github.com/jorotodorovv/agenthaul/commit/a26476c0afd76d54ef609447af3f788eb762b544))
+
 ## [0.4.9](https://github.com/jorotodorovv/agenthaul/compare/v0.4.8...v0.4.9) (2026-12-31)
 
 

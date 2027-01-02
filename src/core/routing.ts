@@ -5,9 +5,9 @@ import { log } from "./log.js";
 import { destroyEphemeral, isPersistent, type AcquireOptions, type Machine, type MachineSpec } from "./machine.js";
 import { ProviderError, type CapabilitySupport, type PauseSemantics, type Provider, type ProviderErrorCode } from "./provider.js";
 import { observer } from "./telemetry.js";
+import type { MachineSpecInput } from "../shared/sdk/config.js";
 
-/** A single machine spec or an ordered list of fallback machine specs (primary first). */
-export type MachineSpecInput = MachineSpec | readonly MachineSpec[];
+export type { MachineSpecInput } from "../shared/sdk/config.js";
 
 /** Provider error codes that trigger automatic fallback to the next configured spec. */
 export const DEFAULT_FALLBACK_ERROR_CODES: readonly ProviderErrorCode[] = ["quota", "unavailable"];

@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { main, parseArgs, parsePositiveInt } from "../src/cli.js";
 import { makeCtx, validateConfig, type CheckConfig } from "../src/config.js";
 import { expandHome, pickSteps, runCheck, statusLine, tail } from "../src/presets/check.js";
+import { runRemote } from "../src/presets/run.js";
 import { hostId, hostMatches } from "../src/providers/ssh.js";
 import { gitRepo, localProvider, tempDir } from "./helpers.js";
 
@@ -23,21 +24,22 @@ describe("cli args", () => {
   test("accepts command flags, aliases, and config before or after a command", () => {
     const commands = [
       "init --provider ssh --preset checks --section check --mode keep --format ts --env-file .env.local --machine vm --template t3os --repo repo --machine-type ubuntu --image image --gpu A100 --host host --user user --port 22 --identity-file file --snapshot snap --setup setup --step lint=true --non-interactive --yes --force --write-env --no-write-env --run --no-run --no-gitignore --json",
-      "check --skip-secret-scan test", "doctor --json", "probe check --require git --require sudo",
+      "check --skip-secret-scan --json test", "doctor --json", "probe check --require git --require sudo",
       "run --timeout 5 --artifact file --out dir --skip-secret-scan -- true",
       "usage --ledger path --month 2026-12 --provider custom --all --json", "reap --list --all --dry-run --json",
       "publish --sink default --pr 1 --prefix path --title title --skip-secret-scan --upload-only file",
       "publish --pr 1 --markdown-file report.md", "tool greet --json {}",
       "workspace up", "workspace status", "workspace suspend", "workspace watch",
       "phone up --snapshot snap --arg a=b --no-prepare", "phone down vm", "phone ui vm", "phone shot vm file",
-      "phone verify --snapshot a --arg a=b --pr 1 --sink s --title t --prefix p --fail-on fail --out dir --phone vm --reuse-scope scope --no-prepare --keep-on-failure --reuse-phone --keep-phone",
-      "phone shard --flows a,b --concurrency 2 --leg-timeout 60 --snapshot a --arg a=b --pr 1 --sink s --title t --prefix p --fail-on fail --out dir --no-prepare --json",
+      "phone install vm app.apk",
+      "phone verify --snapshot a --arg a=b --pr 1 --sink s --title t --prefix p --fail-on fail --logcat-filter App:V --out dir --phone vm --reuse-scope scope --no-prepare --keep-on-failure --reuse-phone --keep-phone",
+      "phone shard --matrix --flows a,b --concurrency 2 --leg-timeout 60 --snapshot a --arg a=b --pr 1 --sink s --title t --prefix p --fail-on fail --logcat-filter App:E --out dir --no-prepare --json",
       "phone pool --json", "phone pool list --scope s", "phone pool clear --scope s --all --json",
       "phone snapshot --json", "phone snapshot create vm a --app app --description d --retention 3 --no-validate --json",
       "phone snapshot list --no-quarantined --json", "phone snapshot restore a --prepare --arg k=v", "phone snapshot delete a --json",
-      "phone open vm url --browser", "phone tap vm -10 -20 --retries 2 --retry-delay-ms 10", "phone type-env vm VAR",
-      "phone maestro vm flow dir", "phone logcat vm --fail-on text", "phone image --full", "phone expo-go vm",
-      "ios run --device dev --url url --flow flow --ref ref --runner r --machine m --workflow w --out out --timeout 5 --skip-secret-scan",
+      "phone open vm url --browser", "phone open vm --app com.example.app", "phone tap vm -10 -20 --retries 2 --retry-delay-ms 10", "phone type-env vm VAR",
+      "phone maestro vm flow dir", "phone logcat vm --fail-on text --filter MyTag:D", "phone image --full", "phone expo-go vm",
+      "ios run --device dev --url url --flow flow --command true --ref ref --runner r --machine m --workflow w --out out --timeout 5 --skip-secret-scan",
       "ios check --runner r --machine m --workflow w --ref ref --out out --timeout 5 --skip-secret-scan test",
       "ios exec --runner r --machine m --workflow w --ref ref --out out --timeout 5 --skip-secret-scan --artifact file -- true",
       "ios init --runner r --force", "cache status --probe --json", "cache init dir --name w --bucket b --team t --force",
@@ -49,7 +51,8 @@ describe("cli args", () => {
       expect(parseArgs(["--config", "config.ts", ...args]).flags.get("config")).toEqual(["config.ts"]);
     }
     for (const args of [
-      "mcp", "mcp --global", "mcp trust", "mcp untrust", "mcp serve --service", "mcp status", "mcp uninstall",
+      "mcp", "mcp --global", "mcp connect", "mcp connect --fallback-stdio", "mcp connect --fallback-stdio=false",
+      "mcp trust", "mcp untrust", "mcp serve --service", "mcp status", "mcp uninstall",
       "mcp install --dashboard --port 80 --global --max-phones 1 --max-runs 2 --budgets b --budget-mode warn --retention-days 2",
       "mcp serve --dashboard --port 0 --project a=. --project b=.. --max-phones 1 --max-runs 2 --budgets b --budget-mode warn --retention-days 2",
     ]) expect(() => parseArgs(args.split(" "))).not.toThrow();
@@ -67,7 +70,7 @@ describe("cli args", () => {
       "phone up", "phone verify", "phone shard", "phone tap", "phone type", "phone adb", "phone down", "phone image",
       "phone pool clear", "phone snapshot create", "phone snapshot restore", "phone snapshot list", "phone snapshot delete",
       "ios run", "ios check", "ios exec", "ios init", "cache init", "cache deploy", "cache status",
-      "mcp", "mcp serve", "mcp install", "mcp status", "mcp uninstall", "mcp trust", "mcp untrust", "mcp init",
+      "mcp", "mcp connect", "mcp serve", "mcp install", "mcp status", "mcp uninstall", "mcp trust", "mcp untrust", "mcp init",
     ]) {
       for (const flag of ["--unknown", "-x"]) {
         const args = command ? command.split(" ") : [];
@@ -85,10 +88,11 @@ describe("cli args", () => {
 
   test("rejects flags from other commands, bad booleans and missing values", () => {
     for (const args of [
-      "check --json", "run --full", "phone pool list --all", "phone snapshot restore --json",
+      "check --full", "run --full", "phone pool list --all", "phone snapshot restore --json",
       "phone verify --concurrency 2", "ios check --device dev", "cache init --probe", "mcp status --global",
-      "mcp install --service", "mcp trust --config config.ts", "mcp serve --config config.ts", "reap --typo=true",
+      "mcp install --service", "mcp connect --global", "mcp connect --config config.ts", "mcp trust --config config.ts", "mcp serve --config config.ts", "reap --typo=true",
     ]) expect(() => parseArgs(args.split(" "))).toThrow(/Unknown flag .*agenthaul help/);
+    expect(() => parseArgs(["mcp", "connect", "--fallback-stdio=maybe"])).toThrow(/--fallback-stdio.*true or false/);
     expect(() => parseArgs(["usage", "--json=maybe"])).toThrow(/--json.*true or false/);
     expect(() => parseArgs(["tool", "echo", "--json"])).toThrow(/--json needs a value/);
     expect(() => parseArgs(["run", "--out", "--", "cmd"])).toThrow(/--out needs a value/);
@@ -159,7 +163,8 @@ describe("runCheck", () => {
 
     const r2 = await runCheck(config, makeCtx(root), [], { logsDir });
     expect(r2.ok).toBe(true);
-    expect(r2.steps[0]).toEqual({ name: "setup", ok: true, ms: 0 });
+    expect(r2.steps[0]).toEqual({ name: "setup", ok: true, ms: 0, cached: true });
+    expect(r2.steps[1]?.log).toBe(join(logsDir, "test.log"));
 
     writeFileSync(join(root, "bun.lock"), "lock-v2");
     const r3 = await runCheck(config, makeCtx(root), [], { logsDir });
@@ -185,6 +190,75 @@ describe("runCheck", () => {
     const r = await runCheck(config, makeCtx(root), [], { logsDir });
     expect(r.ok).toBe(true);
     expect(r.steps.map((s) => s.name)).toEqual(["one", "two", "three"]);
+  });
+
+  test("returns step log paths, failure tail, and resolves shared + callback env across check and run", async () => {
+    const root = gitRepo({ "a.txt": "1" }, { ".env.local": "SHARED_TOKEN=tok-123\n" });
+    const home = tempDir();
+    const provider = localProvider(home);
+    const logsDir = tempDir();
+    const sharedEnv = { env: () => ({ FROM_SHARED: "~/cache-dir", OVERRIDE: "base" }), forwardEnv: ["SHARED_TOKEN"] };
+
+    const checkRes = await runCheck(
+      {
+        machine: { provider, persistent: { name: "local" }, queue: false },
+        env: { OVERRIDE: "step-wins" },
+        steps: {
+          envcheck: 'test "$OVERRIDE" = "step-wins" && test "$SHARED_TOKEN" = "tok-123" && case "$FROM_SHARED" in /*/cache-dir) true ;; *) false ;; esac',
+          boom: "echo line-a && echo line-b && exit 7",
+        },
+      },
+      makeCtx(root),
+      [],
+      { logsDir, sharedEnv, onOutput: () => {} },
+    );
+    expect(checkRes.ok).toBe(false);
+    expect(checkRes.steps[0]).toMatchObject({ name: "envcheck", ok: true, log: join(logsDir, "envcheck.log") });
+    expect(checkRes.steps[1]).toMatchObject({ name: "boom", ok: false, log: join(logsDir, "boom.log"), tail: ["line-a", "line-b"] });
+
+    const runCode = await runRemote(
+      { provider, persistent: { name: "local" }, queue: false },
+      makeCtx(root),
+      {
+        command: 'test "$OVERRIDE" = "base" && test "$SHARED_TOKEN" = "tok-123" && test "$RUN_ONLY" = "yes"',
+        env: () => ({ RUN_ONLY: "yes" }),
+        sharedEnv,
+      },
+    );
+    expect(runCode).toBe(0);
+  });
+
+  test("agenthaul check --json emits structured JSON to stdout without human status lines", () => {
+    const root = gitRepo({ "a.txt": "1" });
+    const home = tempDir();
+    const configFile = join(root, "agenthaul.config.ts");
+    writeFileSync(
+      configFile,
+      [
+        `import { localProvider } from ${JSON.stringify(join(import.meta.dir, "helpers.ts"))};`,
+        `export default {`,
+        `  check: {`,
+        `    machine: { provider: localProvider(${JSON.stringify(home)}), persistent: { name: "local" }, queue: false },`,
+        `    steps: { ok: "echo good", bad: "echo fail-line && exit 2" },`,
+        `  },`,
+        `};`,
+      ].join("\n"),
+    );
+    const proc = spawnSync(process.execPath, [join(import.meta.dir, "../src/cli.ts"), "check", "--config", configFile, "--json"], {
+      cwd: root,
+      encoding: "utf8",
+    });
+    expect(proc.status).toBe(1);
+    const parsed = JSON.parse(proc.stdout) as { ok: boolean; logsDir: string; steps: Array<{ name: string; ok: boolean; log?: string; tail?: string[] }> };
+    expect(parsed.ok).toBe(false);
+    expect(typeof parsed.logsDir).toBe("string");
+    expect(parsed.logsDir.length).toBeGreaterThan(0);
+    expect(parsed.steps.map((s) => ({ name: s.name, ok: s.ok }))).toEqual([
+      { name: "ok", ok: true },
+      { name: "bad", ok: false },
+    ]);
+    expect(parsed.steps[0]?.log).toBe(join(parsed.logsDir, "ok.log"));
+    expect(parsed.steps[1]?.tail).toContain("fail-line");
   });
 });
 

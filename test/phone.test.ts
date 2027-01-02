@@ -309,16 +309,16 @@ describe("Phone.boot and Quick Boot", () => {
     const root = tempDir();
     const fake = fakePhoneProvider({
       onExec: (_id, script) => {
-        if (script.includes("sys.boot_completed")) {
-          return { code: 2, stdout: "", stderr: "The emulator stopped before it finished booting.\n", timedOut: false };
-        }
-        if (script.includes("journalctl -u agenthaul-emulator")) {
+        if (script.includes("=== adb devices ===")) {
           return {
             code: 0,
             stdout: "=== adb devices ===\nemulator-5554\toffline\n=== emulator log ===\nERROR | Running multiple emulators with the same AVD\n",
             stderr: "",
             timedOut: false,
           };
+        }
+        if (script.includes("sys.boot_completed")) {
+          return { code: 2, stdout: "", stderr: "The emulator stopped before it finished booting.\n", timedOut: false };
         }
         return undefined;
       },
@@ -335,6 +335,69 @@ describe("Phone.boot and Quick Boot", () => {
     expect((err as Error).message).toContain("Phone did not boot:");
     expect((err as Error).message).toContain("emulator-5554\toffline");
     expect((err as Error).message).toContain("Running multiple emulators with the same AVD");
+  });
+
+  test("cold boot failure includes bootOutcome milestones and executes readiness probes in bootDiagnostics", async () => {
+    const home = tempDir();
+    const adbPath = join(home, "platform-tools", "adb");
+    mkdirSync(join(home, "platform-tools"), { recursive: true });
+    writeFileSync(
+      adbPath,
+      `#!/bin/bash
+if [[ $1 = devices ]]; then
+  printf 'List of devices attached\\nemulator-5554\\tdevice\\n'
+  exit 0
+fi
+if [[ $1 = shell && $2 = getprop && $3 = sys.boot_completed ]]; then
+  printf '1\\r\\n'
+  exit 0
+fi
+if [[ $1 = shell && $2 = pm && $3 = path && $4 = android ]]; then
+  printf 'package:/system/framework/framework-res.apk\\r\\n'
+  exit 0
+fi
+if [[ $1 = shell && $2 = timeout && $4 = ping ]]; then
+  printf 'ping: sendmsg: Network is unreachable\\r\\n'
+  exit 1
+fi
+exit 0
+`,
+      { mode: 0o700 },
+    );
+    const local = localProvider(home, 10 * 60_000);
+    const provider = {
+      ...local,
+      async exec(id: string, script: string, opts: { timeoutMs: number }) {
+        if (script.includes("test -e /dev/kvm") || script.includes("agenthaul-emulator") && script.includes("nohup")) {
+          return { code: 0, stdout: "", stderr: "", timedOut: false };
+        }
+        if (script.includes("agenthaul-boot")) {
+          return {
+            code: 1,
+            stdout: "agenthaul-boot start 100.00\nagenthaul-boot adb 101.25\nagenthaul-boot android 135.65\nagenthaul-boot end 180.65\n",
+            stderr: "Not booted and online after 79s.\n",
+            timedOut: false,
+          };
+        }
+        return local.exec(id, script, opts);
+      },
+    };
+    const phone = new Phone(
+      new Machine(provider, "local", false),
+      { machine: { provider, from: "snap", lifetimeMinutes: 15 }, quickBoot: false, sdkDir: home },
+      makeCtx(home),
+    );
+
+    const err = await phone.boot().catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(Error);
+    const msg = (err as Error).message;
+    expect(msg).toContain("Phone did not boot: Not booted and online after 79s. (network timeout, adb 1.3s, android 34.4s, network 45.0s)");
+    expect(msg).toContain("=== adb devices ===");
+    expect(msg).toContain("emulator-5554\tdevice");
+    expect(msg).toContain("=== boot probes ===");
+    expect(msg).toContain("getprop sys.boot_completed (exit 0): 1");
+    expect(msg).toContain("pm path android (exit 0): package:/system/framework/framework-res.apk");
+    expect(msg).toContain("ping -c 1 -W 2 dns.google (exit 1): ping: sendmsg: Network is unreachable");
   });
 
   test("Phone.boot() and Phone.maestro() dismiss System UI ANR dialogs automatically", async () => {
@@ -368,5 +431,111 @@ describe("Phone.boot and Quick Boot", () => {
     const secondTapIdx = fake.events.lastIndexOf("adb:tap");
     const jobStartIdx = fake.events.indexOf("job:start");
     expect(secondTapIdx).toBeLessThan(jobStartIdx);
+  });
+});
+
+describe("Phone generic primitives (install, open, logcat, act outputs)", () => {
+  test("install uploads APK to a unique remote path, runs adb install -r, cleans up only that path, and fails on adb Failure output", async () => {
+    const root = tempDir();
+    const apkA = join(root, "a.apk");
+    const apkB = join(root, "b.apk");
+    writeFileSync(apkA, "fake-apk-a");
+    writeFileSync(apkB, "fake-apk-b");
+    const fake = fakePhoneProvider({
+      onExec: (_id, script) => {
+        if (script.includes("adb install -r")) return { code: 0, stdout: "Performing Streamed Install\nSuccess\n", stderr: "", timedOut: false };
+        return undefined;
+      },
+    });
+    const phone = new Phone(new Machine(fake.provider, "phone-vm-1", true), { machine: { provider: fake.provider, from: "snap", lifetimeMinutes: 15 } }, makeCtx(root));
+    await Promise.all([phone.install(apkA), phone.install(apkB)]);
+    const installPaths = fake.scripts
+      .map((s) => s.match(/adb install -r (\/tmp\/agenthaul-install-[0-9a-f-]+\.apk)/)?.[1])
+      .filter((p): p is string => Boolean(p));
+    expect(installPaths).toHaveLength(2);
+    expect(new Set(installPaths).size).toBe(2);
+    for (const remote of installPaths) {
+      expect(fake.scripts.some((s) => s.includes(`rm -f ${remote}`))).toBe(true);
+    }
+
+    const failFake = fakePhoneProvider({
+      onExec: (_id, script) => {
+        if (script.includes("adb install -r")) return { code: 0, stdout: "Failure [INSTALL_FAILED_INVALID_APK]\n", stderr: "", timedOut: false };
+        return undefined;
+      },
+    });
+    const failPhone = new Phone(new Machine(failFake.provider, "phone-vm-2", true), { machine: { provider: failFake.provider, from: "snap", lifetimeMinutes: 15 } }, makeCtx(root));
+    await expect(failPhone.install(apkA)).rejects.toThrow(/INSTALL_FAILED_INVALID_APK/);
+    const failRemote = failFake.scripts
+      .map((s) => s.match(/adb install -r (\/tmp\/agenthaul-install-[0-9a-f-]+\.apk)/)?.[1])
+      .find((p): p is string => Boolean(p));
+    expect(failRemote).toBeDefined();
+    expect(failFake.scripts.some((s) => s.includes(`rm -f ${failRemote}`))).toBe(true);
+  });
+
+  test("open launches packages/components directly and avoids Expo Go for generic URLs", async () => {
+    const root = tempDir();
+    const home = tempDir();
+    const machine = new Machine(localProvider(home), "local", false);
+    const phone = new Phone(machine, { machine: { provider: localProvider(home), from: "x", lifetimeMinutes: 10 } }, makeCtx(root));
+    const calls: (readonly string[])[] = [];
+    phone.adbRun = async (args) => {
+      calls.push(args);
+      return { ok: true, code: 0, stdout: "ok\n", stderr: "", output: "ok\n" };
+    };
+
+    await phone.open("com.example.app");
+    await phone.open("com.example.app/.MainActivity");
+    await phone.open("com.example.app/.Outer$Inner");
+    await phone.open("https://example.com/item");
+    await phone.open("tel:+15550100", "");
+    await phone.open("exp://u.expo.dev/test");
+    await phone.open("myapp://screen", "com.custom.pkg");
+
+    expect(calls).toEqual([
+      ["shell", "am", "force-stop", "com.example.app"],
+      ["shell", "monkey", "-p", "com.example.app", "-c", "android.intent.category.LAUNCHER", "1"],
+      ["shell", "am", "force-stop", "com.example.app"],
+      ["shell", "am", "start", "-n", "com.example.app/.MainActivity"],
+      ["shell", "am", "force-stop", "com.example.app"],
+      ["shell", "am", "start", "-n", "'com.example.app/.Outer$Inner'"],
+      ["shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", "https://example.com/item"],
+      ["shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", "tel:+15550100"],
+      ["shell", "am", "force-stop", "host.exp.exponent"],
+      ["shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", "exp://u.expo.dev/test", "host.exp.exponent"],
+      ["shell", "am", "force-stop", "com.custom.pkg"],
+      ["shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", "myapp://screen", "com.custom.pkg"],
+    ]);
+  });
+
+  test("logcat respects config logcatFilter, per-call filter, and empty unfiltered mode; act returns adb outputs", async () => {
+    const root = tempDir();
+    const home = tempDir();
+    const machine = new Machine(localProvider(home), "local", false);
+    const phone = new Phone(
+      machine,
+      { machine: { provider: localProvider(home), from: "x", lifetimeMinutes: 10 }, logcatFilter: "Flutter:V" },
+      makeCtx(root),
+    );
+    const calls: (readonly string[])[] = [];
+    phone.adbRun = async (args) => {
+      calls.push(args);
+      if (args[0] === "logcat") return { ok: true, code: 0, stdout: "E/Flutter: clean\n", stderr: "", output: "E/Flutter: clean\n" };
+      if (args[0] === "shell" && args[1] === "pm") return { ok: true, code: 0, stdout: "package:com.example.app\n", stderr: "", output: "package:com.example.app\n" };
+      return { ok: true, code: 0, stdout: "<hierarchy></hierarchy>", stderr: "", output: "<hierarchy></hierarchy>" };
+    };
+
+    await phone.logcat([]);
+    await phone.logcat([], "CustomTag:E");
+    await phone.logcat([], "");
+    expect(calls[0]).toEqual(["logcat", "-d", "-s", "Flutter:V"]);
+    expect(calls[1]).toEqual(["logcat", "-d", "-s", "CustomTag:E"]);
+    expect(calls[2]).toEqual(["logcat", "-d"]);
+
+    const actResult = await phone.act([{ action: "open", app: "com.example.app" }, { action: "adb", args: ["shell", "pm", "list", "packages"] }]);
+    expect(actResult.outputs).toEqual(["package:com.example.app\n"]);
+
+    phone.adbRun = async () => ({ ok: false, code: 1, stdout: "", stderr: "Invalid filter expression 'MyApp:Q'\n", output: "Invalid filter expression 'MyApp:Q'\n" });
+    await expect(phone.logcat(["FATAL"], "MyApp:Q")).rejects.toThrow(/Could not read logcat: Invalid filter expression/);
   });
 });

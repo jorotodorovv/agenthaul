@@ -6,7 +6,7 @@ import { attachGlobalBudgetReservation, CONTROL_PLANE_URL_ENV } from "./control-
 import { errorMessage } from "./json.js";
 import { exportsFor, quote } from "./shell.js";
 import { log } from "./log.js";
-import { cleanupScript, killScript, LineSplitter, parsePoll, pollScript, startScript, type JobLeaseFence } from "./jobs.js";
+import { cleanupScript, killScript, LineSplitter, parsePoll, pollScript, startScript } from "./jobs.js";
 import {
   consumeActiveSession,
   markActiveSessionNeedsReap,
@@ -17,6 +17,9 @@ import {
   type UsageSessionMode,
 } from "./usage.js";
 import { acquireWithFallback, type FallbackAcquireOptions, type MachineSpecInput } from "./routing.js";
+import type { Machine as MachineApi, MachineSpec, PersistentSpec, ShOptions, ShResult, JobOptions, JobResult } from "../shared/sdk/machine.js";
+
+export type { MachineSpec, EphemeralSpec, PersistentSpec, ShOptions, ShResult, JobOptions, JobResult } from "../shared/sdk/machine.js";
 
 /** Default hard lifetime applied to ephemeral machines when no explicit `lifetimeMinutes` is given. */
 export const DEFAULT_EPHEMERAL_LIFETIME_MINUTES = 60;
@@ -24,74 +27,7 @@ export const DEFAULT_EPHEMERAL_LIFETIME_MINUTES = 60;
 /** Default hard lifetime applied to ephemeral probe machines when no explicit `lifetimeMinutes` is given. */
 export const DEFAULT_PROBE_LIFETIME_MINUTES = 15;
 
-/** Where a job's machine comes from. */
-export type MachineSpec = EphemeralSpec | PersistentSpec;
-
-/** A fresh machine per run, deleted when the run ends (or when its lifetime runs out). */
-export interface EphemeralSpec {
-  provider: Provider;
-  /** Snapshot, template or image to boot from (provider-specific id or slug). */
-  from?: string;
-  /** Hard lifetime, enforced by the provider, so a crashed run still cleans up. */
-  lifetimeMinutes?: number;
-  labels?: Record<string, string>;
-}
-
-/** One long-lived machine whose disk keeps caches warm; parallel runs queue for it. */
-export interface PersistentSpec {
-  provider: Provider;
-  persistent: {
-    /** The provider's machine id. */
-    id?: string;
-    /** The machine's name (Instabox name, Freestyle slug, or an SSH host from the pool). */
-    name?: string;
-  };
-  /** Queue parallel runs so only one uses the machine at a time. Default true. */
-  queue?: boolean;
-  /**
-   * Maximum FIFO queue depth (active holder + waiting tickets) tolerated before spilling over
-   * to the next fallback spec. Only applies when fallback specs are configured.
-   */
-  maxQueueDepth?: number;
-}
-
 export const isPersistent = (spec: MachineSpec): spec is PersistentSpec => "persistent" in spec;
-
-export interface ShOptions {
-  env?: Record<string, string>;
-  /** Directory to run in. Default: the remote user's home. */
-  cwd?: string;
-  timeoutMs?: number;
-}
-
-export interface ShResult {
-  ok: boolean;
-  code: number | null;
-  stdout: string;
-  stderr: string;
-  output: string;
-  timedOut: boolean;
-}
-
-export interface JobOptions extends ShOptions {
-  /** Called for every line of stdout and stderr as it arrives. */
-  onLine?: (line: string) => void;
-  /** A readable prefix for the job's id on the machine. */
-  name?: string;
-  /** Abort polling and kill the remote job process group early. */
-  signal?: AbortSignal;
-  /** Optional machine queue lease that fences the remote job so expiry/reassignment stops it. */
-  lease?: JobLeaseFence;
-  /** Called if cancellation happened while remote start was still in flight and could not be confirmed stopped. */
-  onUncleanAbort?: () => void;
-}
-
-export interface JobResult {
-  code: number | null;
-  timedOut: boolean;
-  stdout: string;
-  stderr: string;
-}
 
 /** Longest a job's output is kept in memory for its result (it is still streamed to onLine). */
 const KEEP_BYTES = 32 * 1024 * 1024;
@@ -139,7 +75,7 @@ export interface AttachOptions extends AcquireOptions {
 }
 
 /** A machine from any provider, with bash-first helpers that work the same everywhere. */
-export class Machine {
+export class Machine implements MachineApi {
   #home: string | undefined;
   readonly #sessionId: string;
   readonly #reservation: UsageReservation | undefined;

@@ -24,27 +24,9 @@ import {
 import { errorMessage, tryParseJson } from "../core/json.js";
 import { log } from "../core/log.js";
 import { quote as q } from "../core/shell.js";
+import type { SshHost, SshOptions } from "../shared/sdk/providers.js";
 
-export interface SshHost {
-  host: string;
-  port?: number;
-  /** Default: your SSH config's user for the host, else your login name. */
-  user?: string;
-  identityFile?: string;
-}
-
-export interface SshOptions {
-  hosts: SshHost[];
-  /**
-   * Host key policy. "accept-new" (default) trusts a host on first contact and refuses a changed
-   * key afterwards; "yes" needs the key in known_hosts already; "no" checks nothing (test hosts only).
-   */
-  hostKeyChecking?: "accept-new" | "yes" | "no";
-  /** Absolute directory for claim state on each host. Default `$HOME/.agenthaul/ssh`. */
-  stateDir?: string;
-  /** Extra `ssh` options, e.g. ["-o", "ProxyJump=bastion"]. */
-  sshArgs?: string[];
-}
+export type { SshHost, SshOptions } from "../shared/sdk/providers.js";
 
 const LegacyClaimMetaSchema = z.object({
   legacy: z.literal(true),

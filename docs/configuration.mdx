@@ -70,6 +70,10 @@ For automatic suspension, configure a trusted remote Bash command as `workspace.
 
 Start `agenthaul workspace watch` after dispatching work, or call `agenthaul_workspace({ action: "watch", async: true })` and keep the MCP server running. Busy samples reset the timer. Cancel with Ctrl-C or `agenthaul_job` before reusing the machine interactively; if suspension was already submitted to the provider when cancellation arrives, MCP preserves the provider outcome instead of reporting a local cancellation. Checks cannot see external work started after the final sample.
 
+### Cloudflare controller
+
+To schedule a wake while your laptop is offline, use `agenthaul controller init` and follow the [Worker setup](https://github.com/jorotodorovv/agenthaul/blob/main/assets/cloudflare-workspace/README.md). Register existing Instabox machines in the generated Worker config. Controller commands use the process environment and run outside a project checkout. A controller hold blocks its own automation. Direct `workspace up` and queued runs can still wake the machine.
+
 ## check
 
 | Field | Description |

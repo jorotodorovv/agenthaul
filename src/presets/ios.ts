@@ -43,6 +43,8 @@ export interface IosRunOptions {
   workflow?: string;
   /** URL (`exp://`, deep link, `https://`) to open on the booted simulator. */
   url?: string;
+  /** Arbitrary command run against the booted simulator (with `AGENTHAUL_IOS_UDID` set). */
+  command?: string;
   /** Maestro flow file or directory (relative to repo root). Pass `""` to skip Maestro. */
   flow?: string;
   /** Local directory for downloaded artifacts. Default `./agenthaul-ios-artifacts`. */
@@ -390,6 +392,7 @@ export async function iosRun(config: IosConfig, ctx: Ctx, options: IosRunOptions
   const expoSdk = config.expoGo?.sdk(ctx);
   if (expoSdk) env.AGENTHAUL_IOS_EXPO_SDK = expoSdk;
   if (options.url) env.AGENTHAUL_IOS_OPEN_URL = options.url;
+  if (options.command) env.AGENTHAUL_IOS_CMD = options.command;
 
   const flowTarget = options.flow !== undefined ? options.flow : config.maestro?.dir;
   if (flowTarget) {

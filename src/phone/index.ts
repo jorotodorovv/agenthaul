@@ -57,4 +57,4 @@ export {
 } from "./pool/ledger.js";
 export type { PooledPhone, PoolCriteria } from "./pool/types.js";
 export { parseUiDump, type UiNode } from "./android/ui.js";
-export { phoneConfigSchema, type PhoneConfig } from "./config.js";
+export { phoneConfigSchema, type PhoneConfig, type DeviceProfile } from "./config.js";

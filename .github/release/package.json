@@ -1,0 +1,8 @@
+{
+  "private": true,
+  "type": "module",
+  "scripts": { "release-pr": "node pull-requests.mjs" },
+  "dependencies": {
+    "release-please": "17.13.1"
+  }
+}

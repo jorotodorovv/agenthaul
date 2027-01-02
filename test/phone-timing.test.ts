@@ -132,4 +132,97 @@ fi
       phoneVerify({ machine: { provider: fake.provider } }, makeCtx(dir)))).resolves.toMatchObject({ ok: true });
     expect(fake.destroyed).toEqual(["phone-vm-1", "phone-vm-2"]);
   });
+
+  test("waitScript caps post-android network wait and supports nc/curl fallbacks when ping fails", () => {
+    const dir = tempDir();
+    const defaultScript = waitScript("/usr/bin/adb", 300);
+    expect(defaultScript).toContain("net_limit=45;");
+
+    const wrap = (inner: string) =>
+      `bash -c 'exec -a "emulator -avd dummy" sleep 15' </dev/null >/dev/null 2>&1 &\npid=$!\ntrap 'kill "$pid" 2>/dev/null || true' EXIT\n(${inner})`;
+
+    // 1. After mark android succeeds, failing network probes fail fast at networkTimeoutSeconds (not 300s).
+    const noNetBin = join(dir, "bin-none");
+    mkdirSync(noNetBin);
+    writeFileSync(join(noNetBin, "ping"), "#!/bin/bash\nexit 1\n", { mode: 0o700 });
+    const adbNoNet = join(dir, "adb-no-net");
+    writeFileSync(
+      adbNoNet,
+      `#!/bin/bash
+if [[ $1 = shell && $2 = getprop ]]; then printf '1\\r\\n'; exit 0; fi
+if [[ $1 = shell && $2 = pm && $3 = path ]]; then echo "package:/system/framework/framework-res.apk"; exit 0; fi
+if [[ $1 = shell && $2 = *dns.google* ]]; then exit 1; fi
+exit 0
+`,
+      { mode: 0o700 },
+    );
+    const t0 = Date.now();
+    const netFail = bashAt(dir, wrap(waitScript(adbNoNet, 300, { networkTimeoutSeconds: 2 })));
+    const elapsedMs = Date.now() - t0;
+    expect(netFail.code).toBe(1);
+    expect(elapsedMs).toBeLessThan(10_000);
+    const failOutcome = bootOutcome({ ...netFail, ok: false, timedOut: false, output: netFail.stdout });
+    expect(failOutcome.networkMs ?? Infinity).toBeLessThan(10_000);
+    expect(failOutcome).toMatchObject({
+      failed: true,
+      reason: "network timeout",
+      adbMs: expect.any(Number),
+      androidMs: expect.any(Number),
+      networkMs: expect.any(Number),
+    });
+
+    // 2. When ICMP ping fails, TCP fallback via nc succeeds with expected host/port args.
+    const ncBin = join(dir, "bin-nc");
+    const ncArgsFile = join(dir, "nc-args.log");
+    mkdirSync(ncBin);
+    writeFileSync(join(ncBin, "timeout"), '#!/bin/bash\nshift\nexec "$@"\n', { mode: 0o700 });
+    writeFileSync(join(ncBin, "ping"), "#!/bin/bash\nexit 1\n", { mode: 0o700 });
+    writeFileSync(join(ncBin, "nc"), `#!/bin/bash\nprintf '%s\\n' "$*" > ${JSON.stringify(ncArgsFile)}\nexit 0\n`, { mode: 0o700 });
+    const adbNc = join(dir, "adb-nc");
+    writeFileSync(
+      adbNc,
+      `#!/bin/bash
+if [[ $1 = shell && $2 = getprop ]]; then printf '1\\r\\n'; exit 0; fi
+if [[ $1 = shell && $2 = pm && $3 = path ]]; then echo "package:/system/framework/framework-res.apk"; exit 0; fi
+if [[ $1 = shell && $2 = *dns.google* ]]; then PATH=${JSON.stringify(ncBin)} /bin/bash -c "$2"; exit $?; fi
+exit 0
+`,
+      { mode: 0o700 },
+    );
+    const ncRes = bashAt(dir, wrap(waitScript(adbNc, 10)));
+    expect(ncRes.code).toBe(0);
+    expect(readFileSync(ncArgsFile, "utf8").trim()).toBe("-w 2 -z dns.google 443");
+    expect(bootOutcome({ ...ncRes, ok: true, timedOut: false, output: ncRes.stdout })).toMatchObject({
+      failed: false,
+      reason: undefined,
+      networkMs: expect.any(Number),
+    });
+
+    // 3. When ICMP ping fails and neither nc nor toybox is installed, curl HTTPS fallback succeeds.
+    const curlBin = join(dir, "bin-curl");
+    const curlArgsFile = join(dir, "curl-args.log");
+    mkdirSync(curlBin);
+    writeFileSync(join(curlBin, "timeout"), '#!/bin/bash\nshift\nexec "$@"\n', { mode: 0o700 });
+    writeFileSync(join(curlBin, "ping"), "#!/bin/bash\nexit 1\n", { mode: 0o700 });
+    writeFileSync(join(curlBin, "curl"), `#!/bin/bash\nprintf '%s\\n' "$*" > ${JSON.stringify(curlArgsFile)}\nexit 0\n`, { mode: 0o700 });
+    const adbCurl = join(dir, "adb-curl");
+    writeFileSync(
+      adbCurl,
+      `#!/bin/bash
+if [[ $1 = shell && $2 = getprop ]]; then printf '1\\r\\n'; exit 0; fi
+if [[ $1 = shell && $2 = pm && $3 = path ]]; then echo "package:/system/framework/framework-res.apk"; exit 0; fi
+if [[ $1 = shell && $2 = *dns.google* ]]; then PATH=${JSON.stringify(curlBin)} /bin/bash -c "$2"; exit $?; fi
+exit 0
+`,
+      { mode: 0o700 },
+    );
+    const curlRes = bashAt(dir, wrap(waitScript(adbCurl, 10)));
+    expect(curlRes.code).toBe(0);
+    expect(readFileSync(curlArgsFile, "utf8").trim()).toContain("https://dns.google/");
+    expect(bootOutcome({ ...curlRes, ok: true, timedOut: false, output: curlRes.stdout })).toMatchObject({
+      failed: false,
+      reason: undefined,
+      networkMs: expect.any(Number),
+    });
+  }, 15_000);
 });

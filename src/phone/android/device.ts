@@ -1,9 +1,10 @@
+import { randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { type Ctx, errorMessage, type Machine, joinArgv, quote, log, sleep } from "../host.js";
-import type { PhoneConfig } from "../config.js";
-import type { MobileDevice } from "../platform.js";
+import { waitScript } from "./boot.js";
+import type { DeviceProfile, PhoneConfig } from "../config.js";
 import { anrButton, findNode, formatNodes, parseUiDump, splitAt, type UiNode } from "./ui.js";
 import {
   EXPO_GO_PACKAGE,
@@ -24,10 +25,15 @@ import { bootEmulator } from "./emulator.js";
 import { healthCheck } from "./health.js";
 import { resetState } from "./reset.js";
 import { runMaestro } from "../maestro/runner.js";
+import type { Phone as PhoneApi } from "../../shared/sdk/device.js";
 
 function describeActStep(step: PhoneActStep): string {
   switch (step.action) {
+    case "install":
+      return `install ${basename(step.path)}`;
     case "open": {
+      if (!step.url) return step.app ? `open ${step.app}` : "open";
+      if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(step.url)) return `open ${step.url}`;
       try {
         const parsed = new URL(step.url);
         if (parsed.host) {
@@ -58,7 +64,7 @@ function describeActStep(step: PhoneActStep): string {
 const EXPO_GO = EXPO_GO_PACKAGE;
 
 /** A cloud Android phone: an emulator on a KVM-capable machine. */
-export class Phone implements MobileDevice {
+export class Phone implements PhoneApi {
   readonly d: ReturnType<typeof phoneDefaults>;
   readonly #expectedExpoVersions = new Map<string, string>();
 
@@ -78,6 +84,43 @@ export class Phone implements MobileDevice {
   async adbRun(args: readonly string[], timeoutMs = 120_000): Promise<{ ok: boolean; code: number | null; stdout: string; stderr: string; output: string }> {
     const r = await this.machine.sh(`${quote(this.adb)} ${joinArgv(args)}`, { timeoutMs });
     return { ok: r.ok, code: r.code, stdout: r.stdout, stderr: r.stderr, output: r.output };
+  }
+
+  /** Apply display overrides only after restoring the baseline. Android API is fixed by the image. */
+  async applyProfile({ apiLevel, screen, locale, fontScale }: DeviceProfile): Promise<void> {
+    const commands = ["set -e", `a=${quote(this.adb)}`];
+    if (apiLevel !== undefined) {
+      commands.push(`actual=$("$a" shell getprop ro.build.version.sdk)
+[ "$actual" = ${quote(String(apiLevel))} ] || { echo "Expected API ${quote(String(apiLevel))}, got $actual" >&2; exit 1; }`);
+    }
+    if (locale) {
+      const tag = quote(locale);
+      commands.push(`if [ "$("$a" shell getprop persist.sys.locale)" != ${tag} ]; then
+  "$a" shell settings put system system_locales ${tag}
+  "$a" shell su 0 setprop persist.sys.locale ${tag}
+  "$a" shell su 0 stop
+  sleep 5
+  "$a" shell su 0 start
+  (set +e
+${waitScript(this.adb, 120)}
+  )
+  [ "$("$a" shell getprop persist.sys.locale)" = ${tag} ] || { echo "Locale did not change" >&2; exit 1; }
+fi`);
+    }
+    if (screen) {
+      const size = quote(`${screen.width}x${screen.height}`);
+      const dpi = quote(String(screen.density));
+      commands.push(`"$a" shell wm size ${size}
+"$a" shell wm density ${dpi}
+[ "$("$a" shell wm size | tail -1 | awk '{print $NF}')" = ${size} ] || { echo "Screen size did not change" >&2; exit 1; }
+[ "$("$a" shell wm density | tail -1 | awk '{print $NF}')" = ${dpi} ] || { echo "Density did not change" >&2; exit 1; }`);
+    }
+    if (fontScale !== undefined) {
+      const scale = quote(String(fontScale));
+      commands.push(`"$a" shell settings put system font_scale ${scale}
+[ "$("$a" shell settings get system font_scale)" = ${scale} ] || { echo "Font scale did not change" >&2; exit 1; }`);
+    }
+    await this.machine.must(commands.join("\n"), { timeoutMs: 180_000 });
   }
 
   /** Dismiss any visible Android ANR ("isn't responding" / "keeps stopping") dialog(s). Returns how many were dismissed. */
@@ -139,7 +182,7 @@ sudo -n rm -f "$avd_dir"/*.lock >/dev/null 2>&1 || rm -f "$avd_dir"/*.lock >/dev
   /** Reload a saved Quick Boot snapshot inside a running emulator so its RAM/disk return to the captured baseline. */
   async restoreQuickBootSnapshot(name: string): Promise<void> {
     const load = await this.adbRun(["emu", "avd", "snapshot", "load", name], 60_000);
-    if (!load.ok) {
+    if (!load.ok || /^KO:/m.test(load.output)) {
       const detail = load.stderr.trim() || load.stdout.trim() || `exit ${load.code ?? "null"}`;
       throw new Error(`Failed to reload emulator Quick Boot snapshot "${name}": ${detail}`);
     }
@@ -234,15 +277,27 @@ sudo -n rm -f "$avd_dir"/*.lock >/dev/null 2>&1 || rm -f "$avd_dir"/*.lock >/dev
     return this.ensureExpoGo();
   }
 
-  readLogs(failOn?: readonly string[]) {
-    return this.logcat(failOn);
+  /** Upload and install a local APK onto the phone (`adb install -r`). */
+  async install(apkPath: string): Promise<void> {
+    const local = resolve(this.ctx.root, apkPath);
+    const remote = `/tmp/agenthaul-install-${randomUUID()}.apk`;
+    await this.machine.write(remote, readFileSync(local));
+    try {
+      const r = await this.adbRun(["install", "-r", remote], 300_000);
+      if (!r.ok || /Failure\s*\[/.test(r.output)) throw new Error(`Could not install ${apkPath}: ${r.output.trim()}`);
+    } finally {
+      await this.machine.sh(`rm -f ${quote(remote)}`).catch(() => {});
+    }
+  }
+
+  readLogs(failOn?: readonly string[], filter?: string) {
+    return this.logcat(failOn, filter);
   }
 
   /** Verify a running phone is healthy (emulator alive, ADB + Android + pm + network ready, and Expo Go valid when configured). */
   async healthCheck(): Promise<PhoneHealthResult> {
     return healthCheck(this);
   }
-
 
   /**
    * Reset app, browser/auth session, clipboard, logcat, and temporary artifacts between reused
@@ -253,14 +308,25 @@ sudo -n rm -f "$avd_dir"/*.lock >/dev/null 2>&1 || rm -f "$avd_dir"/*.lock >/dev
     return resetState(this, options);
   }
 
-  /** Open a URL (exp://, https://, deep link) in Expo Go, or in the default handler when `pkg` is empty. */
-  async open(url: string, pkg: string = EXPO_GO): Promise<void> {
-    if (pkg) await this.adbRun(["shell", "am", "force-stop", pkg]);
+  /** Open a URI (https://, exp://, tel:, mailto:, custom scheme) or launch an Android package / package/activity component. */
+  async open(target: string, pkg?: string): Promise<void> {
+    if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(target)) {
+      const appPkg = target.split("/")[0] ?? target;
+      await this.adbRun(["shell", "am", "force-stop", appPkg]);
+      const args = target.includes("/")
+        ? ["shell", "am", "start", "-n", quote(target)]
+        : ["shell", "monkey", "-p", target, "-c", "android.intent.category.LAUNCHER", "1"];
+      const r = await this.adbRun(args);
+      if (!r.ok || /Error|No activities found/.test(r.output)) throw new Error(`Could not open ${target}: ${r.output.trim()}`);
+      return;
+    }
+    const app = pkg ?? (this.config.expoGo || target.startsWith("exp://") ? EXPO_GO : (this.config.maestro?.appId ?? ""));
+    if (app) await this.adbRun(["shell", "am", "force-stop", app]);
     // adb joins shell arguments into one command line on the phone, so quote the URL for that shell too.
-    const args = ["shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", quote(url)];
-    if (pkg) args.push(pkg);
+    const args = ["shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", quote(target)];
+    if (app) args.push(app);
     const r = await this.adbRun(args);
-    if (!r.ok || /Error/.test(r.output)) throw new Error(`Could not open ${url.split("?")[0]}: ${r.output.trim()}`);
+    if (!r.ok || /Error/.test(r.output)) throw new Error(`Could not open ${target.split("?")[0]}: ${r.output.trim()}`);
   }
 
   async nodes(): Promise<UiNode[]> {
@@ -332,9 +398,12 @@ sudo -n rm -f "$avd_dir"/*.lock >/dev/null 2>&1 || rm -f "$avd_dir"/*.lock >/dev
     return out;
   }
 
-  /** The React Native log, and the lines that match any of `failOn`. */
-  async logcat(failOn: readonly string[] = []): Promise<{ text: string; hits: string[] }> {
-    const r = await this.adbRun(["logcat", "-d", "-s", "ReactNativeJS:V"]);
+  /** Read Android logcat (filtered by `filter`, `phone.logcatFilter`, or `ReactNativeJS:V`; pass `""` for all logs) and lines matching `failOn`. */
+  async logcat(failOn: readonly string[] = [], filter?: string): Promise<{ text: string; hits: string[] }> {
+    const spec = (filter ?? this.config.logcatFilter ?? "ReactNativeJS:V").trim();
+    const args = spec ? ["logcat", "-d", "-s", ...spec.split(/\s+/)] : ["logcat", "-d"];
+    const r = await this.adbRun(args);
+    if (!r.ok) throw new Error(`Could not read logcat: ${r.output.trim()}`);
     const hits = r.stdout.split("\n").filter((line) => failOn.some((p) => line.includes(p)));
     return { text: r.stdout, hits };
   }
@@ -346,6 +415,7 @@ sudo -n rm -f "$avd_dir"/*.lock >/dev/null 2>&1 || rm -f "$avd_dir"/*.lock >/dev
   async act(steps: readonly PhoneActStep[], options: PhoneActOptions = {}): Promise<PhoneActResult> {
     let completed = 0;
     let ui: string | undefined;
+    const outputs: string[] = [];
     const shots: PhoneShot[] = [];
     let shotCount = 0;
     let tempShotDir: string | undefined;
@@ -376,9 +446,15 @@ sudo -n rm -f "$avd_dir"/*.lock >/dev/null 2>&1 || rm -f "$avd_dir"/*.lock >/dev
       emitStep({ index: stepIndex, total, step, label, status: "running" });
       try {
         switch (step.action) {
-          case "open":
-            await this.open(step.url, step.browser ? "" : undefined);
+          case "install":
+            await this.install(step.path);
             break;
+          case "open": {
+            const target = step.url ?? step.app;
+            if (!target) throw new Error('open step requires "url" or "app".');
+            await this.open(target, step.browser ? "" : step.url ? step.app : undefined);
+            break;
+          }
           case "tap":
             await this.tap(step.label, step.nth ?? 1, {
               ...(step.retries !== undefined ? { retries: step.retries } : {}),
@@ -399,6 +475,7 @@ sudo -n rm -f "$avd_dir"/*.lock >/dev/null 2>&1 || rm -f "$avd_dir"/*.lock >/dev
             if (!r.ok) {
               throw new Error(`adb ${step.args[0] ?? ""} failed (exit ${r.code ?? "null"}): ${r.output.trim()}`);
             }
+            if (r.stdout) outputs.push(r.stdout);
             break;
           }
           case "ui":
@@ -450,6 +527,7 @@ sudo -n rm -f "$avd_dir"/*.lock >/dev/null 2>&1 || rm -f "$avd_dir"/*.lock >/dev
           ok: false,
           completed,
           ...(ui !== undefined ? { ui } : {}),
+          ...(outputs.length ? { outputs } : {}),
           shots,
           error: msg,
         };
@@ -460,6 +538,7 @@ sudo -n rm -f "$avd_dir"/*.lock >/dev/null 2>&1 || rm -f "$avd_dir"/*.lock >/dev
       ok: true,
       completed,
       ...(ui !== undefined ? { ui } : {}),
+      ...(outputs.length ? { outputs } : {}),
       shots,
     };
   }
