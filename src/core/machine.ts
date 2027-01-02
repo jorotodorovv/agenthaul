@@ -181,6 +181,11 @@ export class Machine {
   readonly preflight: CostPreflightEstimate | undefined;
   #ended = false;
 
+  /** Session/create identifier used to correlate active-session and usage ledger records. */
+  get sessionId(): string {
+    return this.#sessionId;
+  }
+
   constructor(
     readonly provider: Provider,
     readonly id: string,
@@ -504,7 +509,7 @@ export async function reconcileOrphanCreate(
         continue;
       }
       const message = errorMessage(err);
-      markActiveSessionNeedsReap(provider.name, m.id, message, options?.ledgerPath);
+      markActiveSessionNeedsReap(provider.name, m.id, message, options?.ledgerPath, createId);
       log(
         `WARNING: failed to destroy orphaned ${provider.name} machine ${m.id} from failed create ${createId}: ${message}. ` +
           `Marked for reaping — run \`agenthaul reap\` to clean it up.`,
@@ -549,7 +554,7 @@ export async function destroyEphemeral(
   } catch (error) {
     if (isNotFound(error)) return { ok: true };
     const message = errorMessage(error);
-    markActiveSessionNeedsReap(machine.provider.name, machine.id, message, ledgerPath);
+    markActiveSessionNeedsReap(machine.provider.name, machine.id, message, ledgerPath, machine.sessionId);
     const scope = context ? ` (${context})` : "";
     log(
       `WARNING: failed to destroy ephemeral ${machine.provider.name} machine ${machine.id}${scope}: ${message}. ` +
@@ -651,7 +656,7 @@ async function acquireReserved(
             } catch (destroyError) {
               if (isNotFound(destroyError)) return;
               const msg = errorMessage(destroyError);
-              markActiveSessionNeedsReap(provider.name, lateId, msg, ledgerPath);
+              markActiveSessionNeedsReap(provider.name, lateId, msg, ledgerPath, createId);
               log(
                 `WARNING: failed to destroy late-created ${provider.name} machine ${lateId} after aborted create ${createId}: ${msg}. ` +
                   `Marked for reaping — run \`agenthaul reap\` to clean it up.`,
@@ -679,7 +684,7 @@ async function acquireReserved(
       }, reservation);
     } catch (error) {
       await provider.destroy(id).catch(cleanup => {
-        markActiveSessionNeedsReap(provider.name, id, errorMessage(cleanup), ledgerPath);
+        markActiveSessionNeedsReap(provider.name, id, errorMessage(cleanup), ledgerPath, sessionId);
         log(`WARNING: failed to destroy ${provider.name} machine ${id} after registration failed.`);
       });
       throw error;

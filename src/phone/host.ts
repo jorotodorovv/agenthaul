@@ -17,6 +17,7 @@ export {
   preflightCost,
   readUsageLedger,
   resolveLedgerPath,
+  withEffectiveUsagePolicy,
   type CostPreflightEstimate,
   type ProviderBudget,
   type UsageConfig,

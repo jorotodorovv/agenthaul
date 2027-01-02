@@ -660,12 +660,23 @@ export class CostApprovalRequiredError extends Error {
   }
 }
 
+function tighterThreshold(a: number | undefined, b: number | undefined): number | undefined {
+  if (a !== undefined && b !== undefined) return Math.min(a, b);
+  return a ?? b;
+}
+
 function mergeUsagePolicy(explicit?: UsageConfig): UsageConfig {
   const scoped = usageScope.getStore();
   if (!explicit) return scoped ?? {};
   if (!scoped) return explicit;
-  // In daemon mode (`AGENTHAUL_RUN_SCOPE`), scoped daemon policy cannot be weakened by checkout config.
-  if (process.env.AGENTHAUL_RUN_SCOPE) return scoped;
+  // In daemon mode (`AGENTHAUL_RUN_SCOPE`), scoped daemon policy cannot be weakened by checkout config,
+  // though a stricter project `confirmAboveUsd` threshold may tighten the approval gate.
+  if (process.env.AGENTHAUL_RUN_SCOPE) {
+    const confirmAboveUsd = tighterThreshold(scoped.confirmAboveUsd, explicit.confirmAboveUsd);
+    return confirmAboveUsd !== scoped.confirmAboveUsd
+      ? { ...scoped, ...(confirmAboveUsd !== undefined ? { confirmAboveUsd } : {}) }
+      : scoped;
+  }
   const budgets =
     scoped.budgets || explicit.budgets
       ? { ...scoped.budgets, ...explicit.budgets }
@@ -686,7 +697,13 @@ function mergeUsagePolicy(explicit?: UsageConfig): UsageConfig {
 
 /** Scope an explicit `UsageConfig` merged with any active policy without weakening daemon scopes. */
 export function withEffectiveUsagePolicy<T>(explicit: UsageConfig | undefined, fn: () => T): T {
-  if (!explicit || process.env.AGENTHAUL_RUN_SCOPE) return fn();
+  if (!explicit) return fn();
+  if (process.env.AGENTHAUL_RUN_SCOPE) {
+    const scoped = usageScope.getStore();
+    if (!scoped) return fn();
+    const merged = mergeUsagePolicy(explicit);
+    return merged === scoped ? fn() : usageScope.run(merged, fn);
+  }
   return usageScope.run(mergeUsagePolicy(explicit), fn);
 }
 
@@ -961,7 +978,13 @@ export function listActiveSessions(ledgerPath?: string, localInventory = false):
  * Mark an active ephemeral session as needing urgent reaping after a failed `destroy()`, or create
  * a minimal marker when none exists locally. Redacts credentials from `reason`. Never throws.
  */
-export function markActiveSessionNeedsReap(provider: string, machineId: string, reason: string, ledgerPath?: string): void {
+export function markActiveSessionNeedsReap(
+  provider: string,
+  machineId: string,
+  reason: string,
+  ledgerPath?: string,
+  sessionId?: string,
+): void {
   const resolved = resolveLedgerPath(ledgerPath);
   if (!resolved) return;
   const cleanProvider = sanitizeIdentifier(provider, "unknown");
@@ -978,7 +1001,7 @@ export function markActiveSessionNeedsReap(provider: string, machineId: string, 
         }
       : {
           version: 1,
-          sessionId: randomUUID(),
+          sessionId: sanitizeIdentifier(sessionId ?? randomUUID(), randomUUID()),
           provider: cleanProvider,
           machineId: cleanMachineId,
           purpose: "ephemeral",
@@ -1060,6 +1083,19 @@ function sessionIdSuffix(sessionId: string): string {
   return createHash("sha256").update(sessionId).digest("hex").slice(0, 8);
 }
 
+function isSyntheticNeedsReapMarker(session: ActiveSession): boolean {
+  return (
+    session.needsReap === true &&
+    session.purpose === "ephemeral" &&
+    session.expiresAt === undefined &&
+    session.lifetimeMinutes === undefined &&
+    session.estimatedMinutes === undefined &&
+    session.preflightMinutes === undefined &&
+    session.preflightCostUsd === undefined &&
+    session.preflightUsdPerHour === undefined
+  );
+}
+
 /** Read and remove an active session marker if one exists for `(provider, machineId)`. Best-effort. */
 export function consumeActiveSession(
   provider: string,
@@ -1086,13 +1122,12 @@ export function consumeActiveSession(
       const targetAuthority = authority ?? inventoryAuthority();
       const own = db.transaction(() => {
         const candidate = db.get<{ record: string }>(
-          `SELECT record FROM active_sessions WHERE authority=? AND provider=? AND machine=?
-            AND (? IS NULL OR json_extract(record,'$.sessionId')=?)`,
-          targetAuthority, cleanProvider, cleanMachineId, expectedSession ?? null, expectedSession ?? null,
+          "SELECT record FROM active_sessions WHERE authority=? AND provider=? AND machine=?",
+          targetAuthority, cleanProvider, cleanMachineId,
         );
         if (!candidate) return undefined;
         const parsed = ActiveSessionSchema.parse(JSON.parse(candidate.record));
-        if (!matchesIdentity(parsed)) return undefined;
+        if (!matchesIdentity(parsed) && !isSyntheticNeedsReapMarker(parsed)) return undefined;
         const deleted = db.get<{ record: string }>(
           `DELETE FROM active_sessions WHERE authority=? AND provider=? AND machine=?
             AND json_extract(record,'$.sessionId')=? RETURNING record`,
@@ -1135,6 +1170,26 @@ export function consumeActiveSession(
           });
           if (bySuffix) return bySuffix;
         }
+        if ((expectedSession || normalizedSuffix) && authority === undefined) {
+          const legacySynthetic = db.transaction(() => {
+            const rows = db.all<{ authority: string; record: string }>(
+              "SELECT authority, record FROM active_sessions WHERE provider=? AND machine=?",
+              cleanProvider, cleanMachineId,
+            );
+            if (rows.length !== 1) return undefined;
+            const only = rows[0];
+            if (!only) return undefined;
+            const parsed = ActiveSessionSchema.parse(JSON.parse(only.record));
+            if (!isSyntheticNeedsReapMarker(parsed)) return undefined;
+            const deleted = db.get<{ record: string }>(
+              `DELETE FROM active_sessions WHERE authority=? AND provider=? AND machine=?
+                AND json_extract(record,'$.sessionId')=? RETURNING record`,
+              only.authority, cleanProvider, cleanMachineId, parsed.sessionId,
+            );
+            return deleted && ActiveSessionSchema.parse(JSON.parse(deleted.record));
+          });
+          if (legacySynthetic) return legacySynthetic;
+        }
         if (!expectedSession && !normalizedSuffix) {
           const needsReap = db.get<{ record: string }>(
             `DELETE FROM active_sessions WHERE provider=? AND machine=?
@@ -1173,7 +1228,7 @@ export function consumeActiveSession(
   } catch {
     // Ignore malformed marker files.
   }
-  if (session && !matchesIdentity(session)) return undefined;
+  if (session && !matchesIdentity(session) && !isSyntheticNeedsReapMarker(session)) return undefined;
   if (!session && (expectedSession || normalizedSuffix)) return undefined;
   try {
     rmSync(file, { force: true });
@@ -1200,10 +1255,15 @@ export function activeSessionToUsageRecord(active: ActiveSession, nowMs: number 
   const endedMs = Number.isFinite(startedMs) ? Math.max(startedMs, cappedMs) : cappedMs;
   const durationMs = Number.isFinite(startedMs) ? Math.max(0, Math.round(endedMs - startedMs)) : 0;
   const billingMultiplier = normalizeBillingMultiplier(active.billingMultiplier);
-  const fallbackBudget: ProviderBudget | undefined =
-    active.preflightUsdPerHour !== undefined && DEFAULT_PROVIDER_BUDGETS[active.provider]?.usdPerHour === undefined
-      ? { ...DEFAULT_PROVIDER_BUDGETS[active.provider], usdPerHour: active.preflightUsdPerHour }
+  const { budget: scopedBudget, override: scopedOverride } = resolveProviderBudget(active.provider, usageScope.getStore());
+  const savedUsdPerHour =
+    active.preflightUsdPerHour !== undefined && Number.isFinite(active.preflightUsdPerHour) && active.preflightUsdPerHour >= 0
+      ? roundTo(active.preflightUsdPerHour, 6)
       : undefined;
+  const effectiveBudget: ProviderBudget | undefined =
+    scopedOverride?.usdPerHour !== undefined || savedUsdPerHour === undefined
+      ? scopedBudget
+      : { ...DEFAULT_PROVIDER_BUDGETS[active.provider], ...scopedBudget, usdPerHour: savedUsdPerHour };
   return {
     version: 1,
     sessionId: active.sessionId,
@@ -1218,7 +1278,7 @@ export function activeSessionToUsageRecord(active: ActiveSession, nowMs: number 
     ...(billingMultiplier !== undefined ? { billingMultiplier } : {}),
     ...(active.preflightMinutes !== undefined ? { estimatedMinutes: active.preflightMinutes } : {}),
     ...(active.preflightCostUsd !== undefined ? { estimatedCostUsd: active.preflightCostUsd } : {}),
-    units: estimateUnits(active.provider, active.purpose, durationMs, fallbackBudget, billingMultiplier),
+    units: estimateUnits(active.provider, active.purpose, durationMs, effectiveBudget, billingMultiplier),
   };
 }
 
@@ -1271,13 +1331,13 @@ export function recordUsageSession(input: RecordUsageInput, reservation?: UsageR
     input.estimatedCostUsd !== undefined && Number.isFinite(input.estimatedCostUsd) && input.estimatedCostUsd >= 0
       ? roundTo(input.estimatedCostUsd, 6)
       : undefined;
-  const scopedBudget = resolveProviderBudget(provider, usageScope.getStore()).budget;
+  const { budget: scopedBudget, override: scopedOverride } = resolveProviderBudget(provider, usageScope.getStore());
   const fallbackUsdPerHour =
     input.usdPerHour !== undefined && Number.isFinite(input.usdPerHour) && input.usdPerHour >= 0
       ? roundTo(input.usdPerHour, 6)
       : undefined;
   const effectiveBudget: ProviderBudget | undefined =
-    scopedBudget?.usdPerHour !== undefined || fallbackUsdPerHour === undefined
+    scopedOverride?.usdPerHour !== undefined || fallbackUsdPerHour === undefined
       ? scopedBudget
       : { ...DEFAULT_PROVIDER_BUDGETS[provider], ...scopedBudget, usdPerHour: fallbackUsdPerHour };
 

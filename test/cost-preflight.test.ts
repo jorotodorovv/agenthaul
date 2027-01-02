@@ -4,15 +4,17 @@ import { join } from "node:path";
 import { main, parseArgs } from "../src/cli.js";
 import { makeCtx, validateConfig, type CheckConfig } from "../src/config.js";
 import { Database } from "../src/core/database.js";
-import { acquire, attach, CREATE_ID_LABEL, CREATE_SUFFIX_LABEL, createIdSuffix } from "../src/core/machine.js";
+import { acquire, attach, CREATE_ID_LABEL, CREATE_SUFFIX_LABEL, createIdSuffix, reconcileOrphanCreate } from "../src/core/machine.js";
 import { ProviderError, type Provider } from "../src/core/provider.js";
 import { reapSpecs } from "../src/core/reaper.js";
 import {
+  activeSessionToUsageRecord,
   CostApprovalRequiredError,
   DEFAULT_ESTIMATED_MINUTES,
   estimateCost,
   formatUsageReport,
   listActiveSessions,
+  markActiveSessionNeedsReap,
   openLedger,
   preflightCost,
   readUsageLedger,
@@ -1035,7 +1037,7 @@ describe("SQLite schema migration and estimate-vs-actual persistence", () => {
     expect(blocked.legs[0]?.error).toContain("Cost preflight blocked");
     expect(fake.created).toEqual([]);
 
-    // Approved shard leg succeeds via API.
+    // Approved shard leg succeeds via API and records to the configured ledger.
     const approved = await phoneShard(shardConfig, makeCtx(root), {
       flows: [".maestro/login.yaml"],
       concurrency: 1,
@@ -1043,9 +1045,14 @@ describe("SQLite schema migration and estimate-vs-actual persistence", () => {
     });
     expect(approved.ok).toBe(true);
     expect(fake.created).toEqual(["phone-vm-1"]);
+    expect(readUsageLedger(ledgerPath).records).toHaveLength(1);
 
-    // MCP agenthaul_phone_shard accepts approveCost and forwards it.
-    const server = createMcpServer(shardConfig, makeCtx(root), { handleSignals: false, maxPhones: 1 });
+    // MCP agenthaul_phone_shard accepts approveCost and forwards it (fresh ledger so prior 0.0m test run doesn't lower estimate).
+    const mcpShardConfig = {
+      ...shardConfig,
+      usage: { ...policy, ledgerPath: join(tempDir(), "shard-approval-mcp.db") },
+    };
+    const server = createMcpServer(mcpShardConfig, makeCtx(root), { handleSignals: false, maxPhones: 1 });
     const client = await connectMcp(server);
     try {
       const mcpBlocked = await client.callTool({
@@ -1070,5 +1077,312 @@ describe("SQLite schema migration and estimate-vs-actual persistence", () => {
       await client.close();
       await server.close();
     }
+  });
+
+  test("orphan create recovery marker correlates with createId so reap consumes it once without duplicate usage rows", async () => {
+    const ledgerPath = join(tempDir(), "recovery-correlate.db");
+    const createId = "orphan-create-123";
+    const now = new Date("2026-12-10T13:00:00.000Z");
+    let failDestroy = true;
+    let alive = true;
+    const base = localProvider(tempDir());
+    const provider: Provider = {
+      ...base,
+      name: "custom-cloud",
+      async list() {
+        return alive
+          ? [
+              {
+                id: "vm-orphan",
+                state: "running",
+                createdAt: "2026-12-10T12:00:00.000Z",
+                expiresAt: "2026-12-10T12:30:00.000Z",
+                labels: { agenthaul: "check", [CREATE_ID_LABEL]: createId },
+              },
+            ]
+          : [];
+      },
+      async destroy() {
+        if (failDestroy) throw new Error("transient destroy failure");
+        alive = false;
+      },
+    };
+
+    const reconciled = await reconcileOrphanCreate(provider, createId, { ledgerPath });
+    expect(reconciled).toEqual([]);
+    expect(listActiveSessions(ledgerPath)).toMatchObject([
+      { sessionId: createId, provider: "custom-cloud", machineId: "vm-orphan", needsReap: true },
+    ]);
+
+    // First reap destroys the orphan and consumes its recovery marker.
+    failDestroy = false;
+    const firstReap = await reapSpecs([{ provider }], { now, ledgerPath });
+    expect(firstReap.deleted.map((m) => m.id)).toEqual(["vm-orphan"]);
+    expect(listActiveSessions(ledgerPath)).toEqual([]);
+    expect(readUsageLedger(ledgerPath).records).toHaveLength(1);
+    expect(readUsageLedger(ledgerPath).records[0]).toMatchObject({
+      sessionId: createId,
+      machineId: "vm-orphan",
+      outcome: "reaped",
+    });
+
+    // Second reap sweep must NOT prune a leftover marker or append a duplicate usage record.
+    const secondReap = await reapSpecs([{ provider }], { now, ledgerPath });
+    expect(secondReap.deleted).toEqual([]);
+    expect(secondReap.prunedSessions).toEqual([]);
+    expect(readUsageLedger(ledgerPath).records).toHaveLength(1);
+  });
+
+  test("legacy synthetic recovery marker is consumed on reap without breaking multi-project isolation", async () => {
+    const ledgerPath = join(tempDir(), "legacy-recovery.db");
+    const origAuthority = process.env.AGENTHAUL_INVENTORY_ROOT;
+    const now = new Date("2026-12-10T13:00:00.000Z");
+    try {
+      // Project A has a legacy synthetic needsReap marker (random sessionId, no createId correlation).
+      process.env.AGENTHAUL_INVENTORY_ROOT = "/project-a";
+      markActiveSessionNeedsReap("custom-cloud", "vm-1", "old destroy failure", ledgerPath);
+      const [legacyMarker] = listActiveSessions(ledgerPath);
+      expect(legacyMarker?.needsReap).toBe(true);
+
+      // Project B has a live session for the colliding (custom-cloud, vm-1) key.
+      process.env.AGENTHAUL_INVENTORY_ROOT = "/project-b";
+      registerActiveSession({
+        sessionId: "sess-b-live",
+        provider: "custom-cloud",
+        machineId: "vm-1",
+        purpose: "phone",
+        mode: "ephemeral",
+        startedAt: "2026-12-10T12:50:00.000Z",
+        expiresAt: "2026-12-10T13:50:00.000Z",
+        ledgerPath,
+      });
+
+      delete process.env.AGENTHAUL_INVENTORY_ROOT;
+      const providerA: Provider = {
+        ...localProvider(tempDir()),
+        name: "custom-cloud",
+        async list() {
+          return [
+            {
+              id: "vm-1",
+              state: "running",
+              createdAt: "2026-12-10T12:00:00.000Z",
+              expiresAt: "2026-12-10T12:30:00.000Z",
+              labels: { agenthaul: "check", [CREATE_ID_LABEL]: "orig-create-a" },
+            },
+          ];
+        },
+        async destroy() {},
+      };
+
+      const res = await reapSpecs([{ provider: providerA }], {
+        now,
+        ledgerPath,
+        providerAuthorities: new Map([[providerA, "/project-a"]]),
+      });
+      expect(res.deleted.map((m) => m.id)).toEqual(["vm-1"]);
+      // Legacy marker in Project A is consumed; Project B's colliding active marker remains untouched.
+      expect(listActiveSessions(ledgerPath)).toMatchObject([{ sessionId: "sess-b-live" }]);
+    } finally {
+      if (origAuthority === undefined) delete process.env.AGENTHAUL_INVENTORY_ROOT;
+      else process.env.AGENTHAUL_INVENTORY_ROOT = origAuthority;
+    }
+  });
+
+  test("daemon mode (AGENTHAUL_RUN_SCOPE) keeps project confirmAboveUsd active without weakening daemon policy or ledger", async () => {
+    const root = gitRepo({ "index.ts": "export const y = 1;\n" });
+    const daemonLedger = join(tempDir(), "daemon.db");
+    const projectLedger = join(tempDir(), "project-ignored.db");
+    const { provider, counts } = countingProvider(tempDir(), "modal");
+
+    const origScope = process.env.AGENTHAUL_RUN_SCOPE;
+    const origPolicy = process.env.AGENTHAUL_POLICY;
+    const origLedger = process.env.AGENTHAUL_USAGE_LEDGER;
+    try {
+      process.env.AGENTHAUL_RUN_SCOPE = "daemon-test-scope";
+      process.env.AGENTHAUL_USAGE_LEDGER = daemonLedger;
+      // Daemon policy sets $0.60/hr and 10m default (= $0.10), with no confirmAboveUsd.
+      process.env.AGENTHAUL_POLICY = JSON.stringify({
+        defaultEstimatedMinutes: { check: 10 },
+        budgets: { modal: { usdPerHour: 0.6 } },
+      });
+
+      const server = createMcpServer(
+        {
+          check: { machine: { provider, lifetimeMinutes: 30 }, steps: { ok: "echo ok" } },
+          usage: {
+            ledgerPath: projectLedger,
+            confirmAboveUsd: 0.05, // tighter than daemon -> must block $0.10 before machine creation
+            budgets: { modal: { usdPerHour: 0.01 } }, // must NOT weaken daemon rate
+          },
+        },
+        makeCtx(root),
+        { handleSignals: false, syncWaitMs: 10_000 },
+      );
+      const client = await connectMcp(server);
+      try {
+        const blocked = await client.callTool({ name: "agenthaul_check", arguments: {} });
+        expect(blocked.isError).toBe(true);
+        const blockedText = (blocked.content as Array<{ text: string }>)[0]?.text ?? "";
+        expect(blockedText).toContain("Cost preflight blocked");
+        expect(counts.create).toBe(0);
+
+        const approved = await client.callTool({ name: "agenthaul_check", arguments: { approveCost: true } });
+        expect(approved.isError).not.toBe(true);
+        expect(counts.create).toBe(1);
+        expect(existsSync(projectLedger)).toBe(false);
+        const { records } = readUsageLedger(daemonLedger);
+        expect(records).toHaveLength(1);
+        expect(records[0]).toMatchObject({ provider: "modal", estimatedCostUsd: 0.1 });
+      } finally {
+        await client.close();
+        await server.close();
+      }
+
+      // Project config must NOT weaken a stricter daemon confirmAboveUsd threshold.
+      process.env.AGENTHAUL_USAGE_LEDGER = join(tempDir(), "daemon-strict.db");
+      process.env.AGENTHAUL_POLICY = JSON.stringify({
+        confirmAboveUsd: 0.05,
+        defaultEstimatedMinutes: { check: 10 },
+        budgets: { modal: { usdPerHour: 0.6 } },
+      });
+      const counts2 = countingProvider(tempDir(), "modal");
+      const strictServer = createMcpServer(
+        {
+          check: { machine: { provider: counts2.provider, lifetimeMinutes: 30 }, steps: { ok: "echo ok" } },
+          usage: { confirmAboveUsd: 5.0 },
+        },
+        makeCtx(root),
+        { handleSignals: false, syncWaitMs: 10_000 },
+      );
+      const strictClient = await connectMcp(strictServer);
+      try {
+        const blocked = await strictClient.callTool({ name: "agenthaul_check", arguments: {} });
+        expect(blocked.isError).toBe(true);
+        expect(counts2.counts.create).toBe(0);
+      } finally {
+        await strictClient.close();
+        await strictServer.close();
+      }
+    } finally {
+      if (origScope === undefined) delete process.env.AGENTHAUL_RUN_SCOPE;
+      else process.env.AGENTHAUL_RUN_SCOPE = origScope;
+      if (origPolicy === undefined) delete process.env.AGENTHAUL_POLICY;
+      else process.env.AGENTHAUL_POLICY = origPolicy;
+      if (origLedger === undefined) delete process.env.AGENTHAUL_USAGE_LEDGER;
+      else process.env.AGENTHAUL_USAGE_LEDGER = origLedger;
+    }
+  });
+
+  test("saved preflightUsdPerHour beats built-in provider default in unscoped accounting while explicit scoped override wins", async () => {
+    const ledgerPath = join(tempDir(), "saved-rate-precedence.db");
+    const { provider } = countingProvider(tempDir(), "modal");
+    let clockMs = Date.parse("2026-12-10T12:00:00.000Z");
+    const now = () => new Date(clockMs);
+
+    // Acquire with custom Modal rate $0.60/hr (vs built-in $0.063/hr), then close so active marker persists.
+    const m = await withUsagePolicy({ ledgerPath, budgets: { modal: { usdPerHour: 0.6 } } }, async () => {
+      const acquired = await acquire({ provider, lifetimeMinutes: 30 }, "check", {
+        ledgerPath,
+        now,
+        preflight: { provider: "modal", estimatedMinutes: 10, estimatedCostUsd: 0.1, usdPerHour: 0.6 },
+      });
+      await acquired.close();
+      return acquired;
+    });
+
+    // Unscoped activeSessionToUsageRecord should use saved $0.60/hr, not Modal's $0.063/hr default.
+    clockMs += 10 * 60_000;
+    const [active] = listActiveSessions(ledgerPath);
+    expect(active?.preflightUsdPerHour).toBe(0.6);
+    const activeRecord = activeSessionToUsageRecord(active!, clockMs);
+    expect(activeRecord.units.estimatedUsd).toBe(0.1);
+
+    // Explicit scoped override ($1.20/hr) must take precedence over saved $0.60/hr.
+    const overrideRecord = withUsagePolicy({ budgets: { modal: { usdPerHour: 1.2 } } }, () =>
+      activeSessionToUsageRecord(active!, clockMs),
+    );
+    expect(overrideRecord.units.estimatedUsd).toBe(0.2);
+
+    // Unscoped cross-process attach -> destroy should record at saved $0.60/hr ($0.10 for 10m), not $0.063/hr ($0.0105).
+    const attached = await attach(provider, m.id, { purpose: "check", ledgerPath, now });
+    await attached.destroy();
+
+    const { records } = readUsageLedger(ledgerPath);
+    expect(records).toHaveLength(1);
+    expect(records[0]?.units.estimatedUsd).toBe(0.1);
+
+    // Scoped explicit override in recordUsageSession also beats input.usdPerHour.
+    const overrideLedger = join(tempDir(), "override-record.db");
+    const rec = withUsagePolicy({ ledgerPath: overrideLedger, budgets: { modal: { usdPerHour: 1.2 } } }, () =>
+      recordUsageSession({
+        provider: "modal",
+        machineId: "vm-override",
+        purpose: "check",
+        mode: "ephemeral",
+        outcome: "destroyed",
+        startedAt: "2026-12-10T12:00:00.000Z",
+        endedAt: "2026-12-10T12:10:00.000Z",
+        usdPerHour: 0.6,
+        ledgerPath: overrideLedger,
+      }),
+    );
+    expect(rec?.units.estimatedUsd).toBe(0.2);
+  });
+
+  test("direct phoneVerify with explicit options.usage enforces monthly budgets and records to the explicit ledger", async () => {
+    const root = gitRepo({ "app.json": "{}" });
+    const blockedLedger = join(tempDir(), "phone-verify-budget-blocked.db");
+    const now = new Date();
+    const fake = fakePhoneProvider();
+    const pricedProvider: Provider = { ...fake.provider, name: "priced-direct-phone" };
+
+    // Seed an existing 2-hour session in the current month so a 1-hour monthly limit is exhausted.
+    recordUsageSession({
+      provider: "priced-direct-phone",
+      machineId: "vm-prev",
+      purpose: "phone",
+      mode: "ephemeral",
+      outcome: "destroyed",
+      startedAt: new Date(now.getTime() - 2 * 3600_000),
+      endedAt: now,
+      ledgerPath: blockedLedger,
+    });
+
+    // Direct phoneVerify (no withUsagePolicy wrapper) must enforce options.usage monthly budget before creating a VM.
+    await expect(
+      phoneVerify(
+        { phone: { machine: { provider: pricedProvider, from: "snap-1", lifetimeMinutes: 30 } } },
+        makeCtx(root),
+        {
+          steps: [{ action: "ui" }],
+          usage: {
+            ledgerPath: blockedLedger,
+            enforce: "hard",
+            budgets: { "priced-direct-phone": { unit: "phoneHours", limit: 1 } },
+          },
+        },
+      ),
+    ).rejects.toThrow(/Monthly budget exhausted/);
+    expect(fake.created).toEqual([]);
+
+    // Direct phoneVerify with a fresh explicit ledger records the completed session into that ledger.
+    const okLedger = join(tempDir(), "phone-verify-direct-ok.db");
+    const result = await phoneVerify(
+      { phone: { machine: { provider: pricedProvider, from: "snap-1", lifetimeMinutes: 30 } } },
+      makeCtx(root),
+      {
+        steps: [{ action: "ui" }],
+        usage: {
+          ledgerPath: okLedger,
+          budgets: { "priced-direct-phone": { unit: "phoneHours", limit: 10, usdPerHour: 0.6 } },
+        },
+      },
+    );
+    expect(result.ok).toBe(true);
+    expect(fake.created).toEqual(["phone-vm-1"]);
+    const { records } = readUsageLedger(okLedger);
+    expect(records).toHaveLength(1);
+    expect(records[0]).toMatchObject({ provider: "priced-direct-phone", purpose: "phone", outcome: "destroyed" });
   });
 });

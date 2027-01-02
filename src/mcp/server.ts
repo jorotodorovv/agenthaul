@@ -217,12 +217,24 @@ export class McpServer extends SdkServer {
     this.#options = options;
     this.#progressCards = options.progressCards ?? new ProgressCardTracker();
     // HTTP workers all use the daemon's ledger and policy. A checkout must not
-    // be able to weaken the shared limits or redirect its own accounting.
-    this.#usage = process.env.AGENTHAUL_RUN_SCOPE
-      ? { ...JSON.parse(process.env.AGENTHAUL_POLICY ?? "{}"), ledgerPath: process.env.AGENTHAUL_USAGE_LEDGER }
-      : config.usage?.ledgerPath
+    // be able to weaken the shared limits or redirect its own accounting,
+    // though a stricter project `confirmAboveUsd` threshold tightens approval gating.
+    if (process.env.AGENTHAUL_RUN_SCOPE) {
+      const daemonPolicy = JSON.parse(process.env.AGENTHAUL_POLICY ?? "{}") as UsageConfig;
+      const confirmAboveUsd =
+        daemonPolicy.confirmAboveUsd !== undefined && config.usage?.confirmAboveUsd !== undefined
+          ? Math.min(daemonPolicy.confirmAboveUsd, config.usage.confirmAboveUsd)
+          : (daemonPolicy.confirmAboveUsd ?? config.usage?.confirmAboveUsd);
+      this.#usage = {
+        ...daemonPolicy,
+        ...(confirmAboveUsd !== undefined ? { confirmAboveUsd } : {}),
+        ...(process.env.AGENTHAUL_USAGE_LEDGER !== undefined ? { ledgerPath: process.env.AGENTHAUL_USAGE_LEDGER } : {}),
+      };
+    } else {
+      this.#usage = config.usage?.ledgerPath
         ? { ...config.usage, ledgerPath: resolveWithHome(config.usage.ledgerPath, ctx.root) }
         : (config.usage ?? {});
+    }
     this.#phones = new PhoneTools(options.maxPhones);
     this.#syncWaitMs = options.syncWaitMs ?? DEFAULT_SYNC_WAIT_SECONDS * 1000;
     registerSkills(this);

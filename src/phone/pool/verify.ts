@@ -24,6 +24,7 @@ import {
   localSink,
   type Sink,
   type UsageConfig,
+  withEffectiveUsagePolicy,
 } from "../host.js";
 import type { PhoneConfig } from "../config.js";
 import {
@@ -433,6 +434,21 @@ export async function verifyDevice<D extends MobileDevice>(
   const { signal } = options;
   throwIfAborted(signal);
   const { phoneConfig, sinks, usage } = resolvePhoneAndSinks(config, options.sinks, options.usage);
+
+  return withEffectiveUsagePolicy(usage, async () => {
+    return verifyDeviceScoped(platform, phoneConfig, sinks, usage, ctx, options);
+  });
+}
+
+async function verifyDeviceScoped<D extends MobileDevice>(
+  platform: DevicePlatform<D>,
+  phoneConfig: PhoneConfig,
+  sinks: Record<string, Sink> | undefined,
+  usage: UsageConfig | undefined,
+  ctx: Ctx,
+  options: PhoneVerifyOptions<D>,
+): Promise<PhoneVerifyResult> {
+  const { signal } = options;
 
   const wantPublish = options.pr !== undefined || options.sink !== undefined;
   let sink: Sink | undefined;
