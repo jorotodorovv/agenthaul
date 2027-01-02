@@ -122,11 +122,16 @@ export async function listen(options: ServeOptions) {
   const ledger = isDatabase(source) ? source : source + ".db";
   const db = openLedger(ledger, isDatabase(source) ? undefined : source);
   const slots = startPool(db, scope);
-  async function connect(project: Project) {
+  async function connect(project: Project): Promise<Awaited<ReturnType<ReturnType<typeof worker>["connect"]>>> {
+    const existing = workers.get(project.root);
+    if (existing && (existing.file !== project.file || existing.hash !== project.hash)) {
+      workers.delete(project.root);
+      configCache.delete(existing.file);
+      await existing.close();
+    }
     let child = workers.get(project.root);
     if (child && (child.file !== project.file || child.hash !== project.hash)) {
-      await child.close();
-      throw new Error("Config changed. Re-trust and restart the server.");
+      return connect(project);
     }
     if (!child) {
       child = worker(project, options.maxPhones, {
@@ -300,7 +305,15 @@ export async function listen(options: ServeOptions) {
     const base = routes.get(path);
     const root = header ?? base?.root;
     const project = root && trustedConfig(root);
-    if (!project || project.root !== root || (base && project.key !== base.key)) return res.writeHead(403).end();
+    if (!project || project.root !== root || (base && project.key !== base.key)) {
+      res.writeHead(403, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          error: "Workspace checkout is not trusted or its agenthaul config changed. Review the config and run `agenthaul mcp trust`.",
+        }),
+      );
+      return;
+    }
     return exchange(project)(req as NodeIncomingMessageLike, res);
   }
 

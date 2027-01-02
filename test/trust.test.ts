@@ -306,3 +306,76 @@ test("loadConfigFile and loadConfig reject mismatched expectedHash before execut
   expect(loaded).toEqual({});
   expect(existsSync(canary)).toBe(true);
 });
+
+test("trusting a linked worktree preserves main and sibling trust, isolates entries, invalidates on edits, and prunes deleted worktrees", () => {
+  const home = tempDir();
+  const main = gitRepo({
+    "agenthaul.config.mjs": `export default { tools: { t: { description: "t", run: () => ({ v: 1 }) } } };`,
+  });
+  const wt1 = join(tempDir(), "wt-1");
+  const wt2 = join(tempDir(), "wt-2");
+  expect(spawnSync("git", ["worktree", "add", "-b", "branch-1", wt1], { cwd: main }).status).toBe(0);
+  expect(spawnSync("git", ["worktree", "add", "-b", "branch-2", wt2], { cwd: main }).status).toBe(0);
+  const canonicalMain = realpathSync(main);
+  const canonicalWt1 = realpathSync(wt1);
+  const canonicalWt2 = realpathSync(wt2);
+  const recordPath = trustFilePath(home, canonicalMain);
+
+  // Trusting main writes no `worktrees` field.
+  expect(runTrust(main, home).status).toBe(0);
+  const mainDigest = computeConfigDigest(main, join(main, "agenthaul.config.mjs"));
+  expect(JSON.parse(readFileSync(recordPath, "utf8"))).toEqual({
+    version: 1,
+    key: canonicalMain,
+    configPath: "agenthaul.config.mjs",
+    hash: mainDigest.hash,
+  });
+
+  // Edit wt1 and trust it: main and wt2 stay trusted at mainDigest.
+  const wt1V2 = `export default { tools: { t: { description: "t", run: () => ({ v: 2 }) } } };`;
+  writeFileSync(join(wt1, "agenthaul.config.mjs"), wt1V2);
+  const wt1Digest = computeConfigDigest(wt1, join(wt1, "agenthaul.config.mjs"));
+  expect(queryTrusted(wt1, home)).toBeUndefined();
+  expect(runTrust(wt1, home).status).toBe(0);
+  expect(queryTrusted(main, home)).toMatchObject({ root: canonicalMain, hash: mainDigest.hash });
+  expect(queryTrusted(wt2, home)).toMatchObject({ root: canonicalWt2, hash: mainDigest.hash });
+  expect(queryTrusted(wt1, home)).toMatchObject({ root: canonicalWt1, hash: wt1Digest.hash });
+
+  // Sibling wt2 does not inherit wt1's worktree-specific trust entry.
+  writeFileSync(join(wt2, "agenthaul.config.mjs"), wt1V2);
+  expect(queryTrusted(wt2, home)).toBeUndefined();
+
+  // Further edits to wt1 immediately invalidate wt1 while main remains trusted.
+  writeFileSync(join(wt1, "agenthaul.config.mjs"), `export default { tools: { t: { description: "t", run: () => ({ v: 3 }) } } };`);
+  expect(queryTrusted(wt1, home)).toBeUndefined();
+  expect(queryTrusted(main, home)).toMatchObject({ root: canonicalMain, hash: mainDigest.hash });
+
+  // Trust wt2 on a distinct digest, remove wt2, then re-trust main: deleted wt2 is pruned.
+  writeFileSync(join(wt2, "agenthaul.config.mjs"), `export default { tools: { t: { description: "t", run: () => ({ v: 4 }) } } };`);
+  expect(runTrust(wt2, home).status).toBe(0);
+  expect(Object.keys(JSON.parse(readFileSync(recordPath, "utf8")).worktrees)).toContain(canonicalWt2);
+  expect(spawnSync("git", ["worktree", "remove", "--force", wt2], { cwd: main }).status).toBe(0);
+  expect(runTrust(main, home).status).toBe(0);
+  const afterPrune = JSON.parse(readFileSync(recordPath, "utf8")) as { worktrees?: Record<string, unknown> };
+  expect(afterPrune.worktrees?.[canonicalWt2]).toBeUndefined();
+
+  // Restoring wt1 to main's digest and re-trusting omits empty `worktrees`.
+  writeFileSync(join(wt1, "agenthaul.config.mjs"), readFileSync(join(main, "agenthaul.config.mjs")));
+  expect(runTrust(wt1, home).status).toBe(0);
+  const cleanRecord = JSON.parse(readFileSync(recordPath, "utf8")) as Record<string, unknown>;
+  expect(cleanRecord).toEqual({
+    version: 1,
+    key: canonicalMain,
+    configPath: "agenthaul.config.mjs",
+    hash: mainDigest.hash,
+  });
+  expect("worktrees" in cleanRecord).toBe(false);
+
+  // Re-trusting main with a new digest replaces top-level hash and revokes the old main hash.
+  writeFileSync(join(main, "agenthaul.config.mjs"), `export default { tools: { t: { description: "t", run: () => ({ v: 5 }) } } };`);
+  expect(queryTrusted(main, home)).toBeUndefined();
+  const mainDigest2 = computeConfigDigest(main, join(main, "agenthaul.config.mjs"));
+  expect(runTrust(main, home).status).toBe(0);
+  expect(queryTrusted(main, home)).toMatchObject({ root: canonicalMain, hash: mainDigest2.hash });
+  expect(queryTrusted(wt1, home)).toBeUndefined();
+});
