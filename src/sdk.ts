@@ -15,6 +15,7 @@ import type { GitHubPrArtifactOptions, S3Options } from "./sinks/index.js";
 
 export { fromEnv } from "./core/env.js";
 export type { Ctx } from "./config.js";
+export type { DeviceProfile } from "./phone/config.js";
 
 export const instabox = (options: InstaboxOptions = {}) => ({ kind: "instabox", options } as const);
 export const freestyle = (options: FreestyleOptions = {}) => ({ kind: "freestyle", options } as const);

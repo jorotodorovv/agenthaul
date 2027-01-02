@@ -63,7 +63,7 @@ bun run eval:skill -- --mode live --dry-run
 
 ### Configuration SDK releases
 
-Release Please uses file paths. A `feat` or `fix` confined to `sdk/` releases only the SDK. When changing the public API in `src/sdk.ts` or shared types, include the usage change in `sdk/README.md` in the same commit to release both packages. Runtime-only changes leave the SDK version alone. Keep the existing config format for compatible changes and add a decoder before shipping a new format.
+Release Please uses file paths. A `feat` or `fix` confined to `sdk/` releases only the SDK. `bun run verify` checks the built SDK bundle and the declarations referenced by its public exports against `sdk/api.json`. When they change, review the affected files, run `bun run update:sdk`, and include `sdk/api.json` in the same `feat` or `fix` commit as the change. Update `sdk/README.md` with any new usage. This gives Release Please a path under `sdk/` even when the source lives in `src/`. Keep the existing config format for compatible changes and add a decoder before shipping a new format.
 
 Run `bun run verify` at the root and inspect `npm pack ./sdk --dry-run`. Before merging the first SDK release (`0.1.0`), ensure the repository's `NPM_TOKEN` can create public packages in the `@agenthaul` scope and publish future versions.
 
