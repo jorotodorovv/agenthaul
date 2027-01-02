@@ -56,7 +56,9 @@ check_emulator() {
       exit 2
     fi
   fi
-  pgrep -f '[q]emu-system.*-avd' >/dev/null || pgrep -f '[e]mulator -avd' >/dev/null || { echo 'The emulator stopped before it finished booting.' >&2; exit 2; }
+  # A cold systemd launch can be between the emulator wrapper and qemu.
+  systemctl is-active --quiet agenthaul-emulator 2>/dev/null ||
+    pgrep -f '[q]emu-system.*-avd' >/dev/null || pgrep -f '[e]mulator -avd' >/dev/null || { echo 'The emulator stopped before it finished booting.' >&2; exit 2; }
   if [ -n "$qb_snap" ] && [ "$connected" = no ]; then
     local snap_err=""
     if command -v journalctl >/dev/null && [ -d /run/systemd/system ] && [ -n "$since" ]; then

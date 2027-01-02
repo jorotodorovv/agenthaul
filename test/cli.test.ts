@@ -33,7 +33,7 @@ describe("cli args", () => {
       "phone up --snapshot snap --arg a=b --no-prepare", "phone down vm", "phone ui vm", "phone shot vm file",
       "phone install vm app.apk",
       "phone verify --snapshot a --arg a=b --pr 1 --sink s --title t --prefix p --fail-on fail --logcat-filter App:V --out dir --phone vm --reuse-scope scope --no-prepare --keep-on-failure --reuse-phone --keep-phone",
-      "phone shard --flows a,b --concurrency 2 --leg-timeout 60 --snapshot a --arg a=b --pr 1 --sink s --title t --prefix p --fail-on fail --logcat-filter App:E --out dir --no-prepare --json",
+      "phone shard --matrix --flows a,b --concurrency 2 --leg-timeout 60 --snapshot a --arg a=b --pr 1 --sink s --title t --prefix p --fail-on fail --logcat-filter App:E --out dir --no-prepare --json",
       "phone pool --json", "phone pool list --scope s", "phone pool clear --scope s --all --json",
       "phone snapshot --json", "phone snapshot create vm a --app app --description d --retention 3 --no-validate --json",
       "phone snapshot list --no-quarantined --json", "phone snapshot restore a --prepare --arg k=v", "phone snapshot delete a --json",
