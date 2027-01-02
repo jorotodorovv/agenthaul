@@ -63,6 +63,11 @@ async function provider(spec: SDK.Provider, root?: string) {
       return (await importOptionalProvider("modal", () => import("./providers/modal.js"))).modal(opts);
     }
     case "codespaces": return (await import("./providers/codespaces.js")).codespaces(spec.options);
+    case "boat": {
+      const apiKey = spec.options.apiKey ?? env("BOAT_API_KEY");
+      const opts = { ...spec.options, ...(apiKey !== undefined ? { apiKey } : {}) };
+      return (await import("./providers/boat.js")).boat(opts);
+    }
     case "ssh": return (await import("./providers/ssh.js")).ssh(spec.options);
     default: return unsupported("provider");
   }

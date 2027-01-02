@@ -25,6 +25,7 @@
     "instabox",
     "codespaces",
     "modal",
+    "boat",
     "codemagic",
     "github-actions",
     "ios-simulator"
@@ -56,6 +57,10 @@
     "./modal": {
       "types": "./dist/providers/modal.d.ts",
       "default": "./dist/providers/modal.js"
+    },
+    "./boat": {
+      "types": "./dist/providers/boat.d.ts",
+      "default": "./dist/providers/boat.js"
     },
     "./codemagic": {
       "types": "./dist/runners/codemagic.d.ts",

@@ -143,6 +143,7 @@ Work that outlasts a provider's per-command limit (Freestyle allows 5 minutes, I
 | Instabox | `instabox({ apiKey?, template? })` from `agenthaul/instabox` | No extra package. A named machine (`persistent: { name }`) makes a good shared check machine; agenthaul wakes it when it is suspended. |
 | Codespaces | `codespaces({ repo?, branch?, machine?, devcontainerPath?, location?, idleTimeoutMinutes?, retentionPeriodHours?, sshArgs? })` from `agenthaul/codespaces` | No extra package; uses your `gh` CLI login and multiplexed OpenSSH. See below. |
 | Modal | `modal({ app?, image?, dockerfileCommands?, cpu?, memoryMiB?, gpu?, idleTimeoutMinutes?, volumes?, tokenId?, tokenSecret? })` from `agenthaul/modal` | Needs the `modal` package. Fast-booting ephemeral sandboxes billed per second; mount persistent Modal Volumes to keep package and build caches warm with zero idle cost. |
+| boat.dev | `boat({ apiKey?, baseUrl?, size?, from?, org?, noEnv? })` from `agenthaul/boat` | No extra package. EU-hosted Linux KVM VMs with `/dev/kvm`, saved snapshots, and per-second billing ($0 while stopped, disk kept 14+ days). |
 | SSH | `ssh({ hosts, hostKeyChecking?, sshArgs? })` from `agenthaul/ssh` | Any Linux host with bash and `setsid`. See below. |
 
 #### Capability matrix
@@ -154,10 +155,11 @@ Work that outlasts a provider's per-command limit (Freestyle allows 5 minutes, I
 | instabox | linux | no | no | host / plan | yes | no | no | suspend |
 | codespaces | linux | no | no | no | yes | no | yes | stop |
 | modal | linux | no | yes | no | no | no | no | none |
+| boat | linux | yes | no | no | yes | yes | no | stop |
 | ssh | linux | host / plan | host / plan | no | yes | no | no | none |
 <!-- capability-matrix:end -->
 
-API keys default to `FREESTYLE_API_KEY`, `INSTABOX_API_KEY`, and `MODAL_TOKEN_ID` / `MODAL_TOKEN_SECRET` (or `~/.modal.toml` for Modal) in the environment; pass `fromEnv(...)` to read them from `.env.local` too.
+API keys default to `FREESTYLE_API_KEY`, `INSTABOX_API_KEY`, `BOAT_API_KEY`, and `MODAL_TOKEN_ID` / `MODAL_TOKEN_SECRET` (or `~/.modal.toml` for Modal) in the environment; pass `fromEnv(...)` to read them from `.env.local` too.
 
 Using `t3os` on Instabox? See [Instabox with `t3os`](docs/providers/instabox.mdx#instabox-with-t3os) for the `t3os` preset, when you do not need agenthaul, and what it adds around a persistent box (idle suspend/wake, snapshots, leasing extra machines and cloud phones, PR evidence, and usage caps).
 

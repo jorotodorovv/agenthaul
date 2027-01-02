@@ -1,4 +1,5 @@
 import { describe } from "vitest";
+import { boat } from "../src/providers/boat.js";
 import { codespaces } from "../src/providers/codespaces.js";
 import { freestyle } from "../src/providers/freestyle.js";
 import { instabox } from "../src/providers/instabox.js";
@@ -35,4 +36,8 @@ describe.skipIf(!live || !process.env.CODESPACES_NAME)("codespaces live, persist
   providerSuite("codespaces provider, persistent codespace", () => codespaces({ repo: process.env.CODESPACES_REPO }), {
     persistent: { ...(process.env.CODESPACES_NAME ? { name: process.env.CODESPACES_NAME } : {}) },
   });
+});
+
+describe.skipIf(!live || !process.env.BOAT_API_KEY)("boat live", () => {
+  providerSuite("boat provider", () => boat());
 });

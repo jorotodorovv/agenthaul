@@ -7,6 +7,7 @@ import type { InstaboxOptions } from "./providers/instabox.js";
 import type { FreestyleOptions } from "./providers/freestyle.js";
 import type { ModalOptions } from "./providers/modal.js";
 import type { CodespacesOptions } from "./providers/codespaces.js";
+import type { BoatOptions } from "./providers/boat.js";
 import type { SshOptions } from "./providers/ssh.js";
 import type { CodemagicOptions } from "./runners/codemagic.js";
 import type { GitHubActionsOptions } from "./runners/github-actions.js";
@@ -20,6 +21,7 @@ export const instabox = (options: InstaboxOptions = {}) => ({ kind: "instabox", 
 export const freestyle = (options: FreestyleOptions = {}) => ({ kind: "freestyle", options } as const);
 export const modal = (options: ModalOptions = {}) => ({ kind: "modal", options } as const);
 export const codespaces = (options: CodespacesOptions = {}) => ({ kind: "codespaces", options } as const);
+export const boat = (options: BoatOptions = {}) => ({ kind: "boat", options } as const);
 export const ssh = (options: SshOptions) => ({ kind: "ssh", options } as const);
 export const codemagic = (options: CodemagicOptions = {}) => ({ kind: "codemagic", options } as const);
 export const githubActions = (options: GitHubActionsOptions = {}) => ({ kind: "github-actions", options } as const);
@@ -28,7 +30,7 @@ export const githubPrArtifactSink = (options: GitHubPrArtifactOptions = {}) => (
 export const localSink = (options: { dir: string }) => ({ kind: "local", options } as const);
 export const s3Sink = (options: S3Options) => ({ kind: "s3", options } as const);
 
-export type Provider = ReturnType<typeof instabox | typeof freestyle | typeof modal | typeof codespaces | typeof ssh>;
+export type Provider = ReturnType<typeof instabox | typeof freestyle | typeof modal | typeof codespaces | typeof boat | typeof ssh>;
 export type Runner = ReturnType<typeof codemagic | typeof githubActions>;
 export type Sink = ReturnType<typeof githubBranchSink | typeof githubPrArtifactSink | typeof localSink | typeof s3Sink>;
 type Machine = (Omit<EphemeralSpec, "provider"> | Omit<PersistentSpec, "provider">) & { provider: Provider };

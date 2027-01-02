@@ -1,0 +1,74 @@
+---
+title: "boat.dev"
+description: "EU-hosted Linux KVM virtual machines with /dev/kvm, saved snapshots, and per-second billing."
+---
+
+[boat.dev](https://boat.dev) rents full x86_64 Linux KVM virtual machines in the EU (Germany, Finland, France) with root, Docker, systemd, SSH, and `/dev/kvm`. No extra package is needed — agenthaul talks directly to the [boat.dev REST API v1](https://docs.boat.dev/openapi/boat-v1.yaml) over `fetch`.
+
+## Configure
+
+```ts agenthaul.config.ts
+import { boat } from "agenthaul/boat";
+import { defineConfig, fromEnv } from "agenthaul";
+
+export default defineConfig({
+  check: {
+    machine: {
+      provider: boat({ apiKey: fromEnv("BOAT_API_KEY"), size: "default" }),
+      lifetimeMinutes: 30,
+    },
+    setup: "bun install --frozen-lockfile",
+    steps: { typecheck: "bun run typecheck", test: "bun test" },
+  },
+});
+```
+
+| Option | Description |
+| --- | --- |
+| `apiKey` | Defaults to `BOAT_API_KEY` in the environment (`boat_...`). |
+| `baseUrl` | API base URL. Defaults to `BOAT_API_URL`, else `https://boat.dev/api/v1`. |
+| `size` | Machine size: `"small"`, `"default"` (default), `"large"`, or `"xlarge"`. |
+| `from` | Default saved snapshot name to boot from when a spec gives no `from`. |
+| `org` | Optional organization slug or id (sent as `X-Boat-Org`). |
+| `noEnv` | Isolate sandboxes from account-level boat.dev secrets so only agenthaul's `forwardEnv` allowlist is passed. Defaults to `true`. |
+
+## Pricing & sizes
+
+Pricing as of 2026-12-28 (`docs.boat.dev/pricing`). Billed per second while running; stopped sandboxes cost **$0** in machine time and keep their disk for at least 14 days (memory/processes are not kept). No egress billing.
+
+| `size` | vCPU | RAM | Disk | Hourly rate | Minimum plan |
+| --- | --- | --- | --- | --- | --- |
+| `small` | 2 | 4 GB | 51 GB | $0.018/hr | $20/mo |
+| `default` | 4 | 8 GB | 51 GB | $0.036/hr | $20/mo |
+| `large` | 8 | 16 GB | 111 GB | $0.072/hr | $100/mo |
+| `xlarge` | 16 | 32 GB | 251 GB | $0.200/hr | $250/mo |
+
+- **Plans & trial:** Plans start at $20/mo and every plan dollar returns as VM time; overage draws from a prepaid wallet. A 7-day card trial includes 25h of compute.
+- **Regions:** EU only (Germany, Finland, France).
+- **No GPU:** No GPU is available on any size.
+
+## Snapshots
+
+> **Plan requirement:** Creating new saved snapshots requires a **$100/mo or higher** plan (on the $20/mo plan or during the 7-day trial, `POST /saved-snapshots` returns `403 plan_required`). Existing saved snapshots remain bootable on lower plans. Plans include 10 saved snapshots per $20 of plan price per seat; extra saved snapshots bill $0.0448/day from the wallet.
+
+boat.dev's **Saved Snapshots** (`/saved-snapshots`) map onto agenthaul's `ImageStore`:
+
+- `save(machineId, name, label)` writes `{ name, label }` metadata to `/home/user/.agenthaul-image.json` on the sandbox, saves a new versioned saved snapshot name (`<slug>-<hash>-<version>`) via `POST /saved-snapshots`, and polls until `ready`. Because each save uses a distinct versioned name, replacing an image leaves the previous artifact intact until the caller explicitly deletes it.
+- `get(name)` lists saved snapshots by prefix (`GET /saved-snapshots?namePrefix=...`, falling back to exact `name` for manually created snapshots), picks the newest `ready` version, and reads its stored label via `GET /snapshots/{snapshotId}/files`.
+- `remove(id)` calls `DELETE /saved-snapshots/{id}`.
+
+**Where it does not map 1:1:** boat.dev does not expose a snapshot rename endpoint, so `stage`/`promote` is not implemented separately from `save`. Sandbox `fork` (`POST /sandboxes/{id}/fork`) is not wired into `ImageStore` because agenthaul boots fresh machines from saved snapshot names via `create({ from })`.
+
+## KVM & Android emulator status
+
+> **Unverified live:** Every boat.dev sandbox exposes `/dev/kvm`, so `PROVIDER_CAPABILITIES.boat` declares `kvm: true` and `snapshots: true`. However, live Android emulator boot and Maestro execution on boat.dev have **not** been verified with live credentials yet. Run `agenthaul probe phone` on your boat.dev account before relying on it for Android phone runs.
+
+## Limits & safety
+
+- `exec` is capped at 10 minutes (`600` seconds) per command; agenthaul runs longer work as a detached job.
+- File reads and writes up to 5 MiB use `/sandboxes/{id}/files` (base64); larger files automatically fall back to boat.dev's signed upload/download URLs. Paths must resolve under `/home/user` or `/tmp`.
+- Running sandboxes bill per second: always set `lifetimeMinutes` (mapped to `ttlSeconds`) on ephemeral specs so leaked sandboxes auto-stop, and run `agenthaul reap` if needed.
+
+<Note>
+  Vendor limits and pricing change frequently. Verify current terms on boat.dev's pricing page.
+</Note>
