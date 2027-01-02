@@ -19,37 +19,9 @@ import {
   type TriggerInput,
   type WorkflowTemplate,
 } from "../core/runner.js";
+import type { GitHubActionsOptions } from "../shared/sdk/integrations.js";
 
-export interface GitHubActionsOptions {
-  /** `owner/name`. Default: GITHUB_REPOSITORY or the `origin` remote of the current repository. */
-  repo?: string | undefined;
-  /** Default: GITHUB_TOKEN, else GH_TOKEN, else `gh auth token`. */
-  token?: string | undefined;
-  /** Workflow filename or id in `.github/workflows/`. Default `"agenthaul-ios.yml"`. */
-  workflow?: string | undefined;
-  /** Default GitHub-hosted runner label (e.g. `"macos-latest"`, `"macos-15"`, `"ubuntu-latest"`). Default `"macos-latest"`. */
-  machine?: string | undefined;
-  /** Default: https://api.github.com (or GITHUB_API_URL). */
-  apiUrl?: string | undefined;
-  /** Injectable fetch implementation (primarily for tests). */
-  fetch?: typeof fetch | undefined;
-  /** Poll interval in milliseconds while discovering a newly dispatched run. Default 1500. */
-  pollIntervalMs?: number | undefined;
-  /** Maximum time in milliseconds to wait for a dispatched run to appear in GitHub's run list. Default 60000. */
-  discoverTimeoutMs?: number | undefined;
-  /**
-   * When `true`, secret env vars are expected to be configured as GitHub Actions Secrets
-   * (`gh secret set <NAME>`) and injected via `${{ secrets.<NAME> }}` in the workflow file.
-   * `secretEnv` is omitted from `workflow_dispatch` inputs. Default `false`.
-   */
-  workflowSecrets?: boolean | undefined;
-  /**
-   * Explicit opt-in to send `secretEnv` via masked `workflow_dispatch` inputs on verified private
-   * repositories only. Always refused on public repositories or when visibility cannot be verified.
-   * Default `false`.
-   */
-  allowDispatchSecrets?: boolean | undefined;
-}
+export type { GitHubActionsOptions } from "../shared/sdk/integrations.js";
 
 const NAME = "github-actions";
 const DEFAULT_WORKFLOW = "agenthaul-ios.yml";

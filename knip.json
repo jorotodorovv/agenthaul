@@ -4,7 +4,7 @@
     "src/index.ts",
     "dashboard/src/index.ts",
     "dashboard/src/ui/main.tsx",
-    "src/sdk.ts",
+    "src/shared/sdk/index.ts",
     "src/providers/*.ts",
     "src/runners/*.ts",
     "examples/*.ts",

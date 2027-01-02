@@ -3,7 +3,10 @@ import { basename, dirname, resolve } from "node:path";
 import { AwsClient } from "aws4fetch";
 import { z } from "zod";
 import { GitHub, GitHubHttpError, type GitHubOptions } from "../core/github.js";
-import type { PrArtifactType, PrReport, PrReportResult, Sink, SinkPutContext } from "./types.js";
+import type { PrReport, PrReportResult, Sink, SinkPutContext } from "./types.js";
+import type { GitHubPrArtifactOptions, S3Options } from "../shared/sdk/integrations.js";
+
+export type { GitHubPrArtifactOptions, S3Options } from "../shared/sdk/integrations.js";
 
 export type { PrArtifactType, PrReport, PrReportResult, Sink, SinkPutContext } from "./types.js";
 
@@ -180,17 +183,6 @@ function wrapPrArtifactError(action: string, error: unknown): never {
   throw error;
 }
 
-export interface GitHubPrArtifactOptions extends GitHubOptions {
-  /** Default artifact name on the PR (updated in place on re-publish). Default `"Screenshots"`. */
-  name?: string;
-  /** Default artifact format (`"generic"` Markdown or `"embedded_html"`). Default `"generic"`. */
-  type?: PrArtifactType;
-  /** Override commit SHA to pin artifact versions to (default: PR head commit; `""` for unassociated). */
-  commitOid?: string;
-  /** Override upload origin for attachments (default: derived from `apiUrl`, e.g. `https://uploads.github.com`). */
-  uploadUrl?: string;
-}
-
 /**
  * Publishes screenshots/videos as native GitHub PR artifact attachments and posts the gallery or
  * Markdown/HTML report to the pull request's Artifacts tab (public preview).
@@ -295,24 +287,6 @@ export function githubPrArtifactSink(options: GitHubPrArtifactOptions = {}): Sin
       }
     },
   };
-}
-
-export interface S3Options {
-  /** e.g. https://<account>.r2.cloudflarestorage.com, https://s3.<region>.amazonaws.com, https://s3.<region>.backblazeb2.com */
-  endpoint: string;
-  bucket: string;
-  accessKeyId: string;
-  secretAccessKey: string;
-  /** Default `auto` (R2); use the bucket's region elsewhere. */
-  region?: string;
-  /** Key prefix inside the bucket. */
-  prefix?: string;
-  /**
-   * Public base URL for links (an R2 custom domain, a CDN). Without it the link is the plain
-   * endpoint URL, which only works for public buckets; agenthaul never makes objects public itself.
-   */
-  publicUrl?: string;
-  fetch?: typeof fetch;
 }
 
 /** Any S3-compatible bucket: Cloudflare R2, AWS S3, Backblaze B2, Tigris, Supabase Storage, MinIO. */

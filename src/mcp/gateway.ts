@@ -50,33 +50,48 @@ export function worker(project: Project, maxPhones?: number, extra: Record<strin
 }
 
 /** Both transports use the SDK for negotiation, dispatch, cancellation and progress routing. */
-export function gateway(current: (call: boolean) => Promise<Client | undefined>, dynamic = false,
+export function gateway(
+  current: (call: boolean) => Promise<Client | undefined>,
+  dynamic = false,
   dispatch?: (name: string, args: Record<string, unknown>) => Promise<Client | McpToolResult | undefined>,
+  onError?: (error: unknown) => Promise<never> | never,
 ) {
   const mcp = new McpServer(info, { capabilities: { tools: { listChanged: dynamic } } });
   registerSkills(mcp);
   registerUiResources(mcp);
   const { server } = mcp;
-  server.setRequestHandler("tools/list", async () => {
-    const client = await current(false);
-    return client?.getServerCapabilities()?.tools ? client.listTools() : { tools: [] };
-  });
-  server.setRequestHandler("tools/call", async ({ params }, { mcpReq }) => {
-    const selected = await dispatch?.(params.name, params.arguments ?? {});
-    if (selected && !(selected instanceof Client)) return selected;
-    const client = selected ?? await current(true);
-    if (!client) throw new ProtocolError(-32602, "No single trusted Agenthaul project.");
-    const progressToken = params["_meta"]?.progressToken;
-    return client.callTool({ name: params.name, arguments: params.arguments ?? {} }, {
-      signal: mcpReq.signal,
-      timeout: 2 * 60 * 60 * 1000,
-      ...(progressToken !== undefined && {
-        onprogress: progress => {
-          void mcpReq.notify({ method: "notifications/progress", params: { ...progress, progressToken } }).catch(() => {});
-        },
-      }),
-    });
-  });
+  const wrap = async <T>(fn: () => Promise<T>): Promise<T> => {
+    try {
+      return await fn();
+    } catch (error) {
+      if (onError) return await onError(error);
+      throw error;
+    }
+  };
+  server.setRequestHandler("tools/list", () =>
+    wrap(async () => {
+      const client = await current(false);
+      return client?.getServerCapabilities()?.tools ? client.listTools() : { tools: [] };
+    }),
+  );
+  server.setRequestHandler("tools/call", ({ params }, { mcpReq }) =>
+    wrap(async () => {
+      const selected = await dispatch?.(params.name, params.arguments ?? {});
+      if (selected && !(selected instanceof Client)) return selected;
+      const client = selected ?? await current(true);
+      if (!client) throw new ProtocolError(-32602, "No single trusted Agenthaul project.");
+      const progressToken = params["_meta"]?.progressToken;
+      return client.callTool({ name: params.name, arguments: params.arguments ?? {} }, {
+        signal: mcpReq.signal,
+        timeout: 2 * 60 * 60 * 1000,
+        ...(progressToken !== undefined && {
+          onprogress: progress => {
+            void mcpReq.notify({ method: "notifications/progress", params: { ...progress, progressToken } }).catch(() => {});
+          },
+        }),
+      });
+    }),
+  );
   return server;
 }
 

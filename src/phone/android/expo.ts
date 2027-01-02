@@ -1,20 +1,9 @@
 import { quote } from "../host.js";
+import type { ExpoGoStatus, NormalizedExpoSdk } from "../../shared/sdk/device.js";
+
+export type { ExpoGoStatus, NormalizedExpoSdk } from "../../shared/sdk/device.js";
 
 export const EXPO_GO_PACKAGE = "host.exp.exponent";
-
-export interface NormalizedExpoSdk {
-  major: string;
-  full: string;
-}
-
-export interface ExpoGoStatus {
-  installed: boolean;
-  valid: boolean;
-  brokenPkg: boolean;
-  packagePath?: string;
-  versionName?: string;
-  sdkMajor?: string;
-}
 
 /** Normalize an Expo SDK string like `"58"`, `"58.0.0"`, or `"^58.0.7"` to `{ major: "58", full: "58.0.0" }`. */
 export function normalizeExpoSdk(raw: string | undefined): NormalizedExpoSdk | undefined {

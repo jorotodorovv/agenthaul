@@ -61,11 +61,21 @@ bun run eval:skill -- --mode live --dry-run
 | `agenthaul` | `v<version>` | npm and GitHub Packages (as `@jorotodorovv/agenthaul`) |
 | `@agenthaul/sdk` | `sdk-v<version>` | npm |
 
-### Configuration SDK releases
+### Shared source and package releases
 
-Release Please uses file paths. A `feat` or `fix` confined to `sdk/` releases only the SDK. When changing the public API in `src/sdk.ts` or shared types, include the usage change in `sdk/README.md` in the same commit to release both packages. Runtime-only changes leave the SDK version alone. Keep the existing config format for compatible changes and add a decoder before shipping a new format.
+Keep cross-package contracts in `src/shared/`. The runtime uses these files directly, and the SDK builds declarations with this directory as its TypeScript root. The dashboard imports its host contract and the same view types on the server and in the browser.
 
-Run `bun run verify` at the root and inspect `npm pack ./sdk --dry-run`. Before merging the first SDK release (`0.1.0`), ensure the repository's `NPM_TOKEN` can create public packages in the `@agenthaul` scope and publish future versions.
+| Changed path | Packages considered for a release |
+| --- | --- |
+| `src/shared/sdk/` | Runtime and SDK |
+| `src/shared/dashboard/` | Runtime and dashboard |
+| Other files in `src/shared/`, such as `usage.ts` | All three |
+| `sdk/` or `dashboard/` | Only that package |
+| Other runtime files | Runtime |
+
+The release workflow expands shared paths before Release Please groups conventional commits and checks each package's last release. Use `feat` or `fix` for changes that should ship. Each package keeps its own version and tag. Keep the SDK config format stable for compatible changes and add a decoder before shipping a new format.
+
+Run `bun run verify` and inspect `npm pack ./sdk --dry-run` when changing the SDK.
 
 ## License
 
