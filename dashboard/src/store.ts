@@ -1,8 +1,12 @@
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import type { Database } from "../../src/core/database.js";
-import type { ActiveSession, ProviderBudget, UsageConfig, UsageRecord } from "../../src/core/usage.js";
-import type { DashboardHost } from "../../src/mcp/dashboard.js";
+import type { ActiveSession, ProviderBudget, UsageConfig, UsageRecord } from "../../src/shared/usage.js";
+import type { DashboardHost, Database } from "../../src/shared/dashboard/host.js";
+import type {
+  Run, SearchHit, ActiveSessionView, ProviderTierBreakdown, DailyAggregate, ResourcesSummary,
+} from "../../src/shared/dashboard/views.js";
+
+export type { Run, SearchHit, DailyAggregate, ResourcesSummary } from "../../src/shared/dashboard/views.js";
 
 const schema = `
 CREATE TABLE projects (path TEXT PRIMARY KEY);
@@ -34,102 +38,6 @@ CREATE TABLE machines (run TEXT REFERENCES runs(id) ON DELETE CASCADE, provider 
 CREATE TABLE leases (run TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE, state TEXT, ahead INTEGER, updated INTEGER);
 CREATE TABLE snapshots (root TEXT REFERENCES worktrees(root), name TEXT, label TEXT, observed INTEGER, PRIMARY KEY(root,name));
 `;
-
-export interface Run {
-  id: string;
-  root: string;
-  project: string;
-  branch: string;
-  sha: string;
-  tool: string;
-  pid: number;
-  cancellable: boolean;
-  started: number;
-  ended?: number;
-  status: string;
-  provider?: string;
-  machine?: string;
-  owned?: boolean;
-  files?: number;
-  bytes?: number;
-  stages: { at: number; name: string; durationMs?: number; status?: string }[];
-  details?: Record<string, unknown>;
-}
-
-export interface SearchHit {
-  id: string;
-  matchCount: number;
-  stream: string;
-  step: string;
-  snippet: string;
-}
-
-export interface DailyAggregate {
-  day: string;
-  provider: string;
-  purpose: string;
-  count: number;
-  machineMinutes: number;
-  phoneHours: number;
-  vcpuHours: number | null;
-  estimatedUsd: number | null;
-  reapedCount: number;
-  reapedMinutes: number;
-}
-
-interface ActiveSessionView {
-  sessionId: string;
-  provider: string;
-  machineId: string;
-  purpose: string;
-  mode: string;
-  startedAt: string;
-  expiresAt?: string;
-  elapsedMs: number;
-  expired: boolean;
-}
-
-interface ProviderTierBreakdown {
-  completedSessions: number;
-  reapedSessions: number;
-  activeSessions: number;
-  completedMinutes: number;
-  reapedMinutes: number;
-  activeMinutes: number;
-  completedUnits: number;
-  reapedUnits: number;
-  activeUnits: number;
-  vcpus?: number;
-  usdPerHour?: number;
-}
-
-export interface ResourcesSummary {
-  snapshotHealth: {
-    provider: string;
-    snapshot: string;
-    snapshotId: string;
-    consecutiveFailures: number;
-    rebuildAttempts: number;
-    lastSuccessAt?: string;
-    lastFailureAt?: string;
-    lastError?: string;
-  }[];
-  reusablePhones: {
-    machineId: string;
-    provider: string;
-    scope: string;
-    status: string;
-    reuseCount: number;
-    maxReuses: number;
-    expiresAt?: string;
-  }[];
-  activeLeases: {
-    run: string;
-    state: string;
-    ahead: number | null;
-    updated: number;
-  }[];
-}
 
 type Row = { metadata: string; ended: number | null; status: string; stages: string };
 

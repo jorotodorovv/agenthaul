@@ -257,6 +257,7 @@ export async function listen(options: ServeOptions) {
             }
             return;
           },
+          undefined,
           toolset,
         ),
       ),

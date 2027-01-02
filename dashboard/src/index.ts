@@ -2,8 +2,9 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
-import type { Dashboard } from "../../src/mcp/dashboard.js";
 import { RunStore } from "./store.js";
+import type { Dashboard } from "../../src/shared/dashboard/host.js";
+import type { StatusSnapshot, UsageResponse } from "../../src/shared/dashboard/views.js";
 
 export { track } from "./history.js";
 
@@ -28,7 +29,7 @@ export const start: Dashboard["start"] = ({
     return plans;
   }
 
-  function usageSnapshot(monthParam: string) {
+  function usageSnapshot(monthParam: string): UsageResponse {
     const month = monthParam === "all" || MONTH_RE.test(monthParam) ? monthParam : currentUtcMonth();
     const raw = month === currentUtcMonth()
       ? records(ledger, undefined, Date.now() - 32 * 86400000)
@@ -47,7 +48,7 @@ export const start: Dashboard["start"] = ({
     };
   }
 
-  function status(filters: URLSearchParams) {
+  function status(filters: URLSearchParams): StatusSnapshot {
     const data = collapseSessions(records(ledger, undefined, Date.now() - 32 * 86400000));
     const activeList = listActiveSessions(ledger);
     const month = currentUtcMonth();

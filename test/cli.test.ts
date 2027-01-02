@@ -33,7 +33,7 @@ describe("cli args", () => {
       "phone up --snapshot snap --arg a=b --no-prepare", "phone down vm", "phone ui vm", "phone shot vm file",
       "phone install vm app.apk",
       "phone verify --snapshot a --arg a=b --pr 1 --sink s --title t --prefix p --fail-on fail --logcat-filter App:V --out dir --phone vm --reuse-scope scope --no-prepare --keep-on-failure --reuse-phone --keep-phone",
-      "phone shard --flows a,b --concurrency 2 --leg-timeout 60 --snapshot a --arg a=b --pr 1 --sink s --title t --prefix p --fail-on fail --logcat-filter App:E --out dir --no-prepare --json",
+      "phone shard --matrix --flows a,b --concurrency 2 --leg-timeout 60 --snapshot a --arg a=b --pr 1 --sink s --title t --prefix p --fail-on fail --logcat-filter App:E --out dir --no-prepare --json",
       "phone pool --json", "phone pool list --scope s", "phone pool clear --scope s --all --json",
       "phone snapshot --json", "phone snapshot create vm a --app app --description d --retention 3 --no-validate --json",
       "phone snapshot list --no-quarantined --json", "phone snapshot restore a --prepare --arg k=v", "phone snapshot delete a --json",
@@ -51,7 +51,8 @@ describe("cli args", () => {
       expect(parseArgs(["--config", "config.ts", ...args]).flags.get("config")).toEqual(["config.ts"]);
     }
     for (const args of [
-      "mcp", "mcp --global", "mcp trust", "mcp untrust", "mcp serve --service", "mcp status", "mcp uninstall",
+      "mcp", "mcp --global", "mcp connect", "mcp connect --fallback-stdio", "mcp connect --fallback-stdio=false",
+      "mcp trust", "mcp untrust", "mcp serve --service", "mcp status", "mcp uninstall",
       "mcp install --dashboard --port 80 --global --max-phones 1 --max-runs 2 --budgets b --budget-mode warn --retention-days 2",
       "mcp serve --dashboard --port 0 --project a=. --project b=.. --max-phones 1 --max-runs 2 --budgets b --budget-mode warn --retention-days 2",
     ]) expect(() => parseArgs(args.split(" "))).not.toThrow();
@@ -69,7 +70,7 @@ describe("cli args", () => {
       "phone up", "phone verify", "phone shard", "phone tap", "phone type", "phone adb", "phone down", "phone image",
       "phone pool clear", "phone snapshot create", "phone snapshot restore", "phone snapshot list", "phone snapshot delete",
       "ios run", "ios check", "ios exec", "ios init", "cache init", "cache deploy", "cache status",
-      "mcp", "mcp serve", "mcp install", "mcp status", "mcp uninstall", "mcp trust", "mcp untrust", "mcp init",
+      "mcp", "mcp connect", "mcp serve", "mcp install", "mcp status", "mcp uninstall", "mcp trust", "mcp untrust", "mcp init",
     ]) {
       for (const flag of ["--unknown", "-x"]) {
         const args = command ? command.split(" ") : [];
@@ -89,8 +90,9 @@ describe("cli args", () => {
     for (const args of [
       "check --full", "run --full", "phone pool list --all", "phone snapshot restore --json",
       "phone verify --concurrency 2", "ios check --device dev", "cache init --probe", "mcp status --global",
-      "mcp install --service", "mcp trust --config config.ts", "mcp serve --config config.ts", "reap --typo=true",
+      "mcp install --service", "mcp connect --global", "mcp connect --config config.ts", "mcp trust --config config.ts", "mcp serve --config config.ts", "reap --typo=true",
     ]) expect(() => parseArgs(args.split(" "))).toThrow(/Unknown flag .*agenthaul help/);
+    expect(() => parseArgs(["mcp", "connect", "--fallback-stdio=maybe"])).toThrow(/--fallback-stdio.*true or false/);
     expect(() => parseArgs(["usage", "--json=maybe"])).toThrow(/--json.*true or false/);
     expect(() => parseArgs(["tool", "echo", "--json"])).toThrow(/--json needs a value/);
     expect(() => parseArgs(["run", "--out", "--", "cmd"])).toThrow(/--out needs a value/);

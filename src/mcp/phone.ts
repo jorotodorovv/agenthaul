@@ -725,8 +725,9 @@ export class PhoneTools {
     );
 
     const phoneShardSchema = z.object({
-      flow: text.exactOptional().describe("Maestro flow directory or single flow file (relative to repo root)."),
-      flows: z.array(text).min(1).exactOptional().describe("Explicit list of Maestro flow files to shard."),
+      matrix: z.boolean().exactOptional().describe("Fan out across configured phone.matrix device profiles."),
+      flow: text.exactOptional().describe("Flow file or directory relative to the repo root, or a configured matrix capture ID."),
+      flows: z.array(text).min(1).exactOptional().describe("Explicit list of flow files or configured capture IDs to shard."),
       concurrency: z
         .number()
         .int()
@@ -758,31 +759,27 @@ export class PhoneTools {
 
     register(
       "agenthaul_phone_shard",
-      "Shard a Maestro flow suite across multiple parallel cloud Android phones (one flow per phone) with a concurrency cap, failure isolation, guaranteed teardown, cost visibility, and a merged report. Prefer `async: true`.",
+      "Run flows on parallel Android phones with bounded concurrency, failure isolation, teardown and a merged report. Use matrix: true for configured device profiles. Prefer `async: true`.",
       phoneShardSchema,
       async (args, { progress, ...job }) => {
         if (this.shuttingDown || job.signal.aborted) {
           return jsonText({ ok: false, error: "MCP server is shutting down." }, true);
         }
         const phoneMod = this.#phoneMod ?? await this.#ensureRuntime();
-        const discoveredFlows = phoneMod.discoverMaestroFlows(ctx.root, args.flow ?? phoneConfig.maestro?.dir, args.flows);
-        const requestedConcurrency = phoneMod.normalizeConcurrency(args.concurrency);
-        const targetSlots = Math.min(requestedConcurrency, discoveredFlows.length);
-        const leases: Array<{ keep: (id: string) => void; release: () => void }> = [];
-        for (let i = 0; i < targetSlots; i++) {
-          const lease = this.#acquirePhoneSlot();
-          if (!lease) break;
-          leases.push(lease);
-        }
-        if (leases.length === 0) {
-          return jsonText({ ok: false, error: PHONE_LIMIT_ERROR }, true);
-        }
+        const leases: Array<{ release: () => void }> = [];
         try {
           const { legTimeoutSeconds, includeImages, ...rest } = args;
           const result = await phoneMod.phoneShard(config, ctx, {
             ...rest,
-            flows: discoveredFlows,
-            concurrency: leases.length,
+            reserveSlots: (count) => {
+              for (let i = 0; i < count; i++) {
+                const lease = this.#acquirePhoneSlot();
+                if (!lease) break;
+                leases.push(lease);
+              }
+              if (!leases.length) throw new PhoneLimitReachedError(PHONE_LIMIT_ERROR);
+              return leases.length;
+            },
             ...(legTimeoutSeconds !== undefined ? { legTimeoutMs: legTimeoutSeconds * 1000 } : {}),
             onProgress: progress.emit,
             onShardDone: (shardIndex) => {
@@ -818,6 +815,9 @@ export class PhoneTools {
             allShots,
             includeImages ?? false,
           );
+        } catch (error) {
+          if (error instanceof PhoneLimitReachedError) return jsonText({ ok: false, error: PHONE_LIMIT_ERROR }, true);
+          throw error;
         } finally {
           for (const lease of leases) lease.release();
         }

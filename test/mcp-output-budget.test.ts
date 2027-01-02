@@ -575,7 +575,7 @@ describe("MCP toolset profiles and tool list measurement", () => {
     const root = tempDir("agenthaul-gateway-toolset-");
     const cfg = fullConfig(root);
     const backing = await connectMcp(createMcpServer(cfg, makeCtx(root), { handleSignals: false, toolset: "full" }));
-    const gw = gateway(async () => backing, false, undefined, "core");
+    const gw = gateway(async () => backing, false, undefined, undefined, "core");
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     const client = new Client({ name: "gateway-test", version: "0.0.0" });
     await Promise.all([gw.connect(serverTransport), client.connect(clientTransport)]);
