@@ -25,6 +25,8 @@ export interface PhoneConfig {
   bootTimeoutSeconds?: number;
   /** Expo Go: keep the phone's Expo Go on the app's Expo SDK major version. */
   expoGo?: { sdk: (ctx: Ctx) => string | undefined };
+  /** Default `adb logcat -s` filter spec (e.g. `"MyApp:D *:E"`, or `""` for all logs). Default `"ReactNativeJS:V"`. */
+  logcatFilter?: string;
   /**
    * Optional settings for opt-in reuse of a healthy running phone across related verifications
    * (`phone verify --reuse-phone` / `--phone <id>`, or MCP `reusePhone` / `phoneId`).
@@ -109,6 +111,7 @@ export function phoneConfigSchema<M extends z.ZodType, H extends z.ZodType>(mach
     quickBootMinThroughputMBps: z.union([z.number().positive(), z.literal(false)]).optional(),
     bootTimeoutSeconds: z.number().int().positive().optional(),
     expoGo: z.strictObject({ sdk: hook }).optional(),
+    logcatFilter: z.string().optional(),
     reuse: z
       .strictObject({
         maxLifetimeMinutes: z.number().positive().optional(),

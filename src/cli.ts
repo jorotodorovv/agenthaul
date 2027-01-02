@@ -3,7 +3,7 @@ import { readFileSync, realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { AgenthaulConfig, Ctx } from "./config.js";
 import type { CacheProbeRoundtrip } from "./core/cache.js";
-import { collectEnv, isEnvDisabled, localEnv, resolveWithHome } from "./core/env.js";
+import { isEnvDisabled, localEnv, resolveWithHome } from "./core/env.js";
 import { errorMessage } from "./core/json.js";
 import { log, packageVersion } from "./core/log.js";
 import type { ReapResult } from "./core/reaper.js";
@@ -18,10 +18,14 @@ Usage: agenthaul [--config <file>] <command> [args]
   init [--provider <name>] [--preset <preset>] [--mode <keep|extend|overwrite>] [--non-interactive] [--no-run] [--json]
                                    interactive (or flag-driven) setup from zero to first successful run
   doctor [--json]                  run diagnostic checks (config, credentials, reachability, capabilities, ledger, MCP)
-  check [--skip-secret-scan] [step...]
-                                   run the configured checks on the check machine
+  check [--skip-secret-scan] [--json] [step...]
+                                   run the configured checks on the check machine (--json for structured output)
   run [--skip-secret-scan] [--artifact <glob>]... [--out <dir>] [--timeout <min>] -- <command...>
                                    run any command in your working tree on a remote machine
+  controller init [dir]            scaffold the Cloudflare workspace controller
+  controller <status|up|hold|cancel> <name>
+  controller schedule <name> <ISO-time>
+  controller report <name> <busy|idle|unknown>
   workspace <status|up|suspend|watch>  manage a persistent workspace (watch requires idleCheck)
   probe <check|run|phone> [--require <cap>]...
                                    print what the job's machine offers (KVM, GPU, CPUs, memory, tools); exits 1 if a --require check fails
@@ -32,9 +36,9 @@ Usage: agenthaul [--config <file>] <command> [args]
 
   phone up [--snapshot <name[@version]>] [--no-prepare] [--arg key=value]...
                                    boot a cloud phone (running phone.prepare unless --no-prepare); prints its id
-  phone verify [flow] [--snapshot <name[@version]>] [--pr <n>] [--sink <name>] [--title <text>] [--prefix <path>] [--fail-on <text>]... [--out <dir>] [--no-prepare] [--keep-on-failure] [--reuse-phone] [--phone <id>] [--reuse-scope <scope>] [--keep-phone] [--arg key=value]...
+  phone verify [flow] [--snapshot <name[@version]>] [--pr <n>] [--sink <name>] [--title <text>] [--prefix <path>] [--fail-on <text>]... [--logcat-filter <spec>] [--out <dir>] [--no-prepare] [--keep-on-failure] [--reuse-phone] [--phone <id>] [--reuse-scope <scope>] [--keep-phone] [--arg key=value]...
                                    atomic flow: boot (or opt-in reuse), prepare, Maestro, logcat, publish, and cleanup
-  phone shard [flow|dir] [--flows <a,b,...>] [--concurrency <n>] [--snapshot <name[@version]>] [--leg-timeout <sec>] [--pr <n>] [--sink <name>] [--title <text>] [--prefix <path>] [--fail-on <text>]... [--out <dir>] [--no-prepare] [--arg key=value]... [--json]
+  phone shard [flow|dir] [--flows <a,b,...>] [--concurrency <n>] [--snapshot <name[@version]>] [--leg-timeout <sec>] [--pr <n>] [--sink <name>] [--title <text>] [--prefix <path>] [--fail-on <text>]... [--logcat-filter <spec>] [--out <dir>] [--no-prepare] [--arg key=value]... [--json]
                                    shard Maestro flows across parallel cloud phones (one flow per phone) with a merged report
   phone pool [list] [--scope <scope>] [--json]
   phone pool clear [--scope <scope>] [--all] [--json]
@@ -47,7 +51,9 @@ Usage: agenthaul [--config <file>] <command> [args]
                                    restore a named snapshot onto a fresh phone; prints its id
   phone snapshot delete <name[@version]> [--json]
                                    delete one snapshot version or all versions of a name
-  phone open <id> <url>            open an exp:// or https:// URL in Expo Go (--browser: default handler)
+  phone install <id> <file.apk>    upload and install an APK onto the phone
+  phone open <id> <url|package> [--app <pkg>] [--browser]
+                                   open a URL (in --app, Expo Go, or --browser) or launch a package[/activity]
   phone ui <id>                    on-screen labels with tap points ("x y label")
   phone tap <id> <label> [n] [--retries <n>] [--retry-delay-ms <ms>]
                                    tap the nth element with that exact label
@@ -56,14 +62,14 @@ Usage: agenthaul [--config <file>] <command> [args]
   phone shot <id> <file.png>       save a screenshot here
   phone maestro <id> [flow|dir] [artifacts-dir]
                                    run Maestro flows and copy screenshots and reports back
-  phone logcat <id> [--fail-on <text>]...
-                                   print the React Native log; exit 1 when a --fail-on text shows up
+  phone logcat <id> [--filter <spec>] [--fail-on <text>]...
+                                   print logcat (default ReactNativeJS:V, --filter "" for all); exit 1 on --fail-on match
   phone adb <id> <args...>         run adb on the phone
   phone expo-go <id>               install the Expo Go that matches the app's Expo SDK
   phone down <id>                  delete the phone
   phone image [--full]             (re)build the phone image (Freestyle snapshot)
 
-  ios run [--runner <name>] [--ref <branch>] [--machine <label>] [--workflow <id>] [--skip-secret-scan] [--device <name>] [--url <url>] [--flow <path>] [--out <dir>] [--timeout <min>]
+  ios run [--runner <name>] [--ref <branch>] [--machine <label>] [--workflow <id>] [--skip-secret-scan] [--device <name>] [--url <url>] [--command <cmd>] [--flow <path>] [--out <dir>] [--timeout <min>]
                                    boot an iOS Simulator on a CI runner, run Maestro/URL, download screenshots
   ios check [--runner <name>] [--ref <branch>] [--machine <label>] [--workflow <id>] [--skip-secret-scan] [--out <dir>] [--timeout <min>] [step...]
                                    run configured ios.checks (build, lint, test) on a CI runner
@@ -109,7 +115,7 @@ interface FlagSpec {
   config?: false;
 }
 
-const phoneFlow = ["snapshot", "arg", "pr", "sink", "title", "prefix", "fail-on", "out"];
+const phoneFlow = ["snapshot", "arg", "pr", "sink", "title", "prefix", "fail-on", "logcat-filter", "out"];
 const iosJob = ["runner", "ref", "machine", "workflow", "out", "timeout"];
 const cacheNames = ["name", "bucket", "team"];
 const daemon = {
@@ -126,7 +132,7 @@ const commandFlags: Record<string, FlagSpec> = {
     ],
     booleans: ["non-interactive", "yes", "force", "write-env", "no-write-env", "run", "no-run", "no-gitignore", "json"],
   },
-  check: { booleans: ["skip-secret-scan"] },
+  check: { booleans: ["skip-secret-scan", "json"] },
   doctor: { booleans: ["json"] },
   run: { values: ["artifact", "out", "timeout"], booleans: ["skip-secret-scan"] },
   probe: { values: ["require"] },
@@ -152,14 +158,15 @@ const commandFlags: Record<string, FlagSpec> = {
   "phone snapshot restore": { values: ["arg"], booleans: ["prepare"] },
   "phone snapshot delete": { booleans: ["json"] },
   "phone image": { booleans: ["full"] },
-  "phone open": { booleans: ["browser"] },
+  "phone open": { values: ["app"], booleans: ["browser"] },
   "phone tap": { values: ["retries", "retry-delay-ms"] },
-  "phone logcat": { values: ["fail-on"] },
+  "phone logcat": { values: ["fail-on", "filter"] },
 
-  "ios run": { values: [...iosJob, "device", "url", "flow"], booleans: ["skip-secret-scan"] },
+  "ios run": { values: [...iosJob, "device", "url", "flow", "command"], booleans: ["skip-secret-scan"] },
   "ios check": { values: iosJob, booleans: ["skip-secret-scan"] },
   "ios exec": { values: [...iosJob, "artifact"], booleans: ["skip-secret-scan"] },
   "ios init": { values: ["runner"], booleans: ["force"] },
+  controller: { config: false },
   "cache deploy": {
     values: [...cacheNames, "expire-days", "token", "account-id"],
     booleans: ["read-only", "write-env", "no-probe", "json"],
@@ -337,6 +344,7 @@ async function phone(config: AgenthaulConfig, ctx: Ctx, args: Parsed): Promise<n
     title: one(args, "title"),
     prefix: one(args, "prefix"),
     failOn: args.flags.get("fail-on"),
+    logcatFilter: one(args, "logcat-filter"),
     out: one(args, "out"),
     skipPrepare: optFlag(args, "no-prepare"),
     args: parseKeyValueArgs(args.flags.get("arg")),
@@ -534,8 +542,11 @@ async function phone(config: AgenthaulConfig, ctx: Ctx, args: Parsed): Promise<n
         phoneMod.removePooledPhone(p.machine.id);
         return 0;
       }
+      case "install":
+        await p.install(need(more[0], "apk path"));
+        return 0;
       case "open":
-        await p.open(need(more[0], "url"), one(args, "browser") === "true" ? "" : undefined);
+        await p.open(need(more[0], "url or package"), one(args, "browser") === "true" ? "" : one(args, "app"));
         return 0;
       case "ui":
         process.stdout.write(`${await p.ui()}\n`);
@@ -563,7 +574,7 @@ async function phone(config: AgenthaulConfig, ctx: Ctx, args: Parsed): Promise<n
         return r.code ?? 1;
       }
       case "logcat": {
-        const r = await p.readLogs(args.flags.get("fail-on") ?? []);
+        const r = await p.readLogs(args.flags.get("fail-on") ?? [], one(args, "filter"));
         process.stdout.write(r.text);
         if (r.hits.length) {
           log(`Found ${r.hits.length} line(s) matching --fail-on.`);
@@ -608,6 +619,7 @@ async function ios(config: AgenthaulConfig, ctx: Ctx, args: Parsed): Promise<num
         ...common,
         device: one(args, "device"),
         url: one(args, "url"),
+        command: one(args, "command"),
         flow: one(args, "flow"),
       }));
       for (const s of r.screenshots) process.stdout.write(`${s}\n`);
@@ -951,6 +963,13 @@ export async function main(argv: readonly string[]): Promise<number> {
     process.stdout.write(`${HELP}\n`);
     return command || one(args, "help") === "true" ? 0 : 2;
   }
+  if (command === "controller") {
+    if (args.rest.length) throw new Error("Unexpected controller arguments.");
+    const { controllerCommand } = await import("./controller.js");
+    const result = await controllerCommand(positional);
+    process.stdout.write(JSON.stringify(result) + "\n");
+    return 0;
+  }
   if (command === "cache") {
     const [cacheSub, ...cacheRest] = positional;
     if (cacheSub === "deploy") {
@@ -1147,6 +1166,11 @@ export async function main(argv: readonly string[]): Promise<number> {
     return 0;
   }
 
+  const sharedEnv =
+    config.env !== undefined || config.forwardEnv !== undefined
+      ? defined({ env: config.env, forwardEnv: config.forwardEnv })
+      : undefined;
+
   const { withUsagePolicy } = await import("./core/usage.js");
   return withUsagePolicy({
     ...(!process.env.AGENTHAUL_RUN_SCOPE && config.usage),
@@ -1158,13 +1182,17 @@ export async function main(argv: readonly string[]): Promise<number> {
     case "check": {
       await autoReapIfNeeded(config, root, configuredLedger);
       const { runCheck } = await import("./presets/check.js");
+      const asJson = hasFlag(sub, "json");
       const r = await withCliSignal((signal) =>
         runCheck(need(config.check, "check config"), ctx, positional, defined({
           sync: effectiveSync(config, sub),
           cache: config.cache,
+          sharedEnv,
+          onOutput: asJson ? () => {} : undefined,
           signal,
         })),
       );
+      if (asJson) writeJson({ ok: r.ok, logsDir: r.logs, steps: r.steps });
       return r.ok ? 0 : 1;
     }
     case "run": {
@@ -1177,7 +1205,9 @@ export async function main(argv: readonly string[]): Promise<number> {
           artifacts: args.flags.get("artifact"),
           out: one(args, "out"),
           timeoutMinutes: optInt(args, "timeout") ?? (config.run?.timeoutMinutes ?? 30),
-          env: collectEnv(config.run?.forwardEnv, ctx.env),
+          env: config.run?.env,
+          forwardEnv: config.run?.forwardEnv,
+          sharedEnv,
           sync: effectiveSync(config, sub),
           cache: config.cache,
           signal,

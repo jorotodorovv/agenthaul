@@ -1,0 +1,18 @@
+{
+  "name": "agenthaul-workspace-controller",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "smoke": "wrangler deploy --dry-run --outdir .wrangler/smoke && node --experimental-strip-types smoke.ts",
+    "deploy": "wrangler deploy",
+    "typecheck": "tsc --noEmit && tsc --noEmit --target ES2022 --module NodeNext --strict --skipLibCheck --types node smoke.ts"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "5.20261229.1",
+    "@types/node": "^22.16.5",
+    "miniflare": "4.20260730.0",
+    "typescript": "^5.8.3",
+    "wrangler": "^4.177.0"
+  }
+}
