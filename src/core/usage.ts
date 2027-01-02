@@ -1177,7 +1177,7 @@ export function consumeActiveSession(
           if (bySuffix) return bySuffix;
         }
       }
-      if (expectedSession || normalizedSuffix) {
+      if ((expectedSession || normalizedSuffix) && (!anyAuthority || authority === undefined)) {
         const ownSynthetic = db.transaction(() => {
           const candidate = db.get<{ record: string }>(
             "SELECT record FROM active_sessions WHERE authority=? AND provider=? AND machine=?",
@@ -1194,26 +1194,6 @@ export function consumeActiveSession(
           return deleted && ActiveSessionSchema.parse(JSON.parse(deleted.record));
         });
         if (ownSynthetic) return ownSynthetic;
-        if (anyAuthority && authority === undefined) {
-          const legacySynthetic = db.transaction(() => {
-            const rows = db.all<{ authority: string; record: string }>(
-              "SELECT authority, record FROM active_sessions WHERE provider=? AND machine=?",
-              cleanProvider, cleanMachineId,
-            );
-            if (rows.length !== 1) return undefined;
-            const only = rows[0];
-            if (!only) return undefined;
-            const parsed = ActiveSessionSchema.parse(JSON.parse(only.record));
-            if (!isLegacySyntheticNeedsReapMarker(parsed)) return undefined;
-            const deleted = db.get<{ record: string }>(
-              `DELETE FROM active_sessions WHERE authority=? AND provider=? AND machine=?
-                AND json_extract(record,'$.sessionId')=? RETURNING record`,
-              only.authority, cleanProvider, cleanMachineId, parsed.sessionId,
-            );
-            return deleted && ActiveSessionSchema.parse(JSON.parse(deleted.record));
-          });
-          if (legacySynthetic) return legacySynthetic;
-        }
       }
       if (anyAuthority && !expectedSession && !normalizedSuffix) {
         const needsReap = db.get<{ record: string }>(

@@ -1133,7 +1133,7 @@ describe("SQLite schema migration and estimate-vs-actual persistence", () => {
     expect(readUsageLedger(ledgerPath).records).toHaveLength(1);
   });
 
-  test("legacy synthetic recovery marker is consumed on reap without breaking multi-project isolation", async () => {
+  test("legacy synthetic recovery marker is consumed in project-scoped reap without breaking multi-project isolation", async () => {
     const ledgerPath = join(tempDir(), "legacy-recovery.db");
     const origAuthority = process.env.AGENTHAUL_INVENTORY_ROOT;
     const now = new Date("2026-12-10T13:00:00.000Z");
@@ -1157,7 +1157,8 @@ describe("SQLite schema migration and estimate-vs-actual persistence", () => {
         ledgerPath,
       });
 
-      delete process.env.AGENTHAUL_INVENTORY_ROOT;
+      // Project-scoped reap inside Project A consumes Project A's legacy marker while keeping Project B untouched.
+      process.env.AGENTHAUL_INVENTORY_ROOT = "/project-a";
       const providerA: Provider = {
         ...localProvider(tempDir()),
         name: "custom-cloud",
@@ -1175,14 +1176,58 @@ describe("SQLite schema migration and estimate-vs-actual persistence", () => {
         async destroy() {},
       };
 
+      const res = await reapSpecs([{ provider: providerA }], { now, ledgerPath });
+      expect(res.deleted.map((m) => m.id)).toEqual(["vm-1"]);
+      // Legacy marker in Project A is consumed; Project B's colliding active marker remains untouched.
+      expect(listActiveSessions(ledgerPath)).toMatchObject([{ sessionId: "sess-b-live" }]);
+    } finally {
+      if (origAuthority === undefined) delete process.env.AGENTHAUL_INVENTORY_ROOT;
+      else process.env.AGENTHAUL_INVENTORY_ROOT = origAuthority;
+    }
+  });
+
+  test("daemon shared-inventory reap does not treat listing authority as ownership for a legacy synthetic marker when another project's VM has no marker", async () => {
+    const ledgerPath = join(tempDir(), "daemon-legacy-no-ownership.db");
+    const origAuthority = process.env.AGENTHAUL_INVENTORY_ROOT;
+    const now = new Date("2026-12-10T13:00:00.000Z");
+    try {
+      // Project A has an uncorrelated legacy synthetic needsReap marker for ("codespaces", "cs-shared").
+      process.env.AGENTHAUL_INVENTORY_ROOT = "/project-a";
+      markActiveSessionNeedsReap("codespaces", "cs-shared", "old destroy failure", ledgerPath);
+      const [legacyA] = listActiveSessions(ledgerPath);
+      expect(legacyA?.needsReap).toBe(true);
+      expect(legacyA?.identityCorrelated).toBeUndefined();
+
+      // Daemon runs with Project A's provider listing Project B's VM (which has NO marker in the ledger).
+      delete process.env.AGENTHAUL_INVENTORY_ROOT;
+      const providerA: Provider = {
+        ...localProvider(tempDir()),
+        name: "codespaces",
+        async list() {
+          return [
+            {
+              id: "cs-shared",
+              state: "running",
+              createdAt: "2026-12-10T12:00:00.000Z",
+              expiresAt: "2026-12-10T12:30:00.000Z",
+              labels: { agenthaul: "check", [CREATE_SUFFIX_LABEL]: createIdSuffix("create-b-unmarked") },
+            },
+          ];
+        },
+        async destroy() {},
+      };
+
       const res = await reapSpecs([{ provider: providerA }], {
         now,
         ledgerPath,
         providerAuthorities: new Map([[providerA, "/project-a"]]),
       });
-      expect(res.deleted.map((m) => m.id)).toEqual(["vm-1"]);
-      // Legacy marker in Project A is consumed; Project B's colliding active marker remains untouched.
-      expect(listActiveSessions(ledgerPath)).toMatchObject([{ sessionId: "sess-b-live" }]);
+      expect(res.deleted.map((m) => m.id)).toEqual(["cs-shared"]);
+      // Listing authority (/project-a) must NOT be treated as proof of ownership: Project A's legacy marker stays intact.
+      expect(listActiveSessions(ledgerPath)).toMatchObject([{ sessionId: legacyA!.sessionId, needsReap: true }]);
+      const { records } = readUsageLedger(ledgerPath);
+      expect(records).toHaveLength(1);
+      expect(records[0]?.sessionId).not.toBe(legacyA!.sessionId);
     } finally {
       if (origAuthority === undefined) delete process.env.AGENTHAUL_INVENTORY_ROOT;
       else process.env.AGENTHAUL_INVENTORY_ROOT = origAuthority;
