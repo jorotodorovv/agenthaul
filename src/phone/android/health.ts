@@ -1,4 +1,5 @@
 import { quote } from "../host.js";
+import { ANDROID_NETWORK_PROBE } from "./boot.js";
 import { normalizeExpoSdk } from "./expo.js";
 import type { PhoneHealthResult } from "../types.js";
 import type { Phone } from "./device.js";
@@ -19,7 +20,7 @@ if ! timeout 10 "$a" shell pm path android >/dev/null 2>&1; then
   echo "AGENTHAUL-HEALTH fail package-manager-unavailable"
   exit 0
 fi
-if ! timeout 10 "$a" shell timeout 5 ping -c 1 -W 2 dns.google >/dev/null 2>&1; then
+if ! timeout 12 "$a" shell ${quote(ANDROID_NETWORK_PROBE)} >/dev/null 2>&1; then
   echo "AGENTHAUL-HEALTH fail network-offline"
   exit 0
 fi

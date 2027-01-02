@@ -24,6 +24,7 @@ import {
   type Provider,
   type Sink,
 } from "../src/index.js";
+import { openLedger } from "../src/core/usage.js";
 import { main } from "../src/cli.js";
 import { connectMcp, fakePhoneProvider, gitRepo } from "./helpers.js";
 
@@ -797,5 +798,227 @@ describe("phoneShard", () => {
       await client.close();
       await server.close();
     }
+  });
+
+  test("records phone_timings rows and bootOutcome milestones for sharded legs", async () => {
+    const root = makeTempProject({
+      ".maestro/01-first.yaml": "appId: com.app\n",
+      ".maestro/02-second.yaml": "appId: com.app\n",
+    });
+    const ledgerPath = join(root, "agenthaul.db");
+    let waitCalls = 0;
+    const base = fakePhoneProvider({
+      onExec: (id, script) => {
+        if (id === "phone-vm-1" && script.includes("snapshot.pb")) {
+          return { code: 0, stdout: "", stderr: "", timedOut: false };
+        }
+        if (id === "phone-vm-1" && script.includes("sys.boot_completed") && ++waitCalls === 1) {
+          return {
+            code: 1,
+            stdout: "agenthaul-boot start 100.00\nagenthaul-boot adb 101.50\nagenthaul-boot android 105.00\nagenthaul-boot end 150.00\n",
+            stderr: "Not booted and online after 50s.\n",
+            timedOut: false,
+          };
+        }
+        return undefined;
+      },
+    });
+    const phoneConfig: PhoneConfig = {
+      machine: { provider: base.provider, from: "base-img", lifetimeMinutes: 10 },
+      quickBootMinThroughputMBps: false,
+      maestro: { dir: ".maestro" },
+    };
+
+    await withUsageLedger(ledgerPath, async () => {
+      const result = await phoneShard(phoneConfig, makeCtx(root), { concurrency: 2 });
+      expect(result.ok).toBe(true);
+      expect(result.legs).toHaveLength(2);
+      const runIds = result.legs.map((l) => l.runId);
+      expect(runIds.every((id): id is string => typeof id === "string" && id.length > 0)).toBe(true);
+      expect(new Set(runIds).size).toBe(2);
+
+      const db = openLedger(ledgerPath);
+      const rows = db
+        .all<{ trace: string; record: string }>("SELECT trace, record FROM phone_timings ORDER BY at, rowid")
+        .map((r) => JSON.parse(r.record) as {
+          runId: string;
+          stage: string;
+          status: string;
+          reason?: string;
+          adbMs?: number;
+          androidMs?: number;
+          networkMs?: number;
+        });
+      for (const runId of runIds) {
+        const legRows = rows.filter((r) => r.runId === runId);
+        expect(legRows.some((r) => r.stage === "verify" && r.status === "ok")).toBe(true);
+      }
+      expect(rows.some((r) => r.stage === "cold boot" && r.status === "ok")).toBe(true);
+      expect(rows.some((r) => r.stage === "Quick Boot" && r.status === "ok")).toBe(true);
+      expect(
+        rows.find((r) => r.stage === "Quick Boot" && r.status === "failed"),
+      ).toMatchObject({
+        reason: "network timeout",
+        adbMs: 1500,
+        androidMs: 3500,
+        networkMs: 45000,
+      });
+    });
+  });
+
+  test("retries pre-test VM boot and transient create failures once on a fresh VM, capped at 1 retry", async () => {
+    const root = makeTempProject({
+      ".maestro/01-flaky-boot.yaml": "appId: com.app\n",
+    });
+    const ledgerPath = join(root, "agenthaul.db");
+
+    // 1. Cold boot fails on VM 1 -> VM 1 destroyed, retried once on VM 2, succeeds.
+    const bootFake = fakePhoneProvider({
+      onExec: (id, script) => {
+        if (id === "phone-vm-1" && script.includes("sys.boot_completed")) {
+          return {
+            code: 1,
+            stdout: "agenthaul-boot start 10.00\nagenthaul-boot adb 11.00\nagenthaul-boot android 45.00\nagenthaul-boot end 90.00\n",
+            stderr: "Not booted and online after 80s.\n",
+            timedOut: false,
+          };
+        }
+        return undefined;
+      },
+    });
+    const bootConfig: PhoneConfig = {
+      machine: { provider: bootFake.provider, from: "base-img", lifetimeMinutes: 10 },
+      quickBoot: false,
+      maestro: { dir: ".maestro" },
+    };
+    await withUsageLedger(ledgerPath, async () => {
+      const res = await phoneShard(bootConfig, makeCtx(root), { concurrency: 1 });
+      expect(res.ok).toBe(true);
+      expect(res.legs[0]?.machineId).toBe("phone-vm-2");
+      expect(bootFake.created).toEqual(["phone-vm-1", "phone-vm-2"]);
+      expect(bootFake.destroyed).toEqual(["phone-vm-1", "phone-vm-2"]);
+
+      const db = openLedger(ledgerPath);
+      const rows = db
+        .all<{ record: string }>("SELECT record FROM phone_timings ORDER BY at, rowid")
+        .map((r) => JSON.parse(r.record) as { runId: string; stage: string; status: string; reason?: string });
+      expect(rows.some((r) => r.stage === "cold boot" && r.status === "failed" && r.reason === "network timeout")).toBe(true);
+      expect(rows.some((r) => r.runId === res.legs[0]?.runId && r.stage === "verify" && r.status === "ok")).toBe(true);
+    });
+
+    // 2. Transient VM create failure once -> retries once on fresh VM and passes.
+    const createFake = fakePhoneProvider();
+    let createCalls = 0;
+    const origCreate = createFake.provider.create.bind(createFake.provider);
+    const createProvider: Provider = {
+      ...createFake.provider,
+      async create(input) {
+        createCalls += 1;
+        if (createCalls === 1) throw new Error("transient provider outage");
+        return origCreate(input);
+      },
+    };
+    await withUsageLedger(join(root, "create-retry.db"), async () => {
+      const res = await phoneShard(
+        { machine: { provider: createProvider, from: "base-img", lifetimeMinutes: 10 }, quickBoot: false, maestro: { dir: ".maestro" } },
+        makeCtx(root),
+        { concurrency: 1 },
+      );
+      expect(res.ok).toBe(true);
+      expect(createCalls).toBe(2);
+      expect(createFake.destroyed).toEqual(["phone-vm-1"]);
+    });
+
+    // 3. Repeated boot failures stop after 1 retry (2 VMs total), while sibling leg still passes.
+    const twoFlowsRoot = makeTempProject({
+      ".maestro/01-always-bad.yaml": "appId: com.app\n",
+      ".maestro/02-good.yaml": "appId: com.app\n",
+    });
+    const alwaysBadFake = fakePhoneProvider({
+      onExec: (id, script) => {
+        if ((id === "phone-vm-1" || id === "phone-vm-2") && script.includes("sys.boot_completed")) {
+          return {
+            code: 1,
+            stdout: "agenthaul-boot start 1.00\nagenthaul-boot end 46.00\n",
+            stderr: "Not booted and online after 45s.\n",
+            timedOut: false,
+          };
+        }
+        return undefined;
+      },
+    });
+    await withUsageLedger(join(twoFlowsRoot, "capped.db"), async () => {
+      const res = await phoneShard(
+        { machine: { provider: alwaysBadFake.provider, from: "base-img", lifetimeMinutes: 10 }, quickBoot: false, maestro: { dir: ".maestro" } },
+        makeCtx(twoFlowsRoot),
+        { concurrency: 1 },
+      );
+      expect(res.ok).toBe(false);
+      expect(res.passed).toBe(1);
+      expect(res.failed).toBe(1);
+      expect(res.legs[0]?.ok).toBe(false);
+      expect(res.legs[0]?.error).toContain("ADB timeout");
+      expect(res.legs[1]?.ok).toBe(true);
+      expect(alwaysBadFake.created).toEqual(["phone-vm-1", "phone-vm-2", "phone-vm-3"]);
+      expect(alwaysBadFake.destroyed).toEqual(["phone-vm-1", "phone-vm-2", "phone-vm-3"]);
+    });
+  });
+
+  test("does not retry prepare, Maestro, or logcat failures", async () => {
+    const root = makeTempProject({
+      ".maestro/01-test.yaml": "appId: com.app\n",
+    });
+
+    // 1. prepare throws -> 1 VM only, prepare called once.
+    const prepFake = fakePhoneProvider();
+    let prepCalls = 0;
+    await withUsageLedger(join(root, "prep.db"), async () => {
+      const res = await phoneShard(
+        {
+          machine: { provider: prepFake.provider, from: "base-img", lifetimeMinutes: 10 },
+          quickBoot: false,
+          maestro: { dir: ".maestro" },
+          prepare: () => {
+            prepCalls += 1;
+            throw new Error("prepare boom");
+          },
+        },
+        makeCtx(root),
+        { concurrency: 1 },
+      );
+      expect(res.ok).toBe(false);
+      expect(prepCalls).toBe(1);
+      expect(prepFake.created).toEqual(["phone-vm-1"]);
+      expect(prepFake.destroyed).toEqual(["phone-vm-1"]);
+      expect(res.legs[0]?.error).toContain("prepare boom");
+    });
+
+    // 2. Maestro exits non-zero -> 1 VM only.
+    const maestroFake = fakePhoneProvider({ maestroExitCode: 1 });
+    await withUsageLedger(join(root, "maestro.db"), async () => {
+      const res = await phoneShard(
+        { machine: { provider: maestroFake.provider, from: "base-img", lifetimeMinutes: 10 }, quickBoot: false, maestro: { dir: ".maestro" } },
+        makeCtx(root),
+        { concurrency: 1 },
+      );
+      expect(res.ok).toBe(false);
+      expect(maestroFake.created).toEqual(["phone-vm-1"]);
+      expect(maestroFake.destroyed).toEqual(["phone-vm-1"]);
+      expect(res.legs[0]?.error).toContain("Maestro exited with code 1");
+    });
+
+    // 3. Logcat matches failOn -> 1 VM only.
+    const logcatFake = fakePhoneProvider({ maestroExitCode: 0, logcat: "ReactNativeJS: FATAL crash\n" });
+    await withUsageLedger(join(root, "logcat.db"), async () => {
+      const res = await phoneShard(
+        { machine: { provider: logcatFake.provider, from: "base-img", lifetimeMinutes: 10 }, quickBoot: false, maestro: { dir: ".maestro" } },
+        makeCtx(root),
+        { concurrency: 1, failOn: ["FATAL crash"] },
+      );
+      expect(res.ok).toBe(false);
+      expect(logcatFake.created).toEqual(["phone-vm-1"]);
+      expect(logcatFake.destroyed).toEqual(["phone-vm-1"]);
+      expect(res.legs[0]?.error).toContain("logcat line(s) matching failOn");
+    });
   });
 });
