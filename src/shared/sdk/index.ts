@@ -7,7 +7,7 @@ import type { InstaboxOptions, FreestyleOptions, ModalOptions, CodespacesOptions
 import type { CodemagicOptions, GitHubActionsOptions, GitHubOptions, GitHubPrArtifactOptions, S3Options } from "./integrations.js";
 
 export { fromEnv } from "./env.js";
-export type { Ctx } from "./config.js";
+export type { Ctx, EvidenceCapture, EvidenceConfig, EvidenceViewport } from "./config.js";
 export type { DeviceProfile } from "./phone.js";
 
 export const instabox = (options: InstaboxOptions = {}) => ({ kind: "instabox", options } as const);

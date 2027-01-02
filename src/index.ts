@@ -1,5 +1,5 @@
 export { defineConfig, defineTool, loadConfig, makeCtx, runCustomTool, validateConfig } from "./config.js";
-export type { AgenthaulConfig, CheckConfig, CustomToolConfig, IosConfig, PhoneConfig, PublishConfig, RunConfig, Ctx } from "./config.js";
+export type { AgenthaulConfig, CheckConfig, CustomToolConfig, EvidenceCapture, EvidenceConfig, IosConfig, PhoneConfig, PublishConfig, RunConfig, Ctx } from "./config.js";
 export {
   PROVIDER_CAPABILITIES,
   RUNNER_CAPABILITIES,
@@ -307,6 +307,42 @@ export {
   type CommentOnPrOptions,
   type PublishPrArtifactOptions,
 } from "./reporters/index.js";
+export {
+  EVIDENCE_MANIFEST_SCHEMA_VERSION,
+  EvidenceArtifactSchema,
+  EvidenceCostEstimateSchema,
+  EvidenceManifestCaptureSchema,
+  EvidenceManifestSchema,
+  EvidenceViewportInputSchema,
+  EvidenceViewportSchema,
+  PublishedEvidencePairSchema,
+  collectEvidenceFiles,
+  createEvidenceManifest,
+  formatEvidenceManifestMarkdown,
+  pairByFilename,
+  pairedMarkdownTable,
+  parseEvidenceManifest,
+  runEvidence,
+  serializeEvidenceManifest,
+  writeEvidenceManifest,
+  type CreateEvidenceManifestInput,
+  type EvidenceArtifact,
+  type EvidenceCommandInput,
+  type EvidenceCommandRunner,
+  type EvidenceCostEstimate,
+  type EvidenceManifest,
+  type EvidenceManifestCapture,
+  type EvidenceManifestCaptureInput,
+  type EvidenceManifestMarkdownOptions,
+  type EvidencePair,
+  type EvidenceResult,
+  type EvidenceViewport,
+  type MultiCaptureManifestInput,
+  type PublishedEvidenceCapture,
+  type PublishedEvidencePair,
+  type RunEvidenceOptions,
+  type SingleCaptureManifestInput,
+} from "./evidence/index.js";
 export { GitHub } from "./core/github.js";
 
 // Providers live in their own entry points: agenthaul/ssh, agenthaul/instabox, agenthaul/freestyle, agenthaul/codespaces, agenthaul/modal.

@@ -28,6 +28,10 @@ import {
 import {
   jsonText, MAX_JOB_WAIT_SECONDS, toolFields, type McpToolResult, type ProgressReporter, type RemoteRun, type ToolCallContext,
 } from "./tools.js";
+import {
+  EvidenceCostEstimateSchema,
+  EvidenceViewportInputSchema,
+} from "../evidence/manifest.js";
 
 const DEFAULT_JOB_WAIT_SECONDS = 60;
 const DEFAULT_SYNC_WAIT_SECONDS = 120;
@@ -677,7 +681,7 @@ export class McpServer extends SdkServer {
       );
     }
 
-    if (Object.keys(config.sinks ?? {}).length || config.phone || config.ios) {
+    if (Object.keys(config.sinks ?? {}).length || config.phone || config.ios || config.evidence?.captures.length) {
       const publishFileSchema = z.union([
         text,
         z.object({
@@ -692,6 +696,7 @@ export class McpServer extends SdkServer {
         dir: text.exactOptional(),
         ...publishFields,
         updateComment: z.boolean().optional(),
+        marker: z.string().regex(/\S/).exactOptional().describe("Optional non-empty HTML comment marker used when updateComment is true."),
         uploadOnly: z
           .boolean()
           .optional()
@@ -709,17 +714,24 @@ export class McpServer extends SdkServer {
               import("../sinks/index.js"),
             ]);
           const title = args.title ?? "Screenshots";
-          const commentOptions = {
-            ...this.#options.github,
-            ...(args.updateComment ? { update: true, marker: `<!-- agenthaul:publish:${title} -->` } : {}),
-          };
-          const sinkName = args.sink ?? "default";
-          const sink =
-            config.sinks?.[sinkName] ?? (sinkName === "default" ? localSink({ dir: resolve(ctx.root, "agenthaul-published") }) : undefined);
           const publishSync: SyncOptions | undefined =
             config.publish?.secretScan !== undefined
               ? { ...config.sync, secretScan: config.publish.secretScan }
               : config.sync;
+          const commentOptions = {
+            ...this.#options.github,
+            ...(publishSync !== undefined ? { sync: publishSync } : {}),
+            ...(args.updateComment ? { update: true, marker: args.marker ?? `<!-- agenthaul:publish:${title} -->` } : {}),
+          };
+          if (args.marker !== undefined) {
+            assertNoSecretsInText("PR comment marker", args.marker, publishSync);
+          }
+          if (commentOptions.marker !== undefined && commentOptions.marker !== args.marker) {
+            assertNoSecretsInText("PR comment marker", commentOptions.marker, publishSync);
+          }
+          const sinkName = args.sink ?? "default";
+          const sink =
+            config.sinks?.[sinkName] ?? (sinkName === "default" ? localSink({ dir: resolve(ctx.root, "agenthaul-published") }) : undefined);
           const reportFields = (report: Awaited<ReturnType<typeof publishPrReport>>) =>
             report.kind === "artifact"
               ? { prArtifactUrl: report.url, artifactNumber: report.number, artifactName: report.name, created: report.created }
@@ -793,6 +805,53 @@ export class McpServer extends SdkServer {
             ...reportOut,
             jobSummary: addedJobSummary,
           });
+        },
+      );
+    }
+
+    if (config.evidence?.captures.length) {
+      const evidenceSchema = z.object({
+        captures: strings.exactOptional().describe("Capture names to run (defaults to all configured evidence.captures)."),
+        baseRef: text.exactOptional().describe("Base git ref to compare against."),
+        headRef: text.exactOptional().describe("Head git ref (defaults to current working tree HEAD)."),
+        ...publishFields,
+        marker: z.string().regex(/\S/).exactOptional().describe("Non-empty HTML comment marker used for PR comment upsert (ignored by githubPrArtifactSink, which updates artifacts by title)."),
+        device: text.exactOptional().describe("Optional device label recorded in the evidence manifest."),
+        viewport: EvidenceViewportInputSchema.optional().describe("Optional viewport specification recorded in the evidence manifest."),
+        costEstimate: EvidenceCostEstimateSchema.optional().describe("Optional cost estimate recorded in the evidence manifest."),
+        notChecked: strings.exactOptional().describe("Consumer-supplied notes listing what was not checked in this run."),
+        uploadOnly: z.boolean().optional().describe("Upload paired artifacts and return manifest + URLs without posting a PR comment or PR artifact."),
+      });
+      this.#register(
+        "agenthaul_evidence",
+        "Run configured opaque evidence captures on base and head refs, pair collected media by filename, build a structured evidence manifest, upload via sink, and optionally publish a PR artifact (with githubPrArtifactSink, updated by title) or upsert one tagged PR comment (matched by marker).",
+        evidenceSchema,
+        async (args, { progress, signal }) => {
+          const { runEvidence } = await import("../evidence/index.js");
+          const evidenceSync: SyncOptions | undefined =
+            config.publish?.secretScan !== undefined
+              ? { ...config.sync, secretScan: config.publish.secretScan }
+              : config.sync;
+          const result = await runEvidence(config, ctx, {
+            ...(args.captures !== undefined ? { captures: args.captures } : {}),
+            ...(args.baseRef !== undefined ? { baseRef: args.baseRef } : {}),
+            ...(args.headRef !== undefined ? { headRef: args.headRef } : {}),
+            ...(args.pr !== undefined ? { pr: args.pr } : {}),
+            ...(args.sink !== undefined ? { sink: args.sink } : {}),
+            ...(args.title !== undefined ? { title: args.title } : {}),
+            ...(args.marker !== undefined ? { marker: args.marker } : {}),
+            ...(args.prefix !== undefined ? { prefix: args.prefix } : {}),
+            ...(args.device !== undefined ? { device: args.device } : {}),
+            ...(args.viewport !== undefined ? { viewport: args.viewport } : {}),
+            ...(args.costEstimate !== undefined ? { costEstimate: args.costEstimate } : {}),
+            ...(args.notChecked !== undefined ? { notChecked: args.notChecked } : {}),
+            ...(evidenceSync !== undefined ? { sync: evidenceSync } : {}),
+            ...(args.uploadOnly ? { uploadOnly: true } : {}),
+            ...(this.#options.github !== undefined ? { github: this.#options.github } : {}),
+            signal,
+            onProgress: (msg) => progress.emit(msg),
+          });
+          return jsonText({ ok: true, ...result });
         },
       );
     }

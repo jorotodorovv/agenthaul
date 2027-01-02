@@ -54,6 +54,17 @@ Optional flags: `--keep-on-failure` (leave VM up to inspect), `--reuse-phone` / 
 - `agenthaul ios run [--device <name>] [--url <url>] [--command <cmd>] [--flow <path>] [--out <dir>]` / `agenthaul_ios_run`: boots a simulator on a CI runner, installs configured `.app` (`buildCommand`/`appPath`/`appUrl`) or `expoGo`, optionally opens a URL, runs an arbitrary simulator command (`AGENTHAUL_IOS_UDID` set) and/or Maestro flows, and downloads artifacts.
 - `agenthaul ios check [step...]`, `agenthaul ios exec [--artifact <glob>]... -- <command>`, `agenthaul ios init` (starter CI workflows).
 
+## Evidence
+
+Define opaque capture units in `agenthaul.config.*` under `evidence.captures` (each `{ name, run, outDir?, env?, device?, viewport? }`). Agenthaul runs each command on the base ref and head ref (setting `AGENTHAUL_EVIDENCE_OUT`, `AGENTHAUL_EVIDENCE_REF`, `AGENTHAUL_EVIDENCE_GIT_REF`, and `AGENTHAUL_EVIDENCE_CAPTURE`), collects media from each output folder, pairs files by filename, builds a generic structured evidence manifest (`commitSha`, `captureName`, `device`, `viewport`, `command`, `durationMs`, `costEstimate`, `notChecked`, `artifacts`/`pairs`), uploads via the configured sink, and publishes the report to the PR: with `githubPrArtifactSink`, it publishes a PR artifact on the PR's Artifacts tab updated in place by title/name (`--title` / `title`); with other sinks, it upserts one tagged PR comment matched by `--marker` / `marker` (default `<!-- agenthaul:evidence -->`):
+
+```sh
+agenthaul evidence --pr 123 --capture home-screen --not-checked "Offline mode skipped" --manifest-out evidence-manifest.json
+```
+
+- MCP equivalent: `agenthaul_evidence({ pr: 123, captures: ["home-screen"], notChecked: ["Offline mode skipped"] })`.
+- To compose a custom PR comment layout, pass `--upload-only --json` (MCP: `uploadOnly: true`) to get the structured JSON manifest and paired URLs, write your own Markdown, and upsert with `agenthaul publish --pr 123 --update --marker "<!-- my-evidence -->" --markdown-file report.md` (MCP: `agenthaul_publish({ pr: 123, markdown, updateComment: true, marker: "<!-- my-evidence -->" })`).
+
 ## Publishing
 - `agenthaul publish [--sink <name>] [--pr <n>] [--title <text>] [--prefix <path>] [--upload-only] [--markdown-file <path>] [file[::caption]...]` / `agenthaul_publish`: upload files to a sink, post/update (`updateComment: true`) custom Markdown, or generate a table.
 - Custom PR report (layout example in [references/pr-comment.md](references/pr-comment.md) / MCP resource `agenthaul://skill/references/pr-comment.md`):
@@ -65,4 +76,5 @@ Optional flags: `--keep-on-failure` (leave VM up to inspect), `--reuse-phone` / 
 
 ## Custom Tools & MCP
 - `agenthaul tool <name> [--json '{}']`, `agenthaul mcp init`.
+- `agenthaul_evidence` runs configured opaque base/head captures, pairs collected media by filename, uploads via sink, and publishes a PR artifact (on the PR's Artifacts tab, updated by `title`, when using `githubPrArtifactSink`) or upserts one tagged PR comment (matched by `marker`, otherwise).
 - Long-running MCP tools (`agenthaul_check`, `agenthaul_run`, `agenthaul_phone_verify`, `agenthaul_phone_session`, `agenthaul_phone_snapshot`, `agenthaul_phone_maestro`, `agenthaul_phone_shard`, `agenthaul_ios_run`, `agenthaul_workspace`; not `agenthaul_phone_act`) accept `async: true` and auto-detach after `waitSeconds` (max `120`), returning a `jobId` for `agenthaul_job({ action: "wait"|"cancel"|"list", id })`.

@@ -28,6 +28,13 @@ test("SDK configs resolve built-ins and preserve callbacks and tool schemas", as
       allowOutsidePaths: ["../shared"],
       secretScan: { gitleaks: "never" },
     },
+    evidence: {
+      captures: [
+        { name: "home", run: "bun run capture", viewport: { width: 1280, height: 720 }, device: "Desktop" },
+      ],
+      baseRef: "origin/main",
+      sink: "artifacts",
+    },
     tools: {
       echo: sdk.defineTool({
         description: "Echo a project value",
@@ -50,6 +57,7 @@ test("SDK configs resolve built-ins and preserve callbacks and tool schemas", as
   expect(config.sinks?.artifacts?.name).toBe("github-pr-artifact");
   expect(config.sinks?.artifacts?.publishPr).toBeFunction();
   expect(config.publish).toEqual({ allowOutsidePaths: ["../shared"], secretScan: { gitleaks: "never" } });
+  expect(config.evidence).toEqual(definition.config.evidence);
   const tool = config.tools!.echo!;
   expect(await runCustomTool(tool, { message: "hi" }, ctx)).toEqual(["HI", "/repo", "function"]);
   await expect(runCustomTool(tool, {}, ctx)).rejects.toThrow("message");

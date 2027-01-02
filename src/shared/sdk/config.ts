@@ -154,6 +154,51 @@ export interface PublishConfig {
   secretScan?: SecretScanConfig;
 }
 
+/** Structured viewport dimensions for a capture. */
+export interface EvidenceViewport {
+  width: number;
+  height: number;
+  deviceScaleFactor?: number;
+}
+
+/** An opaque capture unit defined by the consumer. */
+export interface EvidenceCapture {
+  /** Unique capture name (e.g. `"home-screen"`). */
+  name: string;
+  /** Opaque shell command executed for each ref (base and head). */
+  run: string;
+  /**
+   * Output directory where `run` writes collected files, relative to the worktree root
+   * (or absolute). When omitted, falls back to `evidence.outDir` or a fresh temp directory
+   * provided via `AGENTHAUL_EVIDENCE_OUT`.
+   */
+  outDir?: string;
+  /** Optional extra environment variables passed to `run`. */
+  env?: Record<string, string>;
+  /** Optional device label recorded in the evidence manifest. */
+  device?: string;
+  /** Optional viewport specification recorded in the evidence manifest. */
+  viewport?: string | EvidenceViewport;
+}
+
+/** Generic paired-evidence configuration in `agenthaul.config.*`. */
+export interface EvidenceConfig {
+  /** Opaque named capture units defined by the consumer. */
+  captures: EvidenceCapture[];
+  /** Default output directory relative to the worktree. */
+  outDir?: string;
+  /** Default base git ref when `--base` is omitted (e.g. `"origin/main"`). */
+  baseRef?: string;
+  /** Default sink name in `config.sinks` (default `"default"`). */
+  sink?: string;
+  /** Default PR comment/artifact title (default `"Evidence"`). */
+  title?: string;
+  /** Variable names forwarded from `.env.local` / environment into capture commands. */
+  forwardEnv?: string[];
+  /** Optional command run in each ref's worktree before captures. */
+  setup?: string;
+}
+
 export interface CustomToolConfig<Context> {
   description: string;
   input?: z.ZodType;
@@ -191,6 +236,8 @@ export interface ProjectConfig<P, R, S, Context, Device> {
   sinks?: Record<string, S>;
   /** Containment and secret-scan settings for `agenthaul_publish` / `agenthaul publish`. */
   publish?: PublishConfig;
+  /** Opaque paired-capture definitions for `agenthaul evidence` / `agenthaul_evidence`. */
+  evidence?: EvidenceConfig;
   /** Shared environment variables injected into `check` and `run` jobs (static map or `(ctx) => map`; e.g. Nx, sccache, custom caches). */
   env?: EnvConfig;
   /** Variable names forwarded from this machine (environment or `.env.local`) into `check` and `run` jobs. */

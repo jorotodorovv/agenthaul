@@ -3,7 +3,7 @@ import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { z } from "zod";
 import { resolveWithHome } from "../core/env.js";
 import { GitHub, type GitHubOptions } from "../core/github.js";
-import { assertNoSecretsInFiles } from "../core/secrets.js";
+import { assertNoSecretsInFiles, assertNoSecretsInText } from "../core/secrets.js";
 import { isExcludedSecretPath, type SyncOptions } from "../core/sync.js";
 import { githubPrArtifactSink, type GitHubPrArtifactOptions } from "../sinks/index.js";
 import {
@@ -43,6 +43,8 @@ export interface CollectPublishArtifactsOptions {
 export interface UploadOptions {
   /** Sync options supplying secret path allowlist and content secret-scan settings. */
   sync?: SyncOptions;
+  /** Optional abort signal checked before each upload write. */
+  signal?: AbortSignal;
 }
 
 function tryRealpath(target: string): string | undefined {
@@ -190,6 +192,7 @@ export async function upload(
   const out: Published[] = [];
   const used = new Set<string>();
   for (const item of items) {
+    options?.signal?.throwIfAborted();
     const data = readFileSync(item.file);
     // Before/after directories often contain identically named screenshots.
     const name = basename(item.file);
@@ -210,13 +213,19 @@ export interface CommentOnPrOptions extends GitHubOptions {
   update?: boolean;
   /** HTML comment marker embedded in the body when `update` is true. Default `<!-- agenthaul:screenshots -->`. */
   marker?: string;
+  /** Optional secret-scan sync options applied to the upsert marker before publishing. */
+  sync?: SyncOptions;
 }
 
 /** Post Markdown on a pull request (or update an existing tagged comment when `options.update` is true). */
 export async function commentOnPr(pr: number, body: string, options: CommentOnPrOptions = {}): Promise<string> {
-  const gh = new GitHub(options);
   if (options.update) {
+    if (options.marker !== undefined && !options.marker.trim()) {
+      throw new Error("PR comment update marker must not be empty.");
+    }
     const marker = options.marker ?? "<!-- agenthaul:screenshots -->";
+    assertNoSecretsInText("PR comment marker", marker, options.sync);
+    const gh = new GitHub(options);
     const taggedBody = body.includes(marker) ? body : `${body}\n${marker}`;
     const comments = await gh.request(
       "GET",
@@ -244,6 +253,7 @@ export async function commentOnPr(pr: number, body: string, options: CommentOnPr
     if (!created) throw new Error(`GitHub returned no comment payload for PR #${pr}.`);
     return created.html_url;
   }
+  const gh = new GitHub(options);
   const r = await gh.request("POST", `/repos/{repo}/issues/${pr}/comments`, { body }, { schema: PrCommentResponseSchema });
   if (!r) throw new Error(`GitHub returned no comment payload for PR #${pr}.`);
   return r.html_url;
