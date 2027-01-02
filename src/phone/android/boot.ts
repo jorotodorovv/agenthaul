@@ -11,7 +11,23 @@ export interface WaitScriptOptions {
   logFile?: string;
   /** Optional ISO / journalctl --since timestamp for inspecting only the current emulator start. */
   since?: string;
+  /** Maximum seconds to wait for network readiness after `mark android` succeeds. Default `45`. */
+  networkTimeoutSeconds?: number;
 }
+
+const DEFAULT_NETWORK_TIMEOUT_SECONDS = 45;
+
+/**
+ * Guest-side network readiness probe run via `adb shell`.
+ * Tries ICMP ping first, then falls back to TCP (`nc` / `toybox nc`) and HTTPS (`curl`)
+ * so cloud VMs that drop ICMP still verify DNS resolution and outbound connectivity.
+ */
+export const ANDROID_NETWORK_PROBE =
+  "timeout 4 ping -c 1 -W 2 dns.google >/dev/null 2>&1 || " +
+  "{ if command -v nc >/dev/null 2>&1; then timeout 3 nc -w 2 -z dns.google 443 >/dev/null 2>&1; " +
+  "elif command -v toybox >/dev/null 2>&1; then timeout 3 toybox nc -w 2 -z dns.google 443 >/dev/null 2>&1; " +
+  "else false; fi; } || " +
+  "(command -v curl >/dev/null 2>&1 && timeout 3 curl -fsS --connect-timeout 2 --max-time 2 https://dns.google/ >/dev/null 2>&1)";
 
 // Keep the shared deadline and one remote round trip. /proc/uptime measures
 // guest elapsed time independently of wall-clock changes and provider latency.
@@ -23,7 +39,8 @@ export function waitScript(adb: string, limit: number, options: WaitScriptOption
   const qbSnap = options.quickBootSnapshot ?? "";
   const logFile = options.logFile ?? "/tmp/agenthaul-emulator.log";
   const since = options.since ?? "";
-  return `end=$((SECONDS + ${quote(String(limit))})); hard_end=$((SECONDS + ${quote(String(maxLimit))})); grace=${quote(String(grace))}; a=${quote(adb)}; qb_snap=${quote(qbSnap)}; emu_log=${quote(logFile)}; since=${quote(since)}
+  const netLimit = Math.max(1, Math.floor(options.networkTimeoutSeconds ?? DEFAULT_NETWORK_TIMEOUT_SECONDS));
+  return `end=$((SECONDS + ${quote(String(limit))})); hard_end=$((SECONDS + ${quote(String(maxLimit))})); grace=${quote(String(grace))}; net_limit=${quote(String(netLimit))}; a=${quote(adb)}; qb_snap=${quote(qbSnap)}; emu_log=${quote(logFile)}; since=${quote(since)}
 extend() {
   local next=$((SECONDS + grace))
   [ "$next" -gt "$hard_end" ] && next=$hard_end
@@ -68,25 +85,27 @@ while :; do
   else
     [ "$cmd_t" -gt 10 ] && cmd_t=10
   fi
-  if prop=$(timeout "$cmd_t" "$a" shell getprop sys.boot_completed 2>/dev/null); then
-    if [ "$connected" = no ]; then mark adb; connected=yes; extend; fi
-    if [ "\${prop%$'\\r'}" = 1 ]; then
-      if [ "$booted" = no ]; then
+  if [ "$booted" = no ]; then
+    if prop=$(timeout "$cmd_t" "$a" shell getprop sys.boot_completed 2>/dev/null); then
+      if [ "$connected" = no ]; then mark adb; connected=yes; extend; fi
+      if [ "\${prop%$'\\r'}" = 1 ]; then
         pm_t=$((end - SECONDS))
         if [ "$pm_t" -gt 0 ]; then
           [ "$pm_t" -gt 10 ] && pm_t=10
           if timeout "$pm_t" "$a" shell pm path android >/dev/null 2>&1; then
             mark android; booted=yes; extend
+            net_end=$((SECONDS + net_limit))
+            [ "$net_end" -lt "$end" ] && end=$net_end
           fi
         fi
       fi
-      if [ "$booted" = yes ]; then
-        net_t=$((end - SECONDS))
-        if [ "$net_t" -gt 0 ]; then
-          [ "$net_t" -gt 10 ] && net_t=10
-          if timeout "$net_t" "$a" shell timeout 5 ping -c 1 -W 2 dns.google >/dev/null 2>&1; then mark network; break; fi
-        fi
-      fi
+    fi
+  fi
+  if [ "$booted" = yes ]; then
+    net_t=$((end - SECONDS))
+    if [ "$net_t" -gt 0 ]; then
+      [ "$net_t" -gt 12 ] && net_t=12
+      if timeout "$net_t" "$a" shell ${quote(ANDROID_NETWORK_PROBE)} >/dev/null 2>&1; then mark network; break; fi
     fi
   fi
   check_emulator
