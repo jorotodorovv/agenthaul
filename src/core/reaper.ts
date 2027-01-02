@@ -16,6 +16,7 @@ import { normalizeMachineSpecs } from "./routing.js";
 import type { ListedMachine, MachineState, Provider } from "./provider.js";
 import {
   consumeActiveSession,
+  isLegacySyntheticNeedsReapMarker,
   listActiveSessions,
   readUsageLedger,
   recordUsageSession,
@@ -333,15 +334,21 @@ export async function reapSpecs(specs: readonly MachineSpec[], options: ReapOpti
   const prunedSessions: ActiveSession[] = [];
   if (!dryRun && staleSessions.length > 0) {
     const existingRecords = readUsageLedger(options.ledgerPath).records;
-    const terminalSessionIds = new Set(
-      existingRecords.filter((r) => r.outcome === "destroyed" || r.outcome === "reaped").map((r) => r.sessionId),
-    );
+    const terminalRecords = existingRecords.filter((r) => r.outcome === "destroyed" || r.outcome === "reaped");
+    const terminalSessionIds = new Set(terminalRecords.map((r) => r.sessionId));
     for (const stale of staleSessions) {
       const consumed = consumeActiveSession(stale.provider, stale.machineId, options.ledgerPath, stale.sessionId);
       if (!consumed) continue;
       prunedSessions.push(consumed);
-      if (!terminalSessionIds.has(consumed.sessionId)) {
-        const startMs = parseIso(consumed.startedAt);
+      const startMs = parseIso(consumed.startedAt);
+      const legacyAlreadyRecorded =
+        isLegacySyntheticNeedsReapMarker(consumed) &&
+        terminalRecords.some((r) => {
+          if (r.provider !== consumed.provider || r.machineId !== consumed.machineId) return false;
+          const recordEndMs = parseIso(r.endedAt);
+          return startMs === undefined || (recordEndMs !== undefined && recordEndMs >= startMs);
+        });
+      if (!terminalSessionIds.has(consumed.sessionId) && !legacyAlreadyRecorded) {
         const expiresMs =
           parseIso(consumed.expiresAt) ??
           (startMs !== undefined && consumed.lifetimeMinutes !== undefined && consumed.lifetimeMinutes > 0
@@ -349,7 +356,7 @@ export async function reapSpecs(specs: readonly MachineSpec[], options: ReapOpti
             : undefined);
         const rawEndMs = expiresMs !== undefined ? Math.min(nowMs, expiresMs) : nowMs;
         const endMs = startMs !== undefined ? Math.max(startMs, rawEndMs) : rawEndMs;
-        recordUsageSession({
+        const recorded = recordUsageSession({
           sessionId: consumed.sessionId,
           provider: consumed.provider,
           machineId: consumed.machineId,
@@ -365,6 +372,7 @@ export async function reapSpecs(specs: readonly MachineSpec[], options: ReapOpti
           ...(options.ledgerPath !== undefined ? { ledgerPath: options.ledgerPath } : {}),
         });
         terminalSessionIds.add(consumed.sessionId);
+        if (recorded) terminalRecords.push(recorded);
       }
     }
   }

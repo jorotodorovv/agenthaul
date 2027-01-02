@@ -1088,7 +1088,7 @@ function sessionIdSuffix(sessionId: string): string {
   return createHash("sha256").update(sessionId).digest("hex").slice(0, 8);
 }
 
-function isLegacySyntheticNeedsReapMarker(session: ActiveSession): boolean {
+export function isLegacySyntheticNeedsReapMarker(session: ActiveSession): boolean {
   return (
     session.needsReap === true &&
     session.identityCorrelated !== true &&

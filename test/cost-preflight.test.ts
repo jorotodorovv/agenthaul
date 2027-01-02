@@ -1234,6 +1234,68 @@ describe("SQLite schema migration and estimate-vs-actual persistence", () => {
     }
   });
 
+  test("daemon reap followed by project-scoped reap prunes a legacy synthetic marker without recording duplicate usage", async () => {
+    const ledgerPath = join(tempDir(), "daemon-then-project-legacy.db");
+    const origAuthority = process.env.AGENTHAUL_INVENTORY_ROOT;
+    try {
+      // Project A has an uncorrelated legacy synthetic marker for its own VM ("codespaces", "cs-legacy").
+      process.env.AGENTHAUL_INVENTORY_ROOT = "/project-a";
+      markActiveSessionNeedsReap("codespaces", "cs-legacy", "old destroy failure", ledgerPath);
+      const [legacyA] = listActiveSessions(ledgerPath);
+      expect(legacyA?.needsReap).toBe(true);
+
+      const startedMs = Date.parse(legacyA!.startedAt);
+      const createdAt = new Date(startedMs - 30 * 60_000).toISOString();
+      const expiresAt = new Date(startedMs - 5 * 60_000).toISOString();
+      const daemonReapAt = new Date(startedMs + 60_000);
+      const projectReapAt = new Date(startedMs + 120_000);
+
+      let alive = true;
+      const providerA: Provider = {
+        ...localProvider(tempDir()),
+        name: "codespaces",
+        async list() {
+          return alive
+            ? [
+                {
+                  id: "cs-legacy",
+                  state: "running",
+                  createdAt,
+                  expiresAt,
+                  labels: { agenthaul: "check", [CREATE_SUFFIX_LABEL]: createIdSuffix("orig-create-a") },
+                },
+              ]
+            : [];
+        },
+        async destroy() {
+          alive = false;
+        },
+      };
+
+      // Step 1: Daemon reap destroys the VM without assuming listing authority owns the legacy marker.
+      delete process.env.AGENTHAUL_INVENTORY_ROOT;
+      const daemonRes = await reapSpecs([{ provider: providerA }], {
+        now: daemonReapAt,
+        ledgerPath,
+        providerAuthorities: new Map([[providerA, "/project-a"]]),
+      });
+      expect(daemonRes.deleted.map((m) => m.id)).toEqual(["cs-legacy"]);
+      expect(listActiveSessions(ledgerPath)).toMatchObject([{ sessionId: legacyA!.sessionId, needsReap: true }]);
+      expect(readUsageLedger(ledgerPath).records).toHaveLength(1);
+
+      // Step 2: Later project-scoped reap prunes the stale legacy marker without writing a second usage record.
+      process.env.AGENTHAUL_INVENTORY_ROOT = "/project-a";
+      const projectRes = await reapSpecs([{ provider: providerA }], { now: projectReapAt, ledgerPath });
+      expect(projectRes.deleted).toEqual([]);
+      expect(projectRes.prunedSessions).toMatchObject([{ sessionId: legacyA!.sessionId }]);
+      expect(listActiveSessions(ledgerPath)).toEqual([]);
+      expect(readUsageLedger(ledgerPath).records).toHaveLength(1);
+    } finally {
+      if (origAuthority === undefined) delete process.env.AGENTHAUL_INVENTORY_ROOT;
+      else process.env.AGENTHAUL_INVENTORY_ROOT = origAuthority;
+    }
+  });
+
   test("shared-inventory reap prefers exact ID or suffix match in another project over stale synthetic marker in listing project", async () => {
     const ledgerPath = join(tempDir(), "shared-synthetic-vs-exact.db");
     const origAuthority = process.env.AGENTHAUL_INVENTORY_ROOT;
