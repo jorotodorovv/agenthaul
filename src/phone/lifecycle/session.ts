@@ -22,6 +22,26 @@ import { timed } from "../timing/stages.js";
 import type { DevicePlatform, MobileDevice } from "../platform.js";
 import type { PhoneUpOptions } from "../types.js";
 
+const preTestBootFailures = new WeakSet<object>();
+
+function markPreTestBootFailure(error: unknown): void {
+  if (error !== null && typeof error === "object") {
+    preTestBootFailures.add(error);
+  }
+}
+
+export function isPreTestBootFailure(error: unknown): boolean {
+  return error !== null && typeof error === "object" && preTestBootFailures.has(error);
+}
+
+function isRetryableAcquireError(error: unknown): boolean {
+  if (error instanceof ProviderError) {
+    return error.code !== "not_found" && error.code !== "quota" && error.code !== "unsupported" && error.code !== "invalid";
+  }
+  const msg = errorMessage(error);
+  return !/monthly budget exhausted|concurrent .* limit reached/i.test(msg);
+}
+
 export async function startDevice<D extends MobileDevice>(
   platform: DevicePlatform<D>,
   config: PhoneConfig,
@@ -87,22 +107,32 @@ export async function startDevice<D extends MobileDevice>(
   } catch (error) {
     const store = config.machine.provider.images;
     if (signal?.aborted || !usesConfiguredImage || !resolvedSnapshot || !config.image || !store || !isNotFound(error)) {
+      if (!signal?.aborted && isRetryableAcquireError(error)) markPreTestBootFailure(error);
       throw error;
     }
     const refreshed = await raceAbort(store.get(config.image.snapshot), signal).catch(() => undefined);
-    if (!refreshed || refreshed.id === resolvedSnapshot.id) throw error;
+    if (!refreshed || refreshed.id === resolvedSnapshot.id) {
+      if (!signal?.aborted && isRetryableAcquireError(error)) markPreTestBootFailure(error);
+      throw error;
+    }
     log(`Phone image ${config.image.snapshot} moved from ${resolvedSnapshot.id} to ${refreshed.id} during startup; retrying VM create.`);
     resolvedSnapshot = refreshed;
     vmCreateStart = performance.now();
-    machine = await raceResource(
-      timed("VM create", () => acquire(makeSpec(refreshed.id), "phone", acquireOpts)),
-      signal,
-      disposeLate,
-    );
+    try {
+      machine = await raceResource(
+        timed("VM create", () => acquire(makeSpec(refreshed.id), "phone", acquireOpts)),
+        signal,
+        disposeLate,
+      );
+    } catch (retryError) {
+      if (!signal?.aborted && isRetryableAcquireError(retryError)) markPreTestBootFailure(retryError);
+      throw retryError;
+    }
   }
   const vmCreateMs = Math.round(performance.now() - vmCreateStart);
   onMachine?.(machine);
   let snapshotHealthy = false;
+  let stage: "boot" | "post-boot" = "boot";
   try {
     const phone = platform.create(machine, config, ctx);
     await phone.boot(signal, {
@@ -126,6 +156,7 @@ export async function startDevice<D extends MobileDevice>(
       recordQuickBootSuccess(namedSnapshotHealthKey(resolvedNamedSnapshot));
       snapshotHealthy = true;
     }
+    stage = "post-boot";
     await raceAbort(phone.installConfiguredApp(), signal);
     await prepareDevice(platform, config, phone, ctx, options);
     throwIfAborted(signal);
@@ -150,6 +181,9 @@ export async function startDevice<D extends MobileDevice>(
       log(
         `WARNING: Failed to destroy phone VM ${machine.id} after startup failure: ${errorMessage(destroyError)}. Run \`agenthaul phone down ${machine.id}\` or \`agenthaul reap\`.`,
       );
+    }
+    if (stage === "boot" && !signal?.aborted && !resolvedNamedSnapshot) {
+      markPreTestBootFailure(error);
     }
     throw error;
   }
