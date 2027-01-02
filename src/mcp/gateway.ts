@@ -15,7 +15,10 @@ export function worker(project: Project, maxPhones?: number, extra: Record<strin
   const args = [cli, "--config", project.file, "mcp"];
   if (maxPhones !== undefined) args.push("--max-phones", String(maxPhones));
   const env = Object.fromEntries(Object.entries(process.env).filter(
-    (entry): entry is [string, string] => entry[1] !== undefined && entry[0] !== "AGENTHAUL_MCP_TOKEN",
+    (entry): entry is [string, string] =>
+      entry[1] !== undefined &&
+      entry[0] !== "AGENTHAUL_MCP_TOKEN" &&
+      entry[0] !== "AGENTHAUL_CONTROL_PLANE_OPERATOR_TOKEN",
   ));
   let client: Client | undefined;
   let ready: Promise<Client> | undefined;

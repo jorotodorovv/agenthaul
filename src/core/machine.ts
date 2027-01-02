@@ -2,6 +2,7 @@ import { observer } from "../core/telemetry.js";
 import { createHash, randomUUID } from "node:crypto";
 import { raceAbort, sleepAbortable, throwIfAborted, trackDisposal } from "./abort.js";
 import { isNotFound, ProviderError, type Provider } from "./provider.js";
+import { attachGlobalBudgetReservation, CONTROL_PLANE_URL_ENV } from "./control-plane.js";
 import { errorMessage } from "./json.js";
 import { exportsFor, quote } from "./shell.js";
 import { log } from "./log.js";
@@ -525,10 +526,17 @@ async function acquireSingle(spec: MachineSpec, purpose: string, options: Acquir
     preflightEstimate = fallbackEstimate;
     preflight = fallbackEstimate;
   }
-  const reservation = reserveUsage({
+  const localReservation = reserveUsage({
     provider: provider.name, purpose, estimatedMinutes,
     ...(options.ledgerPath !== undefined ? { ledgerPath: options.ledgerPath } : {}),
   });
+  const reservation = process.env[CONTROL_PLANE_URL_ENV]?.trim()
+    ? await attachGlobalBudgetReservation(localReservation, {
+        provider: provider.name,
+        purpose,
+        estimatedMinutes,
+      })
+    : localReservation;
   try {
     return await acquireReserved(spec, purpose, options, reservation, {
       lifetimeMinutes,

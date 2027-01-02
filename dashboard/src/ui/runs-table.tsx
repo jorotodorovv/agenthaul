@@ -195,6 +195,7 @@ export function RunsTable({
                 <div class="run-item-title">
                   <span class={`cat-dot cat-${cat}`} title={cat} />
                   <strong class="run-tool">{toolLabel(r.tool)}</strong>
+                  {r.host && <span class="tag tag-subtle" title={`Host: ${r.host}`}>{r.hostLabel || r.host}</span>}
                   {r.provider && <span class="tag tag-subtle">{r.provider}</span>}
                 </div>
                 <StatusBadge status={r.status} />
