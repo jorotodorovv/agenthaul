@@ -151,6 +151,38 @@ describe("reporters", () => {
     expect(comments[0]!.body).toContain("v2");
     expect(calls.some((c) => c.method === "PATCH" && c.url.endsWith("/issues/comments/100"))).toBe(true);
   });
+
+  test("commentOnPr paginates across all comment pages and updates the newest matching comment", async () => {
+    const pages: Record<number, Array<{ id: number; body: string }>> = {
+      1: [
+        { id: 10, body: "first match\n<!-- tag -->" },
+        ...Array.from({ length: 99 }, (_, i) => ({ id: i + 11, body: `noise ${i}` })),
+      ],
+      2: [
+        ...Array.from({ length: 99 }, (_, i) => ({ id: i + 110, body: `more noise ${i}` })),
+        { id: 209, body: "latest match\n<!-- tag -->" },
+      ],
+      3: [],
+    };
+    const { fetch, calls } = fakeFetch((c) => {
+      if (c.method === "GET" && c.url.includes("/issues/9/comments")) {
+        const page = Number(new URL(c.url).searchParams.get("page") ?? "1");
+        return { status: 200, body: pages[page] ?? [] };
+      }
+      if (c.method === "PATCH" && c.url.endsWith("/issues/comments/209")) {
+        return { status: 200, body: { html_url: "https://github.com/me/app/pull/9#issuecomment-209" } };
+      }
+      return { status: 500 };
+    });
+
+    const url = await commentOnPr(9, "### Shots\nv3", { repo: "me/app", token: "t", fetch, update: true, marker: "<!-- tag -->" });
+    expect(url).toBe("https://github.com/me/app/pull/9#issuecomment-209");
+    const getPages = calls
+      .filter((c) => c.method === "GET")
+      .map((c) => Number(new URL(c.url).searchParams.get("page")));
+    expect(getPages).toEqual([1, 2, 3]);
+    expect(calls.some((c) => c.method === "POST")).toBe(false);
+  });
 });
 
 describe("sinks", () => {

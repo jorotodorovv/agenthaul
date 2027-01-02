@@ -8,7 +8,6 @@ import { errorMessage } from "./core/json.js";
 import { log, packageVersion } from "./core/log.js";
 import type { ReapResult } from "./core/reaper.js";
 import type { SyncOptions } from "./core/sync.js";
-
 const WORKSPACE_ACTIONS = ["status", "up", "suspend", "watch"] as const;
 
 const HELP = `agenthaul - haul heavy dev work off your laptop
@@ -79,10 +78,12 @@ Usage: agenthaul [--config <file>] <command> [args]
   ios init [--runner <name>] [--force]
                                    write starter CI workflow template(s) for configured iOS runner(s)
 
-  publish [--skip-secret-scan] [--sink <name>] [--pr <n>] [--title <text>] [--prefix <path>] [--upload-only] <file[::caption]>...
+  publish [--skip-secret-scan] [--sink <name>] [--pr <n>] [--title <text>] [--prefix <path>] [--update] [--marker <text>] [--upload-only] <file[::caption]>...
                                    upload files to a sink; with --pr, post a PR comment or PR artifact (unless --upload-only)
-  publish [--skip-secret-scan] --pr <n> [--sink <name>] [--title <text>] --markdown-file <path>
+  publish [--skip-secret-scan] --pr <n> [--sink <name>] [--title <text>] [--update] [--marker <text>] --markdown-file <path>
                                    post a finished Markdown (or HTML) report using already uploaded URLs
+  evidence [--pr <n>] [--capture <name>]... [--base <ref>] [--head <ref>] [--sink <name>] [--title <text>] [--marker <text>] [--prefix <path>] [--upload-only] [--json]
+                                   run configured captures on base and head refs, pair by filename, upload via sink, and upsert one PR comment
 
   cache deploy [--name <worker>] [--bucket <r2-bucket>] [--team <slug[,slug2]>] [--expire-days <n>] [--token <token>] [--read-only] [--account-id <id>] [--write-env] [--no-probe] [--json]
                                    provision R2 bucket + lifecycle rule and deploy the bundled Cloudflare Worker
@@ -138,7 +139,11 @@ const commandFlags: Record<string, FlagSpec> = {
   probe: { values: ["require"] },
   usage: { values: ["ledger", "month", "provider"], booleans: ["all", "json"] },
   reap: { booleans: ["dry-run", "list", "all", "json"] },
-  publish: { values: ["pr", "sink", "title", "prefix", "markdown-file"], booleans: ["upload-only", "skip-secret-scan"] },
+  publish: { values: ["pr", "sink", "title", "prefix", "markdown-file", "marker"], booleans: ["update", "upload-only", "skip-secret-scan"] },
+  evidence: {
+    values: ["pr", "capture", "base", "head", "sink", "title", "marker", "prefix"],
+    booleans: ["upload-only", "json"],
+  },
   tool: { values: ["json"] },
 
   "phone up": { values: ["snapshot", "arg"], booleans: ["no-prepare"] },
@@ -1296,6 +1301,8 @@ export async function main(argv: readonly string[]): Promise<number> {
       const prNumber = optInt(args, "pr");
       const markdownFile = one(args, "markdown-file");
       const explicitTitle = one(args, "title");
+      const update = optFlag(args, "update");
+      const marker = one(args, "marker");
       const sinkName = one(args, "sink") ?? "default";
       const sync = effectivePublishSync(config, sub);
       const sink = config.sinks?.[sinkName] ?? (sinkName === "default" ? localSink({ dir: resolve(root, "agenthaul-published") }) : undefined);
@@ -1316,7 +1323,7 @@ export async function main(argv: readonly string[]): Promise<number> {
         if (!body.trim()) throw new Error("The Markdown comment is empty.");
         assertNoSecretsInText(markdownFile, body, sync);
         const type = /\.html?$/i.test(markdownFile) ? ("embedded_html" as const) : ("generic" as const);
-        const result = await publishPrReport(sink, defined({ pr: prNumber, body, title: explicitTitle, type }));
+        const result = await publishPrReport(sink, defined({ pr: prNumber, body, title: explicitTitle, update, marker, type }));
         log(result.kind === "artifact" ? `Published PR artifact: ${result.url}` : `Commented: ${result.url}`);
         return 0;
       }
@@ -1333,10 +1340,44 @@ export async function main(argv: readonly string[]): Promise<number> {
       if (hasFlag(args, "upload-only")) return 0;
       const table = markdownTable(published, explicitTitle ?? "Screenshots");
       if (prNumber !== undefined) {
-        const result = await publishPrReport(sink, defined({ pr: prNumber, body: table, title: explicitTitle }));
+        const result = await publishPrReport(sink, defined({ pr: prNumber, body: table, title: explicitTitle, update, marker }));
         log(result.kind === "artifact" ? `Published PR artifact: ${result.url}` : `Commented: ${result.url}`);
       }
       if (jobSummary(table)) log("Added to the GitHub job summary.");
+      return 0;
+    }
+    case "evidence": {
+      const { runEvidence } = await import("./evidence/index.js");
+      const prNumber = optInt(args, "pr");
+      const captures = args.flags.get("capture") ?? [];
+      const result = await withCliSignal((signal) =>
+        runEvidence(config, ctx, defined({
+          captures: captures.length ? captures : undefined,
+          pr: prNumber,
+          baseRef: one(args, "base"),
+          headRef: one(args, "head"),
+          sink: one(args, "sink"),
+          title: one(args, "title"),
+          marker: one(args, "marker"),
+          prefix: one(args, "prefix"),
+          uploadOnly: optFlag(args, "upload-only"),
+          signal,
+        })),
+      );
+      if (hasFlag(args, "json")) {
+        writeJson(result);
+      } else if (result.prCommentUrl) {
+        process.stdout.write(`${result.prCommentUrl}\n`);
+      } else if (result.prArtifactUrl) {
+        process.stdout.write(`${result.prArtifactUrl}\n`);
+      } else {
+        for (const cap of result.captures) {
+          for (const pair of cap.pairs) {
+            if (pair.baseUrl) process.stdout.write(`${pair.baseUrl}\n`);
+            if (pair.headUrl) process.stdout.write(`${pair.headUrl}\n`);
+          }
+        }
+      }
       return 0;
     }
     default:

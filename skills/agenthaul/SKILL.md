@@ -54,6 +54,17 @@ Optional flags: `--keep-on-failure` (leave VM up to inspect), `--reuse-phone` / 
 - `agenthaul ios run [--device <name>] [--url <url>] [--command <cmd>] [--flow <path>] [--out <dir>]` / `agenthaul_ios_run`: boots a simulator on a CI runner, installs configured `.app` (`buildCommand`/`appPath`/`appUrl`) or `expoGo`, optionally opens a URL, runs an arbitrary simulator command (`AGENTHAUL_IOS_UDID` set) and/or Maestro flows, and downloads artifacts.
 - `agenthaul ios check [step...]`, `agenthaul ios exec [--artifact <glob>]... -- <command>`, `agenthaul ios init` (starter CI workflows).
 
+## Evidence
+
+Define opaque capture units in `agenthaul.config.*` under `evidence.captures` (each `{ name, run, outDir?, env? }`). Agenthaul runs each command on the base ref and head ref (setting `AGENTHAUL_EVIDENCE_OUT`, `AGENTHAUL_EVIDENCE_REF`, `AGENTHAUL_EVIDENCE_GIT_REF`, and `AGENTHAUL_EVIDENCE_CAPTURE`), collects media from each output folder, pairs files by filename, uploads via the configured sink, and upserts one tagged PR comment (`<!-- agenthaul:evidence -->`):
+
+```sh
+agenthaul evidence --pr 123 --capture basket-bg
+```
+
+- MCP equivalent: `agenthaul_evidence({ pr: 123, captures: ["basket-bg"] })`.
+- To compose a custom PR comment layout, pass `--upload-only --json` (MCP: `uploadOnly: true`) to get the paired URLs, write your own Markdown, and upsert with `agenthaul publish --pr 123 --update --marker "<!-- my-evidence -->" --markdown-file report.md` (MCP: `agenthaul_publish({ pr: 123, markdown, updateComment: true, marker: "<!-- my-evidence -->" })`).
+
 ## Publishing
 - `agenthaul publish [--sink <name>] [--pr <n>] [--title <text>] [--prefix <path>] [--upload-only] [--markdown-file <path>] [file[::caption]...]` / `agenthaul_publish`: upload files to a sink, post/update (`updateComment: true`) custom Markdown, or generate a table.
 - Custom PR report (layout example in [references/pr-comment.md](references/pr-comment.md) / MCP resource `agenthaul://skill/references/pr-comment.md`):

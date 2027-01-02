@@ -8,14 +8,14 @@ import { log } from "./core/log.js";
 import { localEnv } from "./core/env.js";
 import { repoRoot } from "./core/proc.js";
 import type { BatchRunner } from "./core/runner.js";
-import type { Sink } from "./sinks/types.js";
+import { safePath, type Sink } from "./sinks/types.js";
 import type { Phone } from "./phone/index.js";
 import { phoneConfigSchema } from "./phone/config.js";
 import type { Provider } from "./shared/sdk/provider.js";
 import { toolDefinition, type CustomToolConfig as Tool } from "./shared/sdk/config.js";
 import type { Ctx, IosConfig as IosOptions, ProjectConfig } from "./shared/sdk/config.js";
 
-export type { CheckConfig, Ctx, PublishConfig, RunConfig } from "./shared/sdk/config.js";
+export type { CheckConfig, Ctx, EvidenceCapture, EvidenceConfig, PublishConfig, RunConfig } from "./shared/sdk/config.js";
 
 export type { PhoneConfig } from "./phone/config.js";
 export type IosConfig = IosOptions<BatchRunner>;
@@ -815,6 +815,34 @@ function getConfigSchema(): z.ZodType {
       .refine((c) => Boolean(c.runner || (c.runners && Object.keys(c.runners).length > 0)), "ios config needs runner or runners")
       .optional(),
     sinks: z.record(z.string(), SinkShapeSchema).optional(),
+    evidence: z
+      .strictObject({
+        captures: z
+          .array(
+            z.strictObject({
+              name: z.string().min(1),
+              run: z.string().min(1),
+              outDir: z.string().min(1).optional(),
+              env: z.record(z.string(), z.string()).optional(),
+            }),
+          )
+          .min(1)
+          .refine(
+            (captures) => new Set(captures.map((c) => c.name)).size === captures.length,
+            "evidence capture names must be unique",
+          )
+          .refine(
+            (captures) => new Set(captures.map((c) => safePath(c.name))).size === captures.length,
+            "evidence capture names must remain unique after sink path normalization",
+          ),
+        outDir: z.string().min(1).optional(),
+        baseRef: z.string().min(1).optional(),
+        sink: z.string().min(1).optional(),
+        title: z.string().min(1).optional(),
+        forwardEnv: z.array(z.string()).optional(),
+        setup: z.string().optional(),
+      })
+      .optional(),
     publish: z
       .strictObject({
         allowOutsidePaths: z.array(z.string().min(1)).optional(),

@@ -67,6 +67,15 @@
       "expectedGuidance": ["agenthaul ios run", "agenthaul_ios_run"]
     },
     {
+      "id": "should-paired-base-head-evidence",
+      "shouldTrigger": true,
+      "category": "evidence",
+      "prompt": "Run the configured before-and-after evidence captures across base and head refs and upsert the paired comparison table on PR #123.",
+      "rationale": "Matches running configured opaque base/head evidence captures, pairing media by filename, and upserting a tagged PR comment.",
+      "expectedSections": ["Evidence", "Custom Tools & MCP"],
+      "expectedGuidance": ["agenthaul evidence", "agenthaul_evidence", "<!-- agenthaul:evidence -->"]
+    },
+    {
       "id": "should-paired-evidence-capture",
       "shouldTrigger": true,
       "category": "publishing",

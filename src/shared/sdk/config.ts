@@ -147,6 +147,39 @@ export interface IosConfig<R> {
   timeoutMinutes?: number;
 }
 
+export interface EvidenceCapture {
+  /** Unique capture name (e.g. `"basket-bg"`). */
+  name: string;
+  /** Opaque shell command executed for each ref (base and head). */
+  run: string;
+  /**
+   * Output directory where `run` writes collected files, relative to the worktree root
+   * (or absolute). When omitted, falls back to `evidence.outDir` or a fresh temp directory
+   * provided via `AGENTHAUL_EVIDENCE_OUT`.
+   */
+  outDir?: string;
+  /** Optional extra environment variables passed to `run`. */
+  env?: Record<string, string>;
+}
+
+/** Generic paired-evidence configuration in `agenthaul.config.*`. */
+export interface EvidenceConfig {
+  /** Opaque named capture units defined by the consumer. */
+  captures: EvidenceCapture[];
+  /** Default output directory relative to the worktree. */
+  outDir?: string;
+  /** Default base git ref when `--base` is omitted (e.g. `"origin/main"`). */
+  baseRef?: string;
+  /** Default sink name in `config.sinks` (default `"default"`). */
+  sink?: string;
+  /** Default PR comment/artifact title (default `"Evidence"`). */
+  title?: string;
+  /** Variable names forwarded from `.env.local` / environment into capture commands. */
+  forwardEnv?: string[];
+  /** Optional command run in each ref's worktree before captures. */
+  setup?: string;
+}
+
 export interface PublishConfig {
   /** Additional directories (relative to repo root, absolute, or `~/...`) permitted for MCP `agenthaul_publish`. */
   allowOutsidePaths?: string[];
@@ -189,6 +222,8 @@ export interface ProjectConfig<P, R, S, Context, Device> {
   ios?: IosConfig<R>;
   /** Where artifacts go. `default` is used when no sink is named. */
   sinks?: Record<string, S>;
+  /** Opaque paired-capture definitions for `agenthaul evidence` / `agenthaul_evidence`. */
+  evidence?: EvidenceConfig;
   /** Containment and secret-scan settings for `agenthaul_publish` / `agenthaul publish`. */
   publish?: PublishConfig;
   /** Shared environment variables injected into `check` and `run` jobs (static map or `(ctx) => map`; e.g. Nx, sccache, custom caches). */
