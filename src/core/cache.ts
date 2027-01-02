@@ -5,6 +5,9 @@ import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { errorMessage, tryParseJson } from "./json.js";
 import { log } from "./log.js";
+import type { TurboCacheConfig } from "../shared/sdk/config.js";
+
+export type { TurboCacheConfig } from "../shared/sdk/config.js";
 
 const DEFAULT_TEAM = "default";
 export const DEFAULT_WORKER_NAME = "agenthaul-turbo-cache";
@@ -20,23 +23,6 @@ const TEMPLATE_FILES = ["src/index.ts", "wrangler.toml", "package.json", "tsconf
 const StatusResponseSchema = z.object({
   status: z.string(),
 });
-
-export interface TurboCacheConfig {
-  /** Base URL of the Turborepo Remote Cache server (e.g. `https://turbo-cache.you.workers.dev`). */
-  url: string;
-  /** Team slug/id passed as `TURBO_TEAM`. Defaults to `"default"`. */
-  team?: string | undefined;
-  /** Bearer token passed as `TURBO_TOKEN`. When omitted, defaults to `TURBO_TOKEN` from the environment or `.env.local`. */
-  token?: string | undefined;
-  /** Optional HMAC artifact signing key passed as `TURBO_REMOTE_CACHE_SIGNATURE_KEY`. When omitted, defaults to `TURBO_REMOTE_CACHE_SIGNATURE_KEY` from the environment or `.env.local`. */
-  signatureKey?: string | undefined;
-  /** Request timeout in seconds (`TURBO_REMOTE_CACHE_TIMEOUT`). */
-  timeoutSeconds?: number | undefined;
-  /** Upload timeout in seconds (`TURBO_REMOTE_CACHE_UPLOAD_TIMEOUT`). */
-  uploadTimeoutSeconds?: number | undefined;
-  /** Allow injecting `TURBO_API`/`TURBO_TEAM` without a `token` (for trusted private networks). Default false. */
-  allowAnonymous?: boolean | undefined;
-}
 
 export interface ResolveCacheEnvOptions {
   /** Suppress the stderr notice when `token` is unset and `allowAnonymous` is false. */

@@ -1,9 +1,11 @@
+import type { PrArtifactType } from "../shared/sdk/integrations.js";
+
+export type { PrArtifactType } from "../shared/sdk/integrations.js";
+
 export interface SinkPutContext {
   /** Pull request number when publishing for a PR (required by PR-scoped sinks). */
   pr?: number;
 }
-
-export type PrArtifactType = "generic" | "embedded_html";
 
 export interface PrReport {
   /** Pull request number. */

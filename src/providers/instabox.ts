@@ -16,19 +16,9 @@ import {
 } from "../core/provider.js";
 import { errorMessage, parseJson, tryParseJson } from "../core/json.js";
 import { log, sleep } from "../core/log.js";
+import type { InstaboxOptions } from "../shared/sdk/providers.js";
 
-export interface InstaboxOptions {
-  /** Default: INSTABOX_API_KEY from the environment. */
-  apiKey?: string | undefined;
-  /** Default: INSTABOX_API_URL, else https://api.instabox.sh. */
-  baseUrl?: string | undefined;
-  /** Template for new machines when a spec gives no `from` (a snapshot id `sn_...` or a template id). */
-  template?: string | undefined;
-  /** Base backoff delay in ms for transient retries. Default 500. */
-  retryDelayMs?: number;
-  /** For tests. */
-  fetch?: typeof fetch;
-}
+export type { InstaboxOptions } from "../shared/sdk/providers.js";
 
 const NAME = "instabox";
 /** Instabox ends any single command after 10 minutes. */

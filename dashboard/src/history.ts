@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { appendLog, insertRun, type Run } from "./store.js";
-import type { Dashboard, DashboardHost } from "../../src/mcp/dashboard.js";
+import type { Dashboard, DashboardHost } from "../../src/shared/dashboard/host.js";
 
 interface SecretRedactor {
   clean(line: string): string;

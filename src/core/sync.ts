@@ -1,7 +1,9 @@
 import { lstatSync } from "node:fs";
 import { join } from "node:path";
 import { git, runLocal } from "./proc.js";
-import type { SecretScanConfig } from "./secrets.js";
+import type { SyncOptions } from "../shared/sdk/config.js";
+
+export type { SyncOptions } from "../shared/sdk/config.js";
 
 /** Files that never leave this machine, even when .gitignore misses them. */
 export const DEFAULT_SECRET_PATTERNS: readonly string[] = [
@@ -74,15 +76,6 @@ export function matchesPath(filePath: string, patterns: readonly string[]): bool
 export function isExcludedSecretPath(filePath: string, allow?: readonly string[]): boolean {
   const keep = allow?.length ? [...DEFAULT_ALLOWED, ...allow] : DEFAULT_ALLOWED;
   return matchesPath(filePath, DEFAULT_SECRET_PATTERNS) && !matchesPath(filePath, keep);
-}
-
-export interface SyncOptions {
-  /** Extra patterns to leave out, on top of the secret defaults. */
-  exclude?: readonly string[];
-  /** Patterns to keep even when a secret pattern matches. */
-  allow?: readonly string[];
-  /** Pre-upload content secret scanning configuration (`false` to disable). Default enabled. */
-  secretScan?: SecretScanConfig;
 }
 
 /**

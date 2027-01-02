@@ -14,7 +14,7 @@ import {
 } from "../src/core/routing.js";
 import { observer } from "../src/core/telemetry.js";
 import { resolveSdk } from "../src/resolve-sdk.js";
-import * as sdk from "../src/sdk.js";
+import * as sdk from "../src/shared/sdk/index.js";
 import { tempDir } from "./helpers.js";
 
 const testLedger = () => join(tempDir(), "usage.db");

@@ -7,7 +7,7 @@ Use stdio for a client-managed process or Streamable HTTP to share jobs and phon
 
 ## One registration across repositories
 
-Install the runtime once with `npm install -g agenthaul`. In T3 Code, add a stdio server under **All projects** with command `agenthaul` and arguments `mcp`, `--global`. For clients that use JSON, the equivalent entry is:
+Install the runtime once with `npm install -g agenthaul`. If you run the [shared HTTP user service](#start-automatically), use `agenthaul mcp connect` so every client routes worktrees through the centralized daemon with dashboard tracing. Otherwise, for a client-managed stdio server, add an entry under **All projects** in T3 Code with command `agenthaul` and arguments `mcp`, `--global`. For clients that use JSON, the equivalent entry is:
 
 ```json
 {
@@ -107,6 +107,23 @@ agenthaul mcp uninstall
 
 Install accepts the serve options with a fixed port. Uninstall and reinstall to change settings or rotate the token. On Linux, systemd starts the service with the user manager. For unattended startup before login, enable lingering for the account if allowed by the host. On macOS, the launchd agent starts at GUI login. For remote sessions, forward the loopback port over SSH and use checkout paths from the remote host. Uninstall leaves run history and usage in place.
 
+### Connect any stdio MCP client (`agenthaul mcp connect`)
+
+Most MCP clients (T3 Code, Claude Code, Codex, Antigravity, Cursor, OpenCode) work best with a single universal stdio entry. `agenthaul mcp connect` bridges stdio to the local Streamable HTTP daemon configured in `~/.agenthaul/service.json`, automatically injecting the bearer token and `X-Agenthaul-Workspace` header so every Git worktree gets its own daemon worker and full dashboard tracing.
+
+```json
+{
+  "mcpServers": {
+    "agenthaul": { "command": "agenthaul", "args": ["mcp", "connect"] }
+  }
+}
+```
+
+- **Route resolution:** Reads `~/.agenthaul/service.json` (never printing or logging the bearer token) and targets `/mcp` in `--global` or single-project mode, or `/mcp/<name>` matching the repository's canonical root or linked worktree (`trustKey`).
+- **Worktree detection & live switching:** Queries MCP `roots/list` when the client supports roots and falls back to the canonical Git root of the launch `cwd`. When the client sends `notifications/roots/list_changed`, the bridge closes the old HTTP session, reconnects with the new `X-Agenthaul-Workspace` header (and route if needed), and emits `notifications/tools/list_changed`.
+- **Optional stdio fallback (`--fallback-stdio`):** Pass `["mcp", "connect", "--fallback-stdio"]` to fall back automatically to local `agenthaul mcp --global` behavior when `~/.agenthaul/service.json` is absent, the daemon is unreachable, or the current repository is not registered in `--project` routes. Untrusted checkouts and config-hash drift still fail closed.
+- **Diagnostics & clean shutdown:** HTTP `403` errors direct you to review the checkout config, run `agenthaul mcp trust`, and restart the daemon if a worker was already loaded; connection failures point to `agenthaul mcp status` and `agenthaul mcp serve`. The bridge shuts down cleanly on `SIGINT`, `SIGTERM`, and stdin EOF without stopping the daemon or its open phones.
+
 ## Project-specific setup
 
 <Steps>
@@ -166,7 +183,7 @@ Sending MCP `notifications/cancelled` while an initial synchronous call is still
 
 ### Sharded phone runs
 
-`agenthaul_phone_shard` is the MCP form of [`phone shard`](/docs/phone#shard-flows-across-parallel-phones). It takes `flow` or `flows`, `concurrency` (1 to 32, default 4), `snapshot`, `legTimeoutSeconds`, `pr`, `sink`, `title`, `prefix`, `failOn`, `out`, `skipPrepare` and `args`. It returns the merged result, including `reportMarkdown` and per-leg results. Screenshots are attached inline only with `includeImages: true`. Prefer `async: true` and poll with `agenthaul_job`.
+`agenthaul_phone_shard` is the MCP form of [`phone shard`](/docs/phone#shard-flows-across-parallel-phones). Set `matrix: true` to compare [configured device profiles](/docs/phone#compare-device-profiles). It takes `flow` or `flows`, `concurrency` (1 to 32, default 4), `snapshot`, `legTimeoutSeconds`, `pr`, `sink`, `title`, `prefix`, `failOn`, `out`, `skipPrepare` and `args`. It returns the merged result, including `reportMarkdown` and per-leg results. Screenshots are attached inline only with `includeImages: true`. Prefer `async: true` and poll with `agenthaul_job`.
 
 Each leg takes one phone slot. On the shared HTTP server, a call takes as many free slots under `--max-phones` as it can, up to `concurrency`, and runs that many legs at once. Remaining flows queue on the slots the call holds. When no slot is free, the call fails with the phone limit error.
 

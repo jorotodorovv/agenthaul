@@ -60,6 +60,34 @@ bunx agenthaul phone shard --flows .maestro/home.yaml,.maestro/settings.yaml --j
 
 `phone shard` exits `0` only when every leg passes.
 
+### Compare device profiles
+
+Set `phone.matrix` and run `bunx agenthaul phone shard --matrix --out shots`. The same option works with `phoneShard(config, ctx, { matrix: true })` and MCP `agenthaul_phone_shard`. Plain `phone shard` ignores the matrix.
+
+```ts
+// Inside phone
+matrix: {
+  snapshot: "baseline",
+  apiLevels: [31, 35],
+  screens: [
+    { width: 720, height: 1280, density: 320 },
+    { width: 1080, height: 2160, density: 420 },
+  ],
+  locales: ["en-US", "bg-BG"],
+  fontScales: [1.15],
+  flows: [".maestro/a.yaml", ".maestro/b.yaml"],
+  full: false,
+},
+```
+
+This runs the first flow on eight disposable phones, up to four at a time. Set `full: true` to run both flows on all eight profiles. Omit `flows` to discover files as above. A positional target overrides the configured list. An explicit `--flows` list runs every selected flow. Omit any axis to keep the image default.
+
+Android API levels are fixed by the system image. For multiple APIs, [capture a named snapshot](#named-versioned-snapshot-library) of the same starting state on each API under one name. Keep enough versions in `phone.snapshots.maxVersions` for every API. Before leasing phones, agenthaul pins the latest healthy matching version for each API and uses its recorded AVD and Quick Boot settings. A missing match or an incompatible explicit version fails before startup. A single API can use the configured image directly. Each phone checks its API, applies the screen size (pixels), density (dpi), locale and font scale before `prepare`, even with `--no-prepare`. Changing the system locale restarts Android services and requires an emulator with root shell access. If the emulator rejects console snapshot commands, use `quickBoot: false` when capturing a disk-only baseline.
+
+Give each screenshot a stable relative path. The merged gallery in `shots/matrix.md` aligns images by flow and relative path, leaving gaps for missing captures. Publishing uses the same gallery with uploaded URLs. JSON includes a unique leg `id`, the original `flow`, the `profile` and the pinned `snapshot` when present.
+
+For a custom driver, set `matrix.flows` to opaque IDs and supply `matrix.capture(device, { flow, profile, outDir, signal })`. The callback runs in place of Maestro and returns local screenshot paths relative to `outDir` or absolute paths. It owns commands and assertions and can throw to fail that leg. Only configured IDs can be selected. The sharder handles setup, isolation, teardown and reporting.
+
 ## Publish evidence
 
 ```sh

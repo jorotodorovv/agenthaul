@@ -309,16 +309,16 @@ describe("Phone.boot and Quick Boot", () => {
     const root = tempDir();
     const fake = fakePhoneProvider({
       onExec: (_id, script) => {
-        if (script.includes("sys.boot_completed")) {
-          return { code: 2, stdout: "", stderr: "The emulator stopped before it finished booting.\n", timedOut: false };
-        }
-        if (script.includes("journalctl -u agenthaul-emulator")) {
+        if (script.includes("=== adb devices ===")) {
           return {
             code: 0,
             stdout: "=== adb devices ===\nemulator-5554\toffline\n=== emulator log ===\nERROR | Running multiple emulators with the same AVD\n",
             stderr: "",
             timedOut: false,
           };
+        }
+        if (script.includes("sys.boot_completed")) {
+          return { code: 2, stdout: "", stderr: "The emulator stopped before it finished booting.\n", timedOut: false };
         }
         return undefined;
       },
@@ -335,6 +335,69 @@ describe("Phone.boot and Quick Boot", () => {
     expect((err as Error).message).toContain("Phone did not boot:");
     expect((err as Error).message).toContain("emulator-5554\toffline");
     expect((err as Error).message).toContain("Running multiple emulators with the same AVD");
+  });
+
+  test("cold boot failure includes bootOutcome milestones and executes readiness probes in bootDiagnostics", async () => {
+    const home = tempDir();
+    const adbPath = join(home, "platform-tools", "adb");
+    mkdirSync(join(home, "platform-tools"), { recursive: true });
+    writeFileSync(
+      adbPath,
+      `#!/bin/bash
+if [[ $1 = devices ]]; then
+  printf 'List of devices attached\\nemulator-5554\\tdevice\\n'
+  exit 0
+fi
+if [[ $1 = shell && $2 = getprop && $3 = sys.boot_completed ]]; then
+  printf '1\\r\\n'
+  exit 0
+fi
+if [[ $1 = shell && $2 = pm && $3 = path && $4 = android ]]; then
+  printf 'package:/system/framework/framework-res.apk\\r\\n'
+  exit 0
+fi
+if [[ $1 = shell && $2 = timeout && $4 = ping ]]; then
+  printf 'ping: sendmsg: Network is unreachable\\r\\n'
+  exit 1
+fi
+exit 0
+`,
+      { mode: 0o700 },
+    );
+    const local = localProvider(home, 10 * 60_000);
+    const provider = {
+      ...local,
+      async exec(id: string, script: string, opts: { timeoutMs: number }) {
+        if (script.includes("test -e /dev/kvm") || script.includes("agenthaul-emulator") && script.includes("nohup")) {
+          return { code: 0, stdout: "", stderr: "", timedOut: false };
+        }
+        if (script.includes("agenthaul-boot")) {
+          return {
+            code: 1,
+            stdout: "agenthaul-boot start 100.00\nagenthaul-boot adb 101.25\nagenthaul-boot android 135.65\nagenthaul-boot end 180.65\n",
+            stderr: "Not booted and online after 79s.\n",
+            timedOut: false,
+          };
+        }
+        return local.exec(id, script, opts);
+      },
+    };
+    const phone = new Phone(
+      new Machine(provider, "local", false),
+      { machine: { provider, from: "snap", lifetimeMinutes: 15 }, quickBoot: false, sdkDir: home },
+      makeCtx(home),
+    );
+
+    const err = await phone.boot().catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(Error);
+    const msg = (err as Error).message;
+    expect(msg).toContain("Phone did not boot: Not booted and online after 79s. (network timeout, adb 1.3s, android 34.4s, network 45.0s)");
+    expect(msg).toContain("=== adb devices ===");
+    expect(msg).toContain("emulator-5554\tdevice");
+    expect(msg).toContain("=== boot probes ===");
+    expect(msg).toContain("getprop sys.boot_completed (exit 0): 1");
+    expect(msg).toContain("pm path android (exit 0): package:/system/framework/framework-res.apk");
+    expect(msg).toContain("ping -c 1 -W 2 dns.google (exit 1): ping: sendmsg: Network is unreachable");
   });
 
   test("Phone.boot() and Phone.maestro() dismiss System UI ANR dialogs automatically", async () => {

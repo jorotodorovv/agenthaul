@@ -17,40 +17,7 @@ import {
 } from "../reporters/index.js";
 import { localSink } from "../sinks/index.js";
 import { contentTypeOf, safePath, type Sink } from "../sinks/types.js";
-
-/** An opaque capture unit defined by the consumer. */
-export interface EvidenceCapture {
-  /** Unique capture name (e.g. `"basket-bg"`). */
-  name: string;
-  /** Opaque shell command executed for each ref (base and head). */
-  run: string;
-  /**
-   * Output directory where `run` writes collected files, relative to the worktree root
-   * (or absolute). When omitted, falls back to `evidence.outDir` or a fresh temp directory
-   * provided via `AGENTHAUL_EVIDENCE_OUT`.
-   */
-  outDir?: string;
-  /** Optional extra environment variables passed to `run`. */
-  env?: Record<string, string>;
-}
-
-/** Generic paired-evidence configuration in `agenthaul.config.*`. */
-export interface EvidenceConfig {
-  /** Opaque named capture units defined by the consumer. */
-  captures: EvidenceCapture[];
-  /** Default output directory relative to the worktree. */
-  outDir?: string;
-  /** Default base git ref when `--base` is omitted (e.g. `"origin/main"`). */
-  baseRef?: string;
-  /** Default sink name in `config.sinks` (default `"default"`). */
-  sink?: string;
-  /** Default PR comment/artifact title (default `"Evidence"`). */
-  title?: string;
-  /** Variable names forwarded from `.env.local` / environment into capture commands. */
-  forwardEnv?: string[];
-  /** Optional command run in each ref's worktree before captures. */
-  setup?: string;
-}
+import type { EvidenceCapture, EvidenceConfig } from "../shared/sdk/config.js";
 
 /** A single collected file paired by relative filename across base and head refs. */
 export interface EvidencePair {

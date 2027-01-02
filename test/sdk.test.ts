@@ -3,7 +3,7 @@ import { z } from "zod";
 import { makeCtx, runCustomTool, validateConfig } from "../src/config.js";
 import { normalizeMachineSpecs } from "../src/core/routing.js";
 import { resolveSdk } from "../src/resolve-sdk.js";
-import * as sdk from "../src/sdk.js";
+import * as sdk from "../src/shared/sdk/index.js";
 import { listTools } from "./helpers.js";
 import { createMcpServer } from "../src/mcp/server.js";
 
@@ -12,12 +12,21 @@ test("SDK configs resolve built-ins and preserve callbacks and tool schemas", as
     workspace: { machine: { provider: sdk.instabox(), persistent: { name: "dev" } } },
     check: { machine: { provider: sdk.instabox(), persistent: { name: "checks" } }, steps: { test: "bun test" } },
     run: { machine: { provider: sdk.ssh({ hosts: [{ host: "example.org" }] }) } },
-    phone: { machine: { provider: sdk.freestyle() }, expoGo: { sdk: ({ root }) => root } },
+    phone: {
+      machine: { provider: sdk.freestyle() },
+      expoGo: { sdk: ({ root }) => root },
+      logcatFilter: "*:W",
+      matrix: { locales: ["en-US", "bg-BG"], flows: ["smoke"], capture: async () => [] },
+    },
     ios: { runner: sdk.githubActions(), runners: { mac: sdk.codemagic() } },
     sinks: {
       default: sdk.githubBranchSink(),
       artifacts: sdk.githubPrArtifactSink({ name: "Visual Evidence" }),
       files: sdk.localSink({ dir: "output" }),
+    },
+    evidence: {
+      captures: [{ name: "home", run: "echo capture" }],
+      baseRef: "origin/main",
     },
     publish: {
       allowOutsidePaths: ["../shared"],
@@ -38,10 +47,16 @@ test("SDK configs resolve built-ins and preserve callbacks and tool schemas", as
   expect(config.phone?.machine.provider.name).toBe("freestyle");
   const ctx = makeCtx("/repo");
   expect(config.phone?.expoGo?.sdk(ctx)).toBe(ctx.root);
+  expect(config.phone?.logcatFilter).toBe("*:W");
+  expect(config.phone?.matrix).toEqual(definition.config.phone?.matrix);
   expect(config.ios?.runners?.mac?.name).toBe("codemagic");
   expect(config.sinks?.default?.put).toBeFunction();
   expect(config.sinks?.artifacts?.name).toBe("github-pr-artifact");
   expect(config.sinks?.artifacts?.publishPr).toBeFunction();
+  expect(config.evidence).toEqual({
+    captures: [{ name: "home", run: "echo capture" }],
+    baseRef: "origin/main",
+  });
   expect(config.publish).toEqual({ allowOutsidePaths: ["../shared"], secretScan: { gitleaks: "never" } });
   const tool = config.tools!.echo!;
   expect(await runCustomTool(tool, { message: "hi" }, ctx)).toEqual(["HI", "/repo", "function"]);
