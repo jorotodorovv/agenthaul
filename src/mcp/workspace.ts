@@ -18,12 +18,21 @@ function trustFile(root: string): string {
   return join(homedir(), ".agenthaul", "trusted", createHash("sha256").update(root).digest("hex"));
 }
 
+/** Resolve the canonical Git checkout root containing `cwd`, or undefined outside Git. */
+export function canonicalGitRoot(cwd: string = process.cwd()): string | undefined {
+  try {
+    return realpathSync(repoRoot(cwd));
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Share trust across a repository's registered linked worktrees by keying on the
  * main worktree (from --git-common-dir). Verify `root` appears in the common dir's
  * worktree list so an untrusted directory with a spoofed `.git` file cannot inherit trust.
  */
-function trustKey(root: string): string {
+export function trustKey(root: string): string {
   const common = git(root, ["rev-parse", "--git-common-dir"], { allowFail: true }).trim();
   if (!common) return root;
   const commonDir = realpathSync(isAbsolute(common) ? common : resolve(root, common));

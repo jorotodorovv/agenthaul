@@ -14,6 +14,22 @@
   },
   "overrides": [
     {
+      "files": ["src/shared/**/*.ts", "dashboard/src/**/*.{ts,tsx}"],
+      "rules": {
+        "no-restricted-imports": [
+          "error",
+          {
+            "patterns": [
+              {
+                "group": ["**/core/**", "**/mcp/**", "**/src/**", "!**/src/shared/**"],
+                "message": "Use shared contracts instead of importing runtime internals."
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
       "files": ["src/**/*.ts"],
       "excludeFiles": ["src/phone/**/*.ts", "src/core/**/*.ts"],
       "rules": {

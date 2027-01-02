@@ -34,6 +34,23 @@ jobs:
         with:
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
+          skip-github-pull-request: true
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - run: bun install --frozen-lockfile --ignore-scripts
+        working-directory: .github/release
+      - name: Update release PRs for all consumers of shared files
+        working-directory: .github/release
+        run: bun run release-pr
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
 
   publish-npm:
     needs: [release]

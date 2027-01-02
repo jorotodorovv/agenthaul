@@ -1,17 +1,13 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { z } from "zod";
+import type { EvidenceViewport } from "../shared/sdk/config.js";
 import { contentTypeOf } from "../sinks/types.js";
+
+export type { EvidenceViewport } from "../shared/sdk/config.js";
 
 /** Current schema version for serialized evidence manifests. */
 export const EVIDENCE_MANIFEST_SCHEMA_VERSION = 1 as const;
-
-/** Structured viewport dimensions for a capture. */
-export interface EvidenceViewport {
-  width: number;
-  height: number;
-  deviceScaleFactor?: number;
-}
 
 /** Optional generic cost estimate attached to a capture or manifest. */
 export interface EvidenceCostEstimate {

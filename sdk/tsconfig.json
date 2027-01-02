@@ -3,7 +3,8 @@
   "compilerOptions": {
     "emitDeclarationOnly": true,
     "outDir": "dist",
+    "rootDir": "../src/shared",
     "sourceMap": false
   },
-  "include": ["../src/sdk.ts"]
+  "include": ["../src/shared/sdk/index.ts"]
 }

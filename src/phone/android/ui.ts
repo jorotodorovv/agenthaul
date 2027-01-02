@@ -1,9 +1,6 @@
-/** One on-screen element with a label and its tap point. */
-export interface UiNode {
-  x: number;
-  y: number;
-  label: string;
-}
+import type { UiNode } from "../../shared/sdk/device.js";
+
+export type { UiNode } from "../../shared/sdk/device.js";
 
 const entities: [RegExp, string | ((...m: string[]) => string)][] = [
   [/&#x([0-9a-f]+);/gi, (m, h) => (h ? String.fromCodePoint(parseInt(h, 16)) : m)],

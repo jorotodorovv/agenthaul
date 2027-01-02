@@ -6,6 +6,9 @@ import { z } from "zod";
 import { errorMessage, tryParseJson } from "./json.js";
 import { log } from "./log.js";
 import { matches, matchesPath } from "./sync.js";
+import type { SecretScanOptions, SecretScanConfig } from "../shared/sdk/config.js";
+
+export type { SecretScanOptions, SecretScanConfig } from "../shared/sdk/config.js";
 
 export interface SecretFinding {
   /** Repository-relative path of the file containing the potential secret. */
@@ -19,28 +22,6 @@ export interface SecretFinding {
   /** Which scanner reported this finding. */
   scanner: "builtin" | "gitleaks";
 }
-
-export interface SecretScanOptions {
-  /** Enable or disable pre-upload secret scanning. Default `true`. */
-  enabled?: boolean;
-  /** File path globs (same syntax as `sync.exclude`/`sync.allow`) skipped by the secret scanner. */
-  allowPaths?: readonly string[];
-  /** Regular expressions matching safe lines or tokens to ignore as false positives. */
-  allowPatterns?: readonly (string | RegExp)[];
-  /** Rule IDs to ignore (e.g. `["generic-high-entropy"]`). */
-  allowRules?: readonly string[];
-  /**
-   * Optional external `gitleaks` integration:
-   * - `"auto"` (default): run `gitleaks` when installed on `PATH`, alongside the built-in scanner.
-   * - `"always"` / `true`: require `gitleaks` (fail clearly if not installed).
-   * - `"never"` / `false`: use only the built-in zero-dependency scanner.
-   */
-  gitleaks?: "auto" | "always" | "never" | boolean;
-  /** Explicit path to the `gitleaks` binary (overrides `PATH` lookup). */
-  gitleaksPath?: string;
-}
-
-export type SecretScanConfig = boolean | SecretScanOptions;
 
 const MAX_SCAN_BYTES = 2 * 1024 * 1024;
 const BINARY_CHECK_BYTES = 8192;

@@ -255,7 +255,7 @@ export {
 export type {
   PhoneActStep, PhoneActOptions, PhoneActResult, PhoneBootOptions, PhoneHealthResult, PhoneShot, PhoneUpOptions,
   PhoneVerifyOptions, PhoneVerifyResult,
-  DurableShardOptions, PhoneShardOptions, PhoneShardResult, ShardCostSummary, ShardLegResult, ShardWorkOptions, ShardWorkOutcome, ShardWorkerContext,
+  DeviceProfile, DurableShardOptions, PhoneShardOptions, PhoneShardResult, ShardCostSummary, ShardLegResult, ShardWorkOptions, ShardWorkOutcome, ShardWorkerContext,
   SnapshotInfo, ExpoGoStatus, NormalizedExpoSdk, SnapshotHealthKey,
   SnapshotHealthRecord, SnapshotRecoveryOptions, PooledPhone, PoolCriteria, UiNode,
   NamedSnapshotRef, NamedSnapshotRecord, NamedSnapshotHealthStatus, SnapshotLibraryOptions,

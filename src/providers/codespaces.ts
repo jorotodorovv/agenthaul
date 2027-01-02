@@ -21,62 +21,9 @@ import {
 } from "../core/provider.js";
 import { log, sleep } from "../core/log.js";
 import { quote as q } from "../core/shell.js";
+import type { CommandResult, CommandOptions, CodespacesOptions } from "../shared/sdk/providers.js";
 
-export interface CommandResult {
-  code: number | null;
-  stdout: Buffer;
-  stderr: Buffer;
-}
-
-export interface CommandOptions {
-  stdin?: Uint8Array;
-  signal?: AbortSignal;
-  timeoutMs?: number;
-}
-
-/** Injectable command runner for tests (runs `gh`, `ssh`, `git`). */
-export type CommandRunner = (
-  cmd: string,
-  args: readonly string[],
-  options?: CommandOptions,
-) => Promise<CommandResult>;
-
-export interface CodespacesOptions {
-  /** Repository (`owner/repo`). If omitted on `create`, detected from `git remote get-url origin`. */
-  repo?: string | undefined;
-  /** Branch to create new codespaces on. */
-  branch?: string | undefined;
-  /** Hardware machine type slug (e.g. `basicLinux32gb`, `standardLinux32gb`). */
-  machine?: string;
-  /** Path to `devcontainer.json` to use on `create`. */
-  devcontainerPath?: string;
-  /** Region (`EastUs`, `WestEurope`, `WestUs2`, `SouthEastAsia`). Auto-selected when omitted. */
-  location?: string;
-  /**
-   * Inactivity timeout in minutes before GitHub stops the codespace (clamped to 5..240).
-   * Default: 15 (conserves the free-tier 120 core-hours/month).
-   */
-  idleTimeoutMinutes?: number;
-  /**
-   * Hours after stopping before GitHub automatically deletes an ephemeral codespace (0..720).
-   * Default: 0 (deleted immediately when stopped or timed out, conserving the 15 GB-month quota).
-   */
-  retentionPeriodHours?: number;
-  /** Extra `ssh` options passed on every SSH invocation, e.g. `["-i", "~/.ssh/id_ed25519"]`. */
-  sshArgs?: string[];
-  /** Path to the `gh` binary. Default: `"gh"`. */
-  ghBin?: string;
-  /** Path to the `ssh` binary. Default: `"ssh"`. */
-  sshBin?: string;
-  /** Poll interval in ms while waiting for a codespace to become Available / SSH-ready. Default: 3000. */
-  pollIntervalMs?: number;
-  /** Readiness timeout in ms for `create` and `wake`. Default: 10 minutes. */
-  readyTimeoutMs?: number;
-  /** Directory for SSH ControlMaster sockets and per-codespace SSH configs. */
-  controlDir?: string;
-  /** For tests: replaces spawning `gh`, `ssh`, and `git`. */
-  run?: CommandRunner;
-}
+export type { CommandResult, CommandOptions, CommandRunner, CodespacesOptions } from "../shared/sdk/providers.js";
 
 interface GhCodespaceRecord {
   name: string;

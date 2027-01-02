@@ -15,7 +15,7 @@ import { checkProbeRequirements, parseProbe } from "../src/core/probe.js";
 import type { Provider } from "../src/core/provider.js";
 import { iosRun } from "../src/presets/ios.js";
 import { resolveSdk } from "../src/resolve-sdk.js";
-import * as sdk from "../src/sdk.js";
+import * as sdk from "../src/shared/sdk/index.js";
 import { fakePhoneProvider, gitRepo, localProvider, tempDir } from "./helpers.js";
 
 function namedProvider(name: string, overrides: Partial<Provider> = {}): Provider {

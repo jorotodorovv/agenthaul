@@ -77,7 +77,7 @@ function makeSnapshotProvider(options: {
       execLog.push({ id, script });
       const from = machineFrom.get(id);
       if (script.includes("emu avd snapshot save") && options.failQuickBootSave?.()) {
-        return { code: 1, stdout: "", stderr: "KO: snapshot save failed", timedOut: false };
+        return { code: 0, stdout: "available sub-commands:\r\nKO: bad sub-command\r\n", stderr: "", timedOut: false };
       }
       if (script.includes("ro.build.version.sdk")) {
         return {
