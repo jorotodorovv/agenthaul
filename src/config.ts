@@ -5,126 +5,24 @@ import { pathToFileURL } from "node:url";
 import { z } from "zod";
 import { validateConfigCapabilities } from "./capabilities.js";
 import { log } from "./core/log.js";
-import type { WorkspaceConfig } from "./presets/workspace.js";
-import type { MachineSpecInput } from "./core/routing.js";
-import type { BatchRunner } from "./core/runner.js";
-import type { SecretScanConfig } from "./core/secrets.js";
-import type { SyncOptions } from "./core/sync.js";
-import { phoneConfigSchema, type PhoneConfig } from "./phone/config.js";
-export type { PhoneConfig } from "./phone/config.js";
-import type { Sink } from "./sinks/types.js";
-import type { TurboCacheConfig } from "./core/cache.js";
-import { localEnv, type EnvConfig } from "./core/env.js";
+import { localEnv } from "./core/env.js";
 import { repoRoot } from "./core/proc.js";
-import type { UsageConfig } from "./core/usage.js";
+import type { BatchRunner } from "./core/runner.js";
+import type { Sink } from "./sinks/types.js";
+import type { Phone } from "./phone/index.js";
+import { phoneConfigSchema } from "./phone/config.js";
+import type { Provider } from "./shared/sdk/provider.js";
+import { toolDefinition, type CustomToolConfig as Tool } from "./shared/sdk/config.js";
+import type { Ctx, IosConfig as IosOptions, ProjectConfig } from "./shared/sdk/config.js";
 
-/** Context handed to config callbacks. */
-export interface Ctx {
-  /** Repository root on this machine. */
-  root: string;
-  /** Read a variable from the environment or .env.local (this checkout's, then the main checkout's). */
-  env(name: string): string | undefined;
-}
+export type { CheckConfig, Ctx, PublishConfig, RunConfig } from "./shared/sdk/config.js";
 
-export interface CheckConfig {
-  machine: MachineSpecInput;
-  /** Runs before the steps, in the uploaded tree (e.g. `bun install --frozen-lockfile`). A failure stops the run. */
-  setup?: string;
-  /** Named steps, run in order; every step runs even if an earlier one fails. */
-  steps: Record<string, string>;
-  /** Steps to run when none are named on the command line. Default: all. */
-  defaultSteps?: string[];
-  /** Variable names forwarded from this machine (environment or .env.local) to the steps. */
-  forwardEnv?: string[];
-  /** Extra environment for the steps (static map or `(ctx) => map`). `~/` is expanded to the remote home. */
-  env?: EnvConfig;
-  /** Run independent steps concurrently on the machine. Default false. */
-  parallel?: boolean;
-  /** Upper bound for one run, and for how long it holds a shared machine. Default 30. */
-  timeoutMinutes?: number;
-  /** Lines of a failing step's log to print. Default 30. */
-  tailLines?: number;
-}
+export type { PhoneConfig } from "./phone/config.js";
+export type IosConfig = IosOptions<BatchRunner>;
+export type AgenthaulConfig = ProjectConfig<Provider, BatchRunner, Sink, Ctx, Phone>;
 
-export interface RunConfig {
-  machine: MachineSpecInput;
-  timeoutMinutes?: number;
-  /** Variable names forwarded from this machine to the command. */
-  forwardEnv?: string[];
-  /** Extra environment for the command (static map or `(ctx) => map`). `~/` is expanded to the remote home. */
-  env?: EnvConfig;
-}
-
-export interface IosConfig {
-  /** Single batch CI runner (e.g. `githubActions()`, `codemagic()`). */
-  runner?: BatchRunner;
-  /** Multiple named batch CI runners so you can pool free macOS minutes via `--runner <name>`. */
-  runners?: Record<string, BatchRunner>;
-  /** Default key in `runners` when `--runner` is omitted. */
-  defaultRunner?: string;
-  /** Workflow id/filename on the CI platform. Defaults to the runner's `defaultWorkflow`. */
-  workflow?: string;
-  /** Branch/ref on a separate harness repo (skips pushing local repo, sends Maestro flows inline). */
-  harnessRef?: string;
-  /** Simulator device name (e.g. `"iPhone 16"`). */
-  device?: string;
-  /** Runner machine/stack override (e.g. `"macos-latest"`, `"mac_mini_m2"`). */
-  machine?: string;
-  /** Setup script run before iOS simulator or check steps (e.g. `bun install --frozen-lockfile`). */
-  setup?: string;
-  /** Optional command to build the `.app` simulator bundle on the runner. */
-  buildCommand?: string;
-  /** Path to an existing `.app` simulator bundle inside the repo or build output. */
-  appPath?: string;
-  /** URL to a `.zip`/`.tar.gz` archive containing a simulator `.app` bundle. */
-  appUrl?: string;
-  /** Expo Go: install the simulator Expo Go matching the app's Expo SDK major version. */
-  expoGo?: { sdk: (ctx: Ctx) => string | undefined };
-  maestro?: {
-    /** Flows directory or file, relative to the repo root (e.g. `.maestro`). */
-    dir?: string;
-    /** Maestro CLI version to install when missing. Default `2.13.0`. */
-    version?: string;
-    /** App bundle id passed as `APP_ID`. */
-    appId?: string;
-    /** Extra `-e KEY=VALUE` variables for Maestro runs. */
-    env?: (ctx: Ctx) => Promise<Record<string, string>> | Record<string, string>;
-  };
-  /** Named build/lint/test commands runnable via `agenthaul ios check [step...]`. */
-  checks?: Record<string, string>;
-  /** Variable names forwarded from this machine (environment or `.env.local`) to the runner. */
-  forwardEnv?: string[];
-  /** Extra non-secret environment variables passed to the workflow. */
-  env?: Record<string, string>;
-  /** Upper bound for one batch CI run in minutes. Default 45. */
-  timeoutMinutes?: number;
-}
-
-/** A generic custom tool exposed via both `agenthaul tool <name>` and `agenthaul mcp`. */
-export interface CustomToolConfig {
-  /** Short description shown to agents and users. */
-  description: string;
-  /** Optional Zod schema validating the tool's input (exported as MCP JSON Schema). */
-  input?: z.ZodType;
-  /** Tool implementation invoked with validated input (or `{}` when no schema is set) and repo context. */
-  run: (input: unknown, ctx: Ctx) => Promise<unknown> | unknown;
-}
-
-/** Type-safe helper for authoring a `CustomToolConfig` with inferred Zod input types. */
-export function defineTool<S extends z.ZodType>(tool: {
-  description: string;
-  input: S;
-  run: (input: z.infer<S>, ctx: Ctx) => Promise<unknown> | unknown;
-}): CustomToolConfig;
-export function defineTool(tool: {
-  description: string;
-  input?: undefined;
-  run: (input: Record<string, never>, ctx: Ctx) => Promise<unknown> | unknown;
-}): CustomToolConfig;
-export function defineTool<T>(tool: T): T {
-  // The CLI runner and MCP SDK validate inputs before calling run.
-  return tool;
-}
+export type CustomToolConfig = Tool<Ctx>;
+export const defineTool = toolDefinition<Ctx>();
 
 /** Validate `rawInput` against a custom tool's optional Zod schema and invoke its `run` handler. */
 export async function runCustomTool(tool: CustomToolConfig, rawInput: unknown, ctx: Ctx, name = "tool"): Promise<unknown> {
@@ -139,39 +37,6 @@ export async function runCustomTool(tool: CustomToolConfig, rawInput: unknown, c
     return tool.run(parsed.data, ctx);
   }
   return tool.run(inputValue, ctx);
-}
-
-export interface PublishConfig {
-  /** Additional directories (relative to repo root, absolute, or `~/...`) permitted for MCP `agenthaul_publish`. */
-  allowOutsidePaths?: string[];
-  /** Secret scanning configuration for published files and PR markdown (`false` to disable). Overrides `sync.secretScan` when set. */
-  secretScan?: SecretScanConfig;
-}
-
-export interface AgenthaulConfig {
-  workspace?: WorkspaceConfig;
-  check?: CheckConfig;
-  /** Machine for `agenthaul run`. Default: the check machine. */
-  run?: RunConfig;
-  phone?: PhoneConfig;
-  /** Batch CI iOS Simulator + macOS/Linux build & check configuration. */
-  ios?: IosConfig;
-  /** Where artifacts go. `default` is used when no sink is named. */
-  sinks?: Record<string, Sink>;
-  /** Containment and secret-scan settings for `agenthaul_publish` / `agenthaul publish`. */
-  publish?: PublishConfig;
-  /** Shared environment variables injected into `check` and `run` jobs (static map or `(ctx) => map`; e.g. Nx, sccache, custom caches). */
-  env?: EnvConfig;
-  /** Variable names forwarded from this machine (environment or `.env.local`) into `check` and `run` jobs. */
-  forwardEnv?: string[];
-  /** Turborepo Remote Cache settings, automatically injected into `check` and `run` jobs. */
-  cache?: TurboCacheConfig;
-  /** Upload filter and pre-upload secret scan settings, on top of .gitignore and the built-in secret patterns. */
-  sync?: SyncOptions;
-  /** Local usage ledger and per-provider free-tier budget overrides (`agenthaul usage`). */
-  usage?: UsageConfig;
-  /** Repo-specific custom tools exposed via `agenthaul tool <name>` and `agenthaul mcp`. */
-  tools?: Record<string, CustomToolConfig>;
 }
 
 export function defineConfig(config: AgenthaulConfig): AgenthaulConfig {

@@ -1,16 +1,9 @@
 import type { z } from "zod";
 import { parseJson } from "./json.js";
 import { git, runLocal } from "./proc.js";
+import type { GitHubOptions } from "../shared/sdk/integrations.js";
 
-export interface GitHubOptions {
-  /** `owner/name`. Default: the `origin` remote of the current repository. */
-  repo?: string | undefined;
-  /** Default: GITHUB_TOKEN, else GH_TOKEN, else `gh auth token`. */
-  token?: string | undefined;
-  /** Default: https://api.github.com (or GITHUB_API_URL). */
-  apiUrl?: string | undefined;
-  fetch?: typeof fetch | undefined;
-}
+export type { GitHubOptions } from "../shared/sdk/integrations.js";
 
 export class GitHubHttpError extends Error {
   constructor(

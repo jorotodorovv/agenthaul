@@ -5,7 +5,6 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { type Ctx, errorMessage, type Machine, joinArgv, quote, log, sleep } from "../host.js";
 import { waitScript } from "./boot.js";
 import type { DeviceProfile, PhoneConfig } from "../config.js";
-import type { MobileDevice } from "../platform.js";
 import { anrButton, findNode, formatNodes, parseUiDump, splitAt, type UiNode } from "./ui.js";
 import {
   EXPO_GO_PACKAGE,
@@ -26,6 +25,7 @@ import { bootEmulator } from "./emulator.js";
 import { healthCheck } from "./health.js";
 import { resetState } from "./reset.js";
 import { runMaestro } from "../maestro/runner.js";
+import type { Phone as PhoneApi } from "../../shared/sdk/device.js";
 
 function describeActStep(step: PhoneActStep): string {
   switch (step.action) {
@@ -64,7 +64,7 @@ function describeActStep(step: PhoneActStep): string {
 const EXPO_GO = EXPO_GO_PACKAGE;
 
 /** A cloud Android phone: an emulator on a KVM-capable machine. */
-export class Phone implements MobileDevice {
+export class Phone implements PhoneApi {
   readonly d: ReturnType<typeof phoneDefaults>;
   readonly #expectedExpoVersions = new Map<string, string>();
 
@@ -298,7 +298,6 @@ sudo -n rm -f "$avd_dir"/*.lock >/dev/null 2>&1 || rm -f "$avd_dir"/*.lock >/dev
   async healthCheck(): Promise<PhoneHealthResult> {
     return healthCheck(this);
   }
-
 
   /**
    * Reset app, browser/auth session, clipboard, logcat, and temporary artifacts between reused

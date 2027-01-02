@@ -1,4 +1,4 @@
-import type * as SDK from "./sdk.js";
+import type * as SDK from "./shared/sdk/index.js";
 import type { AgenthaulConfig, IosConfig, PhoneConfig } from "./config.js";
 import { validateGpuOption } from "./capabilities.js";
 import { localEnv } from "./core/env.js";

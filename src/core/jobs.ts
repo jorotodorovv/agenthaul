@@ -4,14 +4,12 @@
 // provider's per-command cap, a dropped connection, or the exec that started it.
 
 import { quote } from "./shell.js";
+import type { JobLeaseFence } from "../shared/sdk/machine.js";
+
+export type { JobLeaseFence } from "../shared/sdk/machine.js";
 
 /** Most output bytes (per stream) one poll returns, so a poll answer stays small. */
 export const POLL_CHUNK_BYTES = 2 * 1024 * 1024;
-
-export interface JobLeaseFence {
-  name: string;
-  token: string;
-}
 
 const dirOf = (id: string) => {
   if (!/^[A-Za-z0-9_.-]+$/.test(id)) throw new Error(`Invalid job id: ${id}`);
