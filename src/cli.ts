@@ -92,6 +92,7 @@ Usage: agenthaul [--config <file>] <command> [args]
 
   tool <name> [--json <json>]      run a custom tool defined in agenthaul.config.*
   mcp [--max-phones <n>]           start the built-in stdio MCP server backed by agenthaul.config.*
+  mcp connect [--fallback-stdio]   bridge stdio to the local HTTP daemon (~/.agenthaul/service.json) with worktree routing
   mcp install | status | uninstall  manage the user service
   mcp serve|install [--dashboard] [--port <n>] [--global | --project <name=path>...] [--max-phones <n>] [--max-runs <n>] [--retention-days <n>] [--budgets <file>] [--budget-mode hard|warn]
                                    share trusted project workers over authenticated loopback HTTP
@@ -170,6 +171,7 @@ const commandFlags: Record<string, FlagSpec> = {
   "cache status": { booleans: ["probe", "json"] },
 
   mcp: { values: ["max-phones"], booleans: ["global"] },
+  "mcp connect": { booleans: ["fallback-stdio"], config: false },
   "mcp init": { values: ["path", "command"], booleans: ["force"] },
   "mcp serve": { ...daemon, booleans: [...daemon.booleans, "service"] },
   "mcp install": daemon,
@@ -988,6 +990,12 @@ export async function main(argv: readonly string[]): Promise<number> {
     if (cacheSub !== "status") {
       throw new Error(`Unknown cache command: ${cacheSub ?? "(none)"}. Run \`agenthaul help\`.`);
     }
+  }
+  if (command === "mcp" && positional[0] === "connect") {
+    if (positional.length !== 1) throw new Error("Unexpected arguments for agenthaul mcp connect. Run `agenthaul help`.");
+    const { connectMcp } = await import("./mcp/connect.js");
+    await connectMcp({ fallbackStdio: hasFlag(args, "fallback-stdio") });
+    return 0;
   }
   if (command === "mcp" && ["serve","install","status","uninstall"].includes(positional[0] ?? "")) {
     const { service, settings } = await import("./mcp/service.js");
