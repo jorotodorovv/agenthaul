@@ -28,6 +28,10 @@ export interface UsageConfig {
   ledgerPath?: string;
   /** Default warning threshold fraction (0..1] across providers. Default `0.8`. */
   warnAt?: number;
+  /** Require explicit approval (`--yes` / `--approve-cost` or `approveCost: true`) before leasing when estimated session cost exceeds this USD amount. */
+  confirmAboveUsd?: number;
+  /** Fallback estimated duration in minutes per purpose (e.g. `{ check: 5, run: 10, phone: 8 }`) when no historical ledger data exists. */
+  defaultEstimatedMinutes?: Record<string, number>;
   /** Per-provider free-tier budget overrides or budgets for custom providers. */
   budgets?: Record<string, ProviderBudget>;
 }
@@ -59,6 +63,9 @@ export const UsageRecordSchema = z.object({
   endedAt: z.string().min(1),
   durationMs: z.number().int().nonnegative(),
   billingMultiplier: z.number().positive().optional(),
+  estimatedMinutes: z.number().positive().optional(),
+  estimatedCostUsd: z.number().nonnegative().optional(),
+  unmatchedReapScopes: z.array(z.string().min(1)).optional(),
   units: UsageUnitsSchema,
 });
 
@@ -73,10 +80,14 @@ export const ActiveSessionSchema = z.object({
   mode: UsageSessionModeSchema,
   startedAt: z.string().min(1),
   estimatedMinutes: z.number().positive().optional(),
+  preflightMinutes: z.number().positive().optional(),
+  preflightCostUsd: z.number().nonnegative().optional(),
+  preflightUsdPerHour: z.number().nonnegative().optional(),
   lifetimeMinutes: z.number().positive().optional(),
   expiresAt: z.string().min(1).optional(),
   billingMultiplier: z.number().positive().optional(),
   needsReap: z.boolean().optional(),
+  identityCorrelated: z.boolean().optional(),
   destroyFailedAt: z.string().min(1).optional(),
   destroyError: z.string().min(1).optional(),
 });
@@ -104,6 +115,23 @@ export interface ProviderBudgetUsage {
   note?: string;
 }
 
+export interface EstimateVsActualSummary {
+  /** Number of sessions in this slice that recorded a preflight estimate. */
+  sessions: number;
+  /** Sum of preflight-estimated minutes across those sessions. */
+  estimatedMinutes: number;
+  /** Sum of actual billed machine-minutes across those same sessions. */
+  actualMinutes: number;
+  /** Difference in minutes (`actualMinutes - estimatedMinutes`). */
+  deltaMinutes: number;
+  /** Sum of preflight-estimated USD across sessions with a preflight USD estimate. */
+  estimatedCostUsd?: number;
+  /** Sum of actual USD across those same sessions. */
+  actualCostUsd?: number;
+  /** Difference in USD (`actualCostUsd - estimatedCostUsd`). */
+  deltaCostUsd?: number;
+}
+
 export interface ProviderUsageSummary {
   provider: string;
   sessions: number;
@@ -113,6 +141,7 @@ export interface ProviderUsageSummary {
   phoneHours: number;
   vcpuHours?: number;
   estimatedUsd?: number;
+  preflight?: EstimateVsActualSummary;
   byPurpose: Record<string, PurposeBreakdown>;
   budget?: ProviderBudgetUsage;
   status: BudgetStatus;
@@ -128,6 +157,7 @@ export interface UsageSummary {
   totalDurationMs: number;
   totalMachineMinutes: number;
   totalPhoneHours: number;
+  preflight?: EstimateVsActualSummary;
   providers: ProviderUsageSummary[];
   warnings: string[];
   skippedLines: number;

@@ -3,7 +3,7 @@ import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
 
 const AGENTHAUL_APP_ID = 1095257164;
-const CURRENT_SCHEMA_VERSION = 4;
+const CURRENT_SCHEMA_VERSION = 5;
 
 // Both native drivers support these synchronous methods. Keep driver-specific APIs here.
 type Value = string | number | null;
@@ -163,6 +163,16 @@ export class Database {
           if (version < 2) this.connection.exec(scopeMarkers);
           if (version < 3) this.connection.exec(jobStoreSchema);
           if (version < 4) this.connection.exec(budgetSchema);
+          if (version < 5) {
+            const cols = new Set(this.all<{ name: string }>("PRAGMA table_xinfo(usage)").map((c) => c.name));
+            if (!cols.has("estimated_minutes")) {
+              this.connection.exec("ALTER TABLE usage ADD COLUMN estimated_minutes REAL GENERATED ALWAYS AS (json_extract(record,'$.estimatedMinutes'));");
+            }
+            if (!cols.has("estimated_cost_usd")) {
+              this.connection.exec("ALTER TABLE usage ADD COLUMN estimated_cost_usd REAL GENERATED ALWAYS AS (json_extract(record,'$.estimatedCostUsd'));");
+            }
+            this.connection.exec("PRAGMA user_version=5;");
+          }
         });
       });
       retryOnBusy(() => {

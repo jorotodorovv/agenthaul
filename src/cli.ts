@@ -19,9 +19,9 @@ Usage: agenthaul [--config <file>] <command> [args]
   init [--provider <name>] [--preset <preset>] [--mode <keep|extend|overwrite>] [--non-interactive] [--no-run] [--json]
                                    interactive (or flag-driven) setup from zero to first successful run
   doctor [--json]                  run diagnostic checks (config, credentials, reachability, capabilities, ledger, MCP)
-  check [--skip-secret-scan] [--json] [step...]
+  check [--skip-secret-scan] [--yes|--approve-cost] [--json] [step...]
                                    run the configured checks on the check machine (--json for structured output)
-  run [--skip-secret-scan] [--artifact <glob>]... [--out <dir>] [--timeout <min>] -- <command...>
+  run [--skip-secret-scan] [--yes|--approve-cost] [--artifact <glob>]... [--out <dir>] [--timeout <min>] -- <command...>
                                    run any command in your working tree on a remote machine
   controller init [dir]            scaffold the Cloudflare workspace controller
   controller <status|up|hold|cancel> <name>
@@ -37,9 +37,9 @@ Usage: agenthaul [--config <file>] <command> [args]
 
   phone up [--snapshot <name[@version]>] [--no-prepare] [--arg key=value]...
                                    boot a cloud phone (running phone.prepare unless --no-prepare); prints its id
-  phone verify [flow] [--snapshot <name[@version]>] [--pr <n>] [--sink <name>] [--title <text>] [--prefix <path>] [--fail-on <text>]... [--logcat-filter <spec>] [--out <dir>] [--no-prepare] [--keep-on-failure] [--reuse-phone] [--phone <id>] [--reuse-scope <scope>] [--keep-phone] [--arg key=value]...
+  phone verify [flow] [--snapshot <name[@version]>] [--pr <n>] [--sink <name>] [--title <text>] [--prefix <path>] [--fail-on <text>]... [--logcat-filter <spec>] [--out <dir>] [--no-prepare] [--keep-on-failure] [--reuse-phone] [--phone <id>] [--reuse-scope <scope>] [--keep-phone] [--yes|--approve-cost] [--arg key=value]...
                                    atomic flow: boot (or opt-in reuse), prepare, Maestro, logcat, publish, and cleanup
-  phone shard [flow|dir] [--matrix] [--flows <a,b,...>] [--concurrency <n>] [--snapshot <name[@version]>] [--leg-timeout <sec>] [--pr <n>] [--sink <name>] [--title <text>] [--prefix <path>] [--fail-on <text>]... [--logcat-filter <spec>] [--out <dir>] [--no-prepare] [--arg key=value]... [--json]
+  phone shard [flow|dir] [--matrix] [--flows <a,b,...>] [--concurrency <n>] [--snapshot <name[@version]>] [--leg-timeout <sec>] [--pr <n>] [--sink <name>] [--title <text>] [--prefix <path>] [--fail-on <text>]... [--logcat-filter <spec>] [--out <dir>] [--no-prepare] [--yes|--approve-cost] [--arg key=value]... [--json]
                                    shard flows across cloud phones, optionally across phone.matrix profiles
   phone pool [list] [--scope <scope>] [--json]
   phone pool clear [--scope <scope>] [--all] [--json]
@@ -152,9 +152,9 @@ const commandFlags: Record<string, FlagSpec> = {
     ],
     booleans: ["non-interactive", "yes", "force", "write-env", "no-write-env", "run", "no-run", "no-gitignore", "json"],
   },
-  check: { booleans: ["skip-secret-scan", "json"] },
+  check: { booleans: ["skip-secret-scan", "yes", "approve-cost", "json"] },
   doctor: { booleans: ["json"] },
-  run: { values: ["artifact", "out", "timeout"], booleans: ["skip-secret-scan"] },
+  run: { values: ["artifact", "out", "timeout"], booleans: ["skip-secret-scan", "yes", "approve-cost"] },
   probe: { values: ["require"] },
   usage: { values: ["ledger", "month", "provider"], booleans: ["all", "json"] },
   reap: { booleans: ["dry-run", "list", "all", "json"] },
@@ -164,9 +164,9 @@ const commandFlags: Record<string, FlagSpec> = {
   "phone up": { values: ["snapshot", "arg"], booleans: ["no-prepare"] },
   "phone verify": {
     values: [...phoneFlow, "phone", "reuse-scope"],
-    booleans: ["no-prepare", "keep-on-failure", "reuse-phone", "keep-phone"],
+    booleans: ["no-prepare", "keep-on-failure", "reuse-phone", "keep-phone", "yes", "approve-cost"],
   },
-  "phone shard": { values: [...phoneFlow, "flows", "concurrency", "leg-timeout"], booleans: ["no-prepare", "json", "matrix"] },
+  "phone shard": { values: [...phoneFlow, "flows", "concurrency", "leg-timeout"], booleans: ["no-prepare", "json", "matrix", "yes", "approve-cost"] },
   "phone pool list": { values: ["scope"], booleans: ["json"] },
   "phone pool clear": { values: ["scope"], booleans: ["all", "json"] },
   "phone snapshot create": { values: ["app", "description", "retention"], booleans: ["no-validate", "json"] },
@@ -273,6 +273,8 @@ export function parseArgs(argv: readonly string[]): Parsed {
 const one = (p: Parsed, name: string) => p.flags.get(name)?.at(-1);
 const hasFlag = (p: Parsed, name: string): boolean => one(p, name) === "true";
 const optFlag = (p: Parsed, name: string): true | undefined => (hasFlag(p, name) ? true : undefined);
+const approveCostFlag = (p: Parsed): true | undefined =>
+  hasFlag(p, "yes") || hasFlag(p, "approve-cost") ? true : undefined;
 const optInt = (p: Parsed, name: string): number | undefined => {
   const raw = one(p, name);
   return raw !== undefined ? parsePositiveInt(raw, `--${name}`) : undefined;
@@ -396,6 +398,7 @@ async function phone(config: AgenthaulConfig, ctx: Ctx, args: Parsed): Promise<n
         phoneId: one(args, "phone"),
         reuseScope: one(args, "reuse-scope"),
         keepPhone: optFlag(args, "keep-phone"),
+        approveCost: approveCostFlag(args),
         signal,
       })),
     );
@@ -422,6 +425,7 @@ async function phone(config: AgenthaulConfig, ctx: Ctx, args: Parsed): Promise<n
         concurrency: optInt(args, "concurrency"),
         legTimeoutMs: legTimeout !== undefined ? legTimeout * 1000 : undefined,
         ...phonePublishOpts(),
+        approveCost: approveCostFlag(args),
         signal,
       })),
     );
@@ -1247,6 +1251,7 @@ export async function main(argv: readonly string[]): Promise<number> {
           sync: effectiveSync(config, sub),
           cache: config.cache,
           sharedEnv,
+          approveCost: approveCostFlag(args),
           onOutput: asJson ? () => {} : undefined,
           signal,
         })),
@@ -1269,6 +1274,7 @@ export async function main(argv: readonly string[]): Promise<number> {
           sharedEnv,
           sync: effectiveSync(config, sub),
           cache: config.cache,
+          approveCost: approveCostFlag(args),
           signal,
         })),
       );

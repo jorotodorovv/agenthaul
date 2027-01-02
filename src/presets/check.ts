@@ -9,6 +9,13 @@ import { expandHome, resolveJobEnv, type EnvSource } from "../core/env.js";
 import { acquire, destroyEphemeral, isPersistent, type Machine } from "../core/machine.js";
 import { normalizeMachineSpecs, type MachineSpecInput } from "../core/routing.js";
 import { MACHINE_QUEUE, takeLease, type Lease } from "../core/lease.js";
+import {
+  DEFAULT_ESTIMATED_MINUTES,
+  preflightCost,
+  withEffectiveUsagePolicy,
+  type CostPreflightEstimate,
+  type UsageConfig,
+} from "../core/usage.js";
 import { repoName, uploadTree, type Workspace } from "../core/workspace.js";
 import type { SyncOptions } from "../core/sync.js";
 import { exportsFor, quote } from "../core/shell.js";
@@ -19,6 +26,7 @@ export { MACHINE_QUEUE, expandHome };
 export interface RemoteSession {
   machine: Machine;
   ws: Workspace;
+  preflight: CostPreflightEstimate;
   workSignal: AbortSignal | undefined;
   leaseFence: { name: string; token: string } | undefined;
   runSettled<T>(promise: Promise<T>): Promise<T>;
@@ -33,6 +41,8 @@ export async function withRemoteSession<T>(
   options: {
     timeoutMinutes: number;
     sync?: SyncOptions;
+    usage?: UsageConfig;
+    approveCost?: boolean;
     signal?: AbortSignal;
     onProgress?: (message: string) => void;
     onMachine?: (machine: Machine) => void;
@@ -40,68 +50,84 @@ export async function withRemoteSession<T>(
   },
   body: (session: RemoteSession) => Promise<T>,
 ): Promise<T> {
-  const { timeoutMinutes, signal, onProgress, onMachine } = options;
-  throwIfAborted(signal);
-  const defaultLifetime = Math.max(timeoutMinutes + 15, 30);
-  const machineSpecs = normalizeMachineSpecs(spec).map((s) =>
-    isPersistent(s) ? s : { ...s, lifetimeMinutes: s.lifetimeMinutes ?? defaultLifetime },
-  );
-  let machine: Machine | undefined;
-  let lease: Lease | undefined;
-  let remoteWorkUnclean = false;
-  let destroyError: Error | undefined;
-  let out: T;
-  try {
-    machine = await raceResource(
-      acquire(machineSpecs, purpose, {
-        queueName: MACHINE_QUEUE,
-        estimatedMinutes: timeoutMinutes,
-        ...(signal !== undefined ? { signal } : {}),
-      }),
-      signal,
-      (m) => (m.owned ? destroyEphemeral(m, `${purpose} abort`) : m.close()),
+  return withEffectiveUsagePolicy(options.usage, async () => {
+    const { timeoutMinutes, signal, onProgress, onMachine } = options;
+    throwIfAborted(signal);
+    const defaultLifetime = Math.max(timeoutMinutes + 15, 30);
+    const machineSpecs = normalizeMachineSpecs(spec).map((s) =>
+      isPersistent(s) ? s : { ...s, lifetimeMinutes: s.lifetimeMinutes ?? defaultLifetime },
     );
-    onMachine?.(machine);
-    const selectedSpec = machine.spec ?? normalizeMachineSpecs(spec)[0];
-    if (selectedSpec && isPersistent(selectedSpec) && selectedSpec.queue !== false) {
-      lease = await takeLease(machine, MACHINE_QUEUE, {
-        leaseMinutes: timeoutMinutes + 5,
-        ...(signal !== undefined ? { signal } : {}),
-        ...(onProgress !== undefined ? { onProgress } : {}),
-      });
-    }
-    const workSignals = [signal, lease?.signal].filter((s): s is AbortSignal => s !== undefined);
-    const workSignal = workSignals.length === 0 ? undefined : workSignals.length === 1 ? workSignals[0] : AbortSignal.any(workSignals);
-    const leaseFence = lease ? { name: lease.name, token: lease.token } : undefined;
-    const runSettled = <R>(promise: Promise<R>) => raceSettled(promise, workSignal, () => { remoteWorkUnclean = true; });
-    throwIfAborted(workSignal);
-    onProgress?.(`Uploading workspace to ${machine.id}...`);
-    const ws = await runSettled(uploadTree(machine, root, options.sync));
-    out = await body({
-      machine,
-      ws,
-      workSignal,
-      leaseFence,
-      runSettled,
-      markUnclean: () => { remoteWorkUnclean = true; },
+    const primarySpec = machineSpecs[0];
+    if (!primarySpec) throw new Error(`Missing ${purpose} machine spec.`);
+    const preflight = preflightCost({
+      provider: primarySpec.provider.name,
+      purpose,
+      fallbackMinutes: Math.min(timeoutMinutes, DEFAULT_ESTIMATED_MINUTES[purpose] ?? (purpose === "check" ? 5 : 10)),
+      ...(options.approveCost !== undefined ? { approved: options.approveCost } : {}),
+      ...(options.usage !== undefined ? { config: options.usage } : {}),
     });
-  } finally {
-    if (remoteWorkUnclean) lease?.abandon();
-    else await lease?.release();
-    if (machine) {
-      if (machine.owned) {
-        const cleanup = await destroyEphemeral(machine, purpose);
-        if (!cleanup.ok) {
-          destroyError = cleanup.error instanceof Error ? cleanup.error : new Error(String(cleanup.error));
-        }
-      } else {
-        await machine.close();
+    let machine: Machine | undefined;
+    let lease: Lease | undefined;
+    let remoteWorkUnclean = false;
+    let destroyError: Error | undefined;
+    let out: T;
+    try {
+      machine = await raceResource(
+        acquire(machineSpecs, purpose, {
+          queueName: MACHINE_QUEUE,
+          estimatedMinutes: timeoutMinutes,
+          preflight,
+          ...(options.usage !== undefined ? { usage: options.usage } : {}),
+          ...(options.approveCost !== undefined ? { approveCost: options.approveCost } : {}),
+          ...(signal !== undefined ? { signal } : {}),
+        }),
+        signal,
+        (m) => (m.owned ? destroyEphemeral(m, `${purpose} abort`) : m.close()),
+      );
+      const effectivePreflight = machine.preflight ?? preflight;
+      onMachine?.(machine);
+      const selectedSpec = machine.spec ?? primarySpec;
+      if (selectedSpec && isPersistent(selectedSpec) && selectedSpec.queue !== false) {
+        lease = await takeLease(machine, MACHINE_QUEUE, {
+          leaseMinutes: timeoutMinutes + 5,
+          ...(signal !== undefined ? { signal } : {}),
+          ...(onProgress !== undefined ? { onProgress } : {}),
+        });
       }
+      const workSignals = [signal, lease?.signal].filter((s): s is AbortSignal => s !== undefined);
+      const workSignal = workSignals.length === 0 ? undefined : workSignals.length === 1 ? workSignals[0] : AbortSignal.any(workSignals);
+      const leaseFence = lease ? { name: lease.name, token: lease.token } : undefined;
+      const runSettled = <R>(promise: Promise<R>) => raceSettled(promise, workSignal, () => { remoteWorkUnclean = true; });
+      throwIfAborted(workSignal);
+      onProgress?.(`Uploading workspace to ${machine.id}...`);
+      const ws = await runSettled(uploadTree(machine, root, options.sync));
+      out = await body({
+        machine,
+        ws,
+        preflight: effectivePreflight,
+        workSignal,
+        leaseFence,
+        runSettled,
+        markUnclean: () => { remoteWorkUnclean = true; },
+      });
+    } finally {
+      if (remoteWorkUnclean) lease?.abandon();
+      else await lease?.release();
+      if (machine) {
+        if (machine.owned) {
+          const cleanup = await destroyEphemeral(machine, purpose);
+          if (!cleanup.ok) {
+            destroyError = cleanup.error instanceof Error ? cleanup.error : new Error(String(cleanup.error));
+          }
+        } else {
+          await machine.close();
+        }
+      }
+      options.onFinally?.();
     }
-    options.onFinally?.();
-  }
-  if (destroyError) throw destroyError;
-  return out;
+    if (destroyError) throw destroyError;
+    return out;
+  });
 }
 
 const LOCKFILES = ["package.json", "bun.lock", "bun.lockb", "package-lock.json", "pnpm-lock.yaml", "yarn.lock"] as const;
@@ -120,6 +146,7 @@ export interface CheckResult {
   ok: boolean;
   steps: CheckStepResult[];
   logs: string;
+  preflight?: CostPreflightEstimate;
 }
 
 export function pickSteps(config: CheckConfig, requested: readonly string[]): string[] {
@@ -168,6 +195,9 @@ export async function runCheck(
     logsDir?: string;
     cache?: TurboCacheConfig;
     sharedEnv?: EnvSource;
+    usage?: UsageConfig;
+    /** Explicit approval when estimated cost exceeds `usage.confirmAboveUsd` (`--yes` / `--approve-cost`). */
+    approveCost?: boolean;
     onOutput?: (text: string) => void;
     onProgress?: (message: string) => void;
     signal?: AbortSignal;
@@ -179,10 +209,10 @@ export async function runCheck(
   const writeOut = options.onOutput ?? ((text: string) => process.stdout.write(text));
   const steps = pickSteps(config, requested);
   const timeoutMinutes = config.timeoutMinutes ?? 30;
-  const logs = options.logsDir ?? mkdtempSync(join(tmpdir(), "agenthaul-check-"));
-  mkdirSync(logs, { recursive: true });
   const started = Date.now();
   const cacheEnv = resolveCacheEnv(options.cache, { env: ctx.env });
+  let logs: string | undefined;
+
   return withRemoteSession(
     config.machine,
     "check",
@@ -190,12 +220,19 @@ export async function runCheck(
     {
       timeoutMinutes,
       ...(options.sync !== undefined ? { sync: options.sync } : {}),
+      ...(options.usage !== undefined ? { usage: options.usage } : {}),
+      ...(options.approveCost !== undefined ? { approveCost: options.approveCost } : {}),
       ...(signal !== undefined ? { signal } : {}),
       ...(onProgress !== undefined ? { onProgress } : {}),
       ...(onMachine !== undefined ? { onMachine } : {}),
-      onFinally: () => log(`total ${seconds(Date.now() - started)}, logs: ${logs}`),
+      onFinally: () => {
+        if (logs) log(`total ${seconds(Date.now() - started)}, logs: ${logs}`);
+      },
     },
-    async ({ machine, ws, workSignal, leaseFence, runSettled, markUnclean }) => {
+    async ({ machine, ws, preflight, workSignal, leaseFence, runSettled, markUnclean }) => {
+      logs = options.logsDir ?? mkdtempSync(join(tmpdir(), "agenthaul-check-"));
+      mkdirSync(logs, { recursive: true });
+      const logsDir = logs;
       const results: CheckResult["steps"] = [];
       const readyMsg = `Machine ${machine.id} ready in ${seconds(Date.now() - started)} (${ws.files} files, ${(ws.bytes / 1048576).toFixed(1)} MB)`;
       log(readyMsg);
@@ -215,7 +252,7 @@ export async function runCheck(
       const executeStep = async (name: string, script: string): Promise<StepOutcome> => {
         throwIfAborted(workSignal);
         onProgress?.(`Running ${name}...`);
-        const file = join(logs, `${name}.log`);
+        const file = join(logsDir, `${name}.log`);
         appendFileSync(file, "");
         const t = Date.now();
         const r = await machine.job(`${exportsFor(env)} cd ${quote(ws.dir)} && { ${script}\n} 2>&1`, {
@@ -266,7 +303,7 @@ export async function runCheck(
           reportStep(outcome);
           if (!outcome.ok) {
             await machine.sh(`rm -f ${quote(setupMarker)}`).catch(() => undefined);
-            return { ok: false, steps: results, logs };
+            return { ok: false, steps: results, logs: logsDir, preflight };
           }
           await machine.write(setupMarker, hash);
         }
@@ -286,7 +323,7 @@ export async function runCheck(
           if (script !== undefined) reportStep(await executeStep(step, script));
         }
       }
-      return { ok: results.every((s) => s.ok), steps: results, logs };
+      return { ok: results.every((s) => s.ok), steps: results, logs: logsDir, preflight };
     },
   );
 }

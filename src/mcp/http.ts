@@ -335,6 +335,7 @@ export async function listen(options: ServeOptions) {
     }
     const specs: MachineSpec[] = [];
     const protect: PersistentSpec[] = [];
+    const providerAuthorities = new Map<MachineSpec["provider"], string>();
     const projectRoots = [...new Set([...roots, ...workers.keys()])];
     for (const root of projectRoots) {
       const project = trustedConfig(root);
@@ -351,6 +352,7 @@ export async function listen(options: ServeOptions) {
       const projectSpecs = specsFromConfig(loaded);
       specs.push(...projectSpecs);
       for (const s of projectSpecs) {
+        if (!providerAuthorities.has(s.provider)) providerAuthorities.set(s.provider, project.root);
         if (isPersistent(s)) protect.push(s);
       }
       if (loaded.workspace) protect.push(loaded.workspace.machine);
@@ -367,6 +369,7 @@ export async function listen(options: ServeOptions) {
       all: false,
       ...(protect.length ? { protect } : {}),
       ...(extraProviders.length ? { extraProviders } : {}),
+      ...(providerAuthorities.size ? { providerAuthorities } : {}),
       ledgerPath: ledger,
     });
     for (const m of result.deleted) removePooledPhone(m.id, { ledgerPath: ledger });

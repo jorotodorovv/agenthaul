@@ -10,9 +10,12 @@ import { cleanupScript, killScript, LineSplitter, parsePoll, pollScript, startSc
 import {
   consumeActiveSession,
   markActiveSessionNeedsReap,
+  preflightCost,
   recordUsageSession,
   registerActiveSession,
   reserveUsage,
+  type CostPreflightEstimate,
+  type UsageConfig,
   type UsageReservation,
   type UsageSessionMode,
 } from "./usage.js";
@@ -35,6 +38,18 @@ const KEEP_BYTES = 32 * 1024 * 1024;
 const prefix = (options: ShOptions) =>
   `${options.cwd ? `cd ${quote(options.cwd)} || exit 1; ` : ""}${options.env ? exportsFor(options.env) : ""}\n`;
 
+/** Optional preflight cost estimate carried from pre-lease checks into the usage ledger. */
+export interface MachinePreflightEstimate {
+  provider?: string;
+  estimatedMinutes: number;
+  estimatedCostUsd?: number;
+  usdPerHour?: number;
+}
+
+function isCostPreflightEstimate(value: MachinePreflightEstimate | undefined): value is CostPreflightEstimate {
+  return value !== undefined && "purpose" in value && "source" in value && "units" in value;
+}
+
 /** Optional session metadata passed to `Machine` for local usage ledger tracking. */
 export interface MachineSessionOptions {
   reservation?: UsageReservation;
@@ -42,6 +57,10 @@ export interface MachineSessionOptions {
   purpose?: string;
   mode?: UsageSessionMode;
   startedAt?: Date;
+  /** Preflight estimate to record alongside actuals in the usage ledger. */
+  preflight?: MachinePreflightEstimate;
+  /** Full effective cost preflight estimate for the acquired provider (including fallback recalculation). */
+  preflightEstimate?: CostPreflightEstimate;
   /** True when obtained via `attach()` rather than `acquire()`. */
   attached?: boolean;
   /** True when `acquire()` woke this persistent machine from a paused/stopped state. */
@@ -59,6 +78,12 @@ export interface MachineSessionOptions {
 export interface AcquireOptions {
   /** Expected runtime for admission. Defaults to the ephemeral lifetime or one persistent minute. */
   estimatedMinutes?: number;
+  /** Optional preflight estimate to persist alongside actuals (re-evaluated if fallback switches providers). */
+  preflight?: MachinePreflightEstimate;
+  /** Explicit usage policy carried into fallback cost preflight recalculation. */
+  usage?: UsageConfig;
+  /** Explicit cost approval (`--yes` / `--approve-cost`), enforced if fallback switches to a pricier provider. */
+  approveCost?: boolean;
   /** Defer publishing `observer.machine(...)` until the caller commits to this candidate. */
   deferObserve?: boolean;
   /** Optional usage ledger file override. */
@@ -83,12 +108,20 @@ export class Machine implements MachineApi {
   readonly #mode: UsageSessionMode;
   readonly #startedAt: Date;
   readonly #attached: boolean;
+  readonly #preflight: MachinePreflightEstimate | undefined;
   readonly #ledgerPath: string | undefined;
   readonly #now: () => Date;
   readonly woke: boolean;
   /** The resolved `MachineSpec` that produced this machine, when created via `acquire()`. */
   readonly spec: MachineSpec | undefined;
+  /** Effective cost preflight estimate for the acquired provider, when preflight ran before acquisition. */
+  readonly preflight: CostPreflightEstimate | undefined;
   #ended = false;
+
+  /** Session/create identifier used to correlate active-session and usage ledger records. */
+  get sessionId(): string {
+    return this.#sessionId;
+  }
 
   constructor(
     readonly provider: Provider,
@@ -105,9 +138,11 @@ export class Machine implements MachineApi {
     this.#mode = session.mode ?? (owned ? "ephemeral" : "persistent");
     this.#startedAt = session.startedAt ?? this.#now();
     this.#attached = session.attached === true;
+    this.#preflight = session.preflight;
     this.#ledgerPath = session.ledgerPath;
     this.woke = session.woke === true;
     this.spec = session.spec;
+    this.preflight = session.preflightEstimate;
   }
 
   /** Timestamp when this machine acquisition started. */
@@ -315,6 +350,9 @@ export class Machine implements MachineApi {
       outcome: "closed",
       startedAt: this.#startedAt,
       endedAt: this.#now(),
+      ...(this.#preflight?.estimatedMinutes !== undefined ? { estimatedMinutes: this.#preflight.estimatedMinutes } : {}),
+      ...(this.#preflight?.estimatedCostUsd !== undefined ? { estimatedCostUsd: this.#preflight.estimatedCostUsd } : {}),
+      ...(this.#preflight?.usdPerHour !== undefined ? { usdPerHour: this.#preflight.usdPerHour } : {}),
       ...(this.#ledgerPath !== undefined ? { ledgerPath: this.#ledgerPath } : {}),
     }, this.#reservation);
   }
@@ -329,6 +367,9 @@ export class Machine implements MachineApi {
     const startedAt = this.#attached && marker ? marker.startedAt : this.#startedAt;
     const purpose = this.#attached && marker ? marker.purpose : this.#purpose;
     const mode: UsageSessionMode = this.#attached ? (marker?.mode ?? "ephemeral") : this.#mode;
+    const estimatedMinutes = this.#attached ? marker?.preflightMinutes : this.#preflight?.estimatedMinutes;
+    const estimatedCostUsd = this.#attached ? marker?.preflightCostUsd : this.#preflight?.estimatedCostUsd;
+    const usdPerHour = this.#attached ? marker?.preflightUsdPerHour : this.#preflight?.usdPerHour;
     recordUsageSession({
       sessionId,
       provider: this.provider.name,
@@ -338,6 +379,9 @@ export class Machine implements MachineApi {
       outcome: "destroyed",
       startedAt,
       endedAt: this.#now(),
+      ...(estimatedMinutes !== undefined ? { estimatedMinutes } : {}),
+      ...(estimatedCostUsd !== undefined ? { estimatedCostUsd } : {}),
+      ...(usdPerHour !== undefined ? { usdPerHour } : {}),
       ...(this.#ledgerPath !== undefined ? { ledgerPath: this.#ledgerPath } : {}),
     }, this.#reservation);
   }
@@ -402,7 +446,7 @@ export async function reconcileOrphanCreate(
         continue;
       }
       const message = errorMessage(err);
-      markActiveSessionNeedsReap(provider.name, m.id, message, options?.ledgerPath);
+      markActiveSessionNeedsReap(provider.name, m.id, message, options?.ledgerPath, createId);
       log(
         `WARNING: failed to destroy orphaned ${provider.name} machine ${m.id} from failed create ${createId}: ${message}. ` +
           `Marked for reaping — run \`agenthaul reap\` to clean it up.`,
@@ -447,7 +491,7 @@ export async function destroyEphemeral(
   } catch (error) {
     if (isNotFound(error)) return { ok: true };
     const message = errorMessage(error);
-    markActiveSessionNeedsReap(machine.provider.name, machine.id, message, ledgerPath);
+    markActiveSessionNeedsReap(machine.provider.name, machine.id, message, ledgerPath, machine.sessionId);
     const scope = context ? ` (${context})` : "";
     log(
       `WARNING: failed to destroy ephemeral ${machine.provider.name} machine ${machine.id}${scope}: ${message}. ` +
@@ -467,6 +511,21 @@ async function acquireSingle(spec: MachineSpec, purpose: string, options: Acquir
   const estimatedMinutes = isPersistent(spec)
     ? options.estimatedMinutes ?? 1
     : Math.min(options.estimatedMinutes ?? lifetimeMinutes, lifetimeMinutes);
+  let preflight = options.preflight;
+  let preflightEstimate: CostPreflightEstimate | undefined = isCostPreflightEstimate(preflight) ? preflight : undefined;
+  if (preflight?.provider && preflight.provider !== provider.name) {
+    // Re-evaluate cost preflight if routing fell back to a different provider.
+    const fallbackEstimate = preflightCost({
+      provider: provider.name,
+      purpose,
+      fallbackMinutes: preflight.estimatedMinutes,
+      ...(options.approveCost !== undefined ? { approved: options.approveCost } : {}),
+      ...(options.usage !== undefined ? { config: options.usage } : {}),
+      ...(options.ledgerPath !== undefined ? { ledgerPath: options.ledgerPath } : {}),
+    });
+    preflightEstimate = fallbackEstimate;
+    preflight = fallbackEstimate;
+  }
   const localReservation = reserveUsage({
     provider: provider.name, purpose, estimatedMinutes,
     ...(options.ledgerPath !== undefined ? { ledgerPath: options.ledgerPath } : {}),
@@ -479,7 +538,12 @@ async function acquireSingle(spec: MachineSpec, purpose: string, options: Acquir
       })
     : localReservation;
   try {
-    return await acquireReserved(spec, purpose, options, reservation, { lifetimeMinutes, estimatedMinutes });
+    return await acquireReserved(spec, purpose, options, reservation, {
+      lifetimeMinutes,
+      estimatedMinutes,
+      ...(preflight !== undefined ? { preflight } : {}),
+      ...(preflightEstimate !== undefined ? { preflightEstimate } : {}),
+    });
   } catch (error) {
     reservation.release();
     throw error;
@@ -491,7 +555,12 @@ async function acquireReserved(
   purpose: string,
   options: AcquireOptions,
   reservation: UsageReservation,
-  { lifetimeMinutes, estimatedMinutes }: { lifetimeMinutes: number; estimatedMinutes: number },
+  { lifetimeMinutes, estimatedMinutes, preflight, preflightEstimate }: {
+    lifetimeMinutes: number;
+    estimatedMinutes: number;
+    preflight?: MachinePreflightEstimate;
+    preflightEstimate?: CostPreflightEstimate;
+  },
 ): Promise<Machine> {
   const { provider } = spec;
   const startedAt = options.now?.() ?? new Date();
@@ -531,7 +600,7 @@ async function acquireReserved(
             } catch (destroyError) {
               if (isNotFound(destroyError)) return;
               const msg = errorMessage(destroyError);
-              markActiveSessionNeedsReap(provider.name, lateId, msg, ledgerPath);
+              markActiveSessionNeedsReap(provider.name, lateId, msg, ledgerPath, createId);
               log(
                 `WARNING: failed to destroy late-created ${provider.name} machine ${lateId} after aborted create ${createId}: ${msg}. ` +
                   `Marked for reaping — run \`agenthaul reap\` to clean it up.`,
@@ -552,11 +621,14 @@ async function acquireReserved(
       registerActiveSession({
         sessionId, provider: provider.name, machineId: id, purpose, mode: "ephemeral",
         startedAt: startedAt.toISOString(), lifetimeMinutes, estimatedMinutes, ledgerPath,
+        ...(preflight?.estimatedMinutes !== undefined ? { preflightMinutes: preflight.estimatedMinutes } : {}),
+        ...(preflight?.estimatedCostUsd !== undefined ? { preflightCostUsd: preflight.estimatedCostUsd } : {}),
+        ...(preflight?.usdPerHour !== undefined ? { preflightUsdPerHour: preflight.usdPerHour } : {}),
         ...(labels[EXPIRES_AT_LABEL] ? { expiresAt: labels[EXPIRES_AT_LABEL] } : {}),
       }, reservation);
     } catch (error) {
       await provider.destroy(id).catch(cleanup => {
-        markActiveSessionNeedsReap(provider.name, id, errorMessage(cleanup), ledgerPath);
+        markActiveSessionNeedsReap(provider.name, id, errorMessage(cleanup), ledgerPath, sessionId);
         log(`WARNING: failed to destroy ${provider.name} machine ${id} after registration failed.`);
       });
       throw error;
@@ -569,6 +641,8 @@ async function acquireReserved(
       spec,
       ledgerPath,
       reservation,
+      ...(preflight !== undefined ? { preflight } : {}),
+      ...(preflightEstimate !== undefined ? { preflightEstimate } : {}),
       ...(options.deferObserve !== undefined ? { deferObserve: options.deferObserve } : {}),
       ...(options.now !== undefined ? { now: options.now } : {}),
     });
@@ -596,6 +670,8 @@ async function acquireReserved(
     spec,
     ledgerPath,
     reservation,
+    ...(preflight !== undefined ? { preflight } : {}),
+    ...(preflightEstimate !== undefined ? { preflightEstimate } : {}),
     ...(options.deferObserve !== undefined ? { deferObserve: options.deferObserve } : {}),
     ...(options.now !== undefined ? { now: options.now } : {}),
   });

@@ -22,7 +22,7 @@ test("v3 migration preserves queued work and adds independent budget reservation
     INSERT INTO job_units (id, queue, state, payload, created_at) VALUES ('keep','q','pending','{}',0);
     PRAGMA user_version=3;`);
   const db = openLedger(path);
-  expect(db.get("PRAGMA user_version")).toEqual({ user_version: 4 });
+  expect(db.get("PRAGMA user_version")).toEqual({ user_version: 5 });
   const held = reserveUsage({ ...request, ledgerPath: path });
   expect(old.all("SELECT id FROM budget_reservations")).toEqual([{ id: held.sessionId }]);
   held.release();

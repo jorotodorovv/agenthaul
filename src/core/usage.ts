@@ -22,6 +22,7 @@ import {
   type BudgetStatus,
   type PurposeBreakdown,
   type ProviderBudgetUsage,
+  type EstimateVsActualSummary,
   type ProviderUsageSummary,
   type UsageSummary,
   type SummarizeUsageOptions,
@@ -456,8 +457,272 @@ export function reserveUsage(input: Estimate & { ledgerPath?: string }): UsageRe
   };
 }
 
+/** Default fallback durations (in minutes) used by cost preflight when no historical ledger data or config override exists. */
+export const DEFAULT_ESTIMATED_MINUTES: Readonly<Record<string, number>> = {
+  check: 5,
+  run: 10,
+  phone: 8,
+};
+
+const DEFAULT_PREFLIGHT_SAMPLE_LIMIT = 20;
+
+export type CostEstimateSource = "history" | "config" | "default";
+
+export interface CostPreflightEstimate {
+  provider: string;
+  purpose: string;
+  estimatedMinutes: number;
+  estimatedCostUsd?: number;
+  usdPerHour?: number;
+  source: CostEstimateSource;
+  sampleCount: number;
+  units: UsageUnits;
+  confirmAboveUsd?: number;
+  requiresApproval: boolean;
+  approved: boolean;
+}
+
+export interface CostPreflightOptions {
+  provider: string;
+  purpose: string;
+  /** Optional fallback minutes (e.g. bounded by timeout/lifetime) when neither history nor config specifies a duration. */
+  fallbackMinutes?: number;
+  /** Billing multiplier (e.g. 10 for macOS GitHub Actions). Default 1. */
+  billingMultiplier?: number;
+  /** Explicit user/caller approval (`--yes`, `--approve-cost`, or `approveCost: true`). */
+  approved?: boolean;
+  /** Optional usage config (merged with active `withUsagePolicy` scope). */
+  config?: UsageConfig;
+  /** Optional ledger path override for historical averages. */
+  ledgerPath?: string;
+  /** Optional pre-loaded usage records (bypasses reading from disk; useful for unit tests). */
+  records?: readonly UsageRecord[];
+  /** Maximum number of recent historical sessions to average. Default 20. */
+  sampleLimit?: number;
+  /** Suppress stderr preflight summary line when calling `preflightCost`. Default false. */
+  silent?: boolean;
+}
+
+function formatUsd(value: number): string {
+  if (value === 0) return "$0.00";
+  if (value < 0.01) return `$${value.toFixed(4)}`;
+  return `$${value.toFixed(2)}`;
+}
+
+/** Error thrown before leasing a machine when estimated cost exceeds `usage.confirmAboveUsd` without explicit approval. */
+export class CostApprovalRequiredError extends Error {
+  readonly estimate: CostPreflightEstimate;
+  constructor(estimate: CostPreflightEstimate) {
+    const costLabel = formatUsd(estimate.estimatedCostUsd ?? 0);
+    const thresholdLabel = formatUsd(estimate.confirmAboveUsd ?? 0);
+    const minutesLabel = `${estimate.estimatedMinutes.toFixed(1)}m`;
+    super(
+      `Cost preflight blocked: estimated ${estimate.purpose} on ${estimate.provider} is ~${minutesLabel} (${costLabel}), ` +
+        `which exceeds usage.confirmAboveUsd (${thresholdLabel}). Re-run with --yes or --approve-cost to proceed.`,
+    );
+    this.name = "CostApprovalRequiredError";
+    this.estimate = estimate;
+  }
+}
+
+function tighterThreshold(a: number | undefined, b: number | undefined): number | undefined {
+  if (a !== undefined && b !== undefined) return Math.min(a, b);
+  return a ?? b;
+}
+
+function mergeUsagePolicy(explicit?: UsageConfig): UsageConfig {
+  const scoped = usageScope.getStore();
+  if (!explicit) return scoped ?? {};
+  if (!scoped) return explicit;
+  // In daemon mode (`AGENTHAUL_RUN_SCOPE`), scoped daemon policy cannot be weakened by checkout config,
+  // though a stricter project `confirmAboveUsd` threshold may tighten the approval gate.
+  if (process.env.AGENTHAUL_RUN_SCOPE) {
+    const confirmAboveUsd = tighterThreshold(scoped.confirmAboveUsd, explicit.confirmAboveUsd);
+    return confirmAboveUsd !== scoped.confirmAboveUsd
+      ? { ...scoped, ...(confirmAboveUsd !== undefined ? { confirmAboveUsd } : {}) }
+      : scoped;
+  }
+  const budgets =
+    scoped.budgets || explicit.budgets
+      ? { ...scoped.budgets, ...explicit.budgets }
+      : undefined;
+  const defaultEstimatedMinutes =
+    scoped.defaultEstimatedMinutes || explicit.defaultEstimatedMinutes
+      ? { ...scoped.defaultEstimatedMinutes, ...explicit.defaultEstimatedMinutes }
+      : undefined;
+  return {
+    ...scoped,
+    ...explicit,
+    // Preserve scoped ledgerPath (e.g. resolved project path or `withUsageLedger` test override).
+    ...(scoped.ledgerPath !== undefined ? { ledgerPath: scoped.ledgerPath } : {}),
+    ...(budgets !== undefined ? { budgets } : {}),
+    ...(defaultEstimatedMinutes !== undefined ? { defaultEstimatedMinutes } : {}),
+  };
+}
+
+/** Scope an explicit `UsageConfig` merged with any active policy without weakening daemon scopes. */
+export function withEffectiveUsagePolicy<T>(explicit: UsageConfig | undefined, fn: () => T): T {
+  if (!explicit) return fn();
+  if (process.env.AGENTHAUL_RUN_SCOPE) {
+    const scoped = usageScope.getStore();
+    if (!scoped) return fn();
+    const merged = mergeUsagePolicy(explicit);
+    return merged === scoped ? fn() : usageScope.run(merged, fn);
+  }
+  return usageScope.run(mergeUsagePolicy(explicit), fn);
+}
+
+function loadHistoricalMinutes(
+  provider: string,
+  purpose: string,
+  sampleLimit: number,
+  options: { ledgerPath?: string; records?: readonly UsageRecord[] },
+): { averageMinutes: number; sampleCount: number } | undefined {
+  const limit = Math.max(1, sampleLimit);
+  let rawRecords: readonly UsageRecord[];
+  if (options.records !== undefined) {
+    rawRecords = options.records;
+  } else {
+    const resolved = resolveLedgerPath(options.ledgerPath);
+    if (!resolved || !existsSync(resolved)) return undefined;
+    if (isDatabase(resolved)) {
+      try {
+        const db = openLedger(resolved);
+        rawRecords = db
+          .all<{ record: string }>(
+            `SELECT record FROM usage
+             WHERE provider=?
+               AND json_extract(record,'$.purpose')=?
+             ORDER BY ended DESC, rowid DESC`,
+            provider,
+            purpose,
+          )
+          .map((row) => UsageRecordSchema.parse(JSON.parse(row.record)));
+      } catch {
+        return undefined;
+      }
+    } else {
+      rawRecords = readUsageLedger(resolved).records;
+    }
+  }
+
+  const collapsed = collapseSessions(rawRecords)
+    .filter(
+      (r) =>
+        r.provider === provider &&
+        r.purpose === purpose &&
+        r.outcome !== "reaped" &&
+        r.durationMs > 0,
+    )
+    .sort((a, b) => Date.parse(b.endedAt) - Date.parse(a.endedAt));
+
+  const samples = collapsed.slice(0, limit);
+  if (samples.length === 0) return undefined;
+  const totalMinutes = samples.reduce((sum, r) => sum + r.durationMs / 60_000, 0);
+  const averageMinutes = Math.max(0.01, roundTo(totalMinutes / samples.length, 4));
+  return { averageMinutes, sampleCount: samples.length };
+}
+
+/**
+ * Estimate expected minutes and cost for a `(provider, purpose)` run using:
+ * 1. Historical average duration from the local usage ledger (up to `sampleLimit` recent sessions),
+ * 2. Configured `usage.defaultEstimatedMinutes[purpose]`, or
+ * 3. Built-in sensible defaults (`DEFAULT_ESTIMATED_MINUTES` / caller `fallbackMinutes`).
+ */
+export function estimateCost(options: CostPreflightOptions): CostPreflightEstimate {
+  const policy = mergeUsagePolicy(options.config);
+  const provider = sanitizeIdentifier(options.provider, "unknown");
+  const purpose = sanitizeIdentifier(options.purpose, "session");
+  const multiplier = normalizeBillingMultiplier(options.billingMultiplier) ?? 1;
+  const sampleLimit = options.sampleLimit ?? DEFAULT_PREFLIGHT_SAMPLE_LIMIT;
+  const ledgerPath = options.ledgerPath ?? policy.ledgerPath;
+
+  const history = loadHistoricalMinutes(provider, purpose, sampleLimit, {
+    ...(ledgerPath !== undefined ? { ledgerPath } : {}),
+    ...(options.records !== undefined ? { records: options.records } : {}),
+  });
+
+  let estimatedMinutes: number;
+  let source: CostEstimateSource;
+  let sampleCount = 0;
+
+  if (history) {
+    estimatedMinutes = history.averageMinutes;
+    source = "history";
+    sampleCount = history.sampleCount;
+  } else {
+    const configured = policy.defaultEstimatedMinutes?.[purpose];
+    if (configured !== undefined && Number.isFinite(configured) && configured > 0) {
+      estimatedMinutes = roundTo(configured, 4);
+      source = "config";
+    } else {
+      const fallback =
+        options.fallbackMinutes !== undefined && Number.isFinite(options.fallbackMinutes) && options.fallbackMinutes > 0
+          ? options.fallbackMinutes
+          : (DEFAULT_ESTIMATED_MINUTES[purpose] ?? 10);
+      estimatedMinutes = roundTo(fallback, 4);
+      source = "default";
+    }
+  }
+
+  const { budget } = resolveProviderBudget(provider, policy);
+  const units = estimateUnits(provider, purpose, estimatedMinutes * 60_000, budget, multiplier);
+  const usdPerHour = budget?.usdPerHour;
+  const estimatedCostUsd = units.estimatedUsd;
+  const confirmAboveUsd = policy.confirmAboveUsd;
+  const requiresApproval =
+    confirmAboveUsd !== undefined &&
+    estimatedCostUsd !== undefined &&
+    estimatedCostUsd - confirmAboveUsd > 1e-9;
+  const approved = !requiresApproval || options.approved === true;
+
+  return {
+    provider,
+    purpose,
+    estimatedMinutes,
+    ...(estimatedCostUsd !== undefined ? { estimatedCostUsd } : {}),
+    ...(usdPerHour !== undefined ? { usdPerHour } : {}),
+    source,
+    sampleCount,
+    units,
+    ...(confirmAboveUsd !== undefined ? { confirmAboveUsd } : {}),
+    requiresApproval,
+    approved,
+  };
+}
+
+/**
+ * Run cost preflight before leasing a machine:
+ * estimates duration/cost, logs a concise summary to stderr, and throws
+ * `CostApprovalRequiredError` when estimated cost exceeds `usage.confirmAboveUsd`
+ * unless `approved: true` (`--yes` / `--approve-cost`).
+ */
+export function preflightCost(options: CostPreflightOptions): CostPreflightEstimate {
+  const estimate = estimateCost(options);
+  if (estimate.requiresApproval && !estimate.approved) {
+    throw new CostApprovalRequiredError(estimate);
+  }
+  if (!options.silent) {
+    const costPart = estimate.estimatedCostUsd !== undefined ? `, ${formatUsd(estimate.estimatedCostUsd)}` : "";
+    const sourcePart =
+      estimate.source === "history"
+        ? `avg of ${estimate.sampleCount} prior ${estimate.sampleCount === 1 ? "run" : "runs"}`
+        : estimate.source === "config"
+          ? "configured default"
+          : "default estimate";
+    const approvedPart = estimate.requiresApproval ? "; approved" : "";
+    log(
+      `Preflight (${estimate.purpose} on ${estimate.provider}): ~${estimate.estimatedMinutes.toFixed(1)}m${costPart} (${sourcePart}${approvedPart})`,
+    );
+  }
+  return estimate;
+}
+
 export interface RegisterActiveSessionInput {
   estimatedMinutes?: number;
+  preflightMinutes?: number;
+  preflightCostUsd?: number;
+  preflightUsdPerHour?: number;
   sessionId: string;
   provider: string;
   machineId: string;
@@ -489,11 +754,21 @@ export function registerActiveSession(input: RegisterActiveSessionInput, reserva
     mode: input.mode,
     startedAt: input.startedAt,
     ...(input.estimatedMinutes !== undefined ? { estimatedMinutes: input.estimatedMinutes } : {}),
+    ...(input.preflightMinutes !== undefined && Number.isFinite(input.preflightMinutes) && input.preflightMinutes > 0
+      ? { preflightMinutes: roundTo(input.preflightMinutes, 4) }
+      : {}),
+    ...(input.preflightCostUsd !== undefined && Number.isFinite(input.preflightCostUsd) && input.preflightCostUsd >= 0
+      ? { preflightCostUsd: roundTo(input.preflightCostUsd, 6) }
+      : {}),
+    ...(input.preflightUsdPerHour !== undefined && Number.isFinite(input.preflightUsdPerHour) && input.preflightUsdPerHour >= 0
+      ? { preflightUsdPerHour: roundTo(input.preflightUsdPerHour, 6) }
+      : {}),
     ...(input.lifetimeMinutes !== undefined && Number.isFinite(input.lifetimeMinutes) && input.lifetimeMinutes > 0
       ? { lifetimeMinutes: input.lifetimeMinutes }
       : {}),
     ...(input.expiresAt ? { expiresAt: input.expiresAt } : {}),
     ...(billingMultiplier !== undefined ? { billingMultiplier } : {}),
+    identityCorrelated: true,
   };
   try {
     if (isDatabase(ledgerPath)) {
@@ -569,13 +844,21 @@ export function listActiveSessions(ledgerPath?: string, localInventory = false):
  * Mark an active ephemeral session as needing urgent reaping after a failed `destroy()`, or create
  * a minimal marker when none exists locally. Redacts credentials from `reason`. Never throws.
  */
-export function markActiveSessionNeedsReap(provider: string, machineId: string, reason: string, ledgerPath?: string): void {
+export function markActiveSessionNeedsReap(
+  provider: string,
+  machineId: string,
+  reason: string,
+  ledgerPath?: string,
+  sessionId?: string,
+): void {
   const resolved = resolveLedgerPath(ledgerPath);
   if (!resolved) return;
   const cleanProvider = sanitizeIdentifier(provider, "unknown");
   const cleanMachineId = sanitizeIdentifier(machineId, "unknown");
   const destroyFailedAt = new Date().toISOString();
   const destroyError = sanitizeErrorReason(reason);
+  const explicitSessionId = sessionId ? sanitizeIdentifier(sessionId, "") : "";
+  const hasCorrelatedSessionId = explicitSessionId.length > 0;
   const buildUpdated = (existing?: ActiveSession): ActiveSession =>
     existing
       ? {
@@ -586,13 +869,14 @@ export function markActiveSessionNeedsReap(provider: string, machineId: string, 
         }
       : {
           version: 1,
-          sessionId: randomUUID(),
+          sessionId: hasCorrelatedSessionId ? explicitSessionId : randomUUID(),
           provider: cleanProvider,
           machineId: cleanMachineId,
           purpose: "ephemeral",
           mode: "ephemeral",
           startedAt: destroyFailedAt,
           needsReap: true,
+          ...(hasCorrelatedSessionId ? { identityCorrelated: true } : {}),
           destroyFailedAt,
           destroyError,
         };
@@ -664,6 +948,66 @@ export function listReapableSessions(ledgerPath?: string, nowMs: number = Date.n
   });
 }
 
+function sessionIdSuffix(sessionId: string): string {
+  return createHash("sha256").update(sessionId).digest("hex").slice(0, 8);
+}
+
+export function inventoryAuthorityDigest(authority?: string): string {
+  return createHash("sha256").update(authority ?? inventoryAuthority()).digest("hex").slice(0, 16);
+}
+
+export function legacySyntheticMarkerAuthorities(provider: string, machineId: string, ledgerPath?: string): string[] {
+  const resolved = resolveLedgerPath(ledgerPath);
+  if (!resolved) return [];
+  const cleanProvider = sanitizeIdentifier(provider, "unknown");
+  const cleanMachineId = sanitizeIdentifier(machineId, "unknown");
+  if (isDatabase(resolved)) {
+    try {
+      const db = openLedger(resolved);
+      const rows = db.all<{ authority: string; record: string }>(
+        "SELECT authority, record FROM active_sessions WHERE provider=? AND machine=?",
+        cleanProvider, cleanMachineId,
+      );
+      const authorities: string[] = [];
+      for (const row of rows) {
+        try {
+          const parsed = ActiveSessionSchema.safeParse(JSON.parse(row.record));
+          if (parsed.success && isLegacySyntheticNeedsReapMarker(parsed.data)) {
+            authorities.push(row.authority);
+          }
+        } catch {
+          // Ignore malformed rows.
+        }
+      }
+      return authorities;
+    } catch {
+      return [];
+    }
+  }
+  const file = activeSessionFile(resolved, cleanProvider, cleanMachineId);
+  if (!existsSync(file)) return [];
+  try {
+    const parsed = ActiveSessionSchema.safeParse(JSON.parse(readFileSync(file, "utf8")));
+    return parsed.success && isLegacySyntheticNeedsReapMarker(parsed.data) ? [inventoryAuthority()] : [];
+  } catch {
+    return [];
+  }
+}
+
+export function isLegacySyntheticNeedsReapMarker(session: ActiveSession): boolean {
+  return (
+    session.needsReap === true &&
+    session.identityCorrelated !== true &&
+    session.purpose === "ephemeral" &&
+    session.expiresAt === undefined &&
+    session.lifetimeMinutes === undefined &&
+    session.estimatedMinutes === undefined &&
+    session.preflightMinutes === undefined &&
+    session.preflightCostUsd === undefined &&
+    session.preflightUsdPerHour === undefined
+  );
+}
+
 /** Read and remove an active session marker if one exists for `(provider, machineId)`. Best-effort. */
 export function consumeActiveSession(
   provider: string,
@@ -671,28 +1015,115 @@ export function consumeActiveSession(
   ledgerPath?: string,
   expectedSession?: string,
   anyAuthority = false,
+  authority?: string,
+  expectedSessionSuffix?: string,
 ): ActiveSession | undefined {
   const resolved = resolveLedgerPath(ledgerPath);
   if (!resolved) return undefined;
   const cleanProvider = sanitizeIdentifier(provider, "unknown");
   const cleanMachineId = sanitizeIdentifier(machineId, "unknown");
+  const normalizedSuffix = expectedSessionSuffix?.trim().toLowerCase() || undefined;
+  const matchesIdentity = (session: ActiveSession): boolean => {
+    if (expectedSession) return session.sessionId === expectedSession;
+    if (normalizedSuffix) return sessionIdSuffix(session.sessionId) === normalizedSuffix;
+    return true;
+  };
   if (isDatabase(resolved)) {
     try {
       const db = openLedger(resolved);
-      const row = db.get<{ record: string }>(
-        `DELETE FROM active_sessions WHERE authority=? AND provider=? AND machine=?
-          AND (? IS NULL OR json_extract(record,'$.sessionId')=?) RETURNING record`,
-        inventoryAuthority(), cleanProvider, cleanMachineId, expectedSession ?? null, expectedSession ?? null,
-      );
-      if (row) return ActiveSessionSchema.parse(JSON.parse(row.record));
-      if (anyAuthority) {
-        const fallback = db.get<{ record: string }>(
-          `DELETE FROM active_sessions WHERE provider=? AND machine=?
-            AND json_extract(record,'$.needsReap')=1
-            AND (? IS NULL OR json_extract(record,'$.sessionId')=?) RETURNING record`,
-          cleanProvider, cleanMachineId, expectedSession ?? null, expectedSession ?? null,
+      const targetAuthority = authority ?? inventoryAuthority();
+      const own = db.transaction(() => {
+        const candidate = db.get<{ record: string }>(
+          "SELECT record FROM active_sessions WHERE authority=? AND provider=? AND machine=?",
+          targetAuthority, cleanProvider, cleanMachineId,
         );
-        return fallback && ActiveSessionSchema.parse(JSON.parse(fallback.record));
+        if (!candidate) return undefined;
+        const parsed = ActiveSessionSchema.parse(JSON.parse(candidate.record));
+        if (!matchesIdentity(parsed)) return undefined;
+        const deleted = db.get<{ record: string }>(
+          `DELETE FROM active_sessions WHERE authority=? AND provider=? AND machine=?
+            AND json_extract(record,'$.sessionId')=? RETURNING record`,
+          targetAuthority, cleanProvider, cleanMachineId, parsed.sessionId,
+        );
+        return deleted && ActiveSessionSchema.parse(JSON.parse(deleted.record));
+      });
+      if (own) return own;
+      if (anyAuthority) {
+        if (expectedSession) {
+          const bySession = db.get<{ record: string }>(
+            `DELETE FROM active_sessions WHERE provider=? AND machine=?
+              AND json_extract(record,'$.sessionId')=? RETURNING record`,
+            cleanProvider, cleanMachineId, expectedSession,
+          );
+          if (bySession) return ActiveSessionSchema.parse(JSON.parse(bySession.record));
+        }
+        if (normalizedSuffix) {
+          const bySuffix = db.transaction(() => {
+            const rows = db.all<{ authority: string; record: string }>(
+              "SELECT authority, record FROM active_sessions WHERE provider=? AND machine=?",
+              cleanProvider, cleanMachineId,
+            );
+            const matched: Array<{ authority: string; session: ActiveSession }> = [];
+            for (const r of rows) {
+              const parsed = ActiveSessionSchema.parse(JSON.parse(r.record));
+              if (sessionIdSuffix(parsed.sessionId) === normalizedSuffix) {
+                matched.push({ authority: r.authority, session: parsed });
+              }
+            }
+            if (matched.length !== 1) return undefined;
+            const only = matched[0];
+            if (!only) return undefined;
+            const deleted = db.get<{ record: string }>(
+              `DELETE FROM active_sessions WHERE authority=? AND provider=? AND machine=?
+                AND json_extract(record,'$.sessionId')=? RETURNING record`,
+              only.authority, cleanProvider, cleanMachineId, only.session.sessionId,
+            );
+            return deleted && ActiveSessionSchema.parse(JSON.parse(deleted.record));
+          });
+          if (bySuffix) return bySuffix;
+        }
+      }
+      if ((expectedSession || normalizedSuffix) && (!anyAuthority || authority === undefined)) {
+        const ownSynthetic = db.transaction(() => {
+          const candidate = db.get<{ record: string }>(
+            "SELECT record FROM active_sessions WHERE authority=? AND provider=? AND machine=?",
+            targetAuthority, cleanProvider, cleanMachineId,
+          );
+          if (!candidate) return undefined;
+          const parsed = ActiveSessionSchema.parse(JSON.parse(candidate.record));
+          if (!isLegacySyntheticNeedsReapMarker(parsed)) return undefined;
+          const deleted = db.get<{ record: string }>(
+            `DELETE FROM active_sessions WHERE authority=? AND provider=? AND machine=?
+              AND json_extract(record,'$.sessionId')=? RETURNING record`,
+            targetAuthority, cleanProvider, cleanMachineId, parsed.sessionId,
+          );
+          return deleted && ActiveSessionSchema.parse(JSON.parse(deleted.record));
+        });
+        if (ownSynthetic) return ownSynthetic;
+      }
+      if (anyAuthority && !expectedSession && !normalizedSuffix) {
+        const needsReap = db.get<{ record: string }>(
+          `DELETE FROM active_sessions WHERE provider=? AND machine=?
+            AND json_extract(record,'$.needsReap')=1 RETURNING record`,
+          cleanProvider, cleanMachineId,
+        );
+        if (needsReap) return ActiveSessionSchema.parse(JSON.parse(needsReap.record));
+        if (authority === undefined) {
+          return db.transaction(() => {
+            const matches = db.all<{ authority: string; record: string }>(
+              "SELECT authority, record FROM active_sessions WHERE provider=? AND machine=?",
+              cleanProvider, cleanMachineId,
+            );
+            if (matches.length !== 1) return undefined;
+            const only = matches[0];
+            if (!only) return undefined;
+            const deleted = db.get<{ record: string }>(
+              "DELETE FROM active_sessions WHERE authority=? AND provider=? AND machine=? RETURNING record",
+              only.authority, cleanProvider, cleanMachineId,
+            );
+            return deleted && ActiveSessionSchema.parse(JSON.parse(deleted.record));
+          });
+        }
       }
       return undefined;
     } catch { return undefined; }
@@ -707,7 +1138,8 @@ export function consumeActiveSession(
   } catch {
     // Ignore malformed marker files.
   }
-  if (expectedSession && session?.sessionId !== expectedSession) return undefined;
+  if (session && !matchesIdentity(session) && !isLegacySyntheticNeedsReapMarker(session)) return undefined;
+  if (!session && (expectedSession || normalizedSuffix)) return undefined;
   try {
     rmSync(file, { force: true });
   } catch {
@@ -733,6 +1165,15 @@ export function activeSessionToUsageRecord(active: ActiveSession, nowMs: number 
   const endedMs = Number.isFinite(startedMs) ? Math.max(startedMs, cappedMs) : cappedMs;
   const durationMs = Number.isFinite(startedMs) ? Math.max(0, Math.round(endedMs - startedMs)) : 0;
   const billingMultiplier = normalizeBillingMultiplier(active.billingMultiplier);
+  const { budget: scopedBudget, override: scopedOverride } = resolveProviderBudget(active.provider, usageScope.getStore());
+  const savedUsdPerHour =
+    active.preflightUsdPerHour !== undefined && Number.isFinite(active.preflightUsdPerHour) && active.preflightUsdPerHour >= 0
+      ? roundTo(active.preflightUsdPerHour, 6)
+      : undefined;
+  const effectiveBudget: ProviderBudget | undefined =
+    scopedOverride?.usdPerHour !== undefined || savedUsdPerHour === undefined
+      ? scopedBudget
+      : { ...DEFAULT_PROVIDER_BUDGETS[active.provider], ...scopedBudget, usdPerHour: savedUsdPerHour };
   return {
     version: 1,
     sessionId: active.sessionId,
@@ -745,7 +1186,9 @@ export function activeSessionToUsageRecord(active: ActiveSession, nowMs: number 
     endedAt: new Date(endedMs).toISOString(),
     durationMs,
     ...(billingMultiplier !== undefined ? { billingMultiplier } : {}),
-    units: estimateUnits(active.provider, active.purpose, durationMs, undefined, billingMultiplier),
+    ...(active.preflightMinutes !== undefined ? { estimatedMinutes: active.preflightMinutes } : {}),
+    ...(active.preflightCostUsd !== undefined ? { estimatedCostUsd: active.preflightCostUsd } : {}),
+    units: estimateUnits(active.provider, active.purpose, durationMs, effectiveBudget, billingMultiplier),
   };
 }
 
@@ -759,6 +1202,10 @@ export interface RecordUsageInput {
   startedAt: Date | string;
   endedAt?: Date | string;
   billingMultiplier?: number;
+  estimatedMinutes?: number;
+  estimatedCostUsd?: number;
+  unmatchedReapScopes?: string[];
+  usdPerHour?: number;
   ledgerPath?: string;
 }
 
@@ -787,6 +1234,23 @@ export function recordUsageSession(input: RecordUsageInput, reservation?: UsageR
   const purpose = sanitizeIdentifier(input.purpose, "session");
   const sessionId = sanitizeIdentifier(input.sessionId ?? randomUUID(), randomUUID());
   const billingMultiplier = normalizeBillingMultiplier(input.billingMultiplier);
+  const estimatedMinutes =
+    input.estimatedMinutes !== undefined && Number.isFinite(input.estimatedMinutes) && input.estimatedMinutes > 0
+      ? roundTo(input.estimatedMinutes, 4)
+      : undefined;
+  const estimatedCostUsd =
+    input.estimatedCostUsd !== undefined && Number.isFinite(input.estimatedCostUsd) && input.estimatedCostUsd >= 0
+      ? roundTo(input.estimatedCostUsd, 6)
+      : undefined;
+  const { budget: scopedBudget, override: scopedOverride } = resolveProviderBudget(provider, usageScope.getStore());
+  const fallbackUsdPerHour =
+    input.usdPerHour !== undefined && Number.isFinite(input.usdPerHour) && input.usdPerHour >= 0
+      ? roundTo(input.usdPerHour, 6)
+      : undefined;
+  const effectiveBudget: ProviderBudget | undefined =
+    scopedOverride?.usdPerHour !== undefined || fallbackUsdPerHour === undefined
+      ? scopedBudget
+      : { ...DEFAULT_PROVIDER_BUDGETS[provider], ...scopedBudget, usdPerHour: fallbackUsdPerHour };
 
   const record: UsageRecord = {
     version: 1,
@@ -800,7 +1264,10 @@ export function recordUsageSession(input: RecordUsageInput, reservation?: UsageR
     endedAt: endDate.toISOString(),
     durationMs,
     ...(billingMultiplier !== undefined ? { billingMultiplier } : {}),
-    units: estimateUnits(provider, purpose, durationMs, undefined, billingMultiplier),
+    ...(estimatedMinutes !== undefined ? { estimatedMinutes } : {}),
+    ...(estimatedCostUsd !== undefined ? { estimatedCostUsd } : {}),
+    ...(input.unmatchedReapScopes?.length ? { unmatchedReapScopes: [...new Set(input.unmatchedReapScopes)] } : {}),
+    units: estimateUnits(provider, purpose, durationMs, effectiveBudget, billingMultiplier),
   };
 
   try {
@@ -1035,6 +1502,12 @@ export function summarizeUsage(options: SummarizeUsageOptions = {}): UsageSummar
     hasVcpuHours: boolean;
     estimatedUsdSum: number;
     hasEstimatedUsd: boolean;
+    preflightSessions: number;
+    preflightEstimatedMinutesSum: number;
+    preflightActualMinutesSum: number;
+    preflightHasCost: boolean;
+    preflightEstimatedCostUsdSum: number;
+    preflightActualCostUsdSum: number;
     byPurpose: Map<string, { sessions: number; durationMs: number; billedDurationMs: number; phoneDurationMs: number }>;
   }
 
@@ -1069,6 +1542,12 @@ export function summarizeUsage(options: SummarizeUsageOptions = {}): UsageSummar
         hasVcpuHours: false,
         estimatedUsdSum: 0,
         hasEstimatedUsd: false,
+        preflightSessions: 0,
+        preflightEstimatedMinutesSum: 0,
+        preflightActualMinutesSum: 0,
+        preflightHasCost: false,
+        preflightEstimatedCostUsdSum: 0,
+        preflightActualCostUsdSum: 0,
         byPurpose: new Map(),
       };
       byProvider.set(record.provider, acc);
@@ -1111,6 +1590,17 @@ export function summarizeUsage(options: SummarizeUsageOptions = {}): UsageSummar
       acc.hasEstimatedUsd = true;
     }
 
+    if (record.estimatedMinutes !== undefined) {
+      acc.preflightSessions += 1;
+      acc.preflightEstimatedMinutesSum += record.estimatedMinutes * ratio;
+      acc.preflightActualMinutesSum += billedDurationMs / 60_000;
+      if (record.estimatedCostUsd !== undefined && usdValue !== undefined) {
+        acc.preflightHasCost = true;
+        acc.preflightEstimatedCostUsdSum += record.estimatedCostUsd * ratio;
+        acc.preflightActualCostUsdSum += usdValue;
+      }
+    }
+
     const pEntry = acc.byPurpose.get(record.purpose) ?? {
       sessions: 0,
       durationMs: 0,
@@ -1129,12 +1619,26 @@ export function summarizeUsage(options: SummarizeUsageOptions = {}): UsageSummar
   let totalDurationMs = 0;
   let totalBilledDurationMs = 0;
   let totalPhoneDurationMs = 0;
+  let totalPreflightSessions = 0;
+  let totalPreflightEstimatedMinutes = 0;
+  let totalPreflightActualMinutes = 0;
+  let totalPreflightHasCost = false;
+  let totalPreflightEstimatedCostUsd = 0;
+  let totalPreflightActualCostUsd = 0;
 
   for (const acc of byProvider.values()) {
     totalSessions += acc.sessions;
     totalDurationMs += acc.durationMs;
     totalBilledDurationMs += acc.billedDurationMs;
     totalPhoneDurationMs += acc.phoneDurationMs;
+    totalPreflightSessions += acc.preflightSessions;
+    totalPreflightEstimatedMinutes += acc.preflightEstimatedMinutesSum;
+    totalPreflightActualMinutes += acc.preflightActualMinutesSum;
+    if (acc.preflightHasCost) {
+      totalPreflightHasCost = true;
+      totalPreflightEstimatedCostUsd += acc.preflightEstimatedCostUsdSum;
+      totalPreflightActualCostUsd += acc.preflightActualCostUsdSum;
+    }
 
     const machineMinutes = roundTo(acc.billedDurationMs / 60_000, 2);
     const phoneHours = roundTo(acc.phoneDurationMs / 3_600_000, 3);
@@ -1195,6 +1699,27 @@ export function summarizeUsage(options: SummarizeUsageOptions = {}): UsageSummar
       }
     }
 
+    let providerPreflight: EstimateVsActualSummary | undefined;
+    if (acc.preflightSessions > 0) {
+      const estMin = roundTo(acc.preflightEstimatedMinutesSum, 2);
+      const actMin = roundTo(acc.preflightActualMinutesSum, 2);
+      const estCost = acc.preflightHasCost ? roundTo(acc.preflightEstimatedCostUsdSum, 4) : undefined;
+      const actCost = acc.preflightHasCost ? roundTo(acc.preflightActualCostUsdSum, 4) : undefined;
+      providerPreflight = {
+        sessions: acc.preflightSessions,
+        estimatedMinutes: estMin,
+        actualMinutes: actMin,
+        deltaMinutes: roundTo(actMin - estMin, 2),
+        ...(estCost !== undefined && actCost !== undefined
+          ? {
+              estimatedCostUsd: estCost,
+              actualCostUsd: actCost,
+              deltaCostUsd: roundTo(actCost - estCost, 4),
+            }
+          : {}),
+      };
+    }
+
     providers.push({
       provider: acc.provider,
       sessions: acc.sessions,
@@ -1204,6 +1729,7 @@ export function summarizeUsage(options: SummarizeUsageOptions = {}): UsageSummar
       phoneHours,
       ...(vcpuHours !== undefined ? { vcpuHours } : {}),
       ...(estimatedUsd !== undefined ? { estimatedUsd } : {}),
+      ...(providerPreflight !== undefined ? { preflight: providerPreflight } : {}),
       byPurpose,
       ...(budgetUsage ? { budget: budgetUsage } : {}),
       status,
@@ -1222,6 +1748,27 @@ export function summarizeUsage(options: SummarizeUsageOptions = {}): UsageSummar
 
   const warnings = providers.map((p) => p.warning).filter((w): w is string => w !== undefined);
 
+  let totalPreflight: EstimateVsActualSummary | undefined;
+  if (totalPreflightSessions > 0) {
+    const estMin = roundTo(totalPreflightEstimatedMinutes, 2);
+    const actMin = roundTo(totalPreflightActualMinutes, 2);
+    const estCost = totalPreflightHasCost ? roundTo(totalPreflightEstimatedCostUsd, 4) : undefined;
+    const actCost = totalPreflightHasCost ? roundTo(totalPreflightActualCostUsd, 4) : undefined;
+    totalPreflight = {
+      sessions: totalPreflightSessions,
+      estimatedMinutes: estMin,
+      actualMinutes: actMin,
+      deltaMinutes: roundTo(actMin - estMin, 2),
+      ...(estCost !== undefined && actCost !== undefined
+        ? {
+            estimatedCostUsd: estCost,
+            actualCostUsd: actCost,
+            deltaCostUsd: roundTo(actCost - estCost, 4),
+          }
+        : {}),
+    };
+  }
+
   return {
     month: monthLabel,
     ledgerPath,
@@ -1229,6 +1776,7 @@ export function summarizeUsage(options: SummarizeUsageOptions = {}): UsageSummar
     totalDurationMs,
     totalMachineMinutes: roundTo(totalBilledDurationMs / 60_000, 2),
     totalPhoneHours: roundTo(totalPhoneDurationMs / 3_600_000, 3),
+    ...(totalPreflight !== undefined ? { preflight: totalPreflight } : {}),
     providers,
     warnings,
     skippedLines,
@@ -1278,6 +1826,11 @@ export function formatUsageTable(summary: UsageSummary): string {
   return formatTable(rows);
 }
 
+function formatSignedDelta(value: number, decimals: number, prefix = "", suffix = ""): string {
+  const sign = value >= 0 ? "+" : "-";
+  return `${sign}${prefix}${Math.abs(value).toFixed(decimals)}${suffix}`;
+}
+
 /** Format a complete human-readable usage report (header + table, or an empty-state message). */
 export function formatUsageReport(summary: UsageSummary): string {
   const period = summary.month === "all" ? "all time" : summary.month;
@@ -1286,5 +1839,22 @@ export function formatUsageReport(summary: UsageSummary): string {
   }
   const phonePart = summary.totalPhoneHours > 0 ? `, ${summary.totalPhoneHours.toFixed(2)} phone-h` : "";
   const header = `Usage (${period}): ${summary.totalSessions} session${summary.totalSessions === 1 ? "" : "s"}, ${summary.totalMachineMinutes.toFixed(1)} machine-min${phonePart}`;
-  return `${header}\n\n${formatUsageTable(summary)}`;
+  let out = `${header}\n\n${formatUsageTable(summary)}`;
+  if (summary.preflight) {
+    const lines = [
+      `Preflight estimate vs actual (${summary.preflight.sessions} session${summary.preflight.sessions === 1 ? "" : "s"}):`,
+    ];
+    for (const p of summary.providers) {
+      if (!p.preflight) continue;
+      const pf = p.preflight;
+      const minPart = `est ${pf.estimatedMinutes.toFixed(1)}m / act ${pf.actualMinutes.toFixed(1)}m (${formatSignedDelta(pf.deltaMinutes, 1, "", "m")})`;
+      const costPart =
+        pf.estimatedCostUsd !== undefined && pf.actualCostUsd !== undefined && pf.deltaCostUsd !== undefined
+          ? `  est $${pf.estimatedCostUsd.toFixed(4)} / act $${pf.actualCostUsd.toFixed(4)} (${formatSignedDelta(pf.deltaCostUsd, 4, "$")})`
+          : "";
+      lines.push(`  ${p.provider}  ${minPart}${costPart}`);
+    }
+    out += `\n\n${lines.join("\n")}`;
+  }
+  return out;
 }

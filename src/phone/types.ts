@@ -1,4 +1,4 @@
-import type { Machine } from "./host.js";
+import type { Machine, MachinePreflightEstimate, UsageConfig } from "./host.js";
 import { z } from "zod";
 
 export type * from "../shared/sdk/device.js";
@@ -49,4 +49,10 @@ export interface PhoneUpOptions {
   lifetimeMinutes?: number;
   /** Optional named snapshot to restore (`<name>` or `<name>@<version>`, e.g. `logged-in` or `logged-in@2`). */
   snapshot?: string;
+  /** Optional preflight cost estimate to persist alongside actuals in the usage ledger. */
+  preflight?: MachinePreflightEstimate;
+  /** Optional usage policy carried into fallback cost preflight recalculation. */
+  usage?: UsageConfig;
+  /** Explicit cost approval (`--yes` / `--approve-cost`). */
+  approveCost?: boolean;
 }

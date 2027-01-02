@@ -3,6 +3,8 @@ import { errorMessage } from "./json.js";
 import { formatTable, log } from "./log.js";
 import {
   AGENTHAUL_LABEL,
+  CREATE_ID_LABEL,
+  CREATE_SUFFIX_LABEL,
   CREATED_AT_LABEL,
   EXPIRES_AT_LABEL,
   LIFETIME_MINUTES_LABEL,
@@ -14,6 +16,9 @@ import { normalizeMachineSpecs } from "./routing.js";
 import type { ListedMachine, MachineState, Provider } from "./provider.js";
 import {
   consumeActiveSession,
+  inventoryAuthorityDigest,
+  isLegacySyntheticNeedsReapMarker,
+  legacySyntheticMarkerAuthorities,
   listActiveSessions,
   readUsageLedger,
   recordUsageSession,
@@ -34,6 +39,10 @@ export interface ReapOptions {
   protect?: readonly PersistentSpec[];
   /** Additional providers to sweep alongside those referenced by `specs` (deduplicated). */
   extraProviders?: readonly Provider[];
+  /** Explicit inventory authority override for active-session lookup. */
+  authority?: string;
+  /** Per-provider inventory authority map (used by daemon sweeps across multiple projects). */
+  providerAuthorities?: ReadonlyMap<Provider, string>;
 }
 
 export interface ReapMachine {
@@ -270,13 +279,40 @@ export async function reapSpecs(specs: readonly MachineSpec[], options: ReapOpti
       try {
         await provider.destroy(machine.id);
         deleted.push(machine);
+        const expectedSession = machine.labels[CREATE_ID_LABEL];
+        const expectedSessionSuffix = expectedSession ? undefined : machine.labels[CREATE_SUFFIX_LABEL];
+        const authority = options.providerAuthorities?.get(provider) ?? options.authority;
         const marker = consumeActiveSession(
           machine.provider,
           machine.id,
           options.ledgerPath,
-          undefined,
+          expectedSession,
           !process.env.AGENTHAUL_INVENTORY_ROOT,
+          authority,
+          expectedSessionSuffix,
         );
+        let unmatchedReapScopes: string[] | undefined;
+        if (!marker && !process.env.AGENTHAUL_INVENTORY_ROOT && options.providerAuthorities) {
+          const legacyAuthorities = new Set(
+            legacySyntheticMarkerAuthorities(machine.provider, machine.id, options.ledgerPath),
+          );
+          if (legacyAuthorities.size > 0) {
+            const matchedDigests: string[] = [];
+            for (const { provider: listedProvider, listed } of providerListings) {
+              if (listedProvider.name !== machine.provider) continue;
+              const listedAuthority = options.providerAuthorities.get(listedProvider);
+              if (listedAuthority === undefined || !legacyAuthorities.has(listedAuthority)) continue;
+              const sameMachine = listed.some((m) => {
+                if (m.id !== machine.id) return false;
+                if (expectedSession) return m.labels[CREATE_ID_LABEL] === expectedSession;
+                if (expectedSessionSuffix) return m.labels[CREATE_SUFFIX_LABEL] === expectedSessionSuffix;
+                return true;
+              });
+              if (sameMachine) matchedDigests.push(inventoryAuthorityDigest(listedAuthority));
+            }
+            if (matchedDigests.length > 0) unmatchedReapScopes = matchedDigests;
+          }
+        }
         const markerStartMs = marker ? Date.parse(marker.startedAt) : Number.NaN;
         const startedAt =
           marker && Number.isFinite(markerStartMs) && markerStartMs <= nowMs
@@ -292,6 +328,10 @@ export async function reapSpecs(specs: readonly MachineSpec[], options: ReapOpti
           startedAt,
           endedAt,
           ...(marker?.billingMultiplier !== undefined ? { billingMultiplier: marker.billingMultiplier } : {}),
+          ...(marker?.preflightMinutes !== undefined ? { estimatedMinutes: marker.preflightMinutes } : {}),
+          ...(marker?.preflightCostUsd !== undefined ? { estimatedCostUsd: marker.preflightCostUsd } : {}),
+          ...(marker?.preflightUsdPerHour !== undefined ? { usdPerHour: marker.preflightUsdPerHour } : {}),
+          ...(unmatchedReapScopes ? { unmatchedReapScopes } : {}),
           ...(options.ledgerPath !== undefined ? { ledgerPath: options.ledgerPath } : {}),
         });
       } catch (error) {
@@ -319,15 +359,24 @@ export async function reapSpecs(specs: readonly MachineSpec[], options: ReapOpti
   const prunedSessions: ActiveSession[] = [];
   if (!dryRun && staleSessions.length > 0) {
     const existingRecords = readUsageLedger(options.ledgerPath).records;
-    const terminalSessionIds = new Set(
-      existingRecords.filter((r) => r.outcome === "destroyed" || r.outcome === "reaped").map((r) => r.sessionId),
-    );
+    const terminalRecords = existingRecords.filter((r) => r.outcome === "destroyed" || r.outcome === "reaped");
+    const terminalSessionIds = new Set(terminalRecords.map((r) => r.sessionId));
+    const currentAuthorityDigest = inventoryAuthorityDigest(options.authority);
     for (const stale of staleSessions) {
       const consumed = consumeActiveSession(stale.provider, stale.machineId, options.ledgerPath, stale.sessionId);
       if (!consumed) continue;
       prunedSessions.push(consumed);
-      if (!terminalSessionIds.has(consumed.sessionId)) {
-        const startMs = parseIso(consumed.startedAt);
+      const startMs = parseIso(consumed.startedAt);
+      const legacyAlreadyRecorded =
+        isLegacySyntheticNeedsReapMarker(consumed) &&
+        terminalRecords.some((r) => {
+          if (r.outcome !== "reaped") return false;
+          if (r.provider !== consumed.provider || r.machineId !== consumed.machineId) return false;
+          if (!r.unmatchedReapScopes?.includes(currentAuthorityDigest)) return false;
+          const recordEndMs = parseIso(r.endedAt);
+          return startMs === undefined || (recordEndMs !== undefined && recordEndMs >= startMs);
+        });
+      if (!terminalSessionIds.has(consumed.sessionId) && !legacyAlreadyRecorded) {
         const expiresMs =
           parseIso(consumed.expiresAt) ??
           (startMs !== undefined && consumed.lifetimeMinutes !== undefined && consumed.lifetimeMinutes > 0
@@ -335,7 +384,7 @@ export async function reapSpecs(specs: readonly MachineSpec[], options: ReapOpti
             : undefined);
         const rawEndMs = expiresMs !== undefined ? Math.min(nowMs, expiresMs) : nowMs;
         const endMs = startMs !== undefined ? Math.max(startMs, rawEndMs) : rawEndMs;
-        recordUsageSession({
+        const recorded = recordUsageSession({
           sessionId: consumed.sessionId,
           provider: consumed.provider,
           machineId: consumed.machineId,
@@ -345,9 +394,13 @@ export async function reapSpecs(specs: readonly MachineSpec[], options: ReapOpti
           startedAt: consumed.startedAt,
           endedAt: new Date(endMs),
           ...(consumed.billingMultiplier !== undefined ? { billingMultiplier: consumed.billingMultiplier } : {}),
+          ...(consumed.preflightMinutes !== undefined ? { estimatedMinutes: consumed.preflightMinutes } : {}),
+          ...(consumed.preflightCostUsd !== undefined ? { estimatedCostUsd: consumed.preflightCostUsd } : {}),
+          ...(consumed.preflightUsdPerHour !== undefined ? { usdPerHour: consumed.preflightUsdPerHour } : {}),
           ...(options.ledgerPath !== undefined ? { ledgerPath: options.ledgerPath } : {}),
         });
         terminalSessionIds.add(consumed.sessionId);
+        if (recorded) terminalRecords.push(recorded);
       }
     }
   }

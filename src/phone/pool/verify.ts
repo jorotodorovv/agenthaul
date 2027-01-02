@@ -3,22 +3,28 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
   type AgenthaulConfig,
+  type CostPreflightEstimate,
   type Ctx,
+  DEFAULT_ESTIMATED_MINUTES,
   raceAbort,
   raceResource,
   throwIfAborted,
   errorMessage,
   log,
   type Machine,
+  type MachinePreflightEstimate,
   isNotFound,
   jobSummary,
   markdownTable,
+  preflightCost,
   publishPrReport,
   upload,
   type Artifact,
   type Published,
   localSink,
   type Sink,
+  type UsageConfig,
+  withEffectiveUsagePolicy,
 } from "../host.js";
 import type { PhoneConfig } from "../config.js";
 import {
@@ -80,6 +86,10 @@ export interface PhoneVerifyOptions<D extends MobileDevice = Phone> {
   args?: Record<string, string>;
   /** Sinks map used when `config` is a `PhoneConfig` instead of an `AgenthaulConfig`. */
   sinks?: Record<string, Sink>;
+  /** Usage/cost preflight policy override (defaults to `config.usage` or active scoped policy). */
+  usage?: UsageConfig;
+  /** Explicit approval when estimated cost exceeds `usage.confirmAboveUsd` (`--yes` / `--approve-cost`). */
+  approveCost?: boolean;
   /** Optional stage progress callback (used by MCP `notifications/progress`). */
   onProgress?: (message: string) => void;
   /** Optional per-step callback for `steps` executed via `phone.act`. */
@@ -118,24 +128,26 @@ export interface PhoneVerifyResult {
   published?: Published[];
   prCommentUrl?: string;
   prArtifactUrl?: string;
+  preflight?: CostPreflightEstimate;
   error?: string;
 }
 
 export function resolvePhoneInputs(
   config: PhoneConfig | AgenthaulConfig,
   ctx: Ctx,
-  options: Pick<PhoneVerifyOptions, "pr" | "sink" | "sinks">,
+  options: Pick<PhoneVerifyOptions, "pr" | "sink" | "sinks" | "usage">,
 ) {
   const phoneConfig = "machine" in config ? config : config.phone;
   if (!phoneConfig) throw new Error("Missing phone config (phone: {...} in agenthaul.config.ts).");
   const sinks = options.sinks ?? ("machine" in config ? undefined : config.sinks);
+  const usage = options.usage ?? ("machine" in config ? undefined : config.usage);
   let sink: Sink | undefined;
   if (options.pr !== undefined || options.sink !== undefined) {
     const name = options.sink ?? "default";
     sink = sinks?.[name] ?? (name === "default" ? localSink({ dir: resolve(ctx.root, "agenthaul-published") }) : undefined);
     if (!sink) throw new Error(`No sink named ${name} in the config.`);
   }
-  return { phoneConfig, sink };
+  return { phoneConfig, sink, usage };
 }
 
 interface AcquiredPhone<D extends MobileDevice> {
@@ -153,6 +165,7 @@ async function acquireForVerify<D extends MobileDevice>(
   phoneConfig: PhoneConfig,
   ctx: Ctx,
   options: PhoneVerifyOptions<D>,
+  preflight?: MachinePreflightEstimate,
 ): Promise<AcquiredPhone<D>> {
   const { signal, onMachine, phoneId, reusePhone, keepPhone, reuseScope, resolveTrackedPhone } = options;
   const wantPool = Boolean(reusePhone || keepPhone);
@@ -173,6 +186,9 @@ async function acquireForVerify<D extends MobileDevice>(
       ...(options.skipPrepare !== undefined ? { skipPrepare: options.skipPrepare } : {}),
       ...(options.args !== undefined ? { args: options.args } : {}),
       ...(resolvedNamed ? { snapshot: `${resolvedNamed.name}@${resolvedNamed.version}` } : {}),
+      ...(preflight !== undefined ? { preflight } : {}),
+      ...(options.usage !== undefined ? { usage: options.usage } : {}),
+      ...(options.approveCost !== undefined ? { approveCost: options.approveCost } : {}),
       ...(signal !== undefined ? { signal } : {}),
       ...(onMachine !== undefined ? { onMachine } : {}),
     });
@@ -314,6 +330,9 @@ async function acquireForVerify<D extends MobileDevice>(
       [PROJECT_LABEL]: criteria.projectKey,
       [REUSABLE_LABEL]: "1",
     },
+    ...(preflight !== undefined ? { preflight } : {}),
+    ...(options.usage !== undefined ? { usage: options.usage } : {}),
+    ...(options.approveCost !== undefined ? { approveCost: options.approveCost } : {}),
     ...(signal !== undefined ? { signal } : {}),
     ...(onMachine !== undefined ? { onMachine } : {}),
   });
@@ -352,12 +371,45 @@ export async function verifyDevice<D extends MobileDevice>(
 ): Promise<PhoneVerifyResult> {
   const { signal } = options;
   throwIfAborted(signal);
-  const { phoneConfig, sink } = resolvePhoneInputs(config, ctx, options);
+  const { phoneConfig, sink, usage } = resolvePhoneInputs(config, ctx, options);
+
+  return withEffectiveUsagePolicy(usage, async () => {
+    return verifyDeviceScoped(platform, phoneConfig, sink, usage, ctx, options);
+  });
+}
+
+async function verifyDeviceScoped<D extends MobileDevice>(
+  platform: DevicePlatform<D>,
+  phoneConfig: PhoneConfig,
+  sink: Sink | undefined,
+  usage: UsageConfig | undefined,
+  ctx: Ctx,
+  options: PhoneVerifyOptions<D>,
+): Promise<PhoneVerifyResult> {
+  const { signal } = options;
+
+  const lifetimeMinutes = "lifetimeMinutes" in phoneConfig.machine && phoneConfig.machine.lifetimeMinutes
+    ? phoneConfig.machine.lifetimeMinutes
+    : 60;
+  const preflight = preflightCost({
+    provider: phoneConfig.machine.provider.name,
+    purpose: "phone",
+    fallbackMinutes: Math.min(lifetimeMinutes, DEFAULT_ESTIMATED_MINUTES.phone ?? 8),
+    ...(options.approveCost !== undefined ? { approved: options.approveCost } : {}),
+    ...(usage !== undefined ? { config: usage } : {}),
+  });
   const outDir = options.out ? resolve(options.out) : mkdtempSync(join(tmpdir(), "agenthaul-phone-verify-"));
   mkdirSync(outDir, { recursive: true });
 
-  const acquired = await acquireForVerify(platform, phoneConfig, ctx, options);
+  const acquired = await acquireForVerify(
+    platform,
+    phoneConfig,
+    ctx,
+    usage !== undefined && options.usage === undefined ? { ...options, usage } : options,
+    preflight,
+  );
   const { phone, reused, explicit, tracked } = acquired;
+  const effectivePreflight = phone.machine.preflight ?? preflight;
   phoneProgress(`Phone ready (${phone.machine.id}${reused ? ", reused" : ""})`);
 
   let verified = false;
@@ -505,6 +557,7 @@ export async function verifyDevice<D extends MobileDevice>(
       ...(published !== undefined ? { published } : {}),
       ...(prCommentUrl !== undefined ? { prCommentUrl } : {}),
       ...(prArtifactUrl !== undefined ? { prArtifactUrl } : {}),
+      preflight: effectivePreflight,
       ...(errors.length ? { error: errors.join(" ") } : {}),
     };
   } finally {

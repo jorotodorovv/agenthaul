@@ -6,6 +6,7 @@ import { resolveCacheEnv, type TurboCacheConfig } from "../core/cache.js";
 import { resolveJobEnv, type EnvConfig, type EnvSource } from "../core/env.js";
 import type { Machine } from "../core/machine.js";
 import type { MachineSpecInput } from "../core/routing.js";
+import type { UsageConfig } from "../core/usage.js";
 import { runLocal } from "../core/proc.js";
 import { exportsFor, quote } from "../core/shell.js";
 import { log, seconds } from "../core/log.js";
@@ -25,6 +26,9 @@ export interface RunOptions {
   timeoutMinutes?: number;
   sync?: SyncOptions;
   cache?: TurboCacheConfig;
+  usage?: UsageConfig;
+  /** Explicit approval when estimated cost exceeds `usage.confirmAboveUsd` (`--yes` / `--approve-cost`). */
+  approveCost?: boolean;
   /** Line sink for streamed command output. Defaults to writing lines to stdout. */
   onLine?: (line: string) => void;
   /** Optional stage/progress callback (used by MCP `agenthaul_job` to surface queue status). */
@@ -49,6 +53,8 @@ export async function runRemote(spec: MachineSpecInput, ctx: Ctx, options: RunOp
     {
       timeoutMinutes,
       ...(options.sync !== undefined ? { sync: options.sync } : {}),
+      ...(options.usage !== undefined ? { usage: options.usage } : {}),
+      ...(options.approveCost !== undefined ? { approveCost: options.approveCost } : {}),
       ...(signal !== undefined ? { signal } : {}),
       ...(onProgress !== undefined ? { onProgress } : {}),
       ...(onMachine !== undefined ? { onMachine } : {}),

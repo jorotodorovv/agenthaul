@@ -585,6 +585,8 @@ export interface PhoneShardOptions<D extends MobileDevice = Phone> extends Pick<
   title?: string;
   /** Usage config used for cost estimation when `config` is a `PhoneConfig`. */
   usage?: UsageConfig;
+  /** Explicit approval when estimated per-leg cost exceeds `usage.confirmAboveUsd` (`--yes` / `--approve-cost`). */
+  approveCost?: boolean;
   /** Internal hook called when a shard worker slot finishes all of its assigned legs (e.g. to release MCP slots early). */
   onShardDone?: (shardIndex: number) => void;
   /** Optional durable run ID for SQLite crash-resume. Re-running with the same `runId` skips completed legs. */
@@ -843,6 +845,8 @@ export async function shardDeviceFlows<D extends MobileDevice>(
         ...(options.logcatFilter !== undefined ? { logcatFilter: options.logcatFilter } : {}),
         ...(!profile && options.skipPrepare !== undefined ? { skipPrepare: options.skipPrepare } : {}),
         ...(options.args !== undefined ? { args: options.args } : {}),
+        ...(usage !== undefined ? { usage } : {}),
+        ...(options.approveCost !== undefined ? { approveCost: options.approveCost } : {}),
         signal: workerCtx.signal,
         onMachine: (machine) => {
           acquiredMachineIds.set(workerCtx.index, machine.id);

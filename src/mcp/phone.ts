@@ -275,6 +275,7 @@ export class PhoneTools {
       snapshot: text
         .exactOptional()
         .describe("Optional named snapshot to restore (`<name>` or `<name>@<version>`, e.g. `logged-in` or `logged-in@2`)."),
+      approveCost: z.boolean().exactOptional().describe("Explicit approval when estimated session cost exceeds usage.confirmAboveUsd."),
       includeImages: z.boolean().optional(),
       ...prepareFields,
       ...asyncFields,
@@ -720,6 +721,7 @@ export class PhoneTools {
       logcatFilter: z.string().exactOptional().describe("Override `adb logcat -s` filter spec (empty string for all logs)."),
       out: text.exactOptional(),
       includeImages: z.boolean().optional(),
+      approveCost: z.boolean().exactOptional().describe("Explicit approval when estimated per-leg cost exceeds usage.confirmAboveUsd."),
       ...prepareFields,
       ...asyncFields,
     });
