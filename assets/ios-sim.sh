@@ -223,6 +223,11 @@ if [ -n "${AGENTHAUL_IOS_OPEN_URL:-}" ]; then
   sim_screenshot "$OUT/opened.png"
 fi
 
+if [ -n "${AGENTHAUL_IOS_CMD:-}" ]; then
+  echo ":: Running iOS simulator command ::" >&2
+  AGENTHAUL_IOS_UDID="$UDID" bash -c "$AGENTHAUL_IOS_CMD"
+fi
+
 if [ -n "${AGENTHAUL_MAESTRO_TARGET:-}" ]; then
   MAESTRO_TARGET="$AGENTHAUL_MAESTRO_TARGET"
   if [ -n "${AGENTHAUL_MAESTRO_FLOWS_B64:-}" ]; then

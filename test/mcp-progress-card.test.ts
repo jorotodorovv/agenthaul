@@ -447,6 +447,8 @@ describe("Phone live progress & per-step streaming", () => {
           phone.act(
             [
               { action: "open", url: "https://user:top-secret@example.test:8443/auth?token=secret-token#frag=hash-secret" },
+              { action: "open", url: "myapp:screen?token=opaque-secret#opaque-frag" },
+              { action: "open", url: "com.example.app/.MainActivity" },
               { action: "type", text: "my-private-input" },
               { action: "typeEnv", name: "TEST_PASS" },
               { action: "shot", caption: "After auth" },
@@ -460,17 +462,21 @@ describe("Phone live progress & per-step streaming", () => {
       );
 
       expect(res.ok).toBe(true);
-      expect(stepEvents).toHaveLength(8); // 4 running + 4 done
+      expect(stepEvents).toHaveLength(12); // 6 running + 6 done
       expect(liveShots).toHaveLength(1);
       expect(liveShots[0]?.caption).toBe("After auth");
 
       // Sensitive values, URL credentials, query params, and fragments must never appear in progress labels
       const allLabels = [...stepEvents.map((e) => e.label), ...progressLines].join("\n");
       expect(allLabels).toContain("open https://example.test:8443/auth");
+      expect(allLabels).toContain("open myapp:screen");
+      expect(allLabels).toContain("open com.example.app/.MainActivity");
       expect(allLabels).not.toContain("top-secret");
       expect(allLabels).not.toContain("user:");
       expect(allLabels).not.toContain("secret-token");
       expect(allLabels).not.toContain("hash-secret");
+      expect(allLabels).not.toContain("opaque-secret");
+      expect(allLabels).not.toContain("opaque-frag");
       expect(allLabels).not.toContain("my-private-input");
       expect(allLabels).not.toContain("super-secret-pass-value");
       expect(allLabels).toContain("type (text)");

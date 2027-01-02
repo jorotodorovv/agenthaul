@@ -3,9 +3,9 @@ import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync } from
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { CheckConfig, Ctx } from "../config.js";
-import { raceAbort, raceResource, throwIfAborted } from "../core/abort.js";
-import { collectEnv } from "../core/env.js";
+import { raceResource, raceSettled, throwIfAborted } from "../core/abort.js";
 import { resolveCacheEnv, type TurboCacheConfig } from "../core/cache.js";
+import { expandHome, resolveJobEnv, type EnvSource } from "../core/env.js";
 import { acquire, destroyEphemeral, isPersistent, type Machine } from "../core/machine.js";
 import { normalizeMachineSpecs, type MachineSpecInput } from "../core/routing.js";
 import { MACHINE_QUEUE, takeLease, type Lease } from "../core/lease.js";
@@ -14,7 +14,7 @@ import type { SyncOptions } from "../core/sync.js";
 import { exportsFor, quote } from "../core/shell.js";
 import { log, seconds } from "../core/log.js";
 
-export { MACHINE_QUEUE };
+export { MACHINE_QUEUE, expandHome };
 
 export interface RemoteSession {
   machine: Machine;
@@ -73,21 +73,7 @@ export async function withRemoteSession<T>(
     const workSignals = [signal, lease?.signal].filter((s): s is AbortSignal => s !== undefined);
     const workSignal = workSignals.length === 0 ? undefined : workSignals.length === 1 ? workSignals[0] : AbortSignal.any(workSignals);
     const leaseFence = lease ? { name: lease.name, token: lease.token } : undefined;
-    const runSettled = async <R>(promise: Promise<R>): Promise<R> => {
-      try {
-        return await raceAbort(promise, workSignal);
-      } catch (error) {
-        if (workSignal?.aborted) {
-          let settled = false;
-          await raceAbort(
-            promise.then(() => { settled = true; }, () => { settled = true; }),
-            AbortSignal.timeout(5_000),
-          ).catch(() => undefined);
-          if (!settled) remoteWorkUnclean = true;
-        }
-        throw error;
-      }
-    };
+    const runSettled = <R>(promise: Promise<R>) => raceSettled(promise, workSignal, () => { remoteWorkUnclean = true; });
     throwIfAborted(workSignal);
     onProgress?.(`Uploading workspace to ${machine.id}...`);
     const ws = await runSettled(uploadTree(machine, root, options.sync));
@@ -120,15 +106,20 @@ export async function withRemoteSession<T>(
 
 const LOCKFILES = ["package.json", "bun.lock", "bun.lockb", "package-lock.json", "pnpm-lock.yaml", "yarn.lock"] as const;
 
-export interface CheckResult {
+export interface CheckStepResult {
+  name: string;
   ok: boolean;
-  steps: { name: string; ok: boolean; ms: number }[];
-  logs: string;
+  ms: number;
+  cached?: boolean;
+  timedOut?: boolean;
+  log?: string;
+  tail?: string[];
 }
 
-/** `~/x` → `<home>/x`, for paths in env values. */
-export function expandHome(env: Record<string, string>, home: string): Record<string, string> {
-  return Object.fromEntries(Object.entries(env).map(([k, v]) => [k, v.startsWith("~/") ? `${home}/${v.slice(2)}` : v]));
+export interface CheckResult {
+  ok: boolean;
+  steps: CheckStepResult[];
+  logs: string;
 }
 
 export function pickSteps(config: CheckConfig, requested: readonly string[]): string[] {
@@ -176,6 +167,7 @@ export async function runCheck(
     sync?: SyncOptions;
     logsDir?: string;
     cache?: TurboCacheConfig;
+    sharedEnv?: EnvSource;
     onOutput?: (text: string) => void;
     onProgress?: (message: string) => void;
     signal?: AbortSignal;
@@ -191,8 +183,6 @@ export async function runCheck(
   mkdirSync(logs, { recursive: true });
   const started = Date.now();
   const cacheEnv = resolveCacheEnv(options.cache, { env: ctx.env });
-  const forwarded = collectEnv(config.forwardEnv, ctx.env);
-
   return withRemoteSession(
     config.machine,
     "check",
@@ -211,7 +201,7 @@ export async function runCheck(
       log(readyMsg);
       onProgress?.(readyMsg);
 
-      const env = { CI: "1", ...cacheEnv, ...expandHome(config.env ?? {}, ws.home), ...forwarded };
+      const env = resolveJobEnv(ctx, [options.sharedEnv, config], { base: { CI: "1", ...cacheEnv }, home: ws.home });
       const deadline = started + timeoutMinutes * 60_000;
 
       interface StepOutcome {
@@ -246,12 +236,18 @@ export async function runCheck(
       };
 
       const reportStep = (o: StepOutcome): void => {
-        results.push({ name: o.name, ok: o.ok, ms: o.ms });
+        const failTail = o.ok ? undefined : tail(readFileSync(o.file, "utf8"), config.tailLines ?? 30);
+        results.push({
+          name: o.name,
+          ok: o.ok,
+          ms: o.ms,
+          log: o.file,
+          ...(o.timedOut ? { timedOut: true } : {}),
+          ...(failTail ? { tail: failTail } : {}),
+        });
         writeOut(`${statusLine(o.name, o.ok, o.ms)}${o.timedOut ? " (timed out)" : ""}\n`);
-        if (!o.ok) {
-          for (const line of tail(readFileSync(o.file, "utf8"), config.tailLines ?? 30)) {
-            writeOut(`    ${line}\n`);
-          }
+        if (failTail) {
+          for (const line of failTail) writeOut(`    ${line}\n`);
         }
       };
 
@@ -263,7 +259,7 @@ export async function runCheck(
           : `cat ${quote(setupMarker)} 2>/dev/null || true`;
         const current = (await runSettled(machine.sh(checkCmd))).stdout.trim();
         if (current === hash) {
-          results.push({ name: "setup", ok: true, ms: 0 });
+          results.push({ name: "setup", ok: true, ms: 0, cached: true });
           writeOut(`${statusLine("setup", true, 0)} (cached)\n`);
         } else {
           const outcome = await executeStep("setup", config.setup);

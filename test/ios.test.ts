@@ -611,3 +611,20 @@ test("aborting a pending batch dispatch releases its reservation and cancels a l
     expect(listActiveSessions()).toMatchObject([{ machineId: "late" }]);
   });
 });
+
+test("iosRun forwards arbitrary simulator command via AGENTHAUL_IOS_CMD", async () => {
+  const ctx = makeCtx(gitRepo({ "README.md": "hello" }));
+  let receivedEnv: Record<string, string> | undefined;
+  const runner = fakeRunner({
+    async trigger(req) {
+      receivedEnv = req.env;
+      return { id: "run-cmd" };
+    },
+    async status(id) {
+      return { id, status: "succeeded", url: "https://ci.example/runs/cmd" };
+    },
+  });
+  const res = await iosRun({ runner }, ctx, { ref: "main", out: tempDir(), command: "xcrun simctl listapps booted" });
+  expect(res.ok).toBe(true);
+  expect(receivedEnv?.AGENTHAUL_IOS_CMD).toBe("xcrun simctl listapps booted");
+});

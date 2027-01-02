@@ -3,6 +3,7 @@ import { resolve } from "node:path";
 import type { Ctx } from "../config.js";
 import { throwIfAborted } from "../core/abort.js";
 import { resolveCacheEnv, type TurboCacheConfig } from "../core/cache.js";
+import { resolveJobEnv, type EnvConfig, type EnvSource } from "../core/env.js";
 import type { Machine } from "../core/machine.js";
 import type { MachineSpecInput } from "../core/routing.js";
 import { runLocal } from "../core/proc.js";
@@ -18,7 +19,9 @@ export interface RunOptions {
   artifacts?: string[];
   /** Local directory for artifacts. Default `./agenthaul-artifacts`. */
   out?: string;
-  env?: Record<string, string>;
+  env?: EnvConfig;
+  forwardEnv?: readonly string[];
+  sharedEnv?: EnvSource;
   timeoutMinutes?: number;
   sync?: SyncOptions;
   cache?: TurboCacheConfig;
@@ -55,7 +58,8 @@ export async function runRemote(spec: MachineSpecInput, ctx: Ctx, options: RunOp
       log(readyMsg);
       onProgress?.(readyMsg);
       const onLine = options.onLine ?? ((line: string) => process.stdout.write(`${line}\n`));
-      const r = await machine.job(`${exportsFor({ CI: "1", ...cacheEnv, ...options.env })} cd ${quote(ws.dir)} && { ${options.command}\n}`, {
+      const env = resolveJobEnv(ctx, [options.sharedEnv, options], { base: { CI: "1", ...cacheEnv }, home: ws.home });
+      const r = await machine.job(`${exportsFor(env)} cd ${quote(ws.dir)} && { ${options.command}\n}`, {
         name: "run",
         timeoutMs: timeoutMinutes * 60_000,
         onLine,
