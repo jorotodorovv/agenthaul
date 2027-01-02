@@ -1296,6 +1296,84 @@ describe("SQLite schema migration and estimate-vs-actual persistence", () => {
     }
   });
 
+  test("stale legacy marker in Project A still records usage when Project B has a terminal record for a different VM with the same provider and machineId", async () => {
+    const origAuthority = process.env.AGENTHAUL_INVENTORY_ROOT;
+    try {
+      // Case 1: Project B destroyed its own vm-1 (outcome: "destroyed"), while Project A's legacy vm-1 disappeared out-of-band.
+      {
+        const ledgerPath = join(tempDir(), "two-vm-destroyed.db");
+        process.env.AGENTHAUL_INVENTORY_ROOT = "/project-a";
+        markActiveSessionNeedsReap("custom-cloud", "vm-1", "old destroy failure", ledgerPath);
+        const [legacyA] = listActiveSessions(ledgerPath);
+        const startedMs = Date.parse(legacyA!.startedAt);
+
+        recordUsageSession({
+          sessionId: "proj-b-destroyed",
+          provider: "custom-cloud",
+          machineId: "vm-1",
+          purpose: "check",
+          mode: "ephemeral",
+          outcome: "destroyed",
+          startedAt: new Date(startedMs - 60_000),
+          endedAt: new Date(startedMs + 60_000),
+          ledgerPath,
+        });
+
+        const emptyProviderA: Provider = { ...localProvider(tempDir()), name: "custom-cloud", async list() { return []; } };
+        const res = await reapSpecs([{ provider: emptyProviderA }], { now: new Date(startedMs + 120_000), ledgerPath });
+        expect(res.prunedSessions).toMatchObject([{ sessionId: legacyA!.sessionId }]);
+        expect(readUsageLedger(ledgerPath).records.map((r) => r.sessionId).sort()).toEqual(
+          ["proj-b-destroyed", legacyA!.sessionId].sort(),
+        );
+      }
+
+      // Case 2: Project B's different unmarked vm-1 was reaped by daemon via providerB (not listed by providerA).
+      {
+        const ledgerPath = join(tempDir(), "two-vm-daemon-other-authority.db");
+        process.env.AGENTHAUL_INVENTORY_ROOT = "/project-a";
+        markActiveSessionNeedsReap("custom-cloud", "vm-1", "old destroy failure", ledgerPath);
+        const [legacyA] = listActiveSessions(ledgerPath);
+        const startedMs = Date.parse(legacyA!.startedAt);
+
+        delete process.env.AGENTHAUL_INVENTORY_ROOT;
+        const providerB: Provider = {
+          ...localProvider(tempDir()),
+          name: "custom-cloud",
+          async list() {
+            return [
+              {
+                id: "vm-1",
+                state: "running",
+                createdAt: new Date(startedMs - 30 * 60_000).toISOString(),
+                expiresAt: new Date(startedMs - 5 * 60_000).toISOString(),
+                labels: { agenthaul: "check", [CREATE_ID_LABEL]: "create-b" },
+              },
+            ];
+          },
+          async destroy() {},
+        };
+        const daemonRes = await reapSpecs([{ provider: providerB }], {
+          now: new Date(startedMs + 60_000),
+          ledgerPath,
+          providerAuthorities: new Map([[providerB, "/project-b"]]),
+        });
+        expect(daemonRes.deleted.map((m) => m.id)).toEqual(["vm-1"]);
+        expect(readUsageLedger(ledgerPath).records).toHaveLength(1);
+
+        // Project A's own vm-1 later disappears out-of-band; Project A's reap must still record Project A's usage.
+        process.env.AGENTHAUL_INVENTORY_ROOT = "/project-a";
+        const emptyProviderA: Provider = { ...localProvider(tempDir()), name: "custom-cloud", async list() { return []; } };
+        const projectARes = await reapSpecs([{ provider: emptyProviderA }], { now: new Date(startedMs + 120_000), ledgerPath });
+        expect(projectARes.prunedSessions).toMatchObject([{ sessionId: legacyA!.sessionId }]);
+        expect(readUsageLedger(ledgerPath).records).toHaveLength(2);
+        expect(readUsageLedger(ledgerPath).records.some((r) => r.sessionId === legacyA!.sessionId)).toBe(true);
+      }
+    } finally {
+      if (origAuthority === undefined) delete process.env.AGENTHAUL_INVENTORY_ROOT;
+      else process.env.AGENTHAUL_INVENTORY_ROOT = origAuthority;
+    }
+  });
+
   test("shared-inventory reap prefers exact ID or suffix match in another project over stale synthetic marker in listing project", async () => {
     const ledgerPath = join(tempDir(), "shared-synthetic-vs-exact.db");
     const origAuthority = process.env.AGENTHAUL_INVENTORY_ROOT;

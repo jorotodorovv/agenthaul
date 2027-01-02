@@ -80,6 +80,7 @@ export const UsageRecordSchema = z.object({
   billingMultiplier: z.number().positive().optional(),
   estimatedMinutes: z.number().positive().optional(),
   estimatedCostUsd: z.number().nonnegative().optional(),
+  unmatchedReapScopes: z.array(z.string().min(1)).optional(),
   units: UsageUnitsSchema,
 });
 
@@ -1088,6 +1089,48 @@ function sessionIdSuffix(sessionId: string): string {
   return createHash("sha256").update(sessionId).digest("hex").slice(0, 8);
 }
 
+export function inventoryAuthorityDigest(authority?: string): string {
+  return createHash("sha256").update(authority ?? inventoryAuthority()).digest("hex").slice(0, 16);
+}
+
+export function legacySyntheticMarkerAuthorities(provider: string, machineId: string, ledgerPath?: string): string[] {
+  const resolved = resolveLedgerPath(ledgerPath);
+  if (!resolved) return [];
+  const cleanProvider = sanitizeIdentifier(provider, "unknown");
+  const cleanMachineId = sanitizeIdentifier(machineId, "unknown");
+  if (isDatabase(resolved)) {
+    try {
+      const db = openLedger(resolved);
+      const rows = db.all<{ authority: string; record: string }>(
+        "SELECT authority, record FROM active_sessions WHERE provider=? AND machine=?",
+        cleanProvider, cleanMachineId,
+      );
+      const authorities: string[] = [];
+      for (const row of rows) {
+        try {
+          const parsed = ActiveSessionSchema.safeParse(JSON.parse(row.record));
+          if (parsed.success && isLegacySyntheticNeedsReapMarker(parsed.data)) {
+            authorities.push(row.authority);
+          }
+        } catch {
+          // Ignore malformed rows.
+        }
+      }
+      return authorities;
+    } catch {
+      return [];
+    }
+  }
+  const file = activeSessionFile(resolved, cleanProvider, cleanMachineId);
+  if (!existsSync(file)) return [];
+  try {
+    const parsed = ActiveSessionSchema.safeParse(JSON.parse(readFileSync(file, "utf8")));
+    return parsed.success && isLegacySyntheticNeedsReapMarker(parsed.data) ? [inventoryAuthority()] : [];
+  } catch {
+    return [];
+  }
+}
+
 export function isLegacySyntheticNeedsReapMarker(session: ActiveSession): boolean {
   return (
     session.needsReap === true &&
@@ -1298,6 +1341,7 @@ export interface RecordUsageInput {
   billingMultiplier?: number;
   estimatedMinutes?: number;
   estimatedCostUsd?: number;
+  unmatchedReapScopes?: string[];
   usdPerHour?: number;
   ledgerPath?: string;
 }
@@ -1359,6 +1403,7 @@ export function recordUsageSession(input: RecordUsageInput, reservation?: UsageR
     ...(billingMultiplier !== undefined ? { billingMultiplier } : {}),
     ...(estimatedMinutes !== undefined ? { estimatedMinutes } : {}),
     ...(estimatedCostUsd !== undefined ? { estimatedCostUsd } : {}),
+    ...(input.unmatchedReapScopes?.length ? { unmatchedReapScopes: [...new Set(input.unmatchedReapScopes)] } : {}),
     units: estimateUnits(provider, purpose, durationMs, effectiveBudget, billingMultiplier),
   };
 

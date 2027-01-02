@@ -16,7 +16,9 @@ import { normalizeMachineSpecs } from "./routing.js";
 import type { ListedMachine, MachineState, Provider } from "./provider.js";
 import {
   consumeActiveSession,
+  inventoryAuthorityDigest,
   isLegacySyntheticNeedsReapMarker,
+  legacySyntheticMarkerAuthorities,
   listActiveSessions,
   readUsageLedger,
   recordUsageSession,
@@ -289,6 +291,28 @@ export async function reapSpecs(specs: readonly MachineSpec[], options: ReapOpti
           authority,
           expectedSessionSuffix,
         );
+        let unmatchedReapScopes: string[] | undefined;
+        if (!marker && !process.env.AGENTHAUL_INVENTORY_ROOT && options.providerAuthorities) {
+          const legacyAuthorities = new Set(
+            legacySyntheticMarkerAuthorities(machine.provider, machine.id, options.ledgerPath),
+          );
+          if (legacyAuthorities.size > 0) {
+            const matchedDigests: string[] = [];
+            for (const { provider: listedProvider, listed } of providerListings) {
+              if (listedProvider.name !== machine.provider) continue;
+              const listedAuthority = options.providerAuthorities.get(listedProvider);
+              if (listedAuthority === undefined || !legacyAuthorities.has(listedAuthority)) continue;
+              const sameMachine = listed.some((m) => {
+                if (m.id !== machine.id) return false;
+                if (expectedSession) return m.labels[CREATE_ID_LABEL] === expectedSession;
+                if (expectedSessionSuffix) return m.labels[CREATE_SUFFIX_LABEL] === expectedSessionSuffix;
+                return true;
+              });
+              if (sameMachine) matchedDigests.push(inventoryAuthorityDigest(listedAuthority));
+            }
+            if (matchedDigests.length > 0) unmatchedReapScopes = matchedDigests;
+          }
+        }
         const markerStartMs = marker ? Date.parse(marker.startedAt) : Number.NaN;
         const startedAt =
           marker && Number.isFinite(markerStartMs) && markerStartMs <= nowMs
@@ -307,6 +331,7 @@ export async function reapSpecs(specs: readonly MachineSpec[], options: ReapOpti
           ...(marker?.preflightMinutes !== undefined ? { estimatedMinutes: marker.preflightMinutes } : {}),
           ...(marker?.preflightCostUsd !== undefined ? { estimatedCostUsd: marker.preflightCostUsd } : {}),
           ...(marker?.preflightUsdPerHour !== undefined ? { usdPerHour: marker.preflightUsdPerHour } : {}),
+          ...(unmatchedReapScopes ? { unmatchedReapScopes } : {}),
           ...(options.ledgerPath !== undefined ? { ledgerPath: options.ledgerPath } : {}),
         });
       } catch (error) {
@@ -336,6 +361,7 @@ export async function reapSpecs(specs: readonly MachineSpec[], options: ReapOpti
     const existingRecords = readUsageLedger(options.ledgerPath).records;
     const terminalRecords = existingRecords.filter((r) => r.outcome === "destroyed" || r.outcome === "reaped");
     const terminalSessionIds = new Set(terminalRecords.map((r) => r.sessionId));
+    const currentAuthorityDigest = inventoryAuthorityDigest(options.authority);
     for (const stale of staleSessions) {
       const consumed = consumeActiveSession(stale.provider, stale.machineId, options.ledgerPath, stale.sessionId);
       if (!consumed) continue;
@@ -344,7 +370,9 @@ export async function reapSpecs(specs: readonly MachineSpec[], options: ReapOpti
       const legacyAlreadyRecorded =
         isLegacySyntheticNeedsReapMarker(consumed) &&
         terminalRecords.some((r) => {
+          if (r.outcome !== "reaped") return false;
           if (r.provider !== consumed.provider || r.machineId !== consumed.machineId) return false;
+          if (!r.unmatchedReapScopes?.includes(currentAuthorityDigest)) return false;
           const recordEndMs = parseIso(r.endedAt);
           return startMs === undefined || (recordEndMs !== undefined && recordEndMs >= startMs);
         });
