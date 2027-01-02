@@ -1,0 +1,16 @@
+{
+  "name": "agenthaul-workspace",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-03-01",
+  "durable_objects": {
+    "bindings": [{ "name": "CONTROLLERS", "class_name": "WorkspaceController" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["WorkspaceController"] }],
+  "vars": {
+    // One Instabox account per deployment. Put credentials in Worker secrets.
+    "WORKSPACES": [
+      // { "name": "main", "id": "m_replace_me", "mode": "always-on" },
+      // { "name": "build", "id": "m_replace_me_too", "mode": "on-demand" }
+    ]
+  }
+}
