@@ -2596,3 +2596,133 @@ test("a detached stdio check holds its slot against run until cancellation", asy
     await client.close();
   }
 });
+
+test("agenthaul_check returns per-step log paths and failure tails", async () => {
+  const root = gitRepo({ "README.md": "hello" });
+  const provider = localProvider(tempDir());
+  const { responses } = await runStdioSession(
+    { check: { machine: { provider, persistent: { name: "local" }, queue: false }, steps: { pass: "echo ok", fail: "echo boom-1 && exit 3" } } },
+    root,
+    [JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "agenthaul_check", arguments: {} } })],
+  );
+  const res = responseById(responses, 1).result as McpToolResult & { content: [{ text: string }] };
+  const payload = JSON.parse(res.content[0].text) as { ok: boolean; logsDir: string; steps: Array<{ name: string; ok: boolean; log?: string; tail?: string[] }> };
+  expect(payload.ok).toBe(false);
+  expect(payload.steps[0]).toMatchObject({ name: "pass", ok: true });
+  expect(payload.steps[0]?.log).toContain("pass.log");
+  expect(payload.steps[1]).toMatchObject({ name: "fail", ok: false, tail: ["boom-1"] });
+});
+
+test("agenthaul_phone_act blocks install paths outside workspace and returns adb outputs", async () => {
+  const root = tempDir();
+  const fake = fakePhoneProvider({
+    uiXml: '<hierarchy><node text="Ready" bounds="[0,0][100,100]" /></hierarchy>',
+    onExec: (_id, script) => {
+      if (script.includes("adb shell getprop ro.build.version.release")) return { code: 0, stdout: "15\n", stderr: "", timedOut: false };
+      return undefined;
+    },
+  });
+  const client = startStdioClient({ phone: { machine: { provider: fake.provider, from: "snap", lifetimeMinutes: 15 } } }, root);
+  try {
+    client.send({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "agenthaul_phone_session", arguments: { action: "up" } } });
+    const up = JSON.parse(((await client.waitResponse(1)).result as McpToolResult & { content: [{ text: string }] }).content[0].text) as { id: string };
+
+    client.send({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: { name: "agenthaul_phone_act", arguments: { id: up.id, steps: [{ action: "install", path: "/etc/passwd" }] } },
+    });
+    const blocked = (await client.waitResponse(2)).result as McpToolResult;
+    expect(blocked.isError).toBe(true);
+    expect(JSON.stringify(blocked)).toContain("outside workspace");
+
+    client.send({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: {
+        name: "agenthaul_phone_act",
+        arguments: {
+          id: up.id,
+          steps: [{ action: "adb", args: ["shell", "getprop", "ro.build.version.release"] }],
+          logcatFilter: "",
+          logcatFailOn: ["FATAL"],
+        },
+      },
+    });
+    const actRes = (await client.waitResponse(3)).result as McpToolResult & { content: [{ text: string }] };
+    expect(actRes.isError).toBeUndefined();
+    const actJson = JSON.parse(actRes.content[0].text) as { ok: boolean; outputs?: string[] };
+    expect(actJson.ok).toBe(true);
+    expect(actJson.outputs).toEqual(["15\n"]);
+  } finally {
+    await client.close();
+  }
+});
+
+test("agenthaul_phone_act and agenthaul_phone_verify scan install files for secrets before uploading", async () => {
+  const root = tempDir();
+  const synthNpmToken = ["npm", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"].join("_");
+  writeFileSync(join(root, ".npmrc"), `//registry.npmjs.org/:_authToken=${synthNpmToken}\n`);
+  writeFileSync(join(root, "app.apk"), Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x00, 0x01]));
+  const fake = fakePhoneProvider({
+    uiXml: '<hierarchy><node text="Ready" bounds="[0,0][100,100]" /></hierarchy>',
+    onExec: (_id, script) => {
+      if (script.includes("adb install -r")) return { code: 0, stdout: "Success\n", stderr: "", timedOut: false };
+      return undefined;
+    },
+  });
+  const client = startStdioClient(
+    {
+      sync: { secretScan: { gitleaks: "never" } },
+      phone: { machine: { provider: fake.provider, from: "snap", lifetimeMinutes: 15 } },
+    },
+    root,
+  );
+  try {
+    // phone_verify rejects secret-bearing .npmrc before booting or uploading.
+    client.send({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "agenthaul_phone_verify", arguments: { steps: [{ action: "install", path: ".npmrc" }] } },
+    });
+    const verifyBlocked = (await client.waitResponse(1)).result as McpToolResult;
+    expect(verifyBlocked.isError).toBe(true);
+    const verifyText = (verifyBlocked.content[0] as { text: string }).text;
+    expect(verifyText).toMatch(/secret/i);
+    expect(verifyText).not.toContain(synthNpmToken);
+    expect(fake.scripts.some((s) => s.includes("agenthaul-install"))).toBe(false);
+
+    // phone_act also rejects secret-bearing .npmrc before uploading.
+    client.send({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "agenthaul_phone_session", arguments: { action: "up" } } });
+    const up = JSON.parse(((await client.waitResponse(2)).result as McpToolResult & { content: [{ text: string }] }).content[0].text) as { id: string };
+
+    client.send({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: { name: "agenthaul_phone_act", arguments: { id: up.id, steps: [{ action: "install", path: ".npmrc" }] } },
+    });
+    const actBlocked = (await client.waitResponse(3)).result as McpToolResult;
+    expect(actBlocked.isError).toBe(true);
+    const actText = (actBlocked.content[0] as { text: string }).text;
+    expect(actText).toMatch(/secret/i);
+    expect(actText).not.toContain(synthNpmToken);
+    expect(fake.scripts.some((s) => s.includes("agenthaul-install"))).toBe(false);
+
+    // Legitimate binary APK still installs cleanly.
+    client.send({
+      jsonrpc: "2.0",
+      id: 4,
+      method: "tools/call",
+      params: { name: "agenthaul_phone_act", arguments: { id: up.id, steps: [{ action: "install", path: "app.apk" }] } },
+    });
+    const okRes = (await client.waitResponse(4)).result as McpToolResult;
+    expect(okRes.isError).toBeUndefined();
+    expect(fake.scripts.some((s) => s.includes("adb install -r /tmp/agenthaul-install-"))).toBe(true);
+  } finally {
+    await client.close();
+  }
+});

@@ -4,7 +4,7 @@ import { isAbsolute, join, relative } from "node:path";
 import { spawnSync } from "node:child_process";
 import { Machine } from "../src/core/machine.js";
 import { bash, exportsFor, join as joinArgv, quote } from "../src/core/shell.js";
-import { localEnv, parseEnvFile } from "../src/core/env.js";
+import { localEnv, parseEnvFile, resolveJobEnv } from "../src/core/env.js";
 import { findGitRootFast, gitCommonDir, repoRoot } from "../src/core/proc.js";
 import { globToRegExp, listFiles, matches, tarball } from "../src/core/sync.js";
 import { uploadTree } from "../src/core/workspace.js";
@@ -52,6 +52,19 @@ describe("env files", () => {
     const wt = join(tempDir(), "wt");
     spawnSync("git", ["worktree", "add", "-q", wt], { cwd: root });
     expect(localEnv("MAIN_ONLY", wt, {})).toBe("yes");
+  });
+  test("resolveJobEnv preserves own __proto__ keys while expanding ~/ on non-forwarded env entries", () => {
+    const ctx = { root: "/repo", env: (name: string) => (name === "__proto__" ? "from-fwd" : undefined) };
+    const fromEnvLayer = resolveJobEnv(ctx, [{ env: Object.fromEntries([["__proto__", "~/bin/x"], ["A", "~/a"]]) }], {
+      home: "/home/u",
+    });
+    expect(Object.prototype.hasOwnProperty.call(fromEnvLayer, "__proto__")).toBe(true);
+    expect(Object.getOwnPropertyDescriptor(fromEnvLayer, "__proto__")?.value).toBe("/home/u/bin/x");
+    expect(fromEnvLayer.A).toBe("/home/u/a");
+
+    const fromForwardLayer = resolveJobEnv(ctx, [{ forwardEnv: ["__proto__"] }]);
+    expect(Object.prototype.hasOwnProperty.call(fromForwardLayer, "__proto__")).toBe(true);
+    expect(Object.getOwnPropertyDescriptor(fromForwardLayer, "__proto__")?.value).toBe("from-fwd");
   });
 });
 

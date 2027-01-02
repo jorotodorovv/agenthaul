@@ -213,7 +213,7 @@ export {
 } from "./core/secrets.js";
 export type { SecretFinding, SecretScanOptions, SecretScanConfig } from "./core/secrets.js";
 export { uploadTree } from "./core/workspace.js";
-export { localEnv, fromEnv } from "./core/env.js";
+export { localEnv, fromEnv, expandHome, resolveJobEnv, type EnvConfig, type EnvSource } from "./core/env.js";
 export { quote } from "./core/shell.js";
 export { normalizeCacheUrl, resolveCacheConfig, resolveCacheEnv, probeCache, scaffoldCloudflareCache } from "./core/cache.js";
 export type {
