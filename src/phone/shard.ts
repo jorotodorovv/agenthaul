@@ -580,8 +580,10 @@ export interface PhoneShardOptions<D extends MobileDevice = Phone> {
   title?: string;
   /** Upload prefix when publishing. Default `pr-<n>` when `pr` is set, else `"uploads"`. */
   prefix?: string;
-  /** Substrings in React Native logcat that fail a leg. */
+  /** Substrings in logcat that fail a leg. */
   failOn?: readonly string[];
+  /** Override `adb logcat -s` filter spec (empty string reads all logs). */
+  logcatFilter?: string;
   /** Local output directory for per-leg screenshots and artifacts. Default: a temporary directory. */
   out?: string;
   /** Skip `phone.prepare` hook even when configured. Default false. */
@@ -773,6 +775,7 @@ export async function shardDeviceFlows<D extends MobileDevice>(
         out: legOutDir,
         ...(pinnedSnapshot !== undefined ? { snapshot: pinnedSnapshot } : {}),
         ...(options.failOn !== undefined ? { failOn: options.failOn } : {}),
+        ...(options.logcatFilter !== undefined ? { logcatFilter: options.logcatFilter } : {}),
         ...(options.skipPrepare !== undefined ? { skipPrepare: options.skipPrepare } : {}),
         ...(options.args !== undefined ? { args: options.args } : {}),
         ...(usage !== undefined ? { usage } : {}),

@@ -96,6 +96,28 @@ export async function raceResource<T>(
   }
 }
 
+/** Race `promise` against `signal`, invoking `onUnclean` if it does not settle within `graceMs` after abort. */
+export async function raceSettled<T>(
+  promise: Promise<T>,
+  signal: AbortSignal | undefined,
+  onUnclean: () => void,
+  graceMs = 5_000,
+): Promise<T> {
+  try {
+    return await raceAbort(promise, signal);
+  } catch (error) {
+    if (signal?.aborted) {
+      let settled = false;
+      await raceAbort(
+        promise.then(() => { settled = true; }, () => { settled = true; }),
+        AbortSignal.timeout(graceMs),
+      ).catch(() => undefined);
+      if (!settled) onUnclean();
+    }
+    throw error;
+  }
+}
+
 /** Sleep for `ms`, rejecting immediately if `signal` aborts. */
 export function sleepAbortable(ms: number, signal: AbortSignal | undefined): Promise<void> {
   if (!signal) return new Promise((resolve) => setTimeout(resolve, ms));
