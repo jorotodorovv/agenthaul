@@ -111,6 +111,11 @@ export function withUsageLedger<T>(ledgerPath: string | undefined, fn: () => T):
   return usageScope.run({ ...usageScope.getStore(), ledgerPath }, fn);
 }
 
+/** Return the currently active scoped usage policy from `withUsagePolicy`, if any. */
+export function currentUsagePolicy(): UsageConfig | undefined {
+  return usageScope.getStore();
+}
+
 /** Return the currently active scoped ledger path from `withUsageLedger`, if any. */
 export function scopedLedgerPath(): string | undefined {
   return usageScope.getStore()?.ledgerPath;

@@ -62,7 +62,8 @@
           "docs/sinks",
           "docs/cache",
           "docs/usage",
-          "docs/mcp"
+          "docs/mcp",
+          "docs/control-plane"
         ]
       },
       {

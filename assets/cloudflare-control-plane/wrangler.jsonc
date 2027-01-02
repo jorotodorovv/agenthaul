@@ -1,0 +1,27 @@
+{
+  "name": "agenthaul-control-plane",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-03-01",
+  "durable_objects": {
+    "bindings": [{ "name": "CONTROL_PLANE", "class_name": "ControlPlane" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["ControlPlane"] }],
+  // Optional: uncomment and create an R2 bucket to offload large/chunked logs out of DO SQLite.
+  // "r2_buckets": [{ "binding": "LOGS", "bucket_name": "agenthaul-control-plane-logs" }],
+  "vars": {
+    // Register every host daemon allowed to sync into this control plane.
+    // Put OPERATOR_TOKEN and HOST_TOKENS in Worker secrets via `wrangler secret put`.
+    "HOSTS": [
+      // { "id": "dev-laptop", "label": "MacBook Pro", "mode": "laptop" },
+      // { "id": "build-vm", "label": "Instabox Build VM", "mode": "vm", "workspaceName": "build" }
+    ],
+    "MAX_PHONES": 2,
+    "MAX_CONCURRENT": 8,
+    "RETENTION_DAYS": 30,
+    "BUDGET_MODE": "hard",
+    "BUDGETS": {}
+    // Optional: forward scheduled wake hooks to a deployed PR #135 workspace controller.
+    // Also set WORKSPACE_CONTROLLER_TOKEN via `wrangler secret put WORKSPACE_CONTROLLER_TOKEN`.
+    // "WORKSPACE_CONTROLLER_URL": "https://agenthaul-workspace.your-subdomain.workers.dev"
+  }
+}

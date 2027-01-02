@@ -1,0 +1,135 @@
+---
+title: "Cloudflare Control Plane"
+description: "Optional always-on Cloudflare Worker + SQLite Durable Object dashboard, multi-host sync, shared usage ledger, and global budget/phone coordination."
+---
+
+The local `agenthaul mcp serve --dashboard` UI works on loopback with zero external infrastructure. When you run coding agents across multiple machines (for example, a dev laptop, an always-on Linux/Instabox VM, and CI runners), the optional **Cloudflare Control Plane** gives you one HTTPS dashboard URL, a shared usage ledger, and global budget and phone-slot coordination—without moving your code, secrets, or git worktrees off your machines.
+
+## Split control plane vs. data plane
+
+```mermaid
+flowchart LR
+  subgraph Hosts["Data Plane (local & remote hosts)"]
+    L["Dev Laptop\nagenthaul mcp serve"]
+    V["Remote VM\nagenthaul mcp serve"]
+    C["CI / Secondary Host\nagenthaul mcp serve"]
+  end
+
+  subgraph CF["Cloudflare Control Plane"]
+    W["Cloudflare Worker\n(edge auth, dashboard UI)"]
+    DO["SQLite Durable Object\n(runs, logs, usage, budgets, slots, alarms)"]
+    R2["Optional R2 Bucket\n(large chunked logs)"]
+    W --> DO
+    DO -.-> R2
+  end
+
+  OP["Operator Browser / CLI\n(OPERATOR_TOKEN)"] --> W
+  L -- "Per-host HTTPS ingest + coordination\n(HOST_TOKENS[dev-laptop])" --> W
+  V -- "Per-host HTTPS ingest + coordination\n(HOST_TOKENS[build-vm])" --> W
+  C -- "Per-host HTTPS ingest + coordination\n(HOST_TOKENS[ci-runner])" --> W
+  DO -. "Optional wake alarm\nPOST /v1/workspaces/:name/up" .-> WC["Workspace Controller\n(PR #135, optional)"]
+```
+
+- **Data plane stays local to each host.** Each host's `agenthaul mcp serve` daemon continues running `check`, `run`, `phone`, `ios`, git worktree sync, and provider API calls directly against its own checkouts.
+- **Control plane stays lightweight and read/coordinate-only.** The Cloudflare Worker + SQLite Durable Object aggregates redacted run metadata, step transitions, logs, active sessions, snapshot health, reusable phones, and usage records, serves the unified Dashboard UI, coordinates cross-host budgets and phone slots, and runs scheduled maintenance/wake/reap alarms.
+- **Zero breakage when unconfigured.** If `--sync-url` / `AGENTHAUL_CONTROL_PLANE_URL` is unset, local daemons and standalone commands behave identically to local-only mode.
+- **Graceful offline fallback.** If Cloudflare is unreachable or returns a transient error, local daemons keep executing with local budget and phone-slot checks and retry incremental sync with exponential backoff once connectivity returns.
+
+## Security model
+
+- **Separate credentials:**
+  - `OPERATOR_TOKEN` (≥ 32 chars) authenticates browser/CLI operators (`GET /api/*`, `POST /api/hooks/*`). It **cannot** call host ingest or coordination routes (`/v1/hosts/*`).
+  - `HOST_TOKENS` (JSON map of `{ "<host-id>": "<32+ char secret>" }`) authenticates each daemon exclusively to `/v1/hosts/<host-id>/*`. A host token cannot read the operator dashboard or impersonate another host, and cannot match `OPERATOR_TOKEN` or another host's token.
+- **No arbitrary remote execution:** `POST /api/action` returns `403` on the control plane. Local-only actions (`Close phone`, `Inspect machines`, `Reap expired`) are disabled in the remote UI.
+- **Redacted logs only:** Local daemons redact known secrets and credential patterns before uploading, and the Worker runs a second defensive redaction pass before storing logs or metadata.
+- **No raw provider keys by default:** The control plane does not store `INSTABOX_API_KEY`, `FREESTYLE_API_KEY`, `MODAL_TOKEN_SECRET`, or `.env.local` values. The only optional outbound credential is `WORKSPACE_CONTROLLER_TOKEN` when you explicitly opt in to scheduled wake hooks against the Cloudflare workspace controller.
+- **Token hygiene:** `agenthaul mcp serve` strips `AGENTHAUL_CONTROL_PLANE_OPERATOR_TOKEN` from project worker environments, and CLI commands never print tokens.
+
+## Deploy the Worker
+
+<Steps>
+  <Step title="Scaffold the Worker template">
+    ```sh
+    bunx agenthaul dashboard init ./agenthaul-control-plane
+    cd agenthaul-control-plane
+    npm install
+    ```
+
+    This copies the bundled standalone template (`wrangler.jsonc`, `package.json`, `tsconfig.json`, `src/`, `smoke.ts`, `README.md`) into `./agenthaul-control-plane`.
+  </Step>
+  <Step title="Configure hosts and global limits">
+    Edit `wrangler.jsonc` `vars` to declare your host metadata (`HOSTS`), global phone cap (`MAX_PHONES`), concurrent run cap (`MAX_CONCURRENT`), retention (`RETENTION_DAYS`), and monthly `BUDGETS` / `BUDGET_MODE`.
+
+    Optionally uncomment the `r2_buckets` (`LOGS`) binding to automatically offload large log chunks (> 16 KiB or > 128 KiB inline per run) to Cloudflare R2 while keeping searchable previews in SQLite.
+  </Step>
+  <Step title="Set operator and per-host secrets">
+    Generate distinct 32+ character secrets (for example with `openssl rand -hex 24`) and store them as Wrangler secrets:
+
+    ```sh
+    npx wrangler secret put OPERATOR_TOKEN
+    npx wrangler secret put HOST_TOKENS
+    # HOST_TOKENS JSON example:
+    # {"dev-laptop":"<laptop-secret>","build-vm":"<vm-secret>"}
+    ```
+  </Step>
+  <Step title="Verify locally and deploy">
+    ```sh
+    npm run typecheck
+    npm run smoke
+    npm run deploy
+    ```
+
+    Open `https://<your-worker>.workers.dev/` in a browser and sign in with `OPERATOR_TOKEN`.
+  </Step>
+</Steps>
+
+## Connect local daemons
+
+On each host, configure the control plane URL, host slug, and that host's scoped token (kept in the daemon environment or service config, never in CLI arguments or git):
+
+```sh
+export AGENTHAUL_MCP_TOKEN="<local-mcp-token>"
+export AGENTHAUL_CONTROL_PLANE_URL="https://<your-worker>.workers.dev"
+export AGENTHAUL_CONTROL_PLANE_HOST="dev-laptop"
+export AGENTHAUL_CONTROL_PLANE_HOST_TOKEN="<laptop-secret>"
+
+agenthaul mcp serve --dashboard \
+  --sync-url "$AGENTHAUL_CONTROL_PLANE_URL" \
+  --sync-host "$AGENTHAUL_CONTROL_PLANE_HOST"
+```
+
+Pass the same `--sync-url`, `--sync-host`, and optional `--sync-interval-ms` flags to `agenthaul mcp install` to persist non-secret sync settings in `~/.agenthaul/service.json` (provide `AGENTHAUL_CONTROL_PLANE_HOST_TOKEN` in the service environment).
+
+To trigger a one-shot manual sync of local SQLite history and usage without keeping a daemon open:
+
+```sh
+agenthaul dashboard sync --url "$AGENTHAUL_CONTROL_PLANE_URL" --host dev-laptop
+```
+
+## Operator CLI commands
+
+Set `AGENTHAUL_CONTROL_PLANE_URL` and `AGENTHAUL_CONTROL_PLANE_OPERATOR_TOKEN` on your operator machine to query the unified control plane without port-forwarding:
+
+```sh
+agenthaul dashboard status [--host <slug>] [--provider <name>] [--json]
+agenthaul dashboard hosts [--json]
+agenthaul dashboard usage [--month YYYY-MM|all] [--host <slug>] [--json]
+agenthaul dashboard hook list [--json]
+agenthaul dashboard hook schedule <wake|reap> <target> --at <ISO|epoch-ms> [--json]
+agenthaul dashboard hook cancel <hook-id> [--json]
+```
+
+## Global budget & phone-slot coordination
+
+When `AGENTHAUL_CONTROL_PLANE_URL`, `AGENTHAUL_CONTROL_PLANE_HOST`, and `AGENTHAUL_CONTROL_PLANE_HOST_TOKEN` are set:
+
+- **Global monthly budget & concurrency admission:** Before acquiring a cloud machine (`Machine.acquire`) or triggering an iOS batch runner, the host requests a short-lived reservation (`POST /v1/hosts/:hostId/budget/reserve`) against the Durable Object's cross-host usage ledger and renews it while running. In `hard` mode, over-budget or over-concurrency requests fail immediately with a clear error; in `warn` mode, warnings are returned and the run proceeds.
+- **Global phone pool/slot coordination:** Before booting an Android phone in MCP, the host reserves a global slot (`POST /v1/hosts/:hostId/phones/reserve`) up to `MAX_PHONES`, transitions it to open (`phones/open`) once booted, renews it while active, and releases it when the phone closes.
+- **Offline fallback:** If the control plane times out or returns a `5xx`/network error, coordination logs a warning to stderr and falls back to local budget and local `--max-phones` enforcement rather than blocking work.
+
+## Scheduled wake & reap hooks
+
+The Durable Object runs an alarm loop for retention pruning, expired reservation cleanup, and scheduled hooks:
+
+- **Reap hooks (`kind: "reap"`, target `<host-id>` or `all`):** When due, marks expired active sessions in the Durable Object and surfaces pending reap hooks in the host's next heartbeat response (`pendingReapHooks`) so the host daemon can trigger local cleanup.
+- **Wake hooks (`kind: "wake"`, target `<workspace-name>`):** Compatible with the Cloudflare workspace controller (`assets/cloudflare-workspace/`). When `WORKSPACE_CONTROLLER_URL` and `WORKSPACE_CONTROLLER_TOKEN` are configured on the control plane Worker, the DO alarm dispatches `POST /v1/workspaces/<name>/up` with a deterministic `Idempotency-Key` and exponential retry backoff on `429`/`5xx`. Without those bindings, the hook is recorded as `dispatched` for operator visibility.

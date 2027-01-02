@@ -71,6 +71,7 @@ export function App() {
   });
   const [periodDays, setPeriodDays] = useState<number>(14);
   const [projectFilter, setProjectFilter] = useState<string>("");
+  const [hostFilter, setHostFilter] = useState<string>("");
   const [showShortcuts, setShowShortcuts] = useState(false);
 
   // Run filters
@@ -385,6 +386,7 @@ export function App() {
     const toMs = timePreset === "custom" && toCustom ? Date.parse(toCustom) : NaN;
 
     return data.runs.filter((r) => {
+      if (hostFilter && r.host !== hostFilter) return false;
       if (projectFilter && r.root !== projectFilter && r.project !== projectFilter) return false;
       if (providerFilter && r.provider !== providerFilter) return false;
       if (toolFilter && r.tool !== toolFilter) return false;
@@ -396,7 +398,19 @@ export function App() {
       if (!Number.isNaN(toMs) && r.started > toMs) return false;
 
       if (q) {
-        const metaHit = [r.project, r.root, r.branch, r.sha, r.tool, toolLabel(r.tool), r.provider ?? "", r.machine ?? "", r.id]
+        const metaHit = [
+          r.host ?? "",
+          r.hostLabel ?? "",
+          r.project,
+          r.root,
+          r.branch,
+          r.sha,
+          r.tool,
+          toolLabel(r.tool),
+          r.provider ?? "",
+          r.machine ?? "",
+          r.id,
+        ]
           .join(" ")
           .toLowerCase()
           .includes(q);
@@ -409,6 +423,7 @@ export function App() {
     });
   }, [
     data,
+    hostFilter,
     projectFilter,
     providerFilter,
     toolFilter,
@@ -551,6 +566,7 @@ export function App() {
               <path d="M4 19 19 4M6 4h13v13M4 11l7-7M12 19l7-7" />
             </svg>
             <strong>Agenthaul</strong>
+            {data?.controlPlane?.mode === "remote" && <span class="tag tag-subtle">Control Plane</span>}
           </div>
 
           {connected && (
@@ -575,6 +591,22 @@ export function App() {
           )}
 
           <div class="topbar-right">
+            {connected && (data?.hosts?.length ?? 0) > 0 && (
+              <select
+                class="select-sm"
+                aria-label="Filter by host"
+                value={hostFilter}
+                onChange={(e) => setHostFilter((e.target as HTMLSelectElement).value)}
+              >
+                <option value="">All hosts ({data?.hosts?.length ?? 0})</option>
+                {(data?.hosts ?? []).map((h) => (
+                  <option key={h.id} value={h.id}>
+                    {h.label} {h.online ? "●" : "○"}
+                  </option>
+                ))}
+              </select>
+            )}
+
             {connected && projectOptions.length > 1 && (
               <select
                 class="select-sm"

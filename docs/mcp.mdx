@@ -95,6 +95,8 @@ For example, the following file caps one provider in machine-minutes and another
 
 With `--dashboard`, the authenticated endpoints include `GET /api/status`, `GET /api/usage?month=YYYY-MM|all`, `GET /api/events` (SSE snapshots), `GET /api/logs/<id>?offset=<byte>` and `GET /api/search?q=<text>` (add `&detailed=1` for match counts and snippets). Status and event feeds support `provider`, `root`, `tool`, `status`, `from` and `to` filters for runs. Times are Unix milliseconds. Log searches use SQLite FTS5 with literal substring matching. The dashboard uses `POST /api/action?action=inventory|reap|down|cancel` with the workspace header and an `id` query parameter for down or cancel. Run history covers daemon calls. Standalone commands contribute usage through the shared ledger. Treat logs as sensitive. The recorder filters known local secrets and common credential patterns, but tools and scripts should never print credentials.
 
+To aggregate multiple hosts into one HTTPS dashboard with a shared usage ledger, global budget admission, and global phone-slot coordination (without SSH port-forwarding), pass `--sync-url` and `--sync-host` with `AGENTHAUL_CONTROL_PLANE_HOST_TOKEN` in the daemon environment. See [Cloudflare Control Plane](/docs/control-plane).
+
 ### Start automatically
 
 Install from a stable Agenthaul installation. Set `AGENTHAUL_MCP_TOKEN` before installing. The installer stores the token and options in a private, mode-0600 `~/.agenthaul/service.json` file. It retains the installation's executable path and PATH. Supply provider credentials via the user service environment or checkout-local configuration.
