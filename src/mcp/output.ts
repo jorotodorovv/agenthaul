@@ -158,20 +158,19 @@ function splitLines(text: string): string[] {
   return trimmed.split("\n");
 }
 
-/** Cap arbitrary log text to its trailing lines within both line and UTF-8 byte budgets. */
-export function capLogTail(
-  text: string,
+function capLogLines(
+  lines: readonly string[],
   budget: Pick<McpOutputBudgetOptions, "maxLogLines" | "maxLogBytes"> = {},
 ): CappedLogTail {
   const maxLines = budget.maxLogLines ?? DEFAULT_MAX_LOG_LINES;
   const maxBytes = budget.maxLogBytes ?? DEFAULT_MAX_LOG_BYTES;
-  const totalBytes = Buffer.byteLength(text, "utf8");
-  const lines = splitLines(text);
+  const joined = lines.join("\n");
+  const totalBytes = Buffer.byteLength(joined, "utf8");
   const totalLines = lines.length;
 
   if (totalLines <= maxLines && totalBytes <= maxBytes) {
     return {
-      text,
+      text: joined,
       truncated: false,
       totalLines,
       totalBytes,
@@ -215,6 +214,43 @@ export function capLogTail(
     shownBytes,
     omittedLines: Math.max(0, totalLines - shownLines),
     omittedBytes: Math.max(0, totalBytes - shownBytes),
+  };
+}
+
+/** Cap arbitrary log text to its trailing lines within both line and UTF-8 byte budgets. */
+export function capLogTail(
+  text: string,
+  budget: Pick<McpOutputBudgetOptions, "maxLogLines" | "maxLogBytes"> = {},
+): CappedLogTail {
+  const maxLines = budget.maxLogLines ?? DEFAULT_MAX_LOG_LINES;
+  const maxBytes = budget.maxLogBytes ?? DEFAULT_MAX_LOG_BYTES;
+  const totalBytes = Buffer.byteLength(text, "utf8");
+  const lines = splitLines(text);
+  const totalLines = lines.length;
+
+  if (totalLines <= maxLines && totalBytes <= maxBytes) {
+    return {
+      text,
+      truncated: false,
+      totalLines,
+      totalBytes,
+      shownLines: totalLines,
+      shownBytes: totalBytes,
+      omittedLines: 0,
+      omittedBytes: 0,
+    };
+  }
+
+  const capped = capLogLines(lines, { maxLogLines: maxLines, maxLogBytes: maxBytes });
+  return {
+    text: capped.text,
+    truncated: true,
+    totalLines,
+    totalBytes,
+    shownLines: capped.shownLines,
+    shownBytes: capped.shownBytes,
+    omittedLines: Math.max(0, totalLines - capped.shownLines),
+    omittedBytes: Math.max(0, totalBytes - capped.shownBytes),
   };
 }
 
@@ -275,8 +311,7 @@ export function createLogCapture(
       if (ring.length > maxLines) ring.shift();
     },
     finish(): CappedLogFile {
-      const joined = ring.join("\n");
-      const capped = capLogTail(joined, { maxLogLines: maxLines, maxLogBytes: maxBytes });
+      const capped = capLogLines(ring, { maxLogLines: maxLines, maxLogBytes: maxBytes });
       const truncated = totalLines > capped.shownLines || totalBytes > capped.shownBytes;
       return {
         logFile,
@@ -291,6 +326,97 @@ export function createLogCapture(
         ...(logWriteFailed ? { logIncomplete: true, ...(logWriteError ? { logWriteError } : {}) } : {}),
       };
     },
+  };
+}
+
+export interface CappedActOutputs {
+  outputs?: string[];
+  outputsFile?: string;
+  outputsTruncated?: boolean;
+  totalOutputs?: number;
+  omittedOutputs?: number;
+  totalLines?: number;
+  totalBytes?: number;
+  omittedLines?: number;
+  omittedBytes?: number;
+}
+
+/**
+ * Cap an array of `adb` step outputs with cumulative UTF-8 byte and line budgets.
+ * When the combined outputs exceed the budget, persists all full outputs to `allocateFile()`
+ * and returns the capped trailing outputs along with the file pointer and truncation metadata.
+ */
+export function capActOutputs(
+  outputs: readonly string[] | undefined,
+  allocateFile: () => string,
+  budget: Pick<McpOutputBudgetOptions, "maxLogLines" | "maxLogBytes"> = {},
+): CappedActOutputs {
+  if (outputs === undefined) return {};
+  if (outputs.length === 0) return { outputs: [] };
+
+  const maxLines = budget.maxLogLines ?? DEFAULT_MAX_LOG_LINES;
+  const maxBytes = budget.maxLogBytes ?? DEFAULT_MAX_LOG_BYTES;
+
+  let totalLines = 0;
+  let totalBytes = 0;
+  const entryMeta = outputs.map((entry) => {
+    const lines = Math.max(1, splitLines(entry).length);
+    const bytes = Buffer.byteLength(entry, "utf8");
+    totalLines += lines;
+    totalBytes += bytes;
+    return { entry, lines, bytes };
+  });
+
+  if (totalLines <= maxLines && totalBytes <= maxBytes) {
+    return { outputs: [...outputs] };
+  }
+
+  const outputsFile = allocateFile();
+  mkdirSync(dirname(outputsFile), { recursive: true });
+  const fullText =
+    outputs.length === 1
+      ? (outputs[0] ?? "")
+      : outputs.map((out, i) => `=== adb output ${i + 1} ===\n${out.endsWith("\n") ? out : `${out}\n`}`).join("\n");
+  writeFileSync(outputsFile, fullText, "utf8");
+
+  let remainingLines = maxLines;
+  let remainingBytes = maxBytes;
+  let shownLines = 0;
+  let shownBytes = 0;
+  const kept: string[] = [];
+
+  for (let i = entryMeta.length - 1; i >= 0; i--) {
+    if (remainingLines <= 0 || remainingBytes <= 0) break;
+    const item = entryMeta[i];
+    if (!item) continue;
+    if (item.lines <= remainingLines && item.bytes <= remainingBytes) {
+      kept.push(item.entry);
+      remainingLines -= item.lines;
+      remainingBytes -= item.bytes;
+      shownLines += item.lines;
+      shownBytes += item.bytes;
+    } else if (kept.length === 0) {
+      const capped = capLogTail(item.entry, { maxLogLines: remainingLines, maxLogBytes: remainingBytes });
+      kept.push(capped.text);
+      shownLines = capped.shownLines;
+      shownBytes = capped.shownBytes;
+      break;
+    } else {
+      break;
+    }
+  }
+  kept.reverse();
+
+  return {
+    outputs: kept,
+    outputsFile,
+    outputsTruncated: true,
+    totalOutputs: outputs.length,
+    omittedOutputs: Math.max(0, outputs.length - kept.length),
+    totalLines,
+    totalBytes,
+    omittedLines: Math.max(0, totalLines - shownLines),
+    omittedBytes: Math.max(0, totalBytes - shownBytes),
   };
 }
 

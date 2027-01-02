@@ -8,6 +8,7 @@ import type { BatchRunner } from "../src/core/runner.js";
 import { main } from "../src/cli.js";
 import { gateway } from "../src/mcp/gateway.js";
 import {
+  capActOutputs,
   capLogFile,
   capLogTail,
   capLogcatResult,
@@ -868,5 +869,167 @@ describe("MCP toolset profiles and tool list measurement", () => {
     expect(skill).toContain("agenthaul_phone_verify");
     expect(skill).toContain("agenthaul_phone_maestro");
     expect(skill).toContain("return screenshot file paths and metadata by default; pass `includeImages: true` for inline PNGs");
+  });
+
+  test("createLogCapture preserves trailing blank lines without misreporting truncation", () => {
+    const dir = tempDir("agenthaul-log-blank-");
+    const cap1 = createLogCapture(join(dir, "blank.log"), { maxLogLines: 10, maxLogBytes: 1024 });
+    cap1.push("a");
+    cap1.push("");
+    const res1 = cap1.finish();
+    expect(res1.text).toBe("a\n");
+    expect(res1.totalLines).toBe(2);
+    expect(res1.shownLines).toBe(2);
+    expect(res1.omittedLines).toBe(0);
+    expect(res1.omittedBytes).toBe(0);
+    expect(res1.truncated).toBe(false);
+
+    const cap2 = createLogCapture(join(dir, "single-blank.log"), { maxLogLines: 10, maxLogBytes: 1024 });
+    cap2.push("");
+    const res2 = cap2.finish();
+    expect(res2.text).toBe("");
+    expect(res2.totalLines).toBe(1);
+    expect(res2.shownLines).toBe(1);
+    expect(res2.omittedLines).toBe(0);
+    expect(res2.truncated).toBe(false);
+
+    const cap3 = createLogCapture(join(dir, "control.log"), { maxLogLines: 10, maxLogBytes: 1024 });
+    cap3.push("a");
+    cap3.push("b");
+    const res3 = cap3.finish();
+    expect(res3.text).toBe("a\nb");
+    expect(res3.totalLines).toBe(2);
+    expect(res3.shownLines).toBe(2);
+    expect(res3.omittedLines).toBe(0);
+    expect(res3.truncated).toBe(false);
+
+    const cap4 = createLogCapture(join(dir, "trimmed-blank.log"), { maxLogLines: 2, maxLogBytes: 1024 });
+    cap4.push("first");
+    cap4.push("second");
+    cap4.push("");
+    const res4 = cap4.finish();
+    expect(res4.text).toBe("second\n");
+    expect(res4.totalLines).toBe(3);
+    expect(res4.shownLines).toBe(2);
+    expect(res4.omittedLines).toBe(1);
+    expect(res4.truncated).toBe(true);
+  });
+
+  test("capActOutputs, agenthaul_phone_act, and agenthaul_phone_verify cap verbose adb step outputs and save full text to disk", async () => {
+    const dir = tempDir("agenthaul-adb-outputs-unit-");
+    let allocated = 0;
+    const small = capActOutputs(["15\n"], () => join(dir, `out-${++allocated}.log`), { maxLogLines: 10, maxLogBytes: 256 });
+    expect(small).toEqual({ outputs: ["15\n"] });
+    expect(allocated).toBe(0);
+
+    // Multiple outputs exceeding cumulative byte budget.
+    const multi = capActOutputs(
+      [`A-${"x".repeat(120)}\n`, `B-${"y".repeat(120)}\n`, `C-${"z".repeat(120)}\n`],
+      () => join(dir, "multi.log"),
+      { maxLogLines: 10, maxLogBytes: 200 },
+    );
+    expect(multi.outputsTruncated).toBe(true);
+    expect(multi.totalOutputs).toBe(3);
+    expect(multi.omittedOutputs).toBe(2);
+    expect(multi.outputs).toEqual([`C-${"z".repeat(120)}\n`]);
+    expect(multi.outputsFile).toBe(join(dir, "multi.log"));
+    const savedMulti = readFileSync(multi.outputsFile!, "utf8");
+    expect(savedMulti).toContain(`A-${"x".repeat(120)}`);
+    expect(savedMulti).toContain(`B-${"y".repeat(120)}`);
+    expect(savedMulti).toContain(`C-${"z".repeat(120)}`);
+
+    // End-to-end MCP agenthaul_phone_act and agenthaul_phone_verify.
+    const root = tempDir("agenthaul-adb-outputs-mcp-");
+    const verboseOutput = Array.from({ length: 80 }, (_, i) => `adb-line-${i + 1}-${"v".repeat(20)}`).join("\n") + "\n";
+    const fake = fakePhoneProvider({
+      uiXml: '<hierarchy><node text="Home" bounds="[0,0][100,100]" /></hierarchy>',
+      onExec: (_id, script) => {
+        if (script.includes("adb shell dump-verbose")) {
+          return { code: 0, stdout: verboseOutput, stderr: "", timedOut: false };
+        }
+        return undefined;
+      },
+    });
+    const server = createMcpServer(
+      { phone: { machine: { provider: fake.provider, from: "snap", lifetimeMinutes: 15 } } },
+      makeCtx(root),
+      { handleSignals: false, outputBudget: { maxLogLines: 5, maxLogBytes: 256 } },
+    );
+    const client = await connectMcp(server);
+    try {
+      // 1) agenthaul_phone_act caps adb outputs and writes full text to a tracked temp dir.
+      const up = parseTextBody<{ id: string }>(
+        await client.callTool({ name: "agenthaul_phone_session", arguments: { action: "up" } }),
+      );
+      const actRes = await client.callTool({
+        name: "agenthaul_phone_act",
+        arguments: {
+          id: up.id,
+          steps: [{ action: "adb", args: ["shell", "dump-verbose"] }],
+        },
+      });
+      expect(actRes.isError).toBeUndefined();
+      const actBody = parseTextBody<{
+        ok: boolean;
+        outputs?: string[];
+        outputsFile?: string;
+        outputsTruncated?: boolean;
+        totalOutputs?: number;
+        totalLines?: number;
+        omittedLines?: number;
+      }>(actRes);
+      expect(actBody.ok).toBe(true);
+      expect(actBody.outputsTruncated).toBe(true);
+      expect(actBody.totalOutputs).toBe(1);
+      expect(actBody.totalLines).toBe(80);
+      expect(actBody.omittedLines).toBeGreaterThan(0);
+      expect(actBody.outputs).toHaveLength(1);
+      expect(Buffer.byteLength(actBody.outputs![0]!, "utf8")).toBeLessThanOrEqual(256);
+      expect(actBody.outputs![0]).toContain("adb-line-80");
+      expect(actBody.outputsFile).toBeTruthy();
+      expect(readFileSync(actBody.outputsFile!, "utf8")).toBe(verboseOutput);
+
+      // Destroy interactive phone before phone_verify.
+      await client.callTool({ name: "agenthaul_phone_session", arguments: { action: "down", id: up.id } });
+
+      // 2) agenthaul_phone_verify caps act.outputs and saves adb-outputs.log inside outDir.
+      const verifyOut = tempDir("agenthaul-verify-adb-out-");
+      const verifyRes = await client.callTool({
+        name: "agenthaul_phone_verify",
+        arguments: {
+          out: verifyOut,
+          steps: [
+            { action: "adb", args: ["shell", "dump-verbose"] },
+            { action: "adb", args: ["shell", "dump-verbose"] },
+          ],
+        },
+      });
+      expect(verifyRes.isError).toBeUndefined();
+      const verifyBody = parseTextBody<{
+        ok: boolean;
+        act?: {
+          ok: boolean;
+          outputs?: string[];
+          outputsFile?: string;
+          outputsTruncated?: boolean;
+          totalOutputs?: number;
+          omittedOutputs?: number;
+        };
+      }>(verifyRes);
+      expect(verifyBody.ok).toBe(true);
+      expect(verifyBody.act?.outputsTruncated).toBe(true);
+      expect(verifyBody.act?.totalOutputs).toBe(2);
+      expect(verifyBody.act?.omittedOutputs).toBe(1);
+      expect(verifyBody.act?.outputsFile).toBe(join(verifyOut, "adb-outputs.log"));
+      const returnedBytes = (verifyBody.act?.outputs ?? []).reduce((sum, s) => sum + Buffer.byteLength(s, "utf8"), 0);
+      expect(returnedBytes).toBeLessThanOrEqual(256);
+      const savedVerify = readFileSync(verifyBody.act!.outputsFile!, "utf8");
+      expect(savedVerify).toContain("=== adb output 1 ===");
+      expect(savedVerify).toContain("=== adb output 2 ===");
+      expect(savedVerify).toContain("adb-line-1-");
+      expect(savedVerify).toContain("adb-line-80-");
+    } finally {
+      await client.close();
+    }
   });
 });

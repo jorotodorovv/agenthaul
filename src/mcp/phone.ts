@@ -13,10 +13,12 @@ import { observer } from "../core/telemetry.js";
 import type { Phone } from "../phone/index.js";
 import { DEFAULT_SHARD_CONCURRENCY, MAX_SHARD_CONCURRENCY, type PhoneActStep, PhoneActStepSchema, type PhoneActStepEvent, type PhoneShot } from "../phone/types.js";
 import {
+  capActOutputs,
   capLogcatResult,
   InlineMediaTracker,
   resolveOutputBudget,
   writeAndCapLog,
+  type CappedActOutputs,
   type McpOutputBudgetOptions,
 } from "./output.js";
 import { jsonText, type McpToolResult, type ProgressReporter, type RegisterTool, type ToolCallContext, type toolFields } from "./tools.js";
@@ -120,6 +122,18 @@ export class PhoneTools {
     if (!dir) this.#trackTempDir(baseDir);
     const capped = writeAndCapLog(join(baseDir, "ui.txt"), ui, this.#budget);
     return { ui: capped.text, uiFile: capped.logFile, ...(capped.truncated ? { uiTruncated: true } : {}) };
+  }
+
+  #capOutputs(outputs: readonly string[] | undefined, dir?: string): CappedActOutputs {
+    return capActOutputs(
+      outputs,
+      () => {
+        const baseDir = dir ?? mkdtempSync(join(tmpdir(), "agenthaul-phone-outputs-"));
+        if (!dir) this.#trackTempDir(baseDir);
+        return join(baseDir, "adb-outputs.log");
+      },
+      this.#budget,
+    );
   }
 
   async #ensureRuntime() {
@@ -350,11 +364,12 @@ export class PhoneTools {
               ? capLogcatResult(summary.logcat, join(summary.outDir, "logcat.log"), this.#budget)
               : undefined;
             const cappedUi = act ? this.#capUi(act.ui, summary.outDir) : undefined;
+            const cappedOutputs = act ? this.#capOutputs(act.outputs, summary.outDir) : undefined;
             return this.#phoneResult(
               {
                 ...summary,
                 ...(cappedLogcat !== undefined ? { logcat: cappedLogcat } : {}),
-                act: act && { ok: act.ok, completed: act.completed, ...cappedUi, outputs: act.outputs, error: act.error },
+                act: act && { ok: act.ok, completed: act.completed, ...cappedUi, ...cappedOutputs, error: act.error },
               },
               shots,
               args.includeImages ?? false,
@@ -630,11 +645,12 @@ export class PhoneTools {
       args: z.infer<typeof interactiveSchema>,
       { progress, signal }: ToolCallContext,
       field: "shots" | "screenshots",
-      run: (phone: Phone) => Promise<{ ok: boolean; shots: PhoneShot[]; outDir?: string; ui?: string; error?: string }>,
+      run: (phone: Phone) => Promise<{ ok: boolean; shots: PhoneShot[]; outDir?: string; ui?: string; outputs?: string[]; error?: string }>,
     ) => usePhone(args.id, signal, async phone => {
-      const { shots, ui, ...rest } = await run(phone);
+      const { shots, ui, outputs, ...rest } = await run(phone);
       const cappedUi = this.#capUi(ui, rest.outDir);
-      const result = { ...rest, ...cappedUi };
+      const cappedOutputs = this.#capOutputs(outputs, rest.outDir);
+      const result = { ...rest, ...cappedUi, ...cappedOutputs };
       if (!args.logcatFailOn?.length) return this.#phoneResult(result, shots, args.includeImages ?? false, field);
       progress.emit("Checking logcat...");
       const rawLogcat = await raceAbort(phone.readLogs(args.logcatFailOn, args.logcatFilter), signal);
