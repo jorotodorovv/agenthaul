@@ -1189,6 +1189,76 @@ describe("SQLite schema migration and estimate-vs-actual persistence", () => {
     }
   });
 
+  test("shared-inventory reap prefers exact ID or suffix match in another project over stale synthetic marker in listing project", async () => {
+    const ledgerPath = join(tempDir(), "shared-synthetic-vs-exact.db");
+    const origAuthority = process.env.AGENTHAUL_INVENTORY_ROOT;
+    const now = new Date("2026-12-10T13:00:00.000Z");
+    try {
+      // Project A has a stale synthetic needsReap marker for ("codespaces", "cs-shared").
+      process.env.AGENTHAUL_INVENTORY_ROOT = "/project-a";
+      markActiveSessionNeedsReap("codespaces", "cs-shared", "stale failure", ledgerPath);
+      const [staleA] = listActiveSessions(ledgerPath);
+      expect(staleA?.needsReap).toBe(true);
+
+      // Project B owns the actual VM ("codespaces", "cs-shared") with create-ID suffix matching sess-b-real.
+      process.env.AGENTHAUL_INVENTORY_ROOT = "/project-b";
+      registerActiveSession({
+        sessionId: "sess-b-real",
+        provider: "codespaces",
+        machineId: "cs-shared",
+        purpose: "check",
+        mode: "ephemeral",
+        startedAt: "2026-12-10T12:00:00.000Z",
+        expiresAt: "2026-12-10T12:30:00.000Z",
+        preflightMinutes: 10,
+        preflightCostUsd: 0.03,
+        preflightUsdPerHour: 0.18,
+        ledgerPath,
+      });
+
+      // Daemon runs with Project A's provider listing Project B's shared Codespace first (by CREATE_SUFFIX_LABEL).
+      delete process.env.AGENTHAUL_INVENTORY_ROOT;
+      const providerA: Provider = {
+        ...localProvider(tempDir()),
+        name: "codespaces",
+        async list() {
+          return [
+            {
+              id: "cs-shared",
+              state: "running",
+              createdAt: "2026-12-10T12:00:00.000Z",
+              expiresAt: "2026-12-10T12:30:00.000Z",
+              labels: { agenthaul: "check", [CREATE_SUFFIX_LABEL]: createIdSuffix("sess-b-real") },
+            },
+          ];
+        },
+        async destroy() {},
+      };
+
+      const res = await reapSpecs([{ provider: providerA }], {
+        now,
+        ledgerPath,
+        providerAuthorities: new Map([[providerA, "/project-a"]]),
+      });
+      expect(res.deleted.map((m) => m.id)).toEqual(["cs-shared"]);
+      // Project B's matching marker was consumed; Project A's stale synthetic marker was NOT wrongly selected.
+      expect(listActiveSessions(ledgerPath)).toMatchObject([{ sessionId: staleA!.sessionId, needsReap: true }]);
+      const { records } = readUsageLedger(ledgerPath);
+      expect(records).toHaveLength(1);
+      expect(records[0]).toMatchObject({
+        sessionId: "sess-b-real",
+        provider: "codespaces",
+        machineId: "cs-shared",
+        outcome: "reaped",
+        estimatedMinutes: 10,
+        estimatedCostUsd: 0.03,
+      });
+    } finally {
+      if (origAuthority === undefined) delete process.env.AGENTHAUL_INVENTORY_ROOT;
+      else process.env.AGENTHAUL_INVENTORY_ROOT = origAuthority;
+    }
+  });
+
   test("daemon mode (AGENTHAUL_RUN_SCOPE) keeps project confirmAboveUsd active without weakening daemon policy or ledger", async () => {
     const root = gitRepo({ "index.ts": "export const y = 1;\n" });
     const daemonLedger = join(tempDir(), "daemon.db");
