@@ -865,7 +865,8 @@ describe("MCP toolset profiles and tool list measurement", () => {
 
   test("SKILL.md documents default screenshot paths/metadata and includeImages: true opt-in", () => {
     const skill = readFileSync(new URL("../skills/agenthaul/SKILL.md", import.meta.url), "utf8");
-    expect(skill).toContain("returns screenshot file paths and metadata by default; pass `includeImages: true` for inline PNGs");
-    expect(skill).toContain("Maestro returns screenshot paths and metadata by default (pass `includeImages: true` for inline PNGs)");
+    expect(skill).toContain("agenthaul_phone_verify");
+    expect(skill).toContain("agenthaul_phone_maestro");
+    expect(skill).toContain("return screenshot file paths and metadata by default; pass `includeImages: true` for inline PNGs");
   });
 });

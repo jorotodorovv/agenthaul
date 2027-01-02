@@ -196,6 +196,9 @@ export function fakePhoneProvider(options: FakePhoneOptions = {}): FakePhoneHand
         events.push("phone:reset");
         return { code: 0, stdout: "", stderr: "", timedOut: false };
       }
+      if (script.includes("=== adb devices ===")) {
+        return { code: 0, stdout: "", stderr: "", timedOut: false };
+      }
       if (script.includes("sys.boot_completed")) {
         events.push("boot:ready");
         return { code: 0, stdout: "", stderr: "", timedOut: false };

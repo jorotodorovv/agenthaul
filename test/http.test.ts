@@ -144,6 +144,50 @@ test("concurrent clients can reuse request ids and project workers isolate cwd a
   }
 }, 15000);
 
+test("a workspace watch survives its HTTP client disconnecting and a fresh client can resume the VM", async () => {
+  const helpers = new URL("./helpers.ts", import.meta.url).href;
+  const home = tempDir();
+  const repo = gitRepo({
+    "agenthaul.config.mjs": `
+    import { localProvider } from "${helpers}";
+    import { existsSync, unlinkSync, writeFileSync } from "node:fs";
+    const home = ${JSON.stringify(home)};
+    const provider = localProvider(home);
+    const paused = home + "/paused";
+    provider.lookup = async () => ({ id: "local", state: existsSync(paused) ? "paused" : "running" });
+    provider.suspend = async () => writeFileSync(paused, "");
+    provider.wake = async () => unlinkSync(paused);
+    export default { workspace: {
+      machine: { provider, persistent: { id: "local" } },
+      idleCheck: 'if [ -f "$HOME/done" ]; then echo idle; else echo busy; fi',
+      idleSeconds: 1
+    } };`,
+  });
+  const daemon = await launch(repo);
+  try {
+    const first = await daemon.connect();
+    const job = await tool(first, "agenthaul_workspace", { action: "watch", async: true });
+    expect(job.jobId).toBeString();
+    await first.close();
+
+    // Work finishes with no client connected. The daemon owns the idle timer.
+    writeFileSync(join(home, "done"), "");
+    const paused = join(home, "paused");
+    const deadline = Date.now() + 5000;
+    while (!existsSync(paused) && Date.now() < deadline) await Bun.sleep(50);
+    expect(existsSync(paused)).toBe(true);
+    const next = await daemon.connect();
+    const { jobs } = await tool(next, "agenthaul_job", { action: "list" });
+    expect(jobs).toMatchObject([{ jobId: job.jobId }]);
+    const result = await tool(next, "agenthaul_job", { action: "wait", id: job.jobId, waitSeconds: 5 });
+    expect(result).toEqual({ id: "local", state: "paused" });
+    expect(await tool(next, "agenthaul_workspace", { action: "status" })).toEqual(result);
+    expect(await tool(next, "agenthaul_workspace", { action: "up" })).toEqual({ id: "local", state: "running" });
+  } finally {
+    await daemon.close();
+  }
+}, 15000);
+
 test("a fresh client can collect a detached job, reuse its phone, observe limits and shut it down", async () => {
   const helpers = new URL("./helpers.ts", import.meta.url).href;
   const repo = gitRepo({

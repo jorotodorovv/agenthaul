@@ -32,8 +32,10 @@ import {
 } from "./host.js";
 import type { PhoneConfig } from "./config.js";
 import type { DevicePlatform, MobileDevice } from "./platform.js";
+import { isPreTestBootFailure } from "./lifecycle/session.js";
 import { resolveNamedSnapshot } from "./lifecycle/snapshot-library.js";
 import { verifyDevice, type PhoneVerifyOptions, type PhoneVerifyResult } from "./pool/verify.js";
+import { timeVerification } from "./timing/stages.js";
 import type { Phone } from "./android/device.js";
 import { DEFAULT_SHARD_CONCURRENCY, MAX_SHARD_CONCURRENCY, type PhoneShot } from "./types.js";
 
@@ -41,6 +43,7 @@ export { DEFAULT_SHARD_CONCURRENCY, MAX_SHARD_CONCURRENCY };
 
 /** Maximum per-leg timeout in milliseconds accepted by Node's `setTimeout` (signed 32-bit int max). */
 const MAX_LEG_TIMEOUT_MS = 2_147_483_647;
+const MAX_BOOT_RETRIES = 1;
 
 function safeNotify(fn: () => void): void {
   try {
@@ -509,6 +512,8 @@ export function discoverMaestroFlows(root: string, target?: string, flows?: read
 export interface ShardLegResult {
   /** Flow path or shard item identifier. */
   id: string;
+  /** Correlates this leg with the local phone timing log. */
+  runId?: string;
   ok: boolean;
   durationMs: number;
   provider: string;
@@ -580,8 +585,10 @@ export interface PhoneShardOptions<D extends MobileDevice = Phone> {
   title?: string;
   /** Upload prefix when publishing. Default `pr-<n>` when `pr` is set, else `"uploads"`. */
   prefix?: string;
-  /** Substrings in React Native logcat that fail a leg. */
+  /** Substrings in logcat that fail a leg. */
   failOn?: readonly string[];
+  /** Override `adb logcat -s` filter spec (empty string reads all logs). */
+  logcatFilter?: string;
   /** Local output directory for per-leg screenshots and artifacts. Default: a temporary directory. */
   out?: string;
   /** Skip `phone.prepare` hook even when configured. Default false. */
@@ -750,12 +757,12 @@ export async function shardDeviceFlows<D extends MobileDevice>(
 
   const providerName = phoneConfig.machine.provider.name;
   const providerBudget: ProviderBudget | undefined = usage?.budgets?.[providerName];
-  const runLegFn = options.runLeg ?? ((_flow, legCfg, legCtx, legOpts) => verifyDevice(platform, legCfg, legCtx, legOpts));
 
   safeNotify(() => options.onProgress?.(`Sharding ${flows.length} flow(s) across up to ${Math.min(concurrency, flows.length)} phone(s)...`));
   const suiteStarted = Date.now();
 
   const acquiredMachineIds = new Map<number, string>();
+  const legRunIds = new Map<number, string>();
   const legVerifyDurations = new Map<number, number>();
   const seenSessions = new Set<string>();
   const acquiredSessions: Array<{ legIndex: number; provider: string; machineId: string; startedAtIso: string }> = [];
@@ -771,6 +778,7 @@ export async function shardDeviceFlows<D extends MobileDevice>(
         out: legOutDir,
         ...(pinnedSnapshot !== undefined ? { snapshot: pinnedSnapshot } : {}),
         ...(options.failOn !== undefined ? { failOn: options.failOn } : {}),
+        ...(options.logcatFilter !== undefined ? { logcatFilter: options.logcatFilter } : {}),
         ...(options.skipPrepare !== undefined ? { skipPrepare: options.skipPrepare } : {}),
         ...(options.args !== undefined ? { args: options.args } : {}),
         signal: workerCtx.signal,
@@ -800,14 +808,39 @@ export async function shardDeviceFlows<D extends MobileDevice>(
       const started = Date.now();
       let res: PhoneVerifyResult;
       try {
-        res = await withDisposalDrain(() => runLegFn(flow, phoneConfig, ctx, legOptions));
+        for (let attempt = 0; ; attempt++) {
+          try {
+            res = await withDisposalDrain(() =>
+              options.runLeg
+                ? options.runLeg(flow, phoneConfig, ctx, legOptions)
+                : timeVerification(legOptions.onProgress, async (runId) => {
+                    legRunIds.set(workerCtx.index, runId);
+                    return {
+                      ...(await verifyDevice(platform, phoneConfig, ctx, legOptions)),
+                      runId,
+                    };
+                  }),
+            );
+            break;
+          } catch (err) {
+            if (attempt < MAX_BOOT_RETRIES && !workerCtx.signal.aborted && isPreTestBootFailure(err)) {
+              const summary = errorMessage(err).split("\n")[0] ?? "boot failure";
+              log(`[phone shard] ${flow}: pre-test VM boot failed (${summary}); retrying once on a fresh VM.`);
+              safeNotify(() => options.onProgress?.(`[${flow}] Pre-test VM boot failed; retrying once on a fresh VM...`));
+              continue;
+            }
+            throw err;
+          }
+        }
       } finally {
         legVerifyDurations.set(workerCtx.index, Math.max(0, Date.now() - started));
       }
       const durationMs = legVerifyDurations.get(workerCtx.index) ?? Math.max(0, Date.now() - started);
       const machineId = acquiredMachineIds.get(workerCtx.index) ?? res.machineId;
+      const runId = res.runId ?? legRunIds.get(workerCtx.index);
       const leg: ShardLegResult = {
         id: flow,
+        ...(runId !== undefined ? { runId } : {}),
         ok: res.ok,
         durationMs,
         provider: providerName,
@@ -911,9 +944,11 @@ export async function shardDeviceFlows<D extends MobileDevice>(
       };
     }
     const machineId = acquiredMachineIds.get(index);
+    const runId = legRunIds.get(index);
     const verifyDurationMs = legVerifyDurations.get(index) ?? outcome.durationMs;
     return {
       id: outcome.item,
+      ...(runId !== undefined ? { runId } : {}),
       ok: false,
       durationMs: verifyDurationMs,
       provider: providerName,
