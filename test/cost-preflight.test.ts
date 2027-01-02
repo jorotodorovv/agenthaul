@@ -1259,6 +1259,56 @@ describe("SQLite schema migration and estimate-vs-actual persistence", () => {
     }
   });
 
+  test("shared-inventory reap preserves mismatched identity-bearing recovery marker when another project's VM has no marker", async () => {
+    const ledgerPath = join(tempDir(), "shared-preserve-correlated-recovery.db");
+    const origAuthority = process.env.AGENTHAUL_INVENTORY_ROOT;
+    const now = new Date("2026-12-10T13:00:00.000Z");
+    try {
+      // Project A has a newly created identity-bearing recovery marker for createId "create-a".
+      process.env.AGENTHAUL_INVENTORY_ROOT = "/project-a";
+      markActiveSessionNeedsReap("codespaces", "cs-shared", "destroy failed", ledgerPath, "create-a");
+      expect(listActiveSessions(ledgerPath)).toMatchObject([
+        { sessionId: "create-a", needsReap: true, identityCorrelated: true },
+      ]);
+
+      // Project B's VM ("codespaces", "cs-shared") has NO local marker and carries create identity "create-b".
+      delete process.env.AGENTHAUL_INVENTORY_ROOT;
+      const providerA: Provider = {
+        ...localProvider(tempDir()),
+        name: "codespaces",
+        async list() {
+          return [
+            {
+              id: "cs-shared",
+              state: "running",
+              createdAt: "2026-12-10T12:00:00.000Z",
+              expiresAt: "2026-12-10T12:30:00.000Z",
+              labels: { agenthaul: "check", [CREATE_SUFFIX_LABEL]: createIdSuffix("create-b") },
+            },
+          ];
+        },
+        async destroy() {},
+      };
+
+      const res = await reapSpecs([{ provider: providerA }], {
+        now,
+        ledgerPath,
+        providerAuthorities: new Map([[providerA, "/project-a"]]),
+      });
+      expect(res.deleted.map((m) => m.id)).toEqual(["cs-shared"]);
+      // Project A's mismatched identity-bearing recovery marker must remain untouched.
+      expect(listActiveSessions(ledgerPath)).toMatchObject([
+        { sessionId: "create-a", needsReap: true, identityCorrelated: true },
+      ]);
+      const { records } = readUsageLedger(ledgerPath);
+      expect(records).toHaveLength(1);
+      expect(records[0]?.sessionId).not.toBe("create-a");
+    } finally {
+      if (origAuthority === undefined) delete process.env.AGENTHAUL_INVENTORY_ROOT;
+      else process.env.AGENTHAUL_INVENTORY_ROOT = origAuthority;
+    }
+  });
+
   test("daemon mode (AGENTHAUL_RUN_SCOPE) keeps project confirmAboveUsd active without weakening daemon policy or ledger", async () => {
     const root = gitRepo({ "index.ts": "export const y = 1;\n" });
     const daemonLedger = join(tempDir(), "daemon.db");

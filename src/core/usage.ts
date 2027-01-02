@@ -101,6 +101,7 @@ export const ActiveSessionSchema = z.object({
   expiresAt: z.string().min(1).optional(),
   billingMultiplier: z.number().positive().optional(),
   needsReap: z.boolean().optional(),
+  identityCorrelated: z.boolean().optional(),
   destroyFailedAt: z.string().min(1).optional(),
   destroyError: z.string().min(1).optional(),
 });
@@ -903,6 +904,7 @@ export function registerActiveSession(input: RegisterActiveSessionInput, reserva
       : {}),
     ...(input.expiresAt ? { expiresAt: input.expiresAt } : {}),
     ...(billingMultiplier !== undefined ? { billingMultiplier } : {}),
+    identityCorrelated: true,
   };
   try {
     if (isDatabase(ledgerPath)) {
@@ -991,6 +993,8 @@ export function markActiveSessionNeedsReap(
   const cleanMachineId = sanitizeIdentifier(machineId, "unknown");
   const destroyFailedAt = new Date().toISOString();
   const destroyError = sanitizeErrorReason(reason);
+  const explicitSessionId = sessionId ? sanitizeIdentifier(sessionId, "") : "";
+  const hasCorrelatedSessionId = explicitSessionId.length > 0;
   const buildUpdated = (existing?: ActiveSession): ActiveSession =>
     existing
       ? {
@@ -1001,13 +1005,14 @@ export function markActiveSessionNeedsReap(
         }
       : {
           version: 1,
-          sessionId: sanitizeIdentifier(sessionId ?? randomUUID(), randomUUID()),
+          sessionId: hasCorrelatedSessionId ? explicitSessionId : randomUUID(),
           provider: cleanProvider,
           machineId: cleanMachineId,
           purpose: "ephemeral",
           mode: "ephemeral",
           startedAt: destroyFailedAt,
           needsReap: true,
+          ...(hasCorrelatedSessionId ? { identityCorrelated: true } : {}),
           destroyFailedAt,
           destroyError,
         };
@@ -1083,9 +1088,10 @@ function sessionIdSuffix(sessionId: string): string {
   return createHash("sha256").update(sessionId).digest("hex").slice(0, 8);
 }
 
-function isSyntheticNeedsReapMarker(session: ActiveSession): boolean {
+function isLegacySyntheticNeedsReapMarker(session: ActiveSession): boolean {
   return (
     session.needsReap === true &&
+    session.identityCorrelated !== true &&
     session.purpose === "ephemeral" &&
     session.expiresAt === undefined &&
     session.lifetimeMinutes === undefined &&
@@ -1179,7 +1185,7 @@ export function consumeActiveSession(
           );
           if (!candidate) return undefined;
           const parsed = ActiveSessionSchema.parse(JSON.parse(candidate.record));
-          if (!isSyntheticNeedsReapMarker(parsed)) return undefined;
+          if (!isLegacySyntheticNeedsReapMarker(parsed)) return undefined;
           const deleted = db.get<{ record: string }>(
             `DELETE FROM active_sessions WHERE authority=? AND provider=? AND machine=?
               AND json_extract(record,'$.sessionId')=? RETURNING record`,
@@ -1198,7 +1204,7 @@ export function consumeActiveSession(
             const only = rows[0];
             if (!only) return undefined;
             const parsed = ActiveSessionSchema.parse(JSON.parse(only.record));
-            if (!isSyntheticNeedsReapMarker(parsed)) return undefined;
+            if (!isLegacySyntheticNeedsReapMarker(parsed)) return undefined;
             const deleted = db.get<{ record: string }>(
               `DELETE FROM active_sessions WHERE authority=? AND provider=? AND machine=?
                 AND json_extract(record,'$.sessionId')=? RETURNING record`,
@@ -1246,7 +1252,7 @@ export function consumeActiveSession(
   } catch {
     // Ignore malformed marker files.
   }
-  if (session && !matchesIdentity(session) && !isSyntheticNeedsReapMarker(session)) return undefined;
+  if (session && !matchesIdentity(session) && !isLegacySyntheticNeedsReapMarker(session)) return undefined;
   if (!session && (expectedSession || normalizedSuffix)) return undefined;
   try {
     rmSync(file, { force: true });
