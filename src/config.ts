@@ -1,12 +1,13 @@
 import { createHash, randomUUID } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import * as nodeModule from "node:module";
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { z } from "zod";
 import { validateConfigCapabilities } from "./capabilities.js";
 import { log } from "./core/log.js";
 import { localEnv } from "./core/env.js";
-import { repoRoot } from "./core/proc.js";
+import { gitWorktreeInfo, repoRoot } from "./core/proc.js";
 import type { BatchRunner } from "./core/runner.js";
 import type { Sink } from "./sinks/types.js";
 import type { Phone } from "./phone/index.js";
@@ -906,6 +907,209 @@ export function validateConfig(
   return config;
 }
 
+const SELF_URL = import.meta.url;
+const SELF_FILE = fileURLToPath(SELF_URL);
+const SELF_DIR = dirname(SELF_FILE);
+const SELF_SDK_URL = new URL(
+  extname(SELF_FILE) === ".ts" ? "./shared/sdk/index.ts" : "./shared/sdk/index.js",
+  SELF_URL,
+).href;
+const fallbackRoots = new Map<string, string>();
+let fallbackResolverInstalled = false;
+
+type ResolveContext = {
+  parentURL?: string;
+  conditions?: string[];
+  importAttributes?: Record<string, string>;
+};
+type ResolveResult = { url: string; shortCircuit?: boolean; format?: string | null };
+type NextResolve = (specifier: string, context?: ResolveContext) => ResolveResult;
+type NodeModuleWithHooks = typeof nodeModule & {
+  registerHooks?: (hooks: {
+    resolve: (specifier: string, context: ResolveContext, nextResolve: NextResolve) => ResolveResult;
+  }) => void;
+};
+type BunGlobal = {
+  build?: (options: {
+    entrypoints: string[];
+    target: "bun";
+    format: "esm";
+    plugins: Array<{
+      name: string;
+      setup: (build: {
+        onResolve: (
+          options: { filter: RegExp },
+          callback: (args: { path: string; importer: string }) => { path: string; external?: boolean } | undefined,
+        ) => void;
+      }) => void;
+    }>;
+  }) => Promise<{ success: boolean; outputs: Array<{ text: () => Promise<string> }> }>;
+  resolveSync?: (specifier: string, parent: string) => string;
+};
+
+function isBarePackageSpecifier(specifier: string): boolean {
+  if (!specifier || specifier.startsWith(".") || specifier.startsWith("/") || specifier.includes("\\")) return false;
+  if (specifier.includes("..")) return false;
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(specifier)) return false;
+  if (nodeModule.isBuiltin(specifier)) return false;
+  return true;
+}
+
+function isBundledFallbackPackage(specifier: string): boolean {
+  return (
+    specifier === "agenthaul" ||
+    specifier.startsWith("agenthaul/") ||
+    specifier === "zod" ||
+    specifier.startsWith("zod/")
+  );
+}
+
+function findTrackedFallbackRoot(importer: string | undefined): { canonicalRoot: string; mainRoot: string; filePath: string } | undefined {
+  if (!importer) return undefined;
+  let filePath = importer;
+  if (filePath.startsWith("file:")) {
+    try {
+      filePath = fileURLToPath(filePath);
+    } catch {
+      return undefined;
+    }
+  }
+  let matched: { canonicalRoot: string; mainRoot: string } | undefined;
+  for (const [canonicalRoot, mainRoot] of fallbackRoots) {
+    if (filePath === canonicalRoot || filePath.startsWith(canonicalRoot + sep)) {
+      if (!matched || canonicalRoot.length > matched.canonicalRoot.length) {
+        matched = { canonicalRoot, mainRoot };
+      }
+    }
+  }
+  return matched ? { ...matched, filePath } : undefined;
+}
+
+function isMissingModuleError(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code;
+  if (code === "ERR_MODULE_NOT_FOUND" || code === "MODULE_NOT_FOUND") return true;
+  const message = error instanceof Error ? error.message : String(error);
+  return /Cannot find (package|module)/i.test(message);
+}
+
+function ensureWorktreeFallbackResolver(): void {
+  if (fallbackResolverInstalled) return;
+  fallbackResolverInstalled = true;
+
+  // Under Bun, runtime Bun.plugin onResolve does not intercept missing bare specifiers
+  // in static ESM imports of disk files; loadWithBunFallback handles that on import error.
+  if ((globalThis as { Bun?: BunGlobal }).Bun?.build) return;
+
+  const registerHooks = (nodeModule as NodeModuleWithHooks).registerHooks;
+  if (typeof registerHooks !== "function") return;
+  registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (!isBarePackageSpecifier(specifier)) return nextResolve(specifier, context);
+      const tracked = findTrackedFallbackRoot(context.parentURL);
+      if (!tracked) return nextResolve(specifier, context);
+      try {
+        return nextResolve(specifier, context);
+      } catch (originalError) {
+        if (!isMissingModuleError(originalError)) throw originalError;
+        if (tracked.mainRoot !== tracked.canonicalRoot) {
+          try {
+            return nextResolve(specifier, {
+              ...context,
+              parentURL: pathToFileURL(join(tracked.mainRoot, "package.json")).href,
+            });
+          } catch (mainError) {
+            if (!isMissingModuleError(mainError)) throw mainError;
+          }
+        }
+        if (specifier === "@agenthaul/sdk") {
+          return { url: SELF_SDK_URL, shortCircuit: true };
+        }
+        if (isBundledFallbackPackage(specifier)) {
+          try {
+            return nextResolve(specifier, { ...context, parentURL: SELF_URL });
+          } catch {
+            // Rethrow the original missing-module error from the worktree.
+          }
+        }
+        throw originalError;
+      }
+    },
+  });
+}
+
+async function loadWithBunFallback(
+  importTarget: string,
+  canonicalRoot: string,
+  mainRoot: string,
+  originalError: unknown,
+): Promise<{ default?: unknown }> {
+  const bun = (globalThis as { Bun?: BunGlobal }).Bun;
+  if (!bun?.build || !bun.resolveSync) throw originalError;
+  const resolveSync = bun.resolveSync;
+  const built = await bun.build({
+    entrypoints: [importTarget],
+    target: "bun",
+    format: "esm",
+    plugins: [
+      {
+        name: "agenthaul-worktree-fallback",
+        setup(build) {
+          build.onResolve({ filter: /^[^./\\]/ }, (args) => {
+            if (!isBarePackageSpecifier(args.path)) return undefined;
+            const importerDir = dirname(args.importer.startsWith("file:") ? fileURLToPath(args.importer) : args.importer);
+            try {
+              return { path: resolveSync(args.path, importerDir), external: true };
+            } catch {
+              // Fall through to the main worktree and bundled agenthaul packages.
+            }
+            if (mainRoot !== canonicalRoot) {
+              try {
+                return { path: resolveSync(args.path, mainRoot), external: true };
+              } catch {
+                // Continue to bundled fallbacks.
+              }
+            }
+            if (args.path === "@agenthaul/sdk") {
+              return { path: fileURLToPath(SELF_SDK_URL), external: true };
+            }
+            if (isBundledFallbackPackage(args.path)) {
+              try {
+                return { path: resolveSync(args.path, SELF_DIR), external: true };
+              } catch {
+                return undefined;
+              }
+            }
+            return undefined;
+          });
+        },
+      },
+    ],
+  });
+  const output = built.outputs[0];
+  if (!built.success || !output) throw originalError;
+  const code = await output.text();
+  const tempOut = join(dirname(importTarget), `.agenthaul-fallback-${randomUUID()}.mjs`);
+  let written = false;
+  let targetHref: string;
+  try {
+    writeFileSync(tempOut, code, { mode: 0o600, flag: "wx" });
+    written = true;
+    targetHref = pathToFileURL(tempOut).href;
+  } catch (error) {
+    const codeName = (error as { code?: unknown } | null)?.code;
+    if (codeName === "EACCES" || codeName === "EROFS") {
+      targetHref = `data:text/javascript;base64,${Buffer.from(code).toString("base64")}`;
+    } else {
+      throw error;
+    }
+  }
+  try {
+    return (await import(targetHref)) as { default?: unknown };
+  } finally {
+    if (written) rmSync(tempOut, { force: true });
+  }
+}
+
 /** Load and validate a specific config file relative to `root` (even outside a git checkout). */
 export async function loadConfigFile(
   file: string,
@@ -952,12 +1156,32 @@ export async function loadConfigFile(
     }
   }
 
+  let canonicalRoot = root;
+  try {
+    canonicalRoot = realpathSync(root);
+  } catch {
+    // Keep provided root path.
+  }
+  const mainRoot = gitWorktreeInfo(canonicalRoot).main;
+  fallbackRoots.set(canonicalRoot, mainRoot);
+  ensureWorktreeFallbackResolver();
+
   try {
     const url = pathToFileURL(importTarget);
     if (queryFallback) {
       url.searchParams.set("t", `${Date.now()}-${Math.random().toString(36).slice(2)}`);
     }
-    const mod = (await import(url.href)) as { default?: unknown };
+    let mod: { default?: unknown };
+    try {
+      mod = (await import(url.href)) as { default?: unknown };
+    } catch (error) {
+      const bun = (globalThis as { Bun?: BunGlobal }).Bun;
+      if (isMissingModuleError(error) && bun?.build && bun.resolveSync) {
+        mod = await loadWithBunFallback(importTarget, canonicalRoot, mainRoot, error);
+      } else {
+        throw error;
+      }
+    }
     if (!mod.default) throw new Error(`${sourceName} has no default export (use \`export default defineConfig({...})\`).`);
     const resolved =
       typeof mod.default === "object" && mod.default !== null && "agenthaulSdk" in mod.default

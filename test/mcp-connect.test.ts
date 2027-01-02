@@ -650,4 +650,43 @@ describe("mcp connect integration", () => {
       await daemon.close();
     }
   }, 20_000);
+
+  test("hot-reloads a linked worktree on the same bridge after mcp trust without invalidating main", async () => {
+    const home = tempDir();
+    const main = gitRepo({
+      "agenthaul.config.mjs": `export default { tools: { ver: { description: "Version", run: () => ({ v: 1 }) } } };`,
+    });
+    const worktree = join(tempDir(), "linked-wt");
+    expect(spawnSync("git", ["worktree", "add", "-b", "wt-reload", worktree], { cwd: main }).status).toBe(0);
+
+    const daemon = await startDaemon([main], home);
+    writeServiceFile(home, { port: daemon.port, token, global: false, projects: [`repo0=${main}`] });
+
+    const wtBridge = startConnectProcess({ cwd: worktree, home });
+    const mainBridge = startConnectProcess({ cwd: main, home });
+    try {
+      await wtBridge.initialize();
+      await mainBridge.initialize();
+      expect(parseToolJson(await wtBridge.request("tools/call", { name: "agenthaul_tool_ver", arguments: {} }))).toEqual({ v: 1 });
+      expect(parseToolJson(await mainBridge.request("tools/call", { name: "agenthaul_tool_ver", arguments: {} }))).toEqual({ v: 1 });
+
+      // Modify linked worktree config -> 403 until trusted; main stays trusted at v1.
+      writeFileSync(
+        join(worktree, "agenthaul.config.mjs"),
+        `export default { tools: { ver: { description: "Version", run: () => ({ v: 2 }) } } };`,
+      );
+      const rejected = await wtBridge.request("tools/call", { name: "agenthaul_tool_ver", arguments: {} });
+      expect(rejected.error?.message).toContain("403");
+      expect(parseToolJson(await mainBridge.request("tools/call", { name: "agenthaul_tool_ver", arguments: {} }))).toEqual({ v: 1 });
+
+      // Trust linked worktree -> same bridge hot-reloads to v2 while main remains v1.
+      trustRepo(worktree, home);
+      expect(parseToolJson(await wtBridge.request("tools/call", { name: "agenthaul_tool_ver", arguments: {} }))).toEqual({ v: 2 });
+      expect(parseToolJson(await mainBridge.request("tools/call", { name: "agenthaul_tool_ver", arguments: {} }))).toEqual({ v: 1 });
+    } finally {
+      expect(await wtBridge.closeByEof()).toBe(0);
+      expect(await mainBridge.closeByEof()).toBe(0);
+      await daemon.close();
+    }
+  }, 20_000);
 });

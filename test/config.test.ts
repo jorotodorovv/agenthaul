@@ -1,7 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { validateConfig } from "../src/config.js";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { loadConfigFile, validateConfig } from "../src/config.js";
 import { normalizeMachineSpecs } from "../src/core/routing.js";
-import { localProvider, tempDir } from "./helpers.js";
+import { gitRepo, localProvider, tempDir } from "./helpers.js";
 
 describe("strict config keys", () => {
   const fn = (): never => { throw new Error("Validation should not call runtime methods"); };
@@ -91,5 +94,62 @@ describe("strict config keys", () => {
     expect(() => validateConfig({ forwardEnv: [123] }, "test.ts")).toThrow(/Invalid test\.ts: forwardEnv/);
     expect(() => validateConfig({ run: { machine, env: 42 } }, "test.ts")).toThrow(/Invalid test\.ts: run\.env/);
     expect(() => validateConfig({ phone: { machine, logcatFilter: 123 } }, "test.ts")).toThrow(/Invalid test\.ts: phone\.logcatFilter/);
+  });
+});
+
+describe("fresh linked-worktree bare-specifier resolution fallback", () => {
+  test("loads @agenthaul/sdk, zod, and main-worktree packages from a linked worktree with no node_modules", async () => {
+    const main = gitRepo({
+      "agenthaul.config.mjs": [
+        `import { defineConfig, defineTool } from "@agenthaul/sdk";`,
+        `import { z } from "zod";`,
+        `import { fromMain } from "fake-worktree-pkg";`,
+        `export default defineConfig({`,
+        `  tools: {`,
+        `    echo: defineTool({`,
+        `      description: "Echo",`,
+        `      input: z.object({ msg: z.string() }),`,
+        `      run: ({ msg }) => ({ msg, fromMain }),`,
+        `    }),`,
+        `  },`,
+        `});`,
+      ].join("\n"),
+    });
+    const worktree = join(tempDir(), "fresh-wt");
+    expect(spawnSync("git", ["worktree", "add", "-b", "fresh-wt", worktree], { cwd: main }).status).toBe(0);
+    // Add the package only in the main worktree's node_modules so the linked worktree stays empty.
+    const fakePkgDir = join(main, "node_modules", "fake-worktree-pkg");
+    mkdirSync(fakePkgDir, { recursive: true });
+    writeFileSync(join(fakePkgDir, "package.json"), JSON.stringify({ name: "fake-worktree-pkg", type: "module", main: "index.mjs" }));
+    writeFileSync(join(fakePkgDir, "index.mjs"), `export const fromMain = 42;\n`);
+    expect(existsSync(join(worktree, "node_modules"))).toBe(false);
+
+    const cfgPath = join(worktree, "agenthaul.config.mjs");
+    const loaded = await loadConfigFile(cfgPath, worktree, { silent: true });
+    expect(Object.keys(loaded.tools ?? {})).toEqual(["echo"]);
+    expect(loaded.tools?.echo?.run({ msg: "hi" }, {} as never)).toEqual({ msg: "hi", fromMain: 42 });
+
+    // Verify Node's module.registerHooks path when dist/config.js is built.
+    const distConfig = new URL("../dist/config.js", import.meta.url);
+    if (existsSync(distConfig)) {
+      const probe = spawnSync(
+        "node",
+        [
+          "--input-type=module",
+          "-e",
+          `import { loadConfigFile } from ${JSON.stringify(distConfig.href)};` +
+            `const cfg = await loadConfigFile(${JSON.stringify(cfgPath)}, ${JSON.stringify(worktree)}, { silent: true });` +
+            `console.log(JSON.stringify({ keys: Object.keys(cfg.tools ?? {}), res: cfg.tools.echo.run({ msg: "hi" }, {}) }));`,
+        ],
+        { encoding: "utf8" },
+      );
+      expect(probe.status, probe.stderr).toBe(0);
+      expect(JSON.parse(probe.stdout.trim())).toEqual({ keys: ["echo"], res: { msg: "hi", fromMain: 42 } });
+    }
+
+    // Relative escapes must never be intercepted by the fallback resolver.
+    const badPath = join(worktree, "bad.config.mjs");
+    writeFileSync(badPath, `import { x } from "./does-not-exist.mjs"; export default { x };`);
+    await expect(loadConfigFile(badPath, worktree, { silent: true })).rejects.toThrow();
   });
 });
