@@ -631,10 +631,14 @@ export class ProgressCardTracker {
       }
 
       if (imageBlocks.length > 0 || rawShots.length > 0) {
-        const count = Math.max(imageBlocks.length, rawShots.length);
-        for (let i = 0; i < count; i++) {
+        let imgIdx = 0;
+        for (let i = 0; i < rawShots.length; i++) {
           const meta = isRecord(rawShots[i]) ? rawShots[i] : undefined;
-          const img = imageBlocks[i];
+          const expectsImage =
+            typeof meta?.inline === "boolean"
+              ? meta.inline
+              : meta?.inlineOmittedReason === undefined;
+          const img = expectsImage ? imageBlocks[imgIdx++] : undefined;
           const pathOrFile =
             typeof meta?.path === "string"
               ? meta.path
@@ -677,6 +681,19 @@ export class ProgressCardTracker {
               ...(url ? { url } : {}),
               ...(dataUrl ? { dataUrl } : {}),
               ...(img ? { mimeType: img.mimeType } : {}),
+            },
+            now,
+          );
+        }
+        for (let i = rawShots.length; imgIdx < imageBlocks.length; i++, imgIdx++) {
+          const img = imageBlocks[imgIdx];
+          if (!img) continue;
+          this.#upsertCapture(
+            state,
+            {
+              name: `capture-${i + 1}.png`,
+              dataUrl: `data:${img.mimeType};base64,${img.data}`,
+              mimeType: img.mimeType,
             },
             now,
           );

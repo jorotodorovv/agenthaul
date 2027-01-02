@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readFileSync, realpathSync } from "node:fs";
-import { basename, isAbsolute, relative, resolve, sep } from "node:path";
+import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, mkdtempSync, openSync, readFileSync, realpathSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { McpServer as SdkServer, type Server, type ServerContext } from "@modelcontextprotocol/server";
 import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
@@ -16,6 +17,17 @@ import { isNotFound } from "../core/provider.js";
 import type { SyncOptions } from "../core/sync.js";
 import { observer } from "../core/telemetry.js";
 import type { UsageConfig } from "../core/usage.js";
+import {
+  capLogFile,
+  capLogTail,
+  createLogCapture,
+  isToolInProfile,
+  resolveOutputBudget,
+  resolveToolsetProfile,
+  stripInlineImages,
+  type McpOutputBudgetOptions,
+  type McpToolsetProfile,
+} from "./output.js";
 import { PhoneTools } from "./phone.js";
 import {
   PROGRESS_CARD_TOOL_META,
@@ -76,6 +88,7 @@ interface BackgroundJob {
   stage: string;
   readonly recent: string[];
   result: McpToolResult | undefined;
+  imagesDelivered?: boolean;
   readonly controller: AbortController;
   completion: Promise<void>;
   readonly listeners: Set<ProgressReporter>;
@@ -179,6 +192,10 @@ export interface McpServerOptions {
   github?: GitHubOptions;
   /** Optional `fetch` implementation forwarded to `probeCache` in `agenthaul_cache_status`. */
   cacheFetch?: typeof fetch;
+  /** Toolset profile limiting advertised tools (`"full"` default, `"core"`, or `"phone"`). Falls back to `AGENTHAUL_MCP_TOOLSET`. */
+  toolset?: McpToolsetProfile;
+  /** Caps on inline log tails and inline image payloads returned in MCP tool responses. */
+  outputBudget?: McpOutputBudgetOptions;
   /** Optional progress card tracker instance (primarily for tests). */
   progressCards?: ProgressCardTracker;
 }
@@ -203,7 +220,10 @@ export class McpServer extends SdkServer {
   readonly #options: McpServerOptions;
   readonly #usage: UsageConfig;
   readonly #syncWaitMs: number;
+  readonly #toolset: McpToolsetProfile;
+  readonly #outputBudget: Required<McpOutputBudgetOptions>;
   readonly #phones: PhoneTools;
+  #hasAsyncTools = false;
   readonly #progressCards: ProgressCardTracker;
   #hasUiTools = false;
   // Foreground calls also own machines, but only detached jobs belong in the client-visible history.
@@ -218,12 +238,17 @@ export class McpServer extends SdkServer {
     this.#progressCards = options.progressCards ?? new ProgressCardTracker();
     // HTTP workers all use the daemon's ledger and policy. A checkout must not
     // be able to weaken the shared limits or redirect its own accounting.
-    this.#usage = process.env.AGENTHAUL_RUN_SCOPE
+    const isSharedWorker = Boolean(process.env.AGENTHAUL_RUN_SCOPE);
+    this.#usage = isSharedWorker
       ? { ...JSON.parse(process.env.AGENTHAUL_POLICY ?? "{}"), ledgerPath: process.env.AGENTHAUL_USAGE_LEDGER }
       : config.usage?.ledgerPath
         ? { ...config.usage, ledgerPath: resolveWithHome(config.usage.ledgerPath, ctx.root) }
         : (config.usage ?? {});
-    this.#phones = new PhoneTools(options.maxPhones);
+    this.#toolset = resolveToolsetProfile(options.toolset);
+    this.#outputBudget = resolveOutputBudget(options.outputBudget);
+    this.#phones = new PhoneTools(options.maxPhones, this.#outputBudget, {
+      crossCallDedup: !isSharedWorker,
+    });
     this.#syncWaitMs = options.syncWaitMs ?? DEFAULT_SYNC_WAIT_SECONDS * 1000;
     registerSkills(this);
     registerUiResources(this);
@@ -345,7 +370,13 @@ export class McpServer extends SdkServer {
   }
 
   #jobResult(job: BackgroundJob) {
-    if (job.result) return job.result;
+    if (job.result) {
+      if (job.imagesDelivered) return stripInlineImages(job.result);
+      if (job.result.content.some((block) => block.type === "image")) {
+        job.imagesDelivered = true;
+      }
+      return job.result;
+    }
     if (job.status === "cancelled") return jsonText({ ok: false, ...this.#jobSnapshot(job), error: "Job cancelled." }, true);
     return jsonText({ ok: true, ...this.#jobSnapshot(job) });
   }
@@ -359,6 +390,8 @@ export class McpServer extends SdkServer {
     ui: boolean | "passthrough" = true,
     preload?: () => Promise<unknown>,
   ): void {
+    if (!isToolInProfile(name, this.#toolset)) return;
+    if (supportsAsync) this.#hasAsyncTools = true;
     const advertiseUi = ui !== false;
     const trackCard = ui === true;
     if (advertiseUi) this.#hasUiTools = true;
@@ -517,7 +550,33 @@ export class McpServer extends SdkServer {
               }
             },
           });
-          return jsonText({ ok: r.ok, steps: r.steps, logsDir: r.logs }, !r.ok);
+          const steps = r.steps.map((step) => {
+            const logFile = join(r.logs, `${step.name}.log`);
+            if (!existsSync(logFile)) return step;
+            if (step.ok) return { ...step, logFile };
+            const capped = capLogFile(logFile, {
+              maxLogLines:
+                checkConfig.tailLines !== undefined
+                  ? Math.min(checkConfig.tailLines, this.#outputBudget.maxLogLines)
+                  : this.#outputBudget.maxLogLines,
+              maxLogBytes: this.#outputBudget.maxLogBytes,
+            });
+            return {
+              ...step,
+              logFile,
+              tail: capped.text,
+              ...(capped.truncated
+                ? {
+                    truncated: true,
+                    totalLines: capped.totalLines,
+                    totalBytes: capped.totalBytes,
+                    omittedLines: capped.omittedLines,
+                    omittedBytes: capped.omittedBytes,
+                  }
+                : {}),
+            };
+          });
+          return jsonText({ ok: r.ok, steps, logsDir: r.logs }, !r.ok);
         },
         true,
         true,
@@ -543,7 +602,8 @@ export class McpServer extends SdkServer {
         async (args, { progress, ...job }) => {
           const { runRemote } = runMod ?? await import("../presets/run.js");
           progress.emit("Starting remote command...");
-          const lines: string[] = [];
+          const runLogDir = mkdtempSync(join(tmpdir(), "agenthaul-run-"));
+          const capture = createLogCapture(join(runLogDir, "run.log"), this.#outputBudget);
           const code = await runRemote(runMachine, ctx, {
             ...syncOptions(args.skipSecretScan),
             ...args,
@@ -553,13 +613,38 @@ export class McpServer extends SdkServer {
             ...job,
             onProgress: progress.emit,
             onLine: (line) => {
-              lines.push(line);
+              capture.push(line);
               if (!observer.getStore()?.line) process.stderr.write(`${line}\n`);
               progress.detail(line);
             },
           });
+          const capped = capture.finish();
           const artifactsDir = args.artifacts?.length ? resolve(args.out ?? "agenthaul-artifacts") : undefined;
-          return jsonText({ ok: code === 0, code, output: lines.join("\n"), artifactsDir }, code !== 0);
+          return jsonText(
+            {
+              ok: code === 0,
+              code,
+              output: capped.text,
+              logFile: capped.logFile,
+              ...(capped.truncated
+                ? {
+                    outputTruncated: true,
+                    totalLines: capped.totalLines,
+                    totalBytes: capped.totalBytes,
+                    omittedLines: capped.omittedLines,
+                    omittedBytes: capped.omittedBytes,
+                  }
+                : {}),
+              ...(capped.logIncomplete
+                ? {
+                    logIncomplete: true,
+                    ...(capped.logWriteError ? { logWriteError: capped.logWriteError } : {}),
+                  }
+                : {}),
+              artifactsDir,
+            },
+            code !== 0,
+          );
         },
         true,
         true,
@@ -619,6 +704,29 @@ export class McpServer extends SdkServer {
             }
           }
           if (remote && result.status === "cancelled") remote.status = result.status;
+          if (!result.ok && outDirRoot && result.logFile) {
+            const logBytes = readContainedRegularFile(result.logFile, outDirRoot);
+            if (logBytes) {
+              const capped = capLogTail(logBytes.toString("utf8"), this.#outputBudget);
+              return jsonText(
+                {
+                  ...result,
+                  logFile: result.logFile,
+                  logTail: capped.text,
+                  ...(capped.truncated
+                    ? {
+                        logTruncated: true,
+                        totalLines: capped.totalLines,
+                        totalBytes: capped.totalBytes,
+                        omittedLines: capped.omittedLines,
+                        omittedBytes: capped.omittedBytes,
+                      }
+                    : {}),
+                },
+                true,
+              );
+            }
+          }
           return jsonText(result, !result.ok);
         } catch (error) {
           if (!remote) throw error;
@@ -628,7 +736,7 @@ export class McpServer extends SdkServer {
       }, true, true, async () => { iosMod ??= await import("../presets/ios.js"); });
     }
     const hasManagedMachines = Boolean(runMachine || config.phone);
-    if (hasManagedMachines || ws || ios) {
+    if (this.#hasAsyncTools) {
       const jobSchema = z.object({
         action: z.enum(["wait", "cancel", "list"]),
         id: text.exactOptional(),
@@ -636,7 +744,7 @@ export class McpServer extends SdkServer {
       });
       this.#register(
         "agenthaul_job",
-        `Wait for, cancel, or list background jobs (started with \`async: true\` or auto-detached after \`waitSeconds\`). \`wait\` polls up to \`waitSeconds\` (default ${DEFAULT_JOB_WAIT_SECONDS}, max ${MAX_JOB_WAIT_SECONDS}) so each RPC stays under client timeouts (e.g. 180s), returning the original tool result (including inline screenshots) once finished.`,
+        `Wait for, cancel, or list background jobs (started with \`async: true\` or auto-detached after \`waitSeconds\`). \`wait\` polls up to \`waitSeconds\` (default ${DEFAULT_JOB_WAIT_SECONDS}, max ${MAX_JOB_WAIT_SECONDS}) so each RPC stays under client timeouts (e.g. 180s), returning the original tool result once finished.`,
         jobSchema,
         async (args, { progress, signal }) => {
           if (args.action === "list") {

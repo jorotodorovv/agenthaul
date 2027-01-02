@@ -13,6 +13,15 @@ import { isExcludedSecretPath } from "../core/sync.js";
 import { observer } from "../core/telemetry.js";
 import type { Phone } from "../phone/index.js";
 import { DEFAULT_SHARD_CONCURRENCY, MAX_SHARD_CONCURRENCY, type PhoneActStep, PhoneActStepSchema, type PhoneActStepEvent, type PhoneShot } from "../phone/types.js";
+import {
+  capActOutputs,
+  capLogcatResult,
+  InlineMediaTracker,
+  resolveOutputBudget,
+  writeAndCapLog,
+  type CappedActOutputs,
+  type McpOutputBudgetOptions,
+} from "./output.js";
 import { jsonText, type McpToolResult, type ProgressReporter, type RegisterTool, type ToolCallContext, type toolFields } from "./tools.js";
 
 function emitActStep(progress: ProgressReporter, ev: PhoneActStepEvent): void {
@@ -70,23 +79,6 @@ function validateInstallSteps(
     assertNoSecretsInFiles(files, sync);
   }
 }
-
-function phoneResult(
-  summary: { ok: boolean; [key: string]: unknown },
-  shots: PhoneShot[],
-  includeImages = true,
-  field: "shots" | "screenshots" = "screenshots",
-) {
-  const metadata = shots.map(({ path, caption }) => ({ path, caption }));
-  const result = jsonText({ ...summary, [field]: metadata }, !summary.ok);
-  if (includeImages) {
-    for (const { bytes } of shots) {
-      result.content.push({ type: "image", data: Buffer.from(bytes).toString("base64"), mimeType: "image/png" });
-    }
-  }
-  return result;
-}
-
 export class PhoneTools {
   #bootingPhones = 0;
   readonly #releases = new Map<string, () => void>();
@@ -95,11 +87,56 @@ export class PhoneTools {
   readonly #pooledMachines = new Map<string, Machine>();
   readonly #phoneLocks = new Map<string, Promise<void>>();
   readonly #tempDirs = new Set<string>();
+  readonly #media: InlineMediaTracker;
+  readonly #budget: Required<McpOutputBudgetOptions>;
   #slots: typeof import("./slots.js") | undefined;
   #phoneMod: typeof import("../phone/index.js") | undefined;
   shuttingDown = false;
 
-  constructor(private readonly maxPhones: number | undefined) {}
+  constructor(
+    private readonly maxPhones: number | undefined,
+    outputBudget?: McpOutputBudgetOptions,
+    options?: { crossCallDedup?: boolean },
+  ) {
+    this.#budget = resolveOutputBudget(outputBudget);
+    this.#media = new InlineMediaTracker(options);
+  }
+
+  #phoneResult(
+    summary: { ok: boolean; [key: string]: unknown },
+    shots: PhoneShot[],
+    includeImages = false,
+    field: "shots" | "screenshots" = "screenshots",
+  ): McpToolResult {
+    const { metadata, blocks } = this.#media.formatMedia(shots, {
+      includeImages,
+      budget: this.#budget,
+    });
+    const result = jsonText({ ...summary, [field]: metadata }, !summary.ok);
+    for (const block of blocks) result.content.push(block);
+    return result;
+  }
+
+  #capUi(ui: string | undefined, dir?: string): { ui?: string; uiFile?: string; uiTruncated?: boolean } {
+    if (ui === undefined) return {};
+    if (Buffer.byteLength(ui, "utf8") <= this.#budget.maxLogBytes) return { ui };
+    const baseDir = dir ?? mkdtempSync(join(tmpdir(), "agenthaul-phone-ui-"));
+    if (!dir) this.#trackTempDir(baseDir);
+    const capped = writeAndCapLog(join(baseDir, "ui.txt"), ui, this.#budget);
+    return { ui: capped.text, uiFile: capped.logFile, ...(capped.truncated ? { uiTruncated: true } : {}) };
+  }
+
+  #capOutputs(outputs: readonly string[] | undefined, dir?: string): CappedActOutputs {
+    return capActOutputs(
+      outputs,
+      () => {
+        const baseDir = dir ?? mkdtempSync(join(tmpdir(), "agenthaul-phone-outputs-"));
+        if (!dir) this.#trackTempDir(baseDir);
+        return join(baseDir, "adb-outputs.log");
+      },
+      this.#budget,
+    );
+  }
 
   async #ensureRuntime() {
     this.#phoneMod ??= await import("../phone/index.js");
@@ -246,9 +283,13 @@ export class PhoneTools {
       skipPrepare: z.boolean().exactOptional(),
       args: z.record(z.string(), z.string()).exactOptional(),
     };
+    const includeImagesField = z
+      .boolean()
+      .optional()
+      .describe("Attach inline PNG image blocks (default false; local file paths and metadata are always returned).");
     const interactiveSchema = z.object({
       id: text,
-      includeImages: z.boolean().optional(),
+      includeImages: includeImagesField,
       logcatFailOn: strings.exactOptional(),
       logcatFilter: z.string().exactOptional().describe("Override `adb logcat -s` filter spec (empty string for all logs)."),
     });
@@ -275,7 +316,7 @@ export class PhoneTools {
       snapshot: text
         .exactOptional()
         .describe("Optional named snapshot to restore (`<name>` or `<name>@<version>`, e.g. `logged-in` or `logged-in@2`)."),
-      includeImages: z.boolean().optional(),
+      includeImages: includeImagesField,
       ...prepareFields,
       ...asyncFields,
     });
@@ -339,13 +380,19 @@ export class PhoneTools {
               this.#pooledMachines.delete(summary.machineId);
               effectiveKeep(summary.machineId);
             }
-            return phoneResult(
+            const cappedLogcat = summary.logcat
+              ? capLogcatResult(summary.logcat, join(summary.outDir, "logcat.log"), this.#budget)
+              : undefined;
+            const cappedUi = act ? this.#capUi(act.ui, summary.outDir) : undefined;
+            const cappedOutputs = act ? this.#capOutputs(act.outputs, summary.outDir) : undefined;
+            return this.#phoneResult(
               {
                 ...summary,
-                act: act && { ok: act.ok, completed: act.completed, ui: act.ui, outputs: act.outputs, error: act.error },
+                ...(cappedLogcat !== undefined ? { logcat: cappedLogcat } : {}),
+                act: act && { ok: act.ok, completed: act.completed, ...cappedUi, ...cappedOutputs, error: act.error },
               },
               shots,
-              args.includeImages,
+              args.includeImages ?? false,
             );
           } catch (error) {
             if (error instanceof PhoneLimitReachedError) {
@@ -618,22 +665,28 @@ export class PhoneTools {
       args: z.infer<typeof interactiveSchema>,
       { progress, signal }: ToolCallContext,
       field: "shots" | "screenshots",
-      run: (phone: Phone) => Promise<{ ok: boolean; shots: PhoneShot[]; error?: string }>,
+      run: (phone: Phone) => Promise<{ ok: boolean; shots: PhoneShot[]; outDir?: string; ui?: string; outputs?: string[]; error?: string }>,
     ) => usePhone(args.id, signal, async phone => {
-      const { shots, ...result } = await run(phone);
-      if (!args.logcatFailOn?.length) return phoneResult(result, shots, args.includeImages, field);
+      const { shots, ui, outputs, ...rest } = await run(phone);
+      const cappedUi = this.#capUi(ui, rest.outDir);
+      const cappedOutputs = this.#capOutputs(outputs, rest.outDir);
+      const result = { ...rest, ...cappedUi, ...cappedOutputs };
+      if (!args.logcatFailOn?.length) return this.#phoneResult(result, shots, args.includeImages ?? false, field);
       progress.emit("Checking logcat...");
-      const logcat = await raceAbort(phone.readLogs(args.logcatFailOn, args.logcatFilter), signal);
-      const hits = logcat.hits.length;
+      const rawLogcat = await raceAbort(phone.readLogs(args.logcatFailOn, args.logcatFilter), signal);
+      const logDir = rest.outDir ?? mkdtempSync(join(tmpdir(), "agenthaul-phone-logcat-"));
+      if (!rest.outDir) this.#trackTempDir(logDir);
+      const logcat = capLogcatResult(rawLogcat, join(logDir, "logcat.log"), this.#budget);
+      const hits = rawLogcat.hits.length;
       const errors = [result.error, hits ? `Found ${hits} logcat line(s) matching logcatFailOn.` : undefined];
-      return phoneResult({
+      return this.#phoneResult({
         ...result, logcat, ok: result.ok && !hits, error: errors.filter(Boolean).join(" ") || undefined,
-      }, shots, args.includeImages, field);
+      }, shots, args.includeImages ?? false, field);
     });
 
     register(
       "agenthaul_phone_act",
-      "Run a batch of UI/adb/screenshot steps on an open cloud Android phone, returning the latest UI tree and inline PNG screenshots.",
+      "Run a batch of UI/adb/screenshot steps on an open cloud Android phone, returning the latest UI tree and screenshot file paths/metadata (set `includeImages: true` to attach inline PNGs).",
       interactiveSchema.extend({ steps: z.array(PhoneActStepSchema).min(1) }),
       async (args, call) => runInteractive(args, call, "shots", async phone => {
         validateInstallSteps(ctx.root, args.steps, config.sync);
@@ -660,7 +713,7 @@ export class PhoneTools {
     );
     register(
       "agenthaul_phone_maestro",
-      "Run a Maestro flow or suite on an open cloud Android phone session, returning captured screenshots inline and optional logcat checks. Prefer `async: true` for multi-flow suites.",
+      "Run a Maestro flow or suite on an open cloud Android phone session, returning screenshot file paths/metadata (set `includeImages: true` to attach inline PNGs) and optional logcat checks. Prefer `async: true` for multi-flow suites.",
       interactiveSchema.extend({ flow: text.exactOptional(), out: text.exactOptional(), ...asyncFields }),
       async (args, call) => runInteractive(args, call, "screenshots", async phone => {
         call.progress.event?.({ type: "machine", machineId: phone.machine.id, provider: phone.machine.provider.name });
@@ -719,7 +772,7 @@ export class PhoneTools {
       failOn: z.array(text).exactOptional(),
       logcatFilter: z.string().exactOptional().describe("Override `adb logcat -s` filter spec (empty string for all logs)."),
       out: text.exactOptional(),
-      includeImages: z.boolean().optional(),
+      includeImages: includeImagesField,
       ...prepareFields,
       ...asyncFields,
     });
@@ -758,13 +811,25 @@ export class PhoneTools {
             this.#trackTempDir(result.outDir);
           }
           const allShots = result.legs.flatMap((leg) => leg.shots);
-          const legs = result.legs.map(({ shots, ...leg }) => ({
+          const legs = result.legs.map(({ shots, logcat, ...leg }) => ({
             ...leg,
-            shots: shots.map(({ path, caption }) => ({ path, caption })),
+            ...(logcat ? { logcat: capLogcatResult(logcat, join(leg.outDir, "logcat.log"), this.#budget) } : {}),
+            shots: shots.map(({ path, caption, bytes }) => ({ path, ...(caption !== undefined ? { caption } : {}), bytes: bytes.byteLength })),
           }));
-          return phoneResult(
+          const reportCapped =
+            Buffer.byteLength(result.reportMarkdown, "utf8") > this.#budget.maxLogBytes
+              ? writeAndCapLog(join(result.outDir, "report.md"), result.reportMarkdown, this.#budget)
+              : undefined;
+          return this.#phoneResult(
             {
               ...result,
+              ...(reportCapped
+                ? {
+                    reportMarkdown: reportCapped.text,
+                    reportFile: reportCapped.logFile,
+                    ...(reportCapped.truncated ? { reportTruncated: true } : {}),
+                  }
+                : {}),
               legs,
             },
             allShots,

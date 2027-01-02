@@ -3,7 +3,7 @@ title: "MCP server and tools"
 description: "Give coding agents agenthaul as native MCP tools, add repo-specific tools, and install the agent skill."
 ---
 
-Use stdio for a client-managed process or Streamable HTTP to share jobs and phones across clients. Both expose the tools configured for your checkout and return PNG screenshots inline. All transports use the official MCP TypeScript SDK.
+Use stdio for a client-managed process or Streamable HTTP to share jobs and phones across clients. Both expose the tools configured for your checkout, cap log tails with local file path pointers, and return screenshot file paths and metadata by default (with opt-in inline PNGs). All transports use the official MCP TypeScript SDK.
 
 ## One registration across repositories
 
@@ -177,7 +177,7 @@ To prevent long calls from timing out or losing nearly finished work on multi-st
 
 Poll or manage detached/async jobs with `agenthaul_job`:
 
-- `agenthaul_job({ action: "wait", id, waitSeconds })` — waits up to `waitSeconds` (default `60`, max `120`; `0` for an instant status check) while forwarding `notifications/progress` updates. Returns `{ status: "running", stage, elapsedMs, recent }` while in flight, or the original tool result (including inline PNG screenshots) once finished.
+- `agenthaul_job({ action: "wait", id, waitSeconds })` — waits up to `waitSeconds` (default `60`, max `120`; `0` for an instant status check) while forwarding `notifications/progress` updates. Returns `{ status: "running", stage, elapsedMs, recent }` while in flight, or the original tool result once finished. If the job attached inline screenshots, they are delivered on the first completed wait and omitted on subsequent polls to avoid repeating base64 blobs.
 - `agenthaul_job({ action: "cancel", id })` — aborts a running job and destroys any ephemeral VM it created.
 - `agenthaul_job({ action: "list" })` — lists active and recently finished jobs.
 
@@ -188,6 +188,37 @@ Sending MCP `notifications/cancelled` while an initial synchronous call is still
 `agenthaul_phone_shard` is the MCP form of [`phone shard`](/docs/phone#shard-flows-across-parallel-phones). Set `matrix: true` to compare [configured device profiles](/docs/phone#compare-device-profiles). It takes `flow` or `flows`, `concurrency` (1 to 32, default 4), `snapshot`, `legTimeoutSeconds`, `pr`, `sink`, `title`, `prefix`, `failOn`, `out`, `skipPrepare` and `args`. It returns the merged result, including `reportMarkdown` and per-leg results. Screenshots are attached inline only with `includeImages: true`. Prefer `async: true` and poll with `agenthaul_job`.
 
 Each leg takes one phone slot. On the shared HTTP server, a call takes as many free slots under `--max-phones` as it can, up to `concurrency`, and runs that many legs at once. Remaining flows queue on the slots the call holds. When no slot is free, the call fails with the phone limit error.
+
+## Output budget and toolset profiles
+
+To keep coding-agent context windows lean on large builds, multi-step checks, and screenshot-heavy mobile runs:
+
+- **Capped log tails with file path pointers:** `agenthaul_run`, failing steps in `agenthaul_check`, `agenthaul_ios_run` (`runner.log`), and phone `logcat`, `adb` step `outputs`, and oversized UI dumps cap inline text to **100 lines / 16 KiB UTF-8** by default (and **50 hits / 16 KiB UTF-8** for logcat matches). Every response includes the local `logFile` / `outputsFile` (and `logsDir` for checks) pointing to the complete untruncated output on disk, plus `truncated` / `outputTruncated` / `outputsTruncated`, `totalLines`, `totalBytes`, `omittedLines`, and `omittedBytes` when truncated. Override limits with `AGENTHAUL_MCP_MAX_LOG_LINES`, `AGENTHAUL_MCP_MAX_LOG_BYTES`, or `McpServerOptions.outputBudget`.
+- **Screenshot paths and metadata by default:** `agenthaul_phone_verify`, `agenthaul_phone_act`, `agenthaul_phone_maestro`, and `agenthaul_phone_shard` save PNGs locally and return `{ path, caption, mimeType, bytes, width, height, sha256 }` without inline base64 blobs by default. Pass `includeImages: true` to attach inline PNG blocks, capped at **4 images / 512 KiB raw bytes** per response (`AGENTHAUL_MCP_MAX_INLINE_IMAGES` / `AGENTHAUL_MCP_MAX_INLINE_IMAGE_BYTES`) with per-session SHA-256 deduplication in stdio sessions and per-response deduplication on shared HTTP workers (`inline: false`, `inlineOmittedReason: "duplicate" | "budget_exceeded"`). Repeated `agenthaul_job({ action: "wait" })` polls never re-send inline image blocks.
+- **Toolset profiles (`--toolset` / `AGENTHAUL_MCP_TOOLSET`):** Limit the advertised `tools/list` surface without editing your config:
+  - `full` (default): every tool backed by `agenthaul.config.*`.
+  - `core`: `agenthaul_check`, `agenthaul_run`, `agenthaul_job`, `agenthaul_workspace`, and custom `agenthaul_tool_*` (omits phone, iOS, and admin tools).
+  - `phone`: `agenthaul_phone_*`, `agenthaul_ios_run`, `agenthaul_job`, `agenthaul_publish`, and custom `agenthaul_tool_*`.
+
+```sh
+agenthaul mcp --toolset core
+agenthaul mcp --global --toolset core
+agenthaul mcp serve --toolset phone
+```
+
+### Measured MCP `tools/list` size
+
+Exact `JSON.stringify(tools)` measurements from `measureToolList()` (UTF-8 bytes, characters, and `Math.ceil(chars / 4)` token estimate) across representative configs (each count includes the app-only `agenthaul_progress_state` tool used by the live MCP Apps progress card):
+
+| Config & profile | Tools | Exact JSON chars | Exact JSON bytes | Est. tokens (`chars / 4`) |
+| --- | ---: | ---: | ---: | ---: |
+| Full config (all 16 built-ins + progress state) — `full` (default) | 17 | 22,435 | 22,435 | ~5,609 |
+| Full config — `phone` | 10 | 17,448 | 17,448 | ~4,362 |
+| Full config — `core` | 5 | 4,466 | 4,466 | ~1,117 |
+| Check-only config — `full` (default) | 7 | 4,691 | 4,691 | ~1,173 |
+| Check-only config — `core` | 4 | 3,398 | 3,398 | ~850 |
+
+In a full-featured repository, switching to `--toolset core` reduces advertised tool-schema overhead by **80.1%** (~4,492 fewer tokens per turn), and config-driven dynamic registration already keeps check-only repos around ~1,173 tokens even on the default `full` profile (or ~850 with `--toolset core`).
 
 ## phone.prepare and phone.act
 

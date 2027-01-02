@@ -273,6 +273,29 @@ export type {
   JsonRpcNotification,
   JsonRpcError,
 } from "./mcp/server.js";
+export {
+  MCP_TOOLSET_PROFILES,
+  MCP_TOOLSET_ENV,
+  DEFAULT_MAX_LOG_LINES,
+  DEFAULT_MAX_LOG_BYTES,
+  DEFAULT_MAX_LOG_HITS,
+  DEFAULT_MAX_INLINE_IMAGES,
+  DEFAULT_MAX_INLINE_IMAGE_BYTES,
+  capLogTail,
+  measureToolList,
+  parsePngDimensions,
+  parseToolsetProfile,
+  isToolInProfile,
+} from "./mcp/output.js";
+export type {
+  McpToolsetProfile,
+  McpOutputBudgetOptions,
+  CappedLogTail,
+  CappedLogFile,
+  MediaSummary,
+  ToolSizeMetric,
+  ToolListMetrics,
+} from "./mcp/output.js";
 export { buildMcpEntry, initMcpConfig } from "./mcp/init.js";
 export type { McpInitOptions, McpInitResult, McpServerEntry } from "./mcp/init.js";
 

@@ -91,12 +91,14 @@ Usage: agenthaul [--config <file>] <command> [args]
                                    eject/scaffold a customizable Cloudflare Workers + R2 cache project
 
   tool <name> [--json <json>]      run a custom tool defined in agenthaul.config.*
-  mcp [--max-phones <n>]           start the built-in stdio MCP server backed by agenthaul.config.*
+  mcp [--max-phones <n>] [--toolset full|core|phone]
+                                   start the built-in stdio MCP server backed by agenthaul.config.*
   mcp connect [--fallback-stdio]   bridge stdio to the local HTTP daemon (~/.agenthaul/service.json) with worktree routing
   mcp install | status | uninstall  manage the user service
-  mcp serve|install [--dashboard] [--port <n>] [--global | --project <name=path>...] [--max-phones <n>] [--max-runs <n>] [--retention-days <n>] [--budgets <file>] [--budget-mode hard|warn] [--sync-url <origin>] [--sync-host <id>] [--sync-interval-ms <ms>]
+  mcp serve|install [--dashboard] [--port <n>] [--global | --project <name=path>...] [--max-phones <n>] [--max-runs <n>] [--retention-days <n>] [--budgets <file>] [--budget-mode hard|warn] [--toolset full|core|phone] [--sync-url <origin>] [--sync-host <id>] [--sync-interval-ms <ms>]
                                    share trusted project workers over authenticated loopback HTTP (optionally syncing to Cloudflare control plane)
-  mcp --global                     discover one trusted checkout using MCP roots or cwd
+  mcp --global [--toolset full|core|phone]
+                                   discover one trusted checkout using MCP roots or cwd
   mcp trust | mcp untrust          allow or revoke global and HTTP access for this checkout
   mcp init [--path <file>] [--command <cmd>] [--force]
                                    write or print a .mcp.json entry for the agenthaul MCP server
@@ -136,6 +138,7 @@ const daemon = {
     "budgets",
     "budget-mode",
     "retention-days",
+    "toolset",
     "sync-url",
     "sync-host",
     "sync-interval-ms",
@@ -190,7 +193,7 @@ const commandFlags: Record<string, FlagSpec> = {
   "cache init": { values: cacheNames, booleans: ["force"] },
   "cache status": { booleans: ["probe", "json"] },
 
-  mcp: { values: ["max-phones"], booleans: ["global"] },
+  mcp: { values: ["max-phones", "toolset"], booleans: ["global"] },
   "mcp connect": { booleans: ["fallback-stdio"], config: false },
   "mcp init": { values: ["path", "command"], booleans: ["force"] },
   "mcp serve": { ...daemon, booleans: [...daemon.booleans, "service"] },
@@ -1079,6 +1082,10 @@ export async function main(argv: readonly string[]): Promise<number> {
         enforce: one(args, "budget-mode") ?? "hard",
       },
     }, source).usage;
+    const toolsetRaw = one(args, "toolset");
+    const toolset = toolsetRaw !== undefined
+      ? (await import("./mcp/output.js")).parseToolsetProfile(toolsetRaw)
+      : undefined;
     const syncUrl = one(args, "sync-url");
     const syncHost = one(args, "sync-host");
     const syncIntervalMs = optInt(args, "sync-interval-ms");
@@ -1089,6 +1096,7 @@ export async function main(argv: readonly string[]): Promise<number> {
       token: process.env.AGENTHAUL_MCP_TOKEN ?? "",
       projects: args.flags.get("project") ?? [],
       maxPhones: parsePositiveInt(one(args, "max-phones") ?? "1", "--max-phones"),
+      ...(toolset !== undefined ? { toolset } : {}),
       ...(syncUrl !== undefined ? { syncUrl } : {}),
       ...(syncHost !== undefined ? { syncHost } : {}),
       ...(syncIntervalMs !== undefined ? { syncIntervalMs } : {}),
@@ -1107,8 +1115,12 @@ export async function main(argv: readonly string[]): Promise<number> {
   }
   if (command === "mcp" && one(args, "global") === "true") {
     if (args.flags.has("config") || args.flags.has("max-phones")) throw new Error("Use agenthaul mcp --global without --config or --max-phones.");
+    const toolsetRaw = one(args, "toolset");
+    const toolset = toolsetRaw !== undefined
+      ? (await import("./mcp/output.js")).parseToolsetProfile(toolsetRaw)
+      : undefined;
     const { serveWorkspace } = await import("./mcp/gateway.js");
-    await serveWorkspace();
+    await serveWorkspace(toolset !== undefined ? { toolset } : {});
     return 0;
   }
   if (command === "mcp" && (positional[0] === "trust" || positional[0] === "untrust")) {
@@ -1220,7 +1232,14 @@ export async function main(argv: readonly string[]): Promise<number> {
     }
     const { createMcpServer } = await import("./mcp/server.js");
     const limit = one(args, "max-phones");
-    const server = createMcpServer(config, ctx, limit === undefined ? {} : { maxPhones: parsePositiveInt(limit, "--max-phones") });
+    const toolsetRaw = one(args, "toolset");
+    const toolset = toolsetRaw !== undefined
+      ? (await import("./mcp/output.js")).parseToolsetProfile(toolsetRaw)
+      : undefined;
+    const server = createMcpServer(config, ctx, {
+      ...(limit !== undefined ? { maxPhones: parsePositiveInt(limit, "--max-phones") } : {}),
+      ...(toolset !== undefined ? { toolset } : {}),
+    });
     await server.start();
     return 0;
   }

@@ -837,7 +837,7 @@ describe("MCP tools/call execution, images, validation, and auto-cleanup", () =>
     expect(unknownRes.error?.message).toContain("agenthaul_nonexistent");
   });
 
-  test("returns inline base64 PNG image blocks from agenthaul_phone_verify and agenthaul_phone_act", async () => {
+  test("returns screenshot paths/metadata by default and inline base64 PNG blocks when includeImages is true", async () => {
     const root = tempDir();
     const fake = fakePhoneProvider({
       uiXml: '<hierarchy><node text="Discover" bounds="[0,0][100,100]" /></hierarchy>',
@@ -853,7 +853,7 @@ describe("MCP tools/call execution, images, validation, and auto-cleanup", () =>
         method: "tools/call",
         params: {
           name: "agenthaul_phone_verify",
-          arguments: { steps: [{ action: "shot", caption: "Verify home" }] },
+          arguments: { steps: [{ action: "shot", caption: "Verify home" }], includeImages: true },
         },
       }),
       JSON.stringify({
@@ -862,7 +862,7 @@ describe("MCP tools/call execution, images, validation, and auto-cleanup", () =>
         method: "tools/call",
         params: {
           name: "agenthaul_phone_verify",
-          arguments: { steps: [{ action: "shot" }], includeImages: false },
+          arguments: { steps: [{ action: "shot" }] },
         },
       }),
     ]);
@@ -872,7 +872,18 @@ describe("MCP tools/call execution, images, validation, and auto-cleanup", () =>
     expect(withImg.content).toHaveLength(2);
     expect(withImg.content[0]!.type).toBe("text");
     const summary = JSON.parse((withImg.content[0] as { text: string }).text) as { act: object; screenshots: object[] };
-    expect(summary.screenshots).toEqual([{ path: expect.any(String), caption: "Verify home" }]);
+    expect(summary.screenshots).toEqual([
+      {
+        path: expect.any(String),
+        caption: "Verify home",
+        mimeType: "image/png",
+        bytes: FAKE_PNG.byteLength,
+        width: 1,
+        height: 1,
+        sha256: expect.any(String),
+        inline: true,
+      },
+    ]);
     expect(summary.act).not.toHaveProperty("shots");
     expect(withImg.content[1]).toEqual({
       type: "image",
@@ -883,6 +894,17 @@ describe("MCP tools/call execution, images, validation, and auto-cleanup", () =>
     const withoutImg = responseById(responses, 2).result as McpToolResult;
     expect(withoutImg.content).toHaveLength(1);
     expect(withoutImg.content[0]!.type).toBe("text");
+    const defaultSummary = JSON.parse((withoutImg.content[0] as { text: string }).text) as { screenshots: object[] };
+    expect(defaultSummary.screenshots).toEqual([
+      {
+        path: expect.any(String),
+        mimeType: "image/png",
+        bytes: FAKE_PNG.byteLength,
+        width: 1,
+        height: 1,
+        sha256: expect.any(String),
+      },
+    ]);
     expect([...fake.destroyed].sort()).toEqual(["phone-vm-1", "phone-vm-2"]);
   });
 
@@ -972,14 +994,12 @@ describe("MCP tools/call execution, images, validation, and auto-cleanup", () =>
     await client.close();
 
     expect(actRes.isError).toBeUndefined();
-    expect(actRes.content).toHaveLength(2);
-    expect(actRes.content[1]).toEqual({
-      type: "image",
-      data: Buffer.from(FAKE_PNG).toString("base64"),
-      mimeType: "image/png",
-    });
+    expect(actRes.content).toHaveLength(1);
     const actText = JSON.parse((actRes.content[0] as { type: "text"; text: string }).text) as { ok: boolean; ui: string };
-    expect(actText).toMatchObject({ ok: true, shots: [{ path: expect.any(String) }] });
+    expect(actText).toMatchObject({
+      ok: true,
+      shots: [{ path: expect.any(String), mimeType: "image/png", bytes: FAKE_PNG.byteLength, width: 1, height: 1 }],
+    });
     expect(actText).not.toHaveProperty("screenshots");
     expect(actText.ui).toContain("100 50 Settings");
 
@@ -1086,30 +1106,33 @@ describe("MCP new tools: agenthaul_phone_maestro, agenthaul_publish, agenthaul_u
         method: "tools/call",
         params: {
           name: "agenthaul_phone_maestro",
-          arguments: { id: up.id, flow: ".maestro/smoke.yaml", out: outDir, logcatFailOn: ["Font loading failed"] },
+          arguments: { id: up.id, flow: ".maestro/smoke.yaml", out: outDir, includeImages: true, logcatFailOn: ["Font loading failed"] },
           _meta: { progressToken: "maestro-tok" },
         },
       });
       const okRes = (await client.waitResponse(2)).result as McpToolResult;
       expect(okRes.isError).toBeUndefined();
-      // 1 JSON summary block + 2 inline PNG blocks
-      expect(okRes.content).toHaveLength(3);
+      // 1 JSON summary block + 1 inline PNG block (the 2nd identical FAKE_PNG is deduplicated)
+      expect(okRes.content).toHaveLength(2);
       expect(okRes.content[1]).toEqual({ type: "image", data: Buffer.from(FAKE_PNG).toString("base64"), mimeType: "image/png" });
-      expect(okRes.content[2]).toEqual({ type: "image", data: Buffer.from(FAKE_PNG).toString("base64"), mimeType: "image/png" });
       const summary = JSON.parse((okRes.content[0] as { text: string }).text) as {
         ok: boolean;
         id: string;
         outDir: string;
         maestro: { code: number; files: string[] };
-        screenshots: { path: string }[];
-        logcat: { hits: string[] };
+        screenshots: { path: string; inline?: boolean; inlineOmittedReason?: string }[];
+        logcat: { hits: string[]; logFile: string };
       };
       expect(summary.ok).toBe(true);
       expect(summary.id).toBe(up.id);
       expect(summary.outDir).toBe(outDir);
       expect(summary.maestro.code).toBe(0);
       expect(summary.screenshots).toHaveLength(2);
+      expect(summary.screenshots[0]!.inline).toBe(true);
+      expect(summary.screenshots[1]!.inline).toBe(false);
+      expect(summary.screenshots[1]!.inlineOmittedReason).toBe("duplicate");
       expect(summary.logcat.hits).toEqual([]);
+      expect(existsSync(summary.logcat.logFile)).toBe(true);
       expect(existsSync(join(outDir, "01-home.png"))).toBe(true);
       // Session remains open (not destroyed by phone_maestro)!
       expect(fake.destroyed).toEqual([]);
@@ -1163,7 +1186,7 @@ describe("MCP new tools: agenthaul_phone_maestro, agenthaul_publish, agenthaul_u
         jsonrpc: "2.0",
         id: 2,
         method: "tools/call",
-        params: { name: "agenthaul_phone_maestro", arguments: { id: up.id, flow: ".maestro/fail.yaml" } },
+        params: { name: "agenthaul_phone_maestro", arguments: { id: up.id, flow: ".maestro/fail.yaml", includeImages: true } },
       });
       const res = (await client.waitResponse(2)).result as McpToolResult;
       expect(res.isError).toBe(true);
@@ -1204,7 +1227,9 @@ describe("MCP new tools: agenthaul_phone_maestro, agenthaul_publish, agenthaul_u
 
     const res = responseById(responses, 1).result as McpToolResult;
     expect(res.isError).toBeUndefined();
-    expect(res.content).toHaveLength(2);
+    expect(res.content).toHaveLength(1);
+    const body = JSON.parse((res.content[0] as { text: string }).text) as { screenshots: { path: string }[] };
+    expect(body.screenshots).toHaveLength(1);
     // Untracked phone must NOT be destroyed when the MCP session closes!
     expect(fake.destroyed).toEqual([]);
   });
@@ -2186,7 +2211,7 @@ describe("MCP cancellation cleanup and async agenthaul_job", () => {
         jsonrpc: "2.0",
         id: 3,
         method: "tools/call",
-        params: { name: "agenthaul_phone_verify", arguments: { flow: ".maestro/smoke.yaml", async: true } },
+        params: { name: "agenthaul_phone_verify", arguments: { flow: ".maestro/smoke.yaml", async: true, includeImages: true } },
       });
       const startRes = (await client.waitResponse(3)).result as McpToolResult;
       expect(startRes.isError).toBeUndefined();
@@ -2247,10 +2272,10 @@ describe("MCP cancellation cleanup and async agenthaul_job", () => {
       expect(doneRes.content[1]).toEqual({ type: "image", data: Buffer.from(FAKE_PNG).toString("base64"), mimeType: "image/png" });
       expect(fake.destroyed).toEqual(["phone-vm-1"]);
 
-      // Repeating wait still returns the completed result
+      // Repeating wait returns the completed text summary without repeating large inline image blobs
       client.send({ jsonrpc: "2.0", id: 8, method: "tools/call", params: { name: "agenthaul_job", arguments: { action: "wait", id: jobId, waitSeconds: 0 } } });
       const repeatRes = (await client.waitResponse(8)).result as McpToolResult;
-      expect(repeatRes.content).toEqual(doneRes.content);
+      expect(repeatRes.content).toEqual([doneRes.content[0]!]);
 
       await client.close();
     } finally {
@@ -2361,7 +2386,7 @@ describe("MCP cancellation cleanup and async agenthaul_job", () => {
         jsonrpc: "2.0",
         id: 3,
         method: "tools/call",
-        params: { name: "agenthaul_phone_verify", arguments: { flow: ".maestro/smoke.yaml" } },
+        params: { name: "agenthaul_phone_verify", arguments: { flow: ".maestro/smoke.yaml", includeImages: true } },
       });
       await slowStarted.promise;
       const handoffRes = (await client.waitResponse(3)).result as McpToolResult;
@@ -2606,11 +2631,13 @@ test("agenthaul_check returns per-step log paths and failure tails", async () =>
     [JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "agenthaul_check", arguments: {} } })],
   );
   const res = responseById(responses, 1).result as McpToolResult & { content: [{ text: string }] };
-  const payload = JSON.parse(res.content[0].text) as { ok: boolean; logsDir: string; steps: Array<{ name: string; ok: boolean; log?: string; tail?: string[] }> };
+  const payload = JSON.parse(res.content[0].text) as { ok: boolean; logsDir: string; steps: Array<{ name: string; ok: boolean; log?: string; logFile?: string; tail?: string }> };
   expect(payload.ok).toBe(false);
   expect(payload.steps[0]).toMatchObject({ name: "pass", ok: true });
   expect(payload.steps[0]?.log).toContain("pass.log");
-  expect(payload.steps[1]).toMatchObject({ name: "fail", ok: false, tail: ["boom-1"] });
+  expect(payload.steps[0]?.logFile).toContain("pass.log");
+  expect(payload.steps[1]).toMatchObject({ name: "fail", ok: false });
+  expect(payload.steps[1]?.tail?.trim()).toBe("boom-1");
 });
 
 test("agenthaul_phone_act blocks install paths outside workspace and returns adb outputs", async () => {

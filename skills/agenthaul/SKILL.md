@@ -66,3 +66,4 @@ Optional flags: `--keep-on-failure` (leave VM up to inspect), `--reuse-phone` / 
 ## Custom Tools & MCP
 - `agenthaul tool <name> [--json '{}']`, `agenthaul mcp init`.
 - Long-running MCP tools (`agenthaul_check`, `agenthaul_run`, `agenthaul_phone_verify`, `agenthaul_phone_session`, `agenthaul_phone_snapshot`, `agenthaul_phone_maestro`, `agenthaul_phone_shard`, `agenthaul_ios_run`, `agenthaul_workspace`; not `agenthaul_phone_act`) accept `async: true` and auto-detach after `waitSeconds` (max `120`), returning a `jobId` for `agenthaul_job({ action: "wait"|"cancel"|"list", id })`.
+- Phone MCP tools (`agenthaul_phone_verify`, `agenthaul_phone_maestro`, `agenthaul_phone_act`, `agenthaul_phone_shard`) return screenshot file paths and metadata by default; pass `includeImages: true` for inline PNGs.

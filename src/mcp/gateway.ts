@@ -2,6 +2,7 @@ import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { McpServer, ProtocolError } from "@modelcontextprotocol/server";
+import { isToolInProfile, MCP_TOOLSET_ENV, type McpToolsetProfile } from "./output.js";
 import { type McpToolResult, packageVersion, registerSkills, runStdio } from "./server.js";
 import { registerUiResources } from "./progress-card.js";
 import { trustedConfig } from "./workspace.js";
@@ -58,6 +59,7 @@ export function gateway(
   dynamic = false,
   dispatch?: (name: string, args: Record<string, unknown>) => Promise<Client | McpToolResult | undefined>,
   onError?: (error: unknown) => Promise<never> | never,
+  toolset?: McpToolsetProfile,
 ) {
   const mcp = new McpServer(info, { capabilities: { tools: { listChanged: dynamic } } });
   registerSkills(mcp);
@@ -74,11 +76,17 @@ export function gateway(
   server.setRequestHandler("tools/list", () =>
     wrap(async () => {
       const client = await current(false);
-      return client?.getServerCapabilities()?.tools ? client.listTools() : { tools: [] };
+      if (!client?.getServerCapabilities()?.tools) return { tools: [] };
+      const listed = await client.listTools();
+      if (!toolset || toolset === "full") return listed;
+      return { ...listed, tools: listed.tools.filter((tool) => isToolInProfile(tool.name, toolset)) };
     }),
   );
   server.setRequestHandler("tools/call", ({ params }, { mcpReq }) =>
     wrap(async () => {
+      if (toolset && !isToolInProfile(params.name, toolset)) {
+        throw new ProtocolError(-32602, `Unknown tool: ${params.name}`);
+      }
       const selected = await dispatch?.(params.name, params.arguments ?? {});
       if (selected && !(selected instanceof Client)) return selected;
       const client = selected ?? await current(true);
@@ -98,7 +106,7 @@ export function gateway(
   return server;
 }
 
-export async function serveWorkspace() {
+export async function serveWorkspace(options: { toolset?: McpToolsetProfile } = {}) {
   let active: ReturnType<typeof worker> | undefined;
   let changing: Promise<void> | undefined;
   const server = gateway(async call => {
@@ -120,7 +128,8 @@ export async function serveWorkspace() {
       const selected = await select().catch(() => undefined);
       if (selected?.file === active?.file && selected?.hash === active?.hash) return;
       await active?.close();
-      active = selected && worker(selected);
+      const extra = options.toolset ? { [MCP_TOOLSET_ENV]: options.toolset } : {};
+      active = selected && worker(selected, undefined, extra);
       if (notify) await server.sendToolListChanged();
     })().catch(() => { active = undefined; }).finally(() => {
       if (changing === change) changing = undefined;

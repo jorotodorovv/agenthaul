@@ -25,13 +25,14 @@ async function launch(...repos: string[]) {
   return start(repos);
 }
 
-async function start(repos: string[], home = tempDir(), extra: string[] = []) {
+async function start(repos: string[], home = tempDir(), extra: string[] = [], extraEnv: Record<string, string> = {}) {
   const env = {
     ...process.env,
     HOME: home,
     AGENTHAUL_USAGE_LEDGER: join(home, "usage.jsonl"),
     AGENTHAUL_MCP_TOKEN: token,
     AGENTHAUL_REAP_INTERVAL_MS: "0",
+    ...extraEnv,
   };
   for (const cwd of repos) {
     expect(spawnSync(process.execPath, [cli, "mcp", "trust"], { cwd, env }).status).toBe(0);
@@ -80,6 +81,30 @@ async function tool(client: Client, name: string, args: Record<string, unknown> 
   if (block?.type !== "text") throw new Error("Missing tool result");
   return JSON.parse(block.text) as Record<string, unknown>;
 }
+
+test("HTTP --toolset full overrides inherited AGENTHAUL_MCP_TOOLSET=core on workers", async () => {
+  const helpers = new URL("./helpers.ts", import.meta.url).href;
+  const repo = gitRepo({
+    "agenthaul.config.mjs": `
+      import { localProvider, tempDir } from ${JSON.stringify(helpers)};
+      const provider = localProvider(tempDir());
+      export default {
+        check: { machine: { provider, persistent: { name: "local" }, queue: false }, steps: { ok: "true" } },
+        run: { machine: { provider, persistent: { name: "local" }, queue: false } },
+      };
+    `,
+  });
+  const daemon = await start([repo], tempDir(), ["--toolset", "full"], { AGENTHAUL_MCP_TOOLSET: "core" });
+  try {
+    const client = await daemon.connect();
+    const names = (await client.listTools()).tools.map((t) => t.name);
+    expect(names).toContain("agenthaul_check");
+    expect(names).toContain("agenthaul_reap");
+    expect(names).toContain("agenthaul_usage");
+  } finally {
+    await daemon.close();
+  }
+}, 15000);
 
 test("HTTP requires a secret and trusted checkouts, and rejects unauthenticated or cross-origin requests", async () => {
   const repo = gitRepo({ "agenthaul.config.mjs": "export default {}" });
