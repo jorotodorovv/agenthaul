@@ -95,13 +95,22 @@ Usage: agenthaul [--config <file>] <command> [args]
                                    start the built-in stdio MCP server backed by agenthaul.config.*
   mcp connect [--fallback-stdio]   bridge stdio to the local HTTP daemon (~/.agenthaul/service.json) with worktree routing
   mcp install | status | uninstall  manage the user service
-  mcp serve|install [--dashboard] [--port <n>] [--global | --project <name=path>...] [--max-phones <n>] [--max-runs <n>] [--retention-days <n>] [--budgets <file>] [--budget-mode hard|warn] [--toolset full|core|phone]
-                                   share trusted project workers over authenticated loopback HTTP
+  mcp serve|install [--dashboard] [--port <n>] [--global | --project <name=path>...] [--max-phones <n>] [--max-runs <n>] [--retention-days <n>] [--budgets <file>] [--budget-mode hard|warn] [--toolset full|core|phone] [--sync-url <origin>] [--sync-host <id>] [--sync-interval-ms <ms>]
+                                   share trusted project workers over authenticated loopback HTTP (optionally syncing to Cloudflare control plane)
   mcp --global [--toolset full|core|phone]
                                    discover one trusted checkout using MCP roots or cwd
   mcp trust | mcp untrust          allow or revoke global and HTTP access for this checkout
   mcp init [--path <file>] [--command <cmd>] [--force]
                                    write or print a .mcp.json entry for the agenthaul MCP server
+
+  dashboard init [dir]             scaffold the Cloudflare Worker + SQLite DO control-plane dashboard & sync service
+  dashboard sync [--sync-url <origin>] [--sync-host <id>] [--ledger <path>] [--json]
+                                   run a one-shot idempotent sync of local runs, redacted logs, usage, and sessions to the control plane
+  dashboard status [--sync-url <origin>] [--host <id>] [--provider <name>] [--status <status>] [--json]
+  dashboard hosts [--sync-url <origin>] [--json]
+  dashboard usage [--sync-url <origin>] [--month YYYY-MM] [--all] [--host <id>] [--json]
+  dashboard hook <list | schedule <wake|reap> <target> <ISO-time> | cancel <id>> [--sync-url <origin>] [--json]
+                                   query multi-host control-plane status/usage/hosts or manage scheduled wake/reap alarm hooks
 
 Config: agenthaul.config.* in the Git root, .agenthaul/ or tools/agenthaul/ (or --config <file>).`;
 
@@ -121,7 +130,19 @@ const phoneFlow = ["snapshot", "arg", "pr", "sink", "title", "prefix", "fail-on"
 const iosJob = ["runner", "ref", "machine", "workflow", "out", "timeout"];
 const cacheNames = ["name", "bucket", "team"];
 const daemon = {
-  values: ["port", "project", "max-phones", "max-runs", "budgets", "budget-mode", "retention-days", "toolset"],
+  values: [
+    "port",
+    "project",
+    "max-phones",
+    "max-runs",
+    "budgets",
+    "budget-mode",
+    "retention-days",
+    "toolset",
+    "sync-url",
+    "sync-host",
+    "sync-interval-ms",
+  ],
   booleans: ["dashboard", "global"],
   config: false,
 } satisfies FlagSpec;
@@ -181,12 +202,22 @@ const commandFlags: Record<string, FlagSpec> = {
   "mcp uninstall": { config: false },
   "mcp trust": { config: false },
   "mcp untrust": { config: false },
+
+  "dashboard init": { config: false },
+  "dashboard sync": { values: ["sync-url", "sync-host", "ledger"], booleans: ["json"], config: false },
+  "dashboard status": { values: ["sync-url", "host", "provider", "status"], booleans: ["json"], config: false },
+  "dashboard hosts": { values: ["sync-url"], booleans: ["json"], config: false },
+  "dashboard usage": { values: ["sync-url", "month", "host"], booleans: ["all", "json"], config: false },
+  "dashboard hook list": { values: ["sync-url"], booleans: ["json"], config: false },
+  "dashboard hook schedule": { values: ["sync-url"], booleans: ["json"], config: false },
+  "dashboard hook cancel": { values: ["sync-url"], booleans: ["json"], config: false },
 };
 
 // Commands without an entry (including all workspace actions) accept only global flags.
 function commandName([command = "", sub, action]: string[]): string {
   if (command === "phone" && (sub === "pool" || sub === "snapshot")) return `phone ${sub} ${action ?? "list"}`;
-  if (sub && ["workspace", "phone", "ios", "cache", "mcp"].includes(command)) return `${command} ${sub}`;
+  if (command === "dashboard" && sub === "hook") return `dashboard hook ${action ?? "list"}`;
+  if (sub && ["workspace", "phone", "ios", "cache", "mcp", "dashboard"].includes(command)) return `${command} ${sub}`;
   return command;
 }
 
@@ -993,6 +1024,21 @@ export async function main(argv: readonly string[]): Promise<number> {
       throw new Error(`Unknown cache command: ${cacheSub ?? "(none)"}. Run \`agenthaul help\`.`);
     }
   }
+  if (command === "dashboard") {
+    const { runDashboardCommand } = await import("./dashboard-cli.js");
+    const result = await runDashboardCommand(positional, defined({
+      syncUrl: one(args, "sync-url"),
+      syncHost: one(args, "sync-host"),
+      ledger: one(args, "ledger"),
+      host: one(args, "host"),
+      provider: one(args, "provider"),
+      status: one(args, "status"),
+      month: one(args, "month"),
+      all: optFlag(args, "all"),
+    }));
+    writeJson(result);
+    return 0;
+  }
   if (command === "mcp" && positional[0] === "connect") {
     if (positional.length !== 1) throw new Error("Unexpected arguments for agenthaul mcp connect. Run `agenthaul help`.");
     const { connectMcp } = await import("./mcp/connect.js");
@@ -1040,6 +1086,9 @@ export async function main(argv: readonly string[]): Promise<number> {
     const toolset = toolsetRaw !== undefined
       ? (await import("./mcp/output.js")).parseToolsetProfile(toolsetRaw)
       : undefined;
+    const syncUrl = one(args, "sync-url");
+    const syncHost = one(args, "sync-host");
+    const syncIntervalMs = optInt(args, "sync-interval-ms");
     const options = {
       dashboard: one(args, "dashboard") === "true",
       port, global: one(args, "global") === "true", policy: policy ?? {},
@@ -1048,8 +1097,15 @@ export async function main(argv: readonly string[]): Promise<number> {
       projects: args.flags.get("project") ?? [],
       maxPhones: parsePositiveInt(one(args, "max-phones") ?? "1", "--max-phones"),
       ...(toolset !== undefined ? { toolset } : {}),
+      ...(syncUrl !== undefined ? { syncUrl } : {}),
+      ...(syncHost !== undefined ? { syncHost } : {}),
+      ...(syncIntervalMs !== undefined ? { syncIntervalMs } : {}),
     };
     validateToken(options.token);
+    if (syncUrl !== undefined || syncHost !== undefined || process.env.AGENTHAUL_CONTROL_PLANE_URL) {
+      const { resolveHostControlPlane } = await import("./core/control-plane.js");
+      resolveHostControlPlane(defined({ url: syncUrl, host: syncHost }));
+    }
     if (action === "install") {
       daemonLedger();
       if (options.dashboard) await (await import("./mcp/dashboard.js")).loadDashboard();

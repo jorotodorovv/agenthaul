@@ -1,4 +1,5 @@
 import { raceResource } from "../core/abort.js";
+import { attachGlobalBudgetReservation, CONTROL_PLANE_URL_ENV } from "../core/control-plane.js";
 import { reserveUsage, recordUsageSession, registerActiveSession } from "../core/usage.js";
 import { observer } from "../core/telemetry.js";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -240,7 +241,10 @@ async function runBatchWorkflow(
       provider: runner.name, purpose: "ios", estimatedMinutes: options.timeoutMinutes,
       ...(billingMultiplier !== undefined ? { billingMultiplier } : {}),
     };
-    const reservation = reserveUsage(estimate);
+    const localReservation = reserveUsage(estimate);
+    const reservation = process.env[CONTROL_PLANE_URL_ENV]?.trim()
+      ? await attachGlobalBudgetReservation(localReservation, estimate)
+      : localReservation;
     const { sessionId, ledgerPath } = reservation;
     const triggeredAt = new Date();
     const register = (machineId: string, late = false) => registerActiveSession({

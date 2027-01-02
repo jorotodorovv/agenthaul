@@ -55,6 +55,9 @@ export function ResourcesView({
   const snapshotHealth = data.resources?.snapshotHealth ?? [];
   const reusablePhones = data.resources?.reusablePhones ?? [];
   const activeLeases = data.resources?.activeLeases ?? [];
+  const hosts = data.hosts ?? [];
+  const hooks = data.hooks ?? [];
+  const isRemote = data.controlPlane?.mode === "remote";
   const phonePct = data.maxPhones > 0 ? Math.min(100, (data.phones.length / data.maxPhones) * 100) : 0;
 
   const parsedMachines = inventoryResult ? parseInventoryMachines(inventoryResult.raw) : null;
@@ -73,9 +76,58 @@ export function ResourcesView({
       <div class="view-head">
         <div>
           <h1>Resources & Operations</h1>
-          <p class="muted">Live phone slots, active jobs, ledger session markers, and project machine controls</p>
+          <p class="muted">
+            {isRemote
+              ? "Connected hosts, global phone slots, active sessions, and scheduled wake/reap hooks"
+              : "Live phone slots, active jobs, ledger session markers, and project machine controls"}
+          </p>
         </div>
       </div>
+
+      {hosts.length > 0 && (
+        <section class="panel">
+          <div class="panel-head">
+            <div>
+              <h2>Connected hosts ({hosts.filter((h) => h.online).length} / {hosts.length} online)</h2>
+              <p class="muted">Local daemons syncing runs, redacted logs, usage, and reservations to this control plane</p>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="runs-table">
+              <thead>
+                <tr>
+                  <th>Host</th>
+                  <th>Mode</th>
+                  <th>Status</th>
+                  <th>Active runs</th>
+                  <th>Phones</th>
+                  <th>Workspace</th>
+                  <th>Last heartbeat</th>
+                </tr>
+              </thead>
+              <tbody>
+                {hosts.map((h) => (
+                  <tr key={h.id}>
+                    <td>
+                      <strong>{h.label}</strong> <span class="mono muted">{h.id}</span>
+                    </td>
+                    <td><span class="tag">{h.mode}</span></td>
+                    <td>
+                      <span class={`pill ${h.online ? "status-done" : "status-interrupted"}`}>
+                        {h.online ? "Online" : h.lastSeenAt > 0 ? "Stale" : "Never seen"}
+                      </span>
+                    </td>
+                    <td class="mono">{h.activeRuns}</td>
+                    <td class="mono">{h.activePhones}</td>
+                    <td class="mono muted">{h.workspaceName || "—"}</td>
+                    <td>{h.lastSeenAt > 0 ? formatRelativeTime(h.lastSeenAt, nowMs) : "—"}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
 
       <div class="two-col">
         <section class="panel">
@@ -107,10 +159,11 @@ export function ResourcesView({
                 return (
                   <div key={key} class="res-row">
                     <div>
-                      <strong class="mono">{p.id || "Booting..."}</strong>
+                      <strong class="mono">{p.id || "Booting..."}</strong>{" "}
+                      {p.host && <span class="tag tag-subtle">{p.host}</span>}
                       <div class="muted" title={p.root}>{shortPath(p.root)}</div>
                     </div>
-                    {p.id && (
+                    {p.id && !isRemote && (
                       <div class="inline-confirm">
                         {confirmKey === key ? (
                           <>
@@ -317,11 +370,66 @@ export function ResourcesView({
         </section>
       )}
 
+      {hooks.length > 0 && (
+        <section class="panel">
+          <div class="panel-head">
+            <div>
+              <h2>Scheduled wake & reap hooks ({hooks.length})</h2>
+              <p class="muted">Durable Object alarm triggers managed via agenthaul dashboard hook</p>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="runs-table">
+              <thead>
+                <tr>
+                  <th>Kind</th>
+                  <th>Target</th>
+                  <th>Scheduled for</th>
+                  <th>Status</th>
+                  <th>Attempts</th>
+                  <th>Note</th>
+                </tr>
+              </thead>
+              <tbody>
+                {hooks.map((hk) => (
+                  <tr key={hk.id}>
+                    <td><span class="tag">{hk.kind}</span></td>
+                    <td class="mono">{hk.target}</td>
+                    <td>{new Date(hk.dueAt).toLocaleString()}</td>
+                    <td>
+                      <span
+                        class={`pill ${
+                          hk.status === "completed"
+                            ? "status-done"
+                            : hk.status === "failed"
+                              ? "status-failed"
+                              : hk.status === "cancelled"
+                                ? "status-cancelled"
+                                : "status-running"
+                        }`}
+                      >
+                        {hk.status}
+                      </span>
+                    </td>
+                    <td class="mono">{hk.attempts}</td>
+                    <td class="muted">{hk.lastError || "—"}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
+
       <section class="panel">
         <div class="panel-head">
           <div>
             <h2>Connected workspaces ({data.projects.length})</h2>
-            <p class="muted">Inspect cloud provider inventory or sweep expired ephemeral VMs</p>
+            <p class="muted">
+              {isRemote
+                ? "Workspaces reporting into this control plane (run inventory/reap locally on each host daemon)"
+                : "Inspect cloud provider inventory or sweep expired ephemeral VMs"}
+            </p>
           </div>
         </div>
         <div id="resources" class="res-list">
@@ -335,40 +443,42 @@ export function ResourcesView({
                   <div>
                     <strong class="mono">{root}</strong>
                   </div>
-                  <div class="inline-confirm">
-                    <button
-                      type="button"
-                      class="btn btn-sm"
-                      disabled={Boolean(actionBusy)}
-                      onClick={() => void onRunAction("Inspect machines", "inventory", { root })}
-                    >
-                      {actionBusy === `inventory:${root}` ? "Inspecting..." : "Inspect machines"}
-                    </button>
-                    {confirmKey === reapKey ? (
-                      <>
-                        <button
-                          type="button"
-                          class="btn btn-danger btn-sm"
-                          disabled={Boolean(actionBusy)}
-                          onClick={() => confirmAction(reapKey, "Reap expired", "reap", { root })}
-                        >
-                          Confirm reap
-                        </button>
-                        <button type="button" class="btn btn-sm" onClick={() => setConfirmKey(null)}>
-                          Cancel
-                        </button>
-                      </>
-                    ) : (
+                  {!isRemote && (
+                    <div class="inline-confirm">
                       <button
                         type="button"
-                        class="btn btn-danger-ghost btn-sm"
+                        class="btn btn-sm"
                         disabled={Boolean(actionBusy)}
-                        onClick={() => setConfirmKey(reapKey)}
+                        onClick={() => void onRunAction("Inspect machines", "inventory", { root })}
                       >
-                        {actionBusy === `reap:${root}` ? "Reaping..." : "Reap expired"}
+                        {actionBusy === `inventory:${root}` ? "Inspecting..." : "Inspect machines"}
                       </button>
-                    )}
-                  </div>
+                      {confirmKey === reapKey ? (
+                        <>
+                          <button
+                            type="button"
+                            class="btn btn-danger btn-sm"
+                            disabled={Boolean(actionBusy)}
+                            onClick={() => confirmAction(reapKey, "Reap expired", "reap", { root })}
+                          >
+                            Confirm reap
+                          </button>
+                          <button type="button" class="btn btn-sm" onClick={() => setConfirmKey(null)}>
+                            Cancel
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          class="btn btn-danger-ghost btn-sm"
+                          disabled={Boolean(actionBusy)}
+                          onClick={() => setConfirmKey(reapKey)}
+                        >
+                          {actionBusy === `reap:${root}` ? "Reaping..." : "Reap expired"}
+                        </button>
+                      )}
+                    </div>
+                  )}
                 </div>
               );
             })

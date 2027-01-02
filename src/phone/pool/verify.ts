@@ -93,7 +93,7 @@ export interface PhoneVerifyOptions<D extends MobileDevice = Phone> {
   /** Internal hook for MCP workers to reuse an already-tracked Phone instance by ID. */
   resolveTrackedPhone?: (id: string) => D | undefined;
   /** Internal hook invoked right before booting a new VM when pool reuse falls back to a fresh boot. */
-  onBeforeBoot?: () => void;
+  onBeforeBoot?: () => void | Promise<void>;
   /** Internal hook invoked whenever verification confirms a VM was destroyed (even before throwing). */
   onPhoneDestroyed?: (id: string) => void;
 }
@@ -303,7 +303,7 @@ async function acquireForVerify<D extends MobileDevice>(
   }
 
   // No reusable phone available: reserve capacity (when caller enforces slots), boot a new phone, and register it.
-  options.onBeforeBoot?.();
+  await options.onBeforeBoot?.();
   phoneProgress("Booting reusable cloud phone...");
   await timed("phone reuse", () => Promise.resolve(), () => ({ reason: "booted" }));
   const phone = await startDevice(platform, phoneConfig, ctx, {

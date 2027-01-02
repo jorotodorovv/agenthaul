@@ -15,6 +15,8 @@ interface CheckStep {
 
 export interface Run {
   id: string;
+  host?: string;
+  hostLabel?: string;
   root: string;
   project: string;
   branch: string;
@@ -68,6 +70,7 @@ export interface DailyAggregate {
 
 export interface ActiveSessionView {
   sessionId: string;
+  host?: string;
   provider: string;
   machineId: string;
   purpose: string;
@@ -76,6 +79,35 @@ export interface ActiveSessionView {
   expiresAt?: string;
   elapsedMs: number;
   expired: boolean;
+  needsReap?: boolean;
+}
+
+interface HostStatusView {
+  id: string;
+  label: string;
+  mode: string;
+  version?: string;
+  workspaceName?: string;
+  projects: string[];
+  maxPhones: number;
+  activeRuns: number;
+  activePhones: number;
+  lastSeenAt: number;
+  online: boolean;
+  staleAfterMs: number;
+  capabilities?: string[];
+}
+
+interface ScheduledHookView {
+  id: string;
+  kind: "wake" | "reap";
+  target: string;
+  dueAt: number;
+  status: string;
+  attempts: number;
+  lastError?: string;
+  createdAt: number;
+  updatedAt: number;
 }
 
 export interface ProviderTierBreakdown {
@@ -94,6 +126,7 @@ export interface ProviderTierBreakdown {
 
 export interface ResourcesSummary {
   snapshotHealth: {
+    host?: string;
     provider: string;
     snapshot: string;
     snapshotId: string;
@@ -104,6 +137,7 @@ export interface ResourcesSummary {
     lastError?: string;
   }[];
   reusablePhones: {
+    host?: string;
     machineId: string;
     provider: string;
     scope: string;
@@ -113,6 +147,7 @@ export interface ResourcesSummary {
     expiresAt?: string;
   }[];
   activeLeases: {
+    host?: string;
     run: string;
     state: string;
     ahead: number | null;
@@ -124,6 +159,8 @@ interface Phone {
   id?: string | null;
   root: string;
   pid?: number;
+  host?: string;
+  reservationId?: string;
 }
 
 export interface UsageResponse {
@@ -150,4 +187,11 @@ export interface StatusSnapshot {
   policyBudgets?: string[];
   daily: DailyAggregate[];
   resources?: ResourcesSummary;
+  hosts?: HostStatusView[];
+  hooks?: ScheduledHookView[];
+  controlPlane?: {
+    mode: "remote";
+    r2LogsEnabled?: boolean;
+    controllerHookConfigured?: boolean;
+  };
 }
